@@ -1,0 +1,12 @@
+#[allow(warnings, clippy::all)]
+mod generated {
+    tonic::include_proto!("many_rusts.v1");
+}
+pub use generated::*;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const CHUNK_SIZE_BYTES: usize = 1024 * 1024;
+pub const CANONICAL_PREFIX: &str = "/__many_rusts__";
+pub const EMPTY_BLAKE3_HEX: &str =
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";

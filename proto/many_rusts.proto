@@ -1,0 +1,217 @@
+syntax = "proto3";
+package many_rusts.v1;
+
+// --- Shared Types ---
+
+message GlibcVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+message ToolchainInfo {
+  string rustc_release = 1;
+  string commit_hash = 2;
+  string commit_date = 3;
+  string host_triple = 4;
+  string llvm_version = 5;
+  repeated string target_triples = 6;
+}
+
+enum InputKind {
+  INPUT_KIND_REGULAR = 0;
+  INPUT_KIND_SYMLINK = 1;
+}
+
+message InputFile {
+  string canonical_path = 1; // Relative to sandbox root, e.g. "src/lib.rs", "deps/0/libfoo.rlib"
+  InputKind kind = 2;
+  bool is_executable = 3;
+  string digest = 4;         // 64-char lowercase BLAKE3 hex (empty for SYMLINK)
+  string symlink_target = 5; // Relative target (empty for REGULAR)
+}
+
+message OutputFile {
+  string rel_path = 1;       // Relative to emit/ dir, e.g. "libfoo.rlib"
+  string digest = 2;         // 64-char lowercase BLAKE3 hex
+  uint64 size_bytes = 3;
+  bool is_executable = 4;
+}
+
+message EnvVar {
+  string key = 1;
+  string value = 2;
+}
+
+message ActionResult {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  repeated OutputFile outputs = 4;
+}
+
+// --- CAS Service ---
+
+message FindMissingBlobsRequest {
+  repeated string digests = 1;
+}
+
+message FindMissingBlobsResponse {
+  repeated string missing_digests = 1;
+}
+
+message BlobChunk {
+  string digest = 1;       // Set on first chunk (64-char hex); may be empty on subsequent chunks
+  uint64 total_size = 2;   // Uncompressed byte length (set on first chunk)
+  uint64 offset = 3;       // Uncompressed byte offset
+  bytes zstd_data = 4;     // Independently zstd-compressed chunk (empty for 0-byte blob)
+  uint32 raw_len = 5;      // Uncompressed length of this chunk (0 for 0-byte blob)
+}
+
+message UploadBlobResponse {
+  string digest = 1;
+  uint64 committed_bytes = 2;
+}
+
+message DownloadBlobRequest {
+  string digest = 1;
+}
+
+service CasService {
+  rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
+  rpc UploadBlob(stream BlobChunk) returns (UploadBlobResponse);
+  rpc DownloadBlob(DownloadBlobRequest) returns (stream BlobChunk);
+}
+
+// --- Execution Service (Client -> Coordinator) ---
+
+message GetClusterStatusRequest {
+  optional string host_triple = 1;
+}
+
+message WorkerSummary {
+  string worker_id = 1;
+  uint32 cpu_cores = 2;
+  uint32 max_concurrent_jobs = 3;
+  uint32 active_jobs = 4;
+  repeated ToolchainInfo toolchains = 5;
+  optional GlibcVersion glibc_version = 6;
+}
+
+message ClusterStatus {
+  repeated WorkerSummary workers = 1;
+  uint32 cluster_cores = 2;
+  uint32 total_active_jobs = 3;
+  uint64 cas_blob_count = 4;
+  uint64 cas_total_bytes = 5;
+  uint64 action_cache_entries = 6;
+  uint64 action_cache_hits = 7;
+  uint64 action_cache_misses = 8;
+}
+
+message GetActionResultRequest {
+  string action_key = 1;
+}
+
+message GetActionResultResponse {
+  bool hit = 1;
+  optional ActionResult result = 2;
+}
+
+message ExecuteRequest {
+  uint32 protocol_version = 1;
+  string rustc_release = 2;
+  string rustc_commit_hash = 3;
+  string host_triple = 4;
+  string target_triple = 5;
+  string llvm_version = 6;
+  repeated string normalized_args = 7;
+  repeated EnvVar normalized_env = 8;
+  repeated InputFile input_manifest = 9;
+  bool no_cache = 10;
+  optional GlibcVersion client_glibc = 11;
+  uint32 local_idle_slots = 12;
+  optional string rustup_toolchain_hint = 13;
+}
+
+message MissingBlobsEvent {
+  repeated string digests = 1;
+}
+
+message ExecuteEvent {
+  oneof event {
+    string accepted_job_id = 1;
+    ActionResult completed = 2;
+    MissingBlobsEvent missing_blobs = 3;
+    string try_local_reason = 4;
+    string unavailable_reason = 5;
+  }
+}
+
+service ExecutionService {
+  rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
+  rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
+  rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
+}
+
+// --- Worker Service (Worker -> Coordinator outbound bidi stream) ---
+
+message WorkerRegister {
+  string worker_id = 1;
+  uint32 cpu_cores = 2;
+  uint32 max_concurrent_jobs = 3;
+  repeated ToolchainInfo toolchains = 4;
+  optional GlibcVersion glibc_version = 5;
+  bool auto_install_toolchains = 6;
+}
+
+message WorkerHeartbeat {
+  uint32 active_jobs = 1;
+  double speed_score = 2;
+}
+
+message JobCompleted {
+  string job_id = 1;
+  ActionResult result = 2;
+  uint64 duration_ms = 3;
+}
+
+message JobExecutionError {
+  string job_id = 1;
+  string reason = 2;
+}
+
+message WorkerToCoordinator {
+  oneof msg {
+    WorkerRegister register = 1;
+    WorkerHeartbeat heartbeat = 2;
+    JobCompleted job_completed = 3;
+    JobExecutionError job_error = 4;
+  }
+}
+
+message WorkerRegistered {
+  string worker_id = 1;
+  uint64 heartbeat_interval_ms = 2;
+}
+
+message AssignJob {
+  string job_id = 1;
+  ExecuteRequest request = 2;
+}
+
+message CancelJob {
+  string job_id = 1;
+  string reason = 2;
+}
+
+message CoordinatorToWorker {
+  oneof msg {
+    WorkerRegistered registered = 1;
+    AssignJob assign_job = 2;
+    CancelJob cancel_job = 3;
+  }
+}
+
+service WorkerService {
+  rpc WorkerSession(stream WorkerToCoordinator) returns (stream CoordinatorToWorker);
+}

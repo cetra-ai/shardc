@@ -1,0 +1,244 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+
+#[derive(Debug, Clone)]
+pub enum Invocation {
+    Command(Cli),
+    Wrapper {
+        rustc_path: PathBuf,
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, clap::Parser)]
+#[command(name = "many-rusts", version, about = "Distributed Rust compilation")]
+pub struct Cli {
+    #[arg(long, global = false)]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = false)]
+    pub no_cache: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum Command {
+    Coordinator {
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    Worker {
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        #[arg(long)]
+        max_jobs: Option<u32>,
+        #[arg(long)]
+        allow_root: bool,
+    },
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Wrap {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
+    Status {
+        #[arg(long)]
+        coordinator: Option<String>,
+    },
+    #[command(disable_help_flag = true, disable_version_flag = true)]
+    Cargo {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    Daemon,
+}
+
+const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "coordinator",
+    "worker",
+    "wrap",
+    "status",
+    "cargo",
+    "daemon",
+    "help",
+];
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+pub fn parse_invocation(
+    raw_args: &[String],
+    wrapper_mode_env: bool,
+) -> Result<Invocation, clap::Error> {
+    if wrapper_mode_env && raw_args.len() >= 2 {
+        return Ok(Invocation::Wrapper {
+            rustc_path: PathBuf::from(&raw_args[1]),
+            args: raw_args[2..].to_vec(),
+        });
+    }
+
+    if raw_args.len() >= 2 {
+        let arg1 = &raw_args[1];
+        if !arg1.starts_with('-') && !KNOWN_SUBCOMMANDS.contains(&arg1.as_str()) {
+            let p = Path::new(arg1);
+            let is_known_driver = matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("rustc" | "clippy-driver" | "miri")
+            );
+            if is_known_driver || is_executable_file(p) {
+                return Ok(Invocation::Wrapper {
+                    rustc_path: p.to_path_buf(),
+                    args: raw_args[2..].to_vec(),
+                });
+            }
+        }
+    }
+
+    let cli = Cli::try_parse_from(raw_args)?;
+    Ok(Invocation::Command(cli))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_auto_detects_rustc_wrapper() {
+        let inv = parse_invocation(
+            &args(&["many-rusts", "/usr/bin/rustc", "--crate-name", "foo"]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Wrapper { rustc_path, args } => {
+                assert_eq!(rustc_path, PathBuf::from("/usr/bin/rustc"));
+                assert_eq!(args, vec!["--crate-name", "foo"]);
+            }
+            Invocation::Command(_) => panic!("expected wrapper invocation"),
+        }
+
+        let inv2 = parse_invocation(
+            &args(&["many-rusts", "clippy-driver", "--crate-name", "bar"]),
+            false,
+        )
+        .unwrap();
+        match inv2 {
+            Invocation::Wrapper { rustc_path, args } => {
+                assert_eq!(rustc_path, PathBuf::from("clippy-driver"));
+                assert_eq!(args, vec!["--crate-name", "bar"]);
+            }
+            Invocation::Command(_) => panic!("expected wrapper invocation"),
+        }
+
+        // Non-driver name that is an existing executable file on disk also enters wrapper mode.
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("custom-driver");
+        {
+            let mut f = std::fs::File::create(&exe).unwrap();
+            writeln!(f, "#!/bin/sh\nexit 0").unwrap();
+        }
+        let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exe, perms).unwrap();
+
+        let exe_str = exe.to_string_lossy().to_string();
+        let inv3 = parse_invocation(
+            &args(&["many-rusts", &exe_str, "--version"]),
+            false,
+        )
+        .unwrap();
+        match inv3 {
+            Invocation::Wrapper { rustc_path, args } => {
+                assert_eq!(rustc_path, exe);
+                assert_eq!(args, vec!["--version"]);
+            }
+            Invocation::Command(_) => panic!("expected wrapper invocation"),
+        }
+    }
+
+    #[test]
+    fn cli_rejects_unknown_non_executable_subcommand() {
+        let err = parse_invocation(&args(&["many-rusts", "foobar"]), false).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn cli_parses_global_flags_before_subcommand() {
+        let inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "--config",
+                "/tmp/a.toml",
+                "--no-cache",
+                "cargo",
+                "build",
+                "--release",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => {
+                assert_eq!(cli.config, Some(PathBuf::from("/tmp/a.toml")));
+                assert!(cli.no_cache);
+                match cli.command {
+                    Command::Cargo { args } => {
+                        assert_eq!(args, vec!["build", "--release"]);
+                    }
+                    other => panic!("expected Cargo subcommand, got {other:?}"),
+                }
+            }
+            Invocation::Wrapper { .. } => panic!("expected Command invocation"),
+        }
+    }
+
+    #[test]
+    fn cli_cargo_and_wrap_pass_help_and_version_verbatim() {
+        let inv_cargo =
+            parse_invocation(&args(&["many-rusts", "cargo", "--help"]), false).unwrap();
+        match inv_cargo {
+            Invocation::Command(cli) => match cli.command {
+                Command::Cargo { args } => assert_eq!(args, vec!["--help"]),
+                other => panic!("expected Cargo, got {other:?}"),
+            },
+            Invocation::Wrapper { .. } => panic!("expected Command"),
+        }
+
+        let inv_wrap =
+            parse_invocation(&args(&["many-rusts", "wrap", "rustc", "-V"]), false).unwrap();
+        match inv_wrap {
+            Invocation::Command(cli) => match cli.command {
+                Command::Wrap { args } => assert_eq!(args, vec!["rustc", "-V"]),
+                other => panic!("expected Wrap, got {other:?}"),
+            },
+            Invocation::Wrapper { .. } => panic!("expected Command"),
+        }
+    }
+
+    #[test]
+    fn cli_wrapper_mode_env_forces_wrapper() {
+        let inv = parse_invocation(&args(&["many-rusts", "status"]), true).unwrap();
+        match inv {
+            Invocation::Wrapper { rustc_path, args } => {
+                assert_eq!(rustc_path, PathBuf::from("status"));
+                assert!(args.is_empty());
+            }
+            Invocation::Command(_) => panic!("expected wrapper invocation"),
+        }
+    }
+}
