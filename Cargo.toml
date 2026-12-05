@@ -9,7 +9,6 @@ async-trait = "0.1.92"
 blake3 = "1.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
-futures = "0.3.34"
 libc = "0.2.191"
 prost = "0.14.6"
 rusqlite = { version = "0.43.0", features = ["bundled"] }

@@ -238,7 +238,14 @@ fn resolve_driver_path(rustc_path: &Path, cwd: &Path) -> Option<PathBuf> {
     if !has_path_separator(rustc_path) {
         let path_var = std::env::var_os("PATH")?;
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(rustc_path);
+            let base = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(&dir)
+            } else {
+                dir
+            };
+            let candidate = base.join(rustc_path);
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
@@ -319,7 +326,7 @@ fn check_codegen_value(val: &str) -> bool {
         .unwrap_or((val, None));
     let norm_key = key.replace('_', "-");
     match norm_key.as_str() {
-        "help" | "incremental" | "save-temps" => false,
+        "help" | "incremental" | "save-temps" | "profile-use" | "profile-sample-use" => false,
         "target-cpu" if opt_rhs == Some("native") => false,
         "split-debuginfo" if opt_rhs != Some("off") => false,
         _ => true,
@@ -368,11 +375,12 @@ fn parse_standalone_args(args: &[String]) -> Option<ParsedWrapArgs> {
         // Rejected flags (both space-separated and attached/equals forms)
         if matches!(
             arg.as_str(),
-            "--print" | "--explain" | "--sysroot" | "--extern"
+            "--print" | "--explain" | "--sysroot" | "--extern" | "--remap-path-prefix"
         ) || arg.starts_with("--print=")
             || arg.starts_with("--explain=")
             || arg.starts_with("--sysroot=")
             || arg.starts_with("--extern=")
+            || arg.starts_with("--remap-path-prefix=")
             || arg == "-Z"
             || arg.starts_with("-Z")
             || arg == "-o"
@@ -381,6 +389,26 @@ fn parse_standalone_args(args: &[String]) -> Option<ParsedWrapArgs> {
             || arg.starts_with("-L")
         {
             return None;
+        }
+
+        // --remap-path-scope (only `all` is supported remotely in M1)
+        if arg == "--remap-path-scope" || arg.starts_with("--remap-path-scope=") {
+            let (val, consumed_two) = if arg == "--remap-path-scope" {
+                (args.get(i + 1)?.as_str(), true)
+            } else {
+                (&arg["--remap-path-scope=".len()..], false)
+            };
+            if val != "all" {
+                return None;
+            }
+            rewritten_args.push(arg.clone());
+            if consumed_two {
+                rewritten_args.push(val.to_string());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
         }
 
         // -C / --codegen
@@ -581,8 +609,6 @@ fn parse_standalone_args(args: &[String]) -> Option<ParsedWrapArgs> {
                 | "--error-format"
                 | "--json"
                 | "--color"
-                | "--remap-path-prefix"
-                | "--remap-path-scope"
                 | "--cap-lints"
         ) {
             let val = args.get(i + 1)?;
@@ -598,8 +624,6 @@ fn parse_standalone_args(args: &[String]) -> Option<ParsedWrapArgs> {
             || arg.starts_with("--error-format=")
             || arg.starts_with("--json=")
             || arg.starts_with("--color=")
-            || arg.starts_with("--remap-path-prefix=")
-            || arg.starts_with("--remap-path-scope=")
             || arg.starts_with("--cap-lints=")
         {
             rewritten_args.push(arg.clone());
@@ -628,11 +652,14 @@ fn parse_standalone_args(args: &[String]) -> Option<ParsedWrapArgs> {
     }
 
     let input_rs = input_rs?;
-    let input_rs_arg_idx = input_rs_arg_idx?;
+    let mut input_rs_arg_idx = input_rs_arg_idx?;
 
     if out_dir.is_none() {
-        rewritten_args.push("--out-dir".to_string());
-        rewritten_args.push(format!("{CANONICAL_PREFIX}/emit"));
+        rewritten_args.splice(
+            0..0,
+            ["--out-dir".to_string(), format!("{CANONICAL_PREFIX}/emit")],
+        );
+        input_rs_arg_idx += 2;
     }
 
     Some(ParsedWrapArgs {
@@ -764,7 +791,7 @@ fn collect_inputs(
             .filter_entry(|e| {
                 if e.depth() > 0 && e.file_type().is_dir() {
                     let name = e.file_name();
-                    return name != ".git" && name != "target";
+                    return name != ".git" && !(e.depth() == 1 && name == "target");
                 }
                 true
             });
@@ -792,6 +819,9 @@ fn collect_inputs(
                     Ok(m) => m,
                     Err(_) => return None,
                 };
+                if total_bytes.checked_add(meta.len())? > max_source_bytes {
+                    return None;
+                }
                 let data = match fs::read(entry.path()) {
                     Ok(d) => d,
                     Err(_) => return None,
@@ -817,29 +847,59 @@ fn collect_inputs(
                 let Ok(raw_target) = fs::read_link(entry.path()) else {
                     continue;
                 };
-                let parent_abs = entry.path().parent().unwrap_or(&mdir_norm);
-                let resolved = if raw_target.is_absolute() {
-                    lexical_normalize(&raw_target)
-                } else {
-                    lexical_normalize(&parent_abs.join(&raw_target))
-                };
-                let Ok(resolved_rel) = resolved.strip_prefix(&mdir_norm) else {
-                    continue;
-                };
-                if all_normal_components(resolved_rel).is_none() {
-                    continue;
-                }
-
-                let target_str = if raw_target.is_absolute() {
-                    let base_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
-                    relative_path_from_to(base_rel, resolved_rel)
-                } else {
-                    let Some(s) = raw_target.to_str() else {
+                let base_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+                let resolved_rel: PathBuf = if raw_target.is_absolute() {
+                    let resolved = lexical_normalize(&raw_target);
+                    let Ok(stripped) = resolved.strip_prefix(&mdir_norm) else {
                         continue;
                     };
-                    s.to_string()
+                    if all_normal_components(stripped).is_none() {
+                        continue;
+                    }
+                    stripped.to_path_buf()
+                } else {
+                    let mut stack: Vec<std::ffi::OsString> = base_rel
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(s) => Some(s.to_os_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut escaped = false;
+                    for comp in raw_target.components() {
+                        match comp {
+                            Component::CurDir => {}
+                            Component::ParentDir => {
+                                if stack.pop().is_none() {
+                                    escaped = true;
+                                    break;
+                                }
+                            }
+                            Component::Normal(s) => {
+                                if s.to_str().is_none_or(|st| st.contains('\0')) {
+                                    escaped = true;
+                                    break;
+                                }
+                                stack.push(s.to_os_string());
+                            }
+                            Component::RootDir | Component::Prefix(_) => {
+                                escaped = true;
+                                break;
+                            }
+                        }
+                    }
+                    if escaped || stack.is_empty() {
+                        continue;
+                    }
+                    let mut p = PathBuf::new();
+                    for s in stack {
+                        p.push(s);
+                    }
+                    p
                 };
-                if target_str.is_empty() || target_str.contains('\0') {
+
+                let target_str = relative_path_from_to(base_rel, &resolved_rel);
+                if target_str.is_empty() || target_str == "." || target_str.contains('\0') {
                     continue;
                 }
                 input_manifest.push(InputFile {
@@ -871,6 +931,9 @@ fn collect_inputs(
     } else {
         let meta = fs::metadata(&input_rs_abs).ok()?;
         if !meta.is_file() {
+            return None;
+        }
+        if meta.len() > max_source_bytes {
             return None;
         }
         let data = fs::read(&input_rs_abs).ok()?;
@@ -1065,8 +1128,11 @@ async fn download_verified_blob(
         Err(status) => return Err(MaterializeError::Other(status.into())),
     };
 
-    let mut buf = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
-    let mut got_first = false;
+    let initial_cap = usize::try_from(expected_size)
+        .unwrap_or(usize::MAX)
+        .min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut chunk_idx = 0usize;
     let mut declared_total = 0u64;
     let mut expected_offset = 0u64;
 
@@ -1082,7 +1148,7 @@ async fn download_verified_blob(
             break;
         };
 
-        if !got_first {
+        if chunk_idx == 0 {
             if chunk.digest != digest {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
                     "DownloadBlob chunk 0 digest mismatch: expected {}, got {}",
@@ -1097,13 +1163,26 @@ async fn download_verified_blob(
                 )));
             }
             declared_total = chunk.total_size;
-            got_first = true;
-        } else if !chunk.digest.is_empty() && chunk.digest != digest {
-            return Err(MaterializeError::Other(anyhow::anyhow!(
-                "DownloadBlob chunk digest mismatch: expected {}, got {}",
-                digest,
-                chunk.digest
-            )));
+        } else {
+            if !chunk.digest.is_empty() && chunk.digest != digest {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk {chunk_idx} digest mismatch: expected {}, got {}",
+                    digest,
+                    chunk.digest
+                )));
+            }
+            if chunk.total_size != 0 && chunk.total_size != declared_total {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {}, got {}",
+                    declared_total,
+                    chunk.total_size
+                )));
+            }
+            if declared_total == 0 || chunk.raw_len == 0 {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "DownloadBlob unexpected empty or trailing chunk {chunk_idx} for {digest}"
+                )));
+            }
         }
 
         if chunk.offset != expected_offset {
@@ -1114,13 +1193,27 @@ async fn download_verified_blob(
             )));
         }
 
-        let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+        let raw_len = usize::try_from(chunk.raw_len).map_err(|_| {
+            MaterializeError::Other(anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))
+        })?;
+        let raw = decompress_chunk(&chunk.zstd_data, raw_len)
             .map_err(|e| MaterializeError::Other(e.into()))?;
+        let next_offset = expected_offset
+            .checked_add(raw.len() as u64)
+            .ok_or_else(|| {
+                MaterializeError::Other(anyhow::anyhow!("DownloadBlob size overflow for {digest}"))
+            })?;
+        if next_offset > declared_total {
+            return Err(MaterializeError::Other(anyhow::anyhow!(
+                "DownloadBlob exceeded declared total_size for {digest}: {next_offset} > {declared_total}"
+            )));
+        }
         buf.extend_from_slice(&raw);
-        expected_offset += raw.len() as u64;
+        expected_offset = next_offset;
+        chunk_idx += 1;
     }
 
-    if !got_first {
+    if chunk_idx == 0 {
         return Err(MaterializeError::Other(anyhow::anyhow!(
             "empty DownloadBlob stream for {digest}"
         )));
@@ -1213,6 +1306,23 @@ fn is_path_segment_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
+fn ends_with_ansi_csi(bytes: &[u8]) -> bool {
+    let Some((&final_byte, rest)) = bytes.split_last() else {
+        return false;
+    };
+    if !(0x40..=0x7e).contains(&final_byte) {
+        return false;
+    }
+    let mut idx = rest.len();
+    while idx > 0 && (0x20..=0x2f).contains(&rest[idx - 1]) {
+        idx -= 1;
+    }
+    while idx > 0 && (0x30..=0x3f).contains(&rest[idx - 1]) {
+        idx -= 1;
+    }
+    idx >= 2 && rest[idx - 2] == 0x1b && rest[idx - 1] == b'['
+}
+
 fn rewrite_prefixes_boundary_safe(input: &[u8], rules: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut sorted: Vec<(&[u8], &[u8])> = rules.to_vec();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
@@ -1220,7 +1330,8 @@ fn rewrite_prefixes_boundary_safe(input: &[u8], rules: &[(&[u8], &[u8])]) -> Vec
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        let before_ok = i == 0 || !is_path_segment_char(input[i - 1]);
+        let before_ok =
+            i == 0 || !is_path_segment_char(input[i - 1]) || ends_with_ansi_csi(&input[..i]);
         let mut matched = None;
         if before_ok {
             for &(prefix, replacement) in &sorted {
@@ -1353,7 +1464,68 @@ mod tests {
         assert!(ok2.out_dir.is_none());
         assert!(
             ok2.rewritten_args
-                .ends_with(&["--out-dir".to_string(), "/__many_rusts__/emit".to_string()])
+                .starts_with(&["--out-dir".to_string(), "/__many_rusts__/emit".to_string()])
+        );
+        assert_eq!(ok2.rewritten_args[ok2.input_rs_arg_idx], "");
+
+        // `--` with omitted `--out-dir` must place `--out-dir` before `--` and shift input_rs_arg_idx.
+        let ok_dd = parse_standalone_args(&vec_args(&["--crate-type", "rlib", "--", "lib.rs"]))
+            .expect("-- with lib.rs must be accepted");
+        assert!(
+            ok_dd
+                .rewritten_args
+                .starts_with(&["--out-dir".to_string(), "/__many_rusts__/emit".to_string()])
+        );
+        let dd_pos = ok_dd
+            .rewritten_args
+            .iter()
+            .position(|a| a == "--")
+            .expect("-- present");
+        assert!(dd_pos > 1);
+        assert_eq!(ok_dd.input_rs_arg_idx, dd_pos + 1);
+
+        // --remap-path-prefix, --remap-path-scope != all, -C profile-use, -C profile-sample-use -> None
+        assert!(
+            parse_standalone_args(&vec_args(&[
+                "--crate-type=rlib",
+                "--remap-path-prefix=/a=/b",
+                "lib.rs"
+            ]))
+            .is_none()
+        );
+        assert!(
+            parse_standalone_args(&vec_args(&[
+                "--crate-type=rlib",
+                "--remap-path-scope=macro",
+                "lib.rs"
+            ]))
+            .is_none()
+        );
+        assert!(
+            parse_standalone_args(&vec_args(&[
+                "--crate-type=rlib",
+                "--remap-path-scope",
+                "all",
+                "lib.rs"
+            ]))
+            .is_some()
+        );
+        assert!(
+            parse_standalone_args(&vec_args(&[
+                "--crate-type=rlib",
+                "-C",
+                "profile-use=prof.data",
+                "lib.rs"
+            ]))
+            .is_none()
+        );
+        assert!(
+            parse_standalone_args(&vec_args(&[
+                "--crate-type=rlib",
+                "-Cprofile_sample_use=sample.data",
+                "lib.rs"
+            ]))
+            .is_none()
         );
 
         assert!(
@@ -1427,6 +1599,13 @@ mod tests {
         assert!(dep_str.contains("/tmp/my\\ out/libfoo.rlib: /tmp/my\\ proj/src/lib.rs"));
         assert!(dep_str.contains("/__many_rusts__/src2/keep.rs"));
         assert!(dep_str.contains("# env-dep:SRC=/tmp/my proj/src\n"));
+
+        let ansi_stderr = b"\x1b[0m/__many_rusts__/src/lib.rs:3:1\n";
+        let ansi_out = rewrite_stderr_paths(ansi_stderr, src_root, out_dir);
+        assert_eq!(
+            String::from_utf8(ansi_out).unwrap(),
+            "\x1b[0m/tmp/my proj/src/lib.rs:3:1\n"
+        );
     }
 
     #[test]
@@ -1437,18 +1616,24 @@ mod tests {
         fs::write(&outside, "// outside\n").unwrap();
 
         fs::create_dir_all(mdir.join("src/sub")).unwrap();
+        fs::create_dir_all(mdir.join("src/target")).unwrap();
         fs::create_dir_all(mdir.join(".git")).unwrap();
         fs::create_dir_all(mdir.join("target")).unwrap();
 
         let lib_rs = mdir.join("src/lib.rs");
         let mod_rs = mdir.join("src/mod.rs");
+        let target_mod_rs = mdir.join("src/target/mod.rs");
         fs::write(&lib_rs, "mod helper;\n").unwrap();
         fs::write(&mod_rs, "pub fn ok() {}\n").unwrap();
+        fs::write(&target_mod_rs, "pub fn target_mod() {}\n").unwrap();
         fs::write(mdir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(mdir.join("target/stale.rlib"), "junk").unwrap();
 
         // Internal absolute symlink -> must become relative "../mod.rs"
         std::os::unix::fs::symlink(&mod_rs, mdir.join("src/sub/abs_link.rs")).unwrap();
+        // Relative symlink that bounces above mdir_norm ("../../../crate/src/mod.rs") -> must be skipped
+        std::os::unix::fs::symlink("../../../crate/src/mod.rs", mdir.join("src/sub/bounce.rs"))
+            .unwrap();
         // Escaping symlink -> must be skipped
         std::os::unix::fs::symlink(&outside, mdir.join("src/escape.rs")).unwrap();
 
@@ -1471,8 +1656,10 @@ mod tests {
             .collect();
         assert!(paths.contains(&"src/src/lib.rs"));
         assert!(paths.contains(&"src/src/mod.rs"));
-        assert!(!paths.iter().any(|p| p.contains(".git") || p.contains("target")));
+        assert!(paths.contains(&"src/src/target/mod.rs"));
+        assert!(!paths.iter().any(|p| p.contains(".git") || *p == "src/target/stale.rlib"));
         assert!(!paths.iter().any(|p| p.contains("escape.rs")));
+        assert!(!paths.iter().any(|p| p.contains("bounce.rs")));
 
         let abs_sym = collected
             .input_manifest

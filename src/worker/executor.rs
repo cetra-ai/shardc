@@ -68,12 +68,57 @@ async fn recv_cancel(cancel: tokio::sync::oneshot::Receiver<()>) {
     }
 }
 
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    stdout_abort: Option<tokio::task::AbortHandle>,
+    stderr_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl ProcessGroupGuard {
+    fn new(
+        pid: Option<u32>,
+        stdout_abort: tokio::task::AbortHandle,
+        stderr_abort: tokio::task::AbortHandle,
+    ) -> Self {
+        Self {
+            pid,
+            stdout_abort: Some(stdout_abort),
+            stderr_abort: Some(stderr_abort),
+        }
+    }
+
+    fn disarm_process(&mut self) {
+        self.pid = None;
+    }
+
+    fn disarm_readers(&mut self) {
+        self.stdout_abort = None;
+        self.stderr_abort = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        if let Some(h) = self.stdout_abort.take() {
+            h.abort();
+        }
+        if let Some(h) = self.stderr_abort.take() {
+            h.abort();
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Executor for LocalProcessExecutor {
     async fn execute(
         &self,
         ctx: ExecutionContext,
-        cancel: tokio::sync::oneshot::Receiver<()>,
+        mut cancel: tokio::sync::oneshot::Receiver<()>,
         cas_uploader: Arc<dyn OutputUploader>,
     ) -> ExecutionOutcome {
         let Some(sandbox_root_str) = ctx.sandbox.job_dir.to_str() else {
@@ -81,6 +126,10 @@ impl Executor for LocalProcessExecutor {
                 "sandbox job_dir is not valid UTF-8".to_string(),
             );
         };
+
+        if matches!(cancel.try_recv(), Ok(())) {
+            return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+        }
 
         let expanded_args: Vec<String> = ctx
             .normalized_args
@@ -95,7 +144,9 @@ impl Executor for LocalProcessExecutor {
 
         let total_arg_bytes: usize = final_args.iter().map(String::len).sum();
         let spawn_args = if total_arg_bytes > RSP_ARG_THRESHOLD_BYTES
-            && final_args.iter().all(|arg| !arg.contains('\n'))
+            && final_args
+                .iter()
+                .all(|arg| !arg.contains('\n') && !arg.contains('\r'))
         {
             let rsp_path = ctx.sandbox.job_dir.join("args.rsp");
             let rsp_body = final_args.join("\n");
@@ -113,13 +164,13 @@ impl Executor for LocalProcessExecutor {
         let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
         cmd.args(&spawn_args)
             .env_clear()
-            .current_dir(&ctx.sandbox.src_dir)
-            .env("TMPDIR", &ctx.sandbox.tmp_dir)
-            .env("PATH", "/usr/bin:/bin");
+            .current_dir(&ctx.sandbox.src_dir);
         for env in &ctx.normalized_env {
             cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
         }
-        cmd.stdin(Stdio::null())
+        cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -146,6 +197,11 @@ impl Executor for LocalProcessExecutor {
             let mut buf = Vec::new();
             stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
         });
+        let mut pg_guard = ProcessGroupGuard::new(
+            pid,
+            stdout_task.abort_handle(),
+            stderr_task.abort_handle(),
+        );
 
         enum WaitBranch {
             Exited(std::io::Result<std::process::ExitStatus>),
@@ -159,9 +215,10 @@ impl Executor for LocalProcessExecutor {
         tokio::pin!(cancel_fut);
 
         let wait_branch = tokio::select! {
-            res = child.wait() => WaitBranch::Exited(res),
-            _ = &mut sleep => WaitBranch::TimedOut,
+            biased;
             _ = &mut cancel_fut => WaitBranch::Cancelled,
+            _ = &mut sleep => WaitBranch::TimedOut,
+            res = child.wait() => WaitBranch::Exited(res),
         };
 
         let status = match wait_branch {
@@ -172,8 +229,7 @@ impl Executor for LocalProcessExecutor {
                     }
                 }
                 let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
+                pg_guard.disarm_process();
                 return ExecutionOutcome::ExecutionError(format!(
                     "job {} timed out after {:?}",
                     ctx.job_id, ctx.timeout
@@ -186,21 +242,34 @@ impl Executor for LocalProcessExecutor {
                     }
                 }
                 let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
+                pg_guard.disarm_process();
                 return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
             }
             WaitBranch::Exited(Err(e)) => {
-                stdout_task.abort();
-                stderr_task.abort();
                 return ExecutionOutcome::ExecutionError(format!(
                     "failed waiting on child process: {e}"
                 ));
             }
-            WaitBranch::Exited(Ok(status)) => status,
+            WaitBranch::Exited(Ok(status)) => {
+                pg_guard.disarm_process();
+                status
+            }
         };
 
-        let stdout = match stdout_task.await {
+        let stdout_res = tokio::select! {
+            biased;
+            _ = &mut cancel_fut => {
+                return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+            }
+            _ = &mut sleep => {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "job {} timed out after {:?}",
+                    ctx.job_id, ctx.timeout
+                ));
+            }
+            res = stdout_task => res,
+        };
+        let stdout = match stdout_res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => {
                 return ExecutionOutcome::ExecutionError(format!("failed reading stdout: {e}"));
@@ -209,7 +278,22 @@ impl Executor for LocalProcessExecutor {
                 return ExecutionOutcome::ExecutionError(format!("stdout reader failed: {e}"));
             }
         };
-        let stderr_raw = match stderr_task.await {
+
+        let stderr_res = tokio::select! {
+            biased;
+            _ = &mut cancel_fut => {
+                return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+            }
+            _ = &mut sleep => {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "job {} timed out after {:?}",
+                    ctx.job_id, ctx.timeout
+                ));
+            }
+            res = stderr_task => res,
+        };
+        pg_guard.disarm_readers();
+        let stderr_raw = match stderr_res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => {
                 return ExecutionOutcome::ExecutionError(format!("failed reading stderr: {e}"));
@@ -308,7 +392,20 @@ impl Executor for LocalProcessExecutor {
 
             let digest = blake3::hash(&data).to_hex().to_string();
             let size_bytes = data.len() as u64;
-            if let Err(e) = cas_uploader.upload_blob(&digest, data).await {
+            let upload_res = tokio::select! {
+                biased;
+                _ = &mut cancel_fut => {
+                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                }
+                _ = &mut sleep => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "job {} timed out after {:?}",
+                        ctx.job_id, ctx.timeout
+                    ));
+                }
+                res = cas_uploader.upload_blob(&digest, data) => res,
+            };
+            if let Err(e) = upload_res {
                 return ExecutionOutcome::ExecutionError(format!(
                     "failed uploading output blob {rel_path} ({digest}): {e}"
                 ));

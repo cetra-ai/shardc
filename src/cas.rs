@@ -291,9 +291,16 @@ impl CasStore {
 
     pub fn find_missing(&self, keys: &[CasBlobKey]) -> Vec<CasBlobKey> {
         let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        let now = Instant::now();
+        let grace_deadline = now + Duration::from_secs(60);
         let mut missing = Vec::new();
         for key in keys {
-            if !self.contains_and_touch_locked(&mut inner, key) {
+            if self.contains_and_touch_locked(&mut inner, key) {
+                let norm = self.normalize_key(key);
+                if let Some(entry) = inner.entries.get_mut(&norm) {
+                    entry.grace_until = entry.grace_until.max(grace_deadline);
+                }
+            } else {
                 missing.push(key.clone());
             }
         }
@@ -423,7 +430,9 @@ impl CasStore {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut inner = self.inner.lock().expect("cas mutex poisoned");
-                if let Some(removed) = inner.entries.remove(&norm) {
+                if !path.is_file()
+                    && let Some(removed) = inner.entries.remove(&norm)
+                {
                     inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
                 }
                 Err(CasError::NotFound(norm.digest))

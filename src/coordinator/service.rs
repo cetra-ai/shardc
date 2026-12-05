@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -18,8 +18,8 @@ use crate::proto::{
     AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent,
     ExecuteRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, InputKind, MAX_GRPC_MESSAGE_BYTES,
-    MissingBlobsEvent, OutputFile, UploadBlobResponse, WorkerRegistered, WorkerToCoordinator,
-    coordinator_to_worker, execute_event, worker_to_coordinator,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, UploadBlobResponse, WorkerRegistered,
+    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
 };
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
@@ -143,6 +143,11 @@ impl CasService for CasServiceImpl {
                     chunk.total_size
                 )));
             }
+            if chunk_idx > 0 && (expected_total_size == 0 || chunk.raw_len == 0) {
+                return Err(Status::invalid_argument(format!(
+                    "unexpected empty or trailing chunk {chunk_idx}"
+                )));
+            }
 
             let raw_len = usize::try_from(chunk.raw_len)
                 .map_err(|_| Status::invalid_argument("chunk raw_len overflow"))?;
@@ -262,6 +267,12 @@ impl ExecutionService for ExecutionServiceImpl {
         request: Request<ExecuteRequest>,
     ) -> Result<Response<Self::ExecuteStream>, Status> {
         let req = request.into_inner();
+        if req.protocol_version != PROTOCOL_VERSION {
+            return Err(Status::invalid_argument(format!(
+                "unsupported protocol_version {}, expected {}",
+                req.protocol_version, PROTOCOL_VERSION
+            )));
+        }
         for entry in &req.input_manifest {
             let kind = InputKind::try_from(entry.kind).map_err(|_| {
                 Status::invalid_argument(format!(
@@ -464,7 +475,9 @@ impl WorkerService for WorkerServiceImpl {
 
         let worker_id = reg.worker_id.clone();
         let (tx, rx) = mpsc::channel(256);
-        self.state.register_worker(session_id, reg, tx.clone());
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        self.state
+            .register_worker(session_id, reg, tx.clone(), shutdown_tx);
 
         let heartbeat_interval_ms = self.state.config.heartbeat_interval_secs.saturating_mul(1000);
         let registered = CoordinatorToWorker {
@@ -483,6 +496,13 @@ impl WorkerService for WorkerServiceImpl {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => {
+                        break;
+                    }
+                    _ = tx.closed() => {
+                        break;
+                    }
                     msg_res = in_stream.message() => {
                         match msg_res {
                             Ok(Some(msg)) => match msg.msg {
@@ -517,11 +537,9 @@ impl WorkerService for WorkerServiceImpl {
                             Ok(None) | Err(_) => break,
                         }
                     }
-                    _ = tx.closed() => {
-                        break;
-                    }
                 }
             }
+            drop(tx);
             state.unregister_worker_session(&worker_id, session_id);
         });
 

@@ -256,6 +256,9 @@ impl SandboxManager {
 
                     let blob_path = self.cas.blob_path(&key)?;
                     if self.copy_mode {
+                        if dest.exists() || fs::symlink_metadata(&dest).is_ok() {
+                            anyhow::bail!("destination already exists: {}", dest.display());
+                        }
                         fs::copy(&blob_path, &dest).with_context(|| {
                             format!(
                                 "failed to copy CAS blob {} to {}",
@@ -307,26 +310,43 @@ fn validate_canonical_rel_path(canonical_path: &str) -> anyhow::Result<&Path> {
     if canonical_path.is_empty() || canonical_path.contains('\0') {
         anyhow::bail!("invalid canonical_path: {canonical_path:?}");
     }
-    if canonical_path.split('/').any(|seg| seg == "." || seg == "..") {
-        anyhow::bail!("canonical_path contains '.' or '..': {canonical_path:?}");
+    if canonical_path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        anyhow::bail!("canonical_path contains empty segment, '.', or '..': {canonical_path:?}");
     }
     let path = Path::new(canonical_path);
-    let mut has_normal = false;
+    let mut first_normal: Option<&str> = None;
     for comp in path.components() {
         match comp {
-            Component::Normal(_) => has_normal = true,
+            Component::Normal(s) => {
+                if first_normal.is_none() {
+                    first_normal = s.to_str();
+                }
+            }
             _ => anyhow::bail!("non-normal component in canonical_path: {canonical_path:?}"),
         }
     }
-    if !has_normal {
-        anyhow::bail!("empty canonical_path: {canonical_path:?}");
+    match first_normal {
+        Some("src" | "out" | "deps" | "native") => Ok(path),
+        _ => anyhow::bail!(
+            "canonical_path must start with src/, out/, deps/, or native/: {canonical_path:?}"
+        ),
     }
-    Ok(path)
 }
 
 fn validate_symlink_target(dest_rel: &Path, symlink_target: &str) -> anyhow::Result<()> {
     if symlink_target.is_empty() || symlink_target.contains('\0') {
         anyhow::bail!("invalid symlink_target: {symlink_target:?}");
+    }
+    if symlink_target
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == ".")
+    {
+        anyhow::bail!(
+            "symlink_target must not contain '.' or empty segments: {symlink_target:?}"
+        );
     }
     let target_path = Path::new(symlink_target);
     if !target_path.is_relative() {
@@ -345,10 +365,18 @@ fn validate_symlink_target(dest_rel: &Path, symlink_target: &str) -> anyhow::Res
         None => Vec::new(),
     };
 
+    let mut saw_normal = false;
     for comp in target_path.components() {
         match comp {
-            Component::CurDir => {}
+            Component::CurDir => {
+                anyhow::bail!("symlink_target must not contain '.': {symlink_target:?}");
+            }
             Component::ParentDir => {
+                if saw_normal {
+                    anyhow::bail!(
+                        "symlink_target {symlink_target:?} contains '..' after normal component"
+                    );
+                }
                 if stack.pop().is_none() {
                     anyhow::bail!(
                         "symlink_target {symlink_target:?} escapes sandbox root from {}",
@@ -356,7 +384,10 @@ fn validate_symlink_target(dest_rel: &Path, symlink_target: &str) -> anyhow::Res
                     );
                 }
             }
-            Component::Normal(s) => stack.push(s.to_os_string()),
+            Component::Normal(s) => {
+                saw_normal = true;
+                stack.push(s.to_os_string());
+            }
             Component::RootDir | Component::Prefix(_) => {
                 anyhow::bail!("symlink_target must be relative: {symlink_target:?}");
             }
@@ -589,6 +620,83 @@ mod tests {
             !job_dir_path.exists(),
             "job_dir {} must be deleted on Drop",
             job_dir_path.display()
+        );
+    }
+
+    #[test]
+    fn sandbox_rejects_symlink_chain_escape() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let digest = mgr
+            .cas
+            .put_bytes(None, false, b"fn main() {}", Duration::from_secs(10))
+            .unwrap();
+
+        // Symlink target with `..` after a normal component can escape via symlink chains.
+        let err_chain = mgr
+            .materialize(
+                "job-chain",
+                &[InputFile {
+                    canonical_path: "src/a/b/c/d/link.rs".to_string(),
+                    kind: InputKind::Symlink as i32,
+                    is_executable: false,
+                    digest: String::new(),
+                    symlink_target: "x/x/x/../../../etc/passwd".to_string(),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_chain.to_string().contains(".."));
+        assert!(!mgr.work_dir.join("job-chain").exists());
+
+        // Reject canonical_path in emit/ or root (e.g. args.rsp) or with empty segments.
+        let err_emit = mgr
+            .materialize(
+                "job-emit",
+                &[InputFile {
+                    canonical_path: "emit/foo".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_emit.to_string().contains("must start with"));
+        assert!(!mgr.work_dir.join("job-emit").exists());
+
+        assert!(
+            mgr.materialize(
+                "job-rsp",
+                &[InputFile {
+                    canonical_path: "args.rsp".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+
+        assert!(
+            mgr.materialize(
+                "job-empty-seg",
+                &[InputFile {
+                    canonical_path: "src//lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
         );
     }
 }

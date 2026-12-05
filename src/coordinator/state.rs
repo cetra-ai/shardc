@@ -38,6 +38,7 @@ struct WorkerSessionEntry {
     active_jobs: HashSet<String>,
     last_speed_score: f64,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Debug)]
@@ -120,8 +121,9 @@ impl CoordinatorState {
         session_id: u64,
         reg: WorkerRegister,
         tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+        shutdown_tx: oneshot::Sender<()>,
     ) {
-        let orphaned_senders = {
+        let (orphaned_senders, old_shutdown_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
@@ -133,10 +135,13 @@ impl CoordinatorState {
                 active_jobs: HashSet::new(),
                 last_speed_score: 1.0,
                 tx,
+                shutdown_tx: Some(shutdown_tx),
             };
             let old_entry = inner.workers.insert(reg.worker_id, new_entry);
             let mut senders = Vec::new();
-            if let Some(old) = old_entry {
+            let mut old_shutdown = None;
+            if let Some(mut old) = old_entry {
+                old_shutdown = old.shutdown_tx.take();
                 for job_id in old.active_jobs {
                     if let Some(existing) = inner.in_flight_jobs.get(&job_id)
                         && existing.session_id == old.session_id
@@ -146,9 +151,12 @@ impl CoordinatorState {
                     }
                 }
             }
-            senders
+            (senders, old_shutdown)
         };
 
+        if let Some(old_tx) = old_shutdown_tx {
+            let _ = old_tx.send(());
+        }
         for outcome_tx in orphaned_senders {
             let _ = outcome_tx.send(JobOutcome::Failed("worker session replaced".to_string()));
         }
@@ -183,6 +191,9 @@ impl CoordinatorState {
     }
 
     pub fn update_heartbeat(&self, worker_id: &str, session_id: u64, hb: WorkerHeartbeat) {
+        if !hb.speed_score.is_finite() {
+            return;
+        }
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if let Some(worker) = inner.workers.get_mut(worker_id)
             && worker.session_id == session_id

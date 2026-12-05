@@ -112,31 +112,43 @@ impl ActionCache {
             params![action_key, &result_proto, metadata_bytes, ts],
         )?;
 
-        loop {
-            let (count, total_bytes): (i64, i64) = tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(metadata_bytes), 0) FROM action_cache",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let count_u64 = u64::try_from(count).unwrap_or(0);
-            let bytes_u64 = u64::try_from(total_bytes).unwrap_or(0);
+        let (count, total_bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(metadata_bytes), 0) FROM action_cache",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut count_u64 = u64::try_from(count).unwrap_or(0);
+        let mut bytes_u64 = u64::try_from(total_bytes).unwrap_or(0);
 
+        loop {
             if count_u64 <= 1 || (count_u64 <= self.max_entries && bytes_u64 <= self.max_bytes) {
                 break;
             }
 
-            let deleted = tx.execute(
-                "DELETE FROM action_cache
-                 WHERE action_key = (
-                     SELECT action_key FROM action_cache
+            let victim: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT action_key, metadata_bytes FROM action_cache
                      ORDER BY last_accessed_ns ASC, action_key ASC
-                     LIMIT 1
-                 )",
-                [],
+                     LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((victim_key, victim_bytes)) = victim else {
+                break;
+            };
+
+            let deleted = tx.execute(
+                "DELETE FROM action_cache WHERE action_key = ?1",
+                params![victim_key],
             )?;
             if deleted == 0 {
                 break;
             }
+
+            count_u64 = count_u64.saturating_sub(1);
+            let victim_bytes_u64 = u64::try_from(victim_bytes).unwrap_or(0);
+            bytes_u64 = bytes_u64.saturating_sub(victim_bytes_u64);
         }
 
         tx.commit()?;

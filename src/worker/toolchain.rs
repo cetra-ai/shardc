@@ -82,23 +82,19 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
             )
         })?;
 
-    let direct_bin = if sysroot_out.status.success() {
-        let sysroot = String::from_utf8_lossy(&sysroot_out.stdout)
-            .trim()
-            .to_string();
-        if !sysroot.is_empty() {
-            let candidate = PathBuf::from(&sysroot).join("bin").join("rustc");
-            if candidate.is_file() {
-                candidate
-            } else {
-                rustc_bin.to_path_buf()
-            }
-        } else {
-            rustc_bin.to_path_buf()
-        }
-    } else {
-        rustc_bin.to_path_buf()
-    };
+    if !sysroot_out.status.success() {
+        return Ok(None);
+    }
+    let sysroot = String::from_utf8_lossy(&sysroot_out.stdout)
+        .trim()
+        .to_string();
+    if sysroot.is_empty() {
+        return Ok(None);
+    }
+    let direct_bin = PathBuf::from(&sysroot).join("bin").join("rustc");
+    if !direct_bin.is_file() {
+        return Ok(None);
+    }
 
     Ok(Some(DiscoveredToolchain {
         info: ToolchainInfo {
