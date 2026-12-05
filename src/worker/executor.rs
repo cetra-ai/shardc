@@ -1,0 +1,566 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+use walkdir::WalkDir;
+
+use crate::proto::{ActionResult, CANONICAL_PREFIX, EnvVar, OutputFile};
+use crate::worker::sandbox::MaterializedSandbox;
+
+const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
+
+#[async_trait::async_trait]
+pub trait OutputUploader: Send + Sync {
+    async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()>;
+}
+
+#[derive(Debug)]
+pub enum ExecutionOutcome {
+    Completed(ActionResult),
+    ExecutionError(String),
+}
+
+pub struct ExecutionContext {
+    pub job_id: String,
+    pub rustc_bin: PathBuf,
+    pub sandbox: MaterializedSandbox,
+    pub normalized_args: Vec<String>,
+    pub normalized_env: Vec<EnvVar>,
+    pub timeout: Duration,
+}
+
+#[async_trait::async_trait]
+pub trait Executor: Send + Sync {
+    async fn execute(
+        &self,
+        ctx: ExecutionContext,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+        cas_uploader: Arc<dyn OutputUploader>,
+    ) -> ExecutionOutcome;
+}
+
+pub struct LocalProcessExecutor;
+
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+async fn recv_cancel(cancel: tokio::sync::oneshot::Receiver<()>) {
+    if cancel.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[async_trait::async_trait]
+impl Executor for LocalProcessExecutor {
+    async fn execute(
+        &self,
+        ctx: ExecutionContext,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+        cas_uploader: Arc<dyn OutputUploader>,
+    ) -> ExecutionOutcome {
+        let Some(sandbox_root_str) = ctx.sandbox.job_dir.to_str() else {
+            return ExecutionOutcome::ExecutionError(
+                "sandbox job_dir is not valid UTF-8".to_string(),
+            );
+        };
+
+        let expanded_args: Vec<String> = ctx
+            .normalized_args
+            .iter()
+            .map(|arg| arg.replace(CANONICAL_PREFIX, sandbox_root_str))
+            .collect();
+
+        let mut final_args = Vec::with_capacity(expanded_args.len() + 2);
+        final_args.push("--remap-path-prefix".to_string());
+        final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
+        final_args.extend(expanded_args);
+
+        let total_arg_bytes: usize = final_args.iter().map(String::len).sum();
+        let spawn_args = if total_arg_bytes > RSP_ARG_THRESHOLD_BYTES
+            && final_args.iter().all(|arg| !arg.contains('\n'))
+        {
+            let rsp_path = ctx.sandbox.job_dir.join("args.rsp");
+            let rsp_body = final_args.join("\n");
+            if let Err(e) = tokio::fs::write(&rsp_path, rsp_body).await {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed to write args.rsp {}: {e}",
+                    rsp_path.display()
+                ));
+            }
+            vec![format!("@{}", rsp_path.display())]
+        } else {
+            final_args
+        };
+
+        let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
+        cmd.args(&spawn_args)
+            .env_clear()
+            .current_dir(&ctx.sandbox.src_dir)
+            .env("TMPDIR", &ctx.sandbox.tmp_dir)
+            .env("PATH", "/usr/bin:/bin");
+        for env in &ctx.normalized_env {
+            cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed to spawn {}: {e}",
+                    ctx.rustc_bin.display()
+                ));
+            }
+        };
+
+        let pid = child.id();
+        let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
+        });
+        let stderr_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
+        });
+
+        enum WaitBranch {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
+
+        let sleep = tokio::time::sleep(ctx.timeout);
+        tokio::pin!(sleep);
+        let cancel_fut = recv_cancel(cancel);
+        tokio::pin!(cancel_fut);
+
+        let wait_branch = tokio::select! {
+            res = child.wait() => WaitBranch::Exited(res),
+            _ = &mut sleep => WaitBranch::TimedOut,
+            _ = &mut cancel_fut => WaitBranch::Cancelled,
+        };
+
+        let status = match wait_branch {
+            WaitBranch::TimedOut => {
+                if let Some(pid) = pid {
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return ExecutionOutcome::ExecutionError(format!(
+                    "job {} timed out after {:?}",
+                    ctx.job_id, ctx.timeout
+                ));
+            }
+            WaitBranch::Cancelled => {
+                if let Some(pid) = pid {
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    }
+                }
+                let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+            }
+            WaitBranch::Exited(Err(e)) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed waiting on child process: {e}"
+                ));
+            }
+            WaitBranch::Exited(Ok(status)) => status,
+        };
+
+        let stdout = match stdout_task.await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                return ExecutionOutcome::ExecutionError(format!("failed reading stdout: {e}"));
+            }
+            Err(e) => {
+                return ExecutionOutcome::ExecutionError(format!("stdout reader failed: {e}"));
+            }
+        };
+        let stderr_raw = match stderr_task.await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
+                return ExecutionOutcome::ExecutionError(format!("failed reading stderr: {e}"));
+            }
+            Err(e) => {
+                return ExecutionOutcome::ExecutionError(format!("stderr reader failed: {e}"));
+            }
+        };
+
+        let Some(exit_code) = status.code() else {
+            return ExecutionOutcome::ExecutionError(
+                "child process terminated by signal".to_string(),
+            );
+        };
+
+        let stderr = replace_bytes(
+            &stderr_raw,
+            sandbox_root_str.as_bytes(),
+            CANONICAL_PREFIX.as_bytes(),
+        );
+
+        if exit_code != 0 {
+            return ExecutionOutcome::Completed(ActionResult {
+                exit_code,
+                stdout,
+                stderr,
+                outputs: Vec::new(),
+            });
+        }
+
+        let mut emitted: Vec<(String, PathBuf, bool)> = Vec::new();
+        for entry in WalkDir::new(&ctx.sandbox.emit_dir).follow_links(false) {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed walking emit_dir: {e}"
+                    ));
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = match entry.path().strip_prefix(&ctx.sandbox.emit_dir) {
+                Ok(r) => r,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed computing output rel_path: {e}"
+                    ));
+                }
+            };
+            let Some(rel_str) = rel.to_str() else {
+                return ExecutionOutcome::ExecutionError(
+                    "non-UTF8 output path in emit_dir".to_string(),
+                );
+            };
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed reading output metadata for {}: {e}",
+                        entry.path().display()
+                    ));
+                }
+            };
+            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            emitted.push((rel_str.to_string(), entry.path().to_path_buf(), is_executable));
+        }
+        emitted.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let escaped_sandbox = sandbox_root_str.replace(' ', "\\ ");
+        let mut outputs = Vec::with_capacity(emitted.len());
+        for (rel_path, full_path, is_executable) in emitted {
+            let mut data = match tokio::fs::read(&full_path).await {
+                Ok(d) => d,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed reading output {}: {e}",
+                        full_path.display()
+                    ));
+                }
+            };
+
+            if rel_path.ends_with(".d") {
+                data = replace_bytes(
+                    &data,
+                    escaped_sandbox.as_bytes(),
+                    CANONICAL_PREFIX.as_bytes(),
+                );
+                data = replace_bytes(
+                    &data,
+                    sandbox_root_str.as_bytes(),
+                    CANONICAL_PREFIX.as_bytes(),
+                );
+            }
+
+            let digest = blake3::hash(&data).to_hex().to_string();
+            let size_bytes = data.len() as u64;
+            if let Err(e) = cas_uploader.upload_blob(&digest, data).await {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed uploading output blob {rel_path} ({digest}): {e}"
+                ));
+            }
+
+            outputs.push(OutputFile {
+                rel_path,
+                digest,
+                size_bytes,
+                is_executable,
+            });
+        }
+
+        ExecutionOutcome::Completed(ActionResult {
+            exit_code: 0,
+            stdout,
+            stderr,
+            outputs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    use tempfile::TempDir;
+
+    use crate::proto::{InputFile, InputKind};
+    use crate::worker::sandbox::SandboxManager;
+    use crate::worker::toolchain::discover_toolchains;
+
+    #[derive(Default)]
+    struct MockUploader {
+        blobs: Mutex<HashMap<String, Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl OutputUploader for MockUploader {
+        async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
+            self.blobs
+                .lock()
+                .unwrap()
+                .insert(digest.to_string(), data);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_compiles_real_rlib_and_normalizes_paths() {
+        let toolchains = discover_toolchains();
+        let tc = toolchains
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        // 1. Successful rlib + dep-info compilation
+        let valid_src = b"pub fn add(a: i32, b: i32) -> i32 { a + b }\n";
+        let valid_digest = mgr
+            .cas
+            .put_bytes(None, false, valid_src, Duration::from_secs(30))
+            .unwrap();
+        let sb_ok = mgr
+            .materialize(
+                "job_ok",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: valid_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let ok_sandbox_str = sb_ok.job_dir.to_string_lossy().to_string();
+
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_ok".to_string(),
+                    rustc_bin: tc.rustc_bin.clone(),
+                    sandbox: sb_ok,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "demo_lib".to_string(),
+                        "--crate-type".to_string(),
+                        "rlib".to_string(),
+                        "--emit=dep-info,link".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                },
+                cancel_rx,
+                uploader.clone(),
+            )
+            .await;
+
+        let res = match outcome {
+            ExecutionOutcome::Completed(r) => r,
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.outputs.iter().any(|o| o.rel_path.ends_with(".rlib")),
+            "expected .rlib output, got {:?}",
+            res.outputs
+        );
+        let d_out = res
+            .outputs
+            .iter()
+            .find(|o| o.rel_path.ends_with(".d"))
+            .expect("expected .d output");
+        let d_bytes = uploader
+            .blobs
+            .lock()
+            .unwrap()
+            .get(&d_out.digest)
+            .cloned()
+            .expect("uploaded .d bytes");
+        let d_text = String::from_utf8(d_bytes).unwrap();
+        assert!(
+            d_text.contains("/__many_rusts__/src/lib.rs"),
+            ".d must contain canonical path, got:\n{d_text}"
+        );
+        assert!(
+            !d_text.contains(&ok_sandbox_str),
+            ".d must not leak sandbox root {ok_sandbox_str}, got:\n{d_text}"
+        );
+
+        // 2. Compile error returns Completed(exit_code != 0) with empty outputs and normalized stderr
+        let bad_src = b"pub fn broken() -> i32 { \"not_an_int\" }\n";
+        let bad_digest = mgr
+            .cas
+            .put_bytes(None, false, bad_src, Duration::from_secs(30))
+            .unwrap();
+        let sb_err = mgr
+            .materialize(
+                "job_err",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: bad_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let err_sandbox_str = sb_err.job_dir.to_string_lossy().to_string();
+
+        let err_uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+        let err_outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_err".to_string(),
+                    rustc_bin: tc.rustc_bin,
+                    sandbox: sb_err,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "broken_lib".to_string(),
+                        "--crate-type".to_string(),
+                        "rlib".to_string(),
+                        "--emit=dep-info,link".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                },
+                cancel_rx2,
+                err_uploader.clone(),
+            )
+            .await;
+
+        let err_res = match err_outcome {
+            ExecutionOutcome::Completed(r) => r,
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_ne!(err_res.exit_code, 0);
+        assert!(err_res.outputs.is_empty());
+        assert!(err_uploader.blobs.lock().unwrap().is_empty());
+        let stderr_str = String::from_utf8_lossy(&err_res.stderr);
+        assert!(
+            stderr_str.contains("/__many_rusts__/src/lib.rs"),
+            "stderr must contain canonical path, got:\n{stderr_str}"
+        );
+        assert!(
+            !stderr_str.contains(&err_sandbox_str),
+            "stderr must not leak sandbox root, got:\n{stderr_str}"
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_timeout_returns_execution_error_and_kills_process() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("slow.sh");
+        std::fs::write(&script_path, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_timeout", &[]).unwrap();
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+
+        let started = Instant::now();
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_timeout".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb,
+                    normalized_args: Vec::new(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_millis(150),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout kill took too long: {elapsed:?}"
+        );
+        assert!(
+            matches!(outcome, ExecutionOutcome::ExecutionError(ref msg) if msg.contains("timed out")),
+            "expected ExecutionError(timed out), got {outcome:?}"
+        );
+    }
+}
