@@ -1,0 +1,594 @@
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+use crate::cas::{CasBlobKey, CasKeyMode, CasStore, PinGuard};
+use crate::proto::{InputFile, InputKind};
+
+#[derive(Debug)]
+pub struct SandboxManager {
+    pub cas: Arc<CasStore>,
+    pub cas_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub copy_mode: bool,
+}
+
+#[derive(Debug)]
+pub struct MaterializedSandbox {
+    pub job_dir: PathBuf,
+    pub src_dir: PathBuf,
+    pub emit_dir: PathBuf,
+    pub tmp_dir: PathBuf,
+    _pins: Vec<PinGuard>,
+}
+
+impl Drop for MaterializedSandbox {
+    fn drop(&mut self) {
+        make_dirs_writable(&self.job_dir);
+        let _ = fs::remove_dir_all(&self.job_dir);
+    }
+}
+
+struct ProbeCleanup {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for ProbeCleanup {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn make_dirs_writable(root: &Path) {
+    // Only chmod directories (never follow symlinks and never chmod hardlinked CAS files).
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .contents_first(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_dir()
+            && let Ok(meta) = entry.metadata()
+        {
+            let mode = meta.permissions().mode();
+            if (mode & 0o700) != 0o700 {
+                let _ = fs::set_permissions(
+                    entry.path(),
+                    fs::Permissions::from_mode(mode | 0o700),
+                );
+            }
+        }
+    }
+}
+
+impl SandboxManager {
+    pub fn new(
+        cas_dir: PathBuf,
+        work_dir: PathBuf,
+        cas_max_bytes: u64,
+        allow_root: bool,
+    ) -> anyhow::Result<Self> {
+        let copy_mode = if unsafe { libc::geteuid() } == 0 {
+            if !allow_root {
+                anyhow::bail!(
+                    "refusing to run worker as UID 0 (root) without --allow-root"
+                );
+            }
+            true
+        } else {
+            false
+        };
+
+        fs::create_dir_all(&cas_dir)
+            .with_context(|| format!("failed to create worker cas_dir {}", cas_dir.display()))?;
+        fs::create_dir_all(&work_dir)
+            .with_context(|| format!("failed to create worker work_dir {}", work_dir.display()))?;
+        let cas_dir = fs::canonicalize(&cas_dir).with_context(|| {
+            format!("failed to canonicalize worker cas_dir {}", cas_dir.display())
+        })?;
+        let work_dir = fs::canonicalize(&work_dir).with_context(|| {
+            format!(
+                "failed to canonicalize worker work_dir {}",
+                work_dir.display()
+            )
+        })?;
+
+        let cas = CasStore::open(cas_dir.clone(), CasKeyMode::DigestAndExec, cas_max_bytes)
+            .with_context(|| format!("failed to open worker CAS at {}", cas_dir.display()))?;
+
+        // Clean stale entries in work_dir left by prior crashes.
+        for entry in fs::read_dir(&work_dir)
+            .with_context(|| format!("failed to read work_dir {}", work_dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                make_dirs_writable(&path);
+                fs::remove_dir_all(&path).with_context(|| {
+                    format!("failed to clean stale sandbox dir {}", path.display())
+                })?;
+            } else {
+                fs::remove_file(&path).with_context(|| {
+                    format!("failed to clean stale work file {}", path.display())
+                })?;
+            }
+        }
+
+        let probe_id = Uuid::new_v4().to_string();
+        if !copy_mode {
+            let cas_probe = cas_dir.join("tmp").join(format!(".probe-{probe_id}"));
+            let work_probe = work_dir.join(format!(".probe-{probe_id}"));
+            let _cleanup = ProbeCleanup {
+                paths: vec![cas_probe.clone(), work_probe.clone()],
+            };
+            fs::write(&cas_probe, b"probe").with_context(|| {
+                format!("failed to create CAS probe file {}", cas_probe.display())
+            })?;
+            fs::hard_link(&cas_probe, &work_probe).with_context(|| {
+                format!(
+                    "worker cas_dir ({}) and work_dir ({}) do not support hardlinks (EXDEV/filesystem mismatch)",
+                    cas_dir.display(),
+                    work_dir.display()
+                )
+            })?;
+        } else {
+            let work_probe = work_dir.join(format!(".probe-{probe_id}"));
+            let _cleanup = ProbeCleanup {
+                paths: vec![work_probe.clone()],
+            };
+            fs::write(&work_probe, b"probe").with_context(|| {
+                format!(
+                    "failed to write probe file in work_dir {}",
+                    work_probe.display()
+                )
+            })?;
+        }
+
+        // Verify work_dir is not mounted noexec.
+        let c_work_dir = CString::new(work_dir.as_os_str().as_encoded_bytes())
+            .context("worker work_dir path contains NUL byte")?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_work_dir.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("statvfs failed for work_dir {}", work_dir.display())
+            });
+        }
+        if (stat.f_flag & libc::ST_NOEXEC) != 0 {
+            anyhow::bail!(
+                "worker work_dir {} is mounted noexec; cannot execute proc-macros or binaries",
+                work_dir.display()
+            );
+        }
+
+        Ok(Self {
+            cas,
+            cas_dir,
+            work_dir,
+            copy_mode,
+        })
+    }
+
+    pub fn materialize(
+        &self,
+        job_id: &str,
+        manifest: &[InputFile],
+    ) -> anyhow::Result<MaterializedSandbox> {
+        validate_job_id(job_id)?;
+
+        let job_dir_raw = self.work_dir.join(job_id);
+        fs::create_dir(&job_dir_raw)
+            .with_context(|| format!("failed to create job_dir {}", job_dir_raw.display()))?;
+        let job_dir = fs::canonicalize(&job_dir_raw).unwrap_or(job_dir_raw);
+
+        let src_dir = job_dir.join("src");
+        let out_dir = job_dir.join("out");
+        let emit_dir = job_dir.join("emit");
+        let tmp_dir = job_dir.join("tmp");
+
+        // Construct MaterializedSandbox immediately so any error triggers Drop cleanup of job_dir.
+        let mut sandbox = MaterializedSandbox {
+            job_dir: job_dir.clone(),
+            src_dir: src_dir.clone(),
+            emit_dir: emit_dir.clone(),
+            tmp_dir: tmp_dir.clone(),
+            _pins: Vec::new(),
+        };
+
+        fs::create_dir(&src_dir)?;
+        fs::create_dir(&out_dir)?;
+        fs::create_dir(&emit_dir)?;
+        fs::create_dir(&tmp_dir)?;
+
+        for entry in manifest {
+            let rel_path = validate_canonical_rel_path(&entry.canonical_path)?;
+            let dest = sandbox.job_dir.join(rel_path);
+
+            // Verify no ancestor (or existing target) between job_dir and dest is a symlink.
+            let mut cur = sandbox.job_dir.clone();
+            for comp in rel_path.components() {
+                cur.push(comp);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            anyhow::bail!(
+                                "symlink encountered along input path {}",
+                                cur.display()
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create parent dirs for {}", dest.display())
+                })?;
+            }
+
+            let kind = InputKind::try_from(entry.kind)
+                .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
+
+            match kind {
+                InputKind::Regular => {
+                    let key = CasBlobKey::new(&entry.digest, entry.is_executable);
+                    let pin = self
+                        .cas
+                        .pin(&key, Duration::from_secs(60))
+                        .with_context(|| {
+                            format!(
+                                "failed to pin input blob {} (exec={}) for {}",
+                                entry.digest, entry.is_executable, entry.canonical_path
+                            )
+                        })?;
+                    sandbox._pins.push(pin);
+
+                    let blob_path = self.cas.blob_path(&key)?;
+                    if self.copy_mode {
+                        fs::copy(&blob_path, &dest).with_context(|| {
+                            format!(
+                                "failed to copy CAS blob {} to {}",
+                                blob_path.display(),
+                                dest.display()
+                            )
+                        })?;
+                        let mode = if entry.is_executable { 0o555 } else { 0o444 };
+                        fs::set_permissions(&dest, fs::Permissions::from_mode(mode))?;
+                    } else {
+                        fs::hard_link(&blob_path, &dest).with_context(|| {
+                            format!(
+                                "failed to hardlink CAS blob {} to {}",
+                                blob_path.display(),
+                                dest.display()
+                            )
+                        })?;
+                    }
+                }
+                InputKind::Symlink => {
+                    validate_symlink_target(rel_path, &entry.symlink_target)?;
+                    symlink(&entry.symlink_target, &dest).with_context(|| {
+                        format!(
+                            "failed to create symlink {} -> {}",
+                            dest.display(),
+                            entry.symlink_target
+                        )
+                    })?;
+                }
+            }
+        }
+
+        Ok(sandbox)
+    }
+}
+
+fn validate_job_id(job_id: &str) -> anyhow::Result<()> {
+    if job_id.is_empty()
+        || !job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        anyhow::bail!("invalid job_id: {job_id:?}");
+    }
+    Ok(())
+}
+
+fn validate_canonical_rel_path(canonical_path: &str) -> anyhow::Result<&Path> {
+    if canonical_path.is_empty() || canonical_path.contains('\0') {
+        anyhow::bail!("invalid canonical_path: {canonical_path:?}");
+    }
+    if canonical_path.split('/').any(|seg| seg == "." || seg == "..") {
+        anyhow::bail!("canonical_path contains '.' or '..': {canonical_path:?}");
+    }
+    let path = Path::new(canonical_path);
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            _ => anyhow::bail!("non-normal component in canonical_path: {canonical_path:?}"),
+        }
+    }
+    if !has_normal {
+        anyhow::bail!("empty canonical_path: {canonical_path:?}");
+    }
+    Ok(path)
+}
+
+fn validate_symlink_target(dest_rel: &Path, symlink_target: &str) -> anyhow::Result<()> {
+    if symlink_target.is_empty() || symlink_target.contains('\0') {
+        anyhow::bail!("invalid symlink_target: {symlink_target:?}");
+    }
+    let target_path = Path::new(symlink_target);
+    if !target_path.is_relative() {
+        anyhow::bail!("symlink_target must be relative: {symlink_target:?}");
+    }
+
+    // Resolve lexically relative to dest.parent() inside job_dir.
+    let mut stack: Vec<std::ffi::OsString> = match dest_rel.parent() {
+        Some(parent) => parent
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    for comp in target_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    anyhow::bail!(
+                        "symlink_target {symlink_target:?} escapes sandbox root from {}",
+                        dest_rel.display()
+                    );
+                }
+            }
+            Component::Normal(s) => stack.push(s.to_os_string()),
+            Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("symlink_target must be relative: {symlink_target:?}");
+            }
+        }
+    }
+
+    if stack.is_empty() {
+        anyhow::bail!(
+            "symlink_target {symlink_target:?} resolves to sandbox root rather than strictly inside it"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sandbox_rejects_path_traversal_and_escaping_symlink() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let digest = mgr
+            .cas
+            .put_bytes(None, false, b"fn main() {}", Duration::from_secs(10))
+            .unwrap();
+
+        // Reject "../escape.rs"
+        let err = mgr
+            .materialize(
+                "job-escape",
+                &[InputFile {
+                    canonical_path: "../escape.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains(".."));
+        assert!(!mgr.work_dir.join("job-escape").exists());
+
+        // Reject empty path
+        let err_empty = mgr
+            .materialize(
+                "job-empty",
+                &[InputFile {
+                    canonical_path: String::new(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_empty.to_string().contains("invalid canonical_path"));
+        assert!(!mgr.work_dir.join("job-empty").exists());
+
+        // Reject absolute path and "."
+        assert!(
+            mgr.materialize(
+                "job-abs",
+                &[InputFile {
+                    canonical_path: "/etc/passwd".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            mgr.materialize(
+                "job-dot",
+                &[InputFile {
+                    canonical_path: "./lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .is_err()
+        );
+
+        // Reject symlink escaping job_dir relative to dest.parent()
+        // dest = job_dir/src/link.rs -> dest.parent() = job_dir/src -> ../../outside escapes job_dir
+        let err_sym = mgr
+            .materialize(
+                "job-sym-escape",
+                &[InputFile {
+                    canonical_path: "src/link.rs".to_string(),
+                    kind: InputKind::Symlink as i32,
+                    is_executable: false,
+                    digest: String::new(),
+                    symlink_target: "../../outside".to_string(),
+                }],
+            )
+            .unwrap_err();
+        assert!(err_sym.to_string().contains("escapes sandbox root"));
+        assert!(!mgr.work_dir.join("job-sym-escape").exists());
+
+        // Also reject symlink resolving to job_dir itself ("..") from "src/link.rs"
+        assert!(
+            mgr.materialize(
+                "job-sym-root",
+                &[InputFile {
+                    canonical_path: "src/link.rs".to_string(),
+                    kind: InputKind::Symlink as i32,
+                    is_executable: false,
+                    digest: String::new(),
+                    symlink_target: "..".to_string(),
+                }],
+            )
+            .is_err()
+        );
+
+        // Valid relative symlink staying inside job_dir succeeds
+        let ok_sb = mgr
+            .materialize(
+                "job-sym-ok",
+                &[
+                    InputFile {
+                        canonical_path: "src/real.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest,
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "src/sub/link.rs".to_string(),
+                        kind: InputKind::Symlink as i32,
+                        is_executable: false,
+                        digest: String::new(),
+                        symlink_target: "../real.rs".to_string(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_link(ok_sb.job_dir.join("src/sub/link.rs")).unwrap(),
+            PathBuf::from("../real.rs")
+        );
+    }
+
+    #[test]
+    fn sandbox_materializes_hardlinks_and_cleans_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            1024 * 1024,
+            false,
+        )
+        .unwrap();
+
+        let reg_data = b"pub fn hello() -> i32 { 42 }\n";
+        let exec_data = b"#!/bin/sh\nexit 0\n";
+        let reg_digest = mgr
+            .cas
+            .put_bytes(None, false, reg_data, Duration::from_secs(10))
+            .unwrap();
+        let exec_digest = mgr
+            .cas
+            .put_bytes(None, true, exec_data, Duration::from_secs(10))
+            .unwrap();
+
+        let cas_reg_path = mgr
+            .cas
+            .blob_path(&CasBlobKey::new(reg_digest.clone(), false))
+            .unwrap();
+        let cas_exec_path = mgr
+            .cas
+            .blob_path(&CasBlobKey::new(exec_digest.clone(), true))
+            .unwrap();
+        let cas_reg_ino = fs::metadata(&cas_reg_path).unwrap().ino();
+        let cas_exec_ino = fs::metadata(&cas_exec_path).unwrap().ino();
+
+        let job_dir_path;
+        {
+            let sb = mgr
+                .materialize(
+                    "job_123",
+                    &[
+                        InputFile {
+                            canonical_path: "src/lib.rs".to_string(),
+                            kind: InputKind::Regular as i32,
+                            is_executable: false,
+                            digest: reg_digest,
+                            symlink_target: String::new(),
+                        },
+                        InputFile {
+                            canonical_path: "deps/0/tool.sh".to_string(),
+                            kind: InputKind::Regular as i32,
+                            is_executable: true,
+                            digest: exec_digest,
+                            symlink_target: String::new(),
+                        },
+                    ],
+                )
+                .unwrap();
+
+            job_dir_path = sb.job_dir.clone();
+            assert!(job_dir_path.exists());
+
+            let mat_reg_meta = fs::metadata(sb.src_dir.join("lib.rs")).unwrap();
+            let mat_exec_meta = fs::metadata(sb.job_dir.join("deps/0/tool.sh")).unwrap();
+
+            if !mgr.copy_mode {
+                assert_eq!(mat_reg_meta.ino(), cas_reg_ino);
+                assert_eq!(mat_exec_meta.ino(), cas_exec_ino);
+            }
+            assert_eq!(mat_reg_meta.mode() & 0o777, 0o444);
+            assert_eq!(mat_exec_meta.mode() & 0o777, 0o555);
+        }
+
+        assert!(
+            !job_dir_path.exists(),
+            "job_dir {} must be deleted on Drop",
+            job_dir_path.display()
+        );
+    }
+}
