@@ -1,0 +1,1017 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use uuid::Uuid;
+use walkdir::WalkDir;
+
+use crate::proto::{BlobChunk, CHUNK_SIZE_BYTES};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CasKeyMode {
+    DigestOnly,
+    DigestAndExec,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CasBlobKey {
+    pub digest: String,
+    pub is_executable: bool,
+}
+
+impl CasBlobKey {
+    pub fn new(digest: impl Into<String>, is_executable: bool) -> Self {
+        Self {
+            digest: digest.into(),
+            is_executable,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CasError {
+    #[error("invalid blake3 digest: {0}")]
+    InvalidDigest(String),
+    #[error("digest mismatch: expected {expected}, got {actual}")]
+    DigestMismatch { expected: String, actual: String },
+    #[error("blob not found: {0}")]
+    NotFound(String),
+    #[error("zstd codec error: {0}")]
+    Codec(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CasStats {
+    pub blob_count: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug)]
+struct CasEntry {
+    size_bytes: u64,
+    pin_count: usize,
+    grace_until: Instant,
+    last_used_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct CasIndex {
+    entries: HashMap<CasBlobKey, CasEntry>,
+    total_bytes: u64,
+    next_seq: u64,
+}
+
+impl CasIndex {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+}
+
+pub struct PinGuard {
+    store: Arc<CasStore>,
+    key: CasBlobKey,
+}
+
+impl std::fmt::Debug for PinGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinGuard").field("key", &self.key).finish()
+    }
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.store.inner.lock()
+            && let Some(entry) = inner.entries.get_mut(&self.key)
+        {
+            entry.pin_count = entry.pin_count.saturating_sub(1);
+        }
+    }
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CasStore {
+    inner: Mutex<CasIndex>,
+    root: PathBuf,
+    mode: CasKeyMode,
+    max_bytes: u64,
+}
+
+pub struct CasWriter {
+    store: Arc<CasStore>,
+    key: CasBlobKey,
+    tmp_path: PathBuf,
+    file: Option<fs::File>,
+    hasher: blake3::Hasher,
+    written_bytes: u64,
+    committed: bool,
+}
+
+impl std::fmt::Debug for CasWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CasWriter")
+            .field("key", &self.key)
+            .field("tmp_path", &self.tmp_path)
+            .field("written_bytes", &self.written_bytes)
+            .field("committed", &self.committed)
+            .finish()
+    }
+}
+
+impl CasWriter {
+    pub fn write_chunk(&mut self, raw: &[u8]) -> Result<(), CasError> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("cas writer already closed"))?;
+        file.write_all(raw)?;
+        self.hasher.update(raw);
+        self.written_bytes += raw.len() as u64;
+        Ok(())
+    }
+
+    pub fn commit(mut self, grace: Duration) -> Result<u64, CasError> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()?;
+        }
+
+        let actual_digest = self.hasher.finalize().to_hex().to_string();
+        if actual_digest != self.key.digest {
+            return Err(CasError::DigestMismatch {
+                expected: self.key.digest.clone(),
+                actual: actual_digest,
+            });
+        }
+
+        let mode_bits = self.store.file_mode_bits(self.key.is_executable);
+        fs::set_permissions(&self.tmp_path, fs::Permissions::from_mode(mode_bits))?;
+
+        let final_path = self.store.blob_path(&self.key)?;
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut inner = self.store.inner.lock().expect("cas mutex poisoned");
+        self.store.commit_temp_file_locked(
+            &mut inner,
+            &self.tmp_path,
+            &final_path,
+            &self.key,
+            self.written_bytes,
+            grace,
+        )?;
+        self.committed = true;
+        Ok(self.written_bytes)
+    }
+}
+
+impl Drop for CasWriter {
+    fn drop(&mut self) {
+        self.file.take();
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+impl CasStore {
+    pub fn open(root: PathBuf, mode: CasKeyMode, max_bytes: u64) -> Result<Arc<Self>, CasError> {
+        let blobs_dir = root.join("blobs");
+        let tmp_dir = root.join("tmp");
+        fs::create_dir_all(&blobs_dir)?;
+        fs::create_dir_all(&tmp_dir)?;
+
+        for entry in fs::read_dir(&tmp_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+
+        let mut found: Vec<(SystemTime, CasBlobKey, u64)> = Vec::new();
+        for entry in WalkDir::new(&blobs_dir) {
+            let entry = entry.map_err(std::io::Error::other)?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(key) = Self::parse_blob_path(&blobs_dir, mode, entry.path()) else {
+                continue;
+            };
+            let meta = entry.metadata().map_err(std::io::Error::other)?;
+            let size_bytes = meta.len();
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            found.push((mtime, key, size_bytes));
+        }
+
+        found.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.digest.cmp(&b.1.digest))
+                .then_with(|| a.1.is_executable.cmp(&b.1.is_executable))
+        });
+
+        let now = Instant::now();
+        let mut index = CasIndex::default();
+        for (_mtime, key, size_bytes) in found {
+            let seq = index.alloc_seq();
+            index.total_bytes = index.total_bytes.saturating_add(size_bytes);
+            index.entries.insert(
+                key,
+                CasEntry {
+                    size_bytes,
+                    pin_count: 0,
+                    grace_until: now,
+                    last_used_seq: seq,
+                },
+            );
+        }
+
+        Ok(Arc::new(Self {
+            inner: Mutex::new(index),
+            root,
+            mode,
+            max_bytes,
+        }))
+    }
+
+    pub fn validate_digest(digest: &str) -> Result<(), CasError> {
+        if digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            Ok(())
+        } else {
+            Err(CasError::InvalidDigest(digest.to_string()))
+        }
+    }
+
+    pub fn blob_path(&self, key: &CasBlobKey) -> Result<PathBuf, CasError> {
+        let norm = self.normalize_key(key);
+        Self::blob_path_in(&self.root, self.mode, &norm)
+    }
+
+    pub fn contains_and_touch(&self, key: &CasBlobKey) -> bool {
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        self.contains_and_touch_locked(&mut inner, key)
+    }
+
+    pub fn find_missing(&self, keys: &[CasBlobKey]) -> Vec<CasBlobKey> {
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        let mut missing = Vec::new();
+        for key in keys {
+            if !self.contains_and_touch_locked(&mut inner, key) {
+                missing.push(key.clone());
+            }
+        }
+        missing
+    }
+
+    pub fn pin(self: &Arc<Self>, key: &CasBlobKey, grace: Duration) -> Result<PinGuard, CasError> {
+        let norm = self.normalize_key(key);
+        let path = Self::blob_path_in(&self.root, self.mode, &norm)?;
+
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        if !inner.entries.contains_key(&norm) {
+            return Err(CasError::NotFound(norm.digest));
+        }
+        if !path.is_file() {
+            if let Some(removed) = inner.entries.remove(&norm) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+            }
+            return Err(CasError::NotFound(norm.digest));
+        }
+
+        let now = Instant::now();
+        let seq = inner.alloc_seq();
+        if let Some(entry) = inner.entries.get_mut(&norm) {
+            entry.pin_count += 1;
+            entry.grace_until = entry.grace_until.max(now + grace);
+            entry.last_used_seq = seq;
+        }
+
+        Ok(PinGuard {
+            store: Arc::clone(self),
+            key: norm,
+        })
+    }
+
+    pub fn put_bytes(
+        self: &Arc<Self>,
+        expected_digest: Option<&str>,
+        is_executable: bool,
+        data: &[u8],
+        grace: Duration,
+    ) -> Result<String, CasError> {
+        if let Some(expected) = expected_digest {
+            Self::validate_digest(expected)?;
+        }
+
+        let actual_digest = blake3::hash(data).to_hex().to_string();
+        if let Some(expected) = expected_digest
+            && actual_digest != expected
+        {
+            return Err(CasError::DigestMismatch {
+                expected: expected.to_string(),
+                actual: actual_digest,
+            });
+        }
+
+        let key = self.normalize_key(&CasBlobKey {
+            digest: actual_digest.clone(),
+            is_executable,
+        });
+        let final_path = Self::blob_path_in(&self.root, self.mode, &key)?;
+
+        let tmp_path = self.root.join("tmp").join(Uuid::new_v4().to_string());
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+        {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(data)?;
+            file.flush()?;
+        }
+
+        let mode_bits = self.file_mode_bits(key.is_executable);
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode_bits))?;
+
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        self.commit_temp_file_locked(
+            &mut inner,
+            &tmp_path,
+            &final_path,
+            &key,
+            data.len() as u64,
+            grace,
+        )?;
+        tmp_guard.disarm();
+
+        Ok(actual_digest)
+    }
+
+    pub fn begin_write(
+        self: &Arc<Self>,
+        expected_digest: String,
+        is_executable: bool,
+    ) -> Result<CasWriter, CasError> {
+        Self::validate_digest(&expected_digest)?;
+        let key = self.normalize_key(&CasBlobKey {
+            digest: expected_digest,
+            is_executable,
+        });
+        let tmp_path = self.root.join("tmp").join(Uuid::new_v4().to_string());
+        let file = fs::File::create(&tmp_path)?;
+        Ok(CasWriter {
+            store: Arc::clone(self),
+            key,
+            tmp_path,
+            file: Some(file),
+            hasher: blake3::Hasher::new(),
+            written_bytes: 0,
+            committed: false,
+        })
+    }
+
+    pub fn read_bytes(&self, key: &CasBlobKey) -> Result<Vec<u8>, CasError> {
+        let norm = self.normalize_key(key);
+        let path = Self::blob_path_in(&self.root, self.mode, &norm)?;
+
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let mut inner = self.inner.lock().expect("cas mutex poisoned");
+                let seq = inner.alloc_seq();
+                if let Some(entry) = inner.entries.get_mut(&norm) {
+                    entry.last_used_seq = seq;
+                }
+                Ok(bytes)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut inner = self.inner.lock().expect("cas mutex poisoned");
+                if let Some(removed) = inner.entries.remove(&norm) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+                }
+                Err(CasError::NotFound(norm.digest))
+            }
+            Err(e) => Err(CasError::Io(e)),
+        }
+    }
+
+    pub fn stats(&self) -> CasStats {
+        let inner = self.inner.lock().expect("cas mutex poisoned");
+        CasStats {
+            blob_count: inner.entries.len() as u64,
+            total_bytes: inner.total_bytes,
+        }
+    }
+
+    pub fn evict_if_needed(&self) -> u64 {
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        self.evict_if_needed_locked(&mut inner, None)
+    }
+
+    fn normalize_key(&self, key: &CasBlobKey) -> CasBlobKey {
+        CasBlobKey {
+            digest: key.digest.clone(),
+            is_executable: match self.mode {
+                CasKeyMode::DigestOnly => false,
+                CasKeyMode::DigestAndExec => key.is_executable,
+            },
+        }
+    }
+
+    fn file_mode_bits(&self, is_executable: bool) -> u32 {
+        match self.mode {
+            CasKeyMode::DigestOnly => 0o644,
+            CasKeyMode::DigestAndExec => {
+                if is_executable {
+                    0o555
+                } else {
+                    0o444
+                }
+            }
+        }
+    }
+
+    fn blob_path_in(
+        root: &Path,
+        mode: CasKeyMode,
+        key: &CasBlobKey,
+    ) -> Result<PathBuf, CasError> {
+        Self::validate_digest(&key.digest)?;
+        let ab = &key.digest[0..2];
+        let cd = &key.digest[2..4];
+        let filename = match mode {
+            CasKeyMode::DigestOnly => key.digest.clone(),
+            CasKeyMode::DigestAndExec => {
+                if key.is_executable {
+                    format!("{}.x", key.digest)
+                } else {
+                    format!("{}.r", key.digest)
+                }
+            }
+        };
+        Ok(root.join("blobs").join(ab).join(cd).join(filename))
+    }
+
+    fn parse_blob_path(blobs_dir: &Path, mode: CasKeyMode, path: &Path) -> Option<CasBlobKey> {
+        let rel = path.strip_prefix(blobs_dir).ok()?;
+        let mut components = rel.components();
+        let ab = components.next()?.as_os_str().to_str()?;
+        let cd = components.next()?.as_os_str().to_str()?;
+        let filename = components.next()?.as_os_str().to_str()?;
+        if components.next().is_some() {
+            return None;
+        }
+
+        let (digest, is_executable) = match mode {
+            CasKeyMode::DigestOnly => (filename, false),
+            CasKeyMode::DigestAndExec => {
+                if let Some(d) = filename.strip_suffix(".r") {
+                    (d, false)
+                } else {
+                    (filename.strip_suffix(".x")?, true)
+                }
+            }
+        };
+
+        Self::validate_digest(digest).ok()?;
+        if ab != &digest[0..2] || cd != &digest[2..4] {
+            return None;
+        }
+
+        Some(CasBlobKey {
+            digest: digest.to_string(),
+            is_executable,
+        })
+    }
+
+    fn contains_and_touch_locked(&self, inner: &mut CasIndex, key: &CasBlobKey) -> bool {
+        let norm = self.normalize_key(key);
+        let Ok(path) = Self::blob_path_in(&self.root, self.mode, &norm) else {
+            return false;
+        };
+        if !inner.entries.contains_key(&norm) {
+            return false;
+        }
+        if path.is_file() {
+            let seq = inner.alloc_seq();
+            if let Some(entry) = inner.entries.get_mut(&norm) {
+                entry.last_used_seq = seq;
+            }
+            true
+        } else {
+            if let Some(removed) = inner.entries.remove(&norm) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+            }
+            false
+        }
+    }
+
+    fn commit_temp_file_locked(
+        &self,
+        inner: &mut CasIndex,
+        tmp_path: &Path,
+        final_path: &Path,
+        key: &CasBlobKey,
+        size_bytes: u64,
+        grace: Duration,
+    ) -> Result<(), CasError> {
+        let now = Instant::now();
+        if inner.entries.contains_key(key) {
+            if final_path.is_file() {
+                let _ = fs::remove_file(tmp_path);
+                let seq = inner.alloc_seq();
+                if let Some(entry) = inner.entries.get_mut(key) {
+                    entry.grace_until = entry.grace_until.max(now + grace);
+                    entry.last_used_seq = seq;
+                }
+                return Ok(());
+            } else if let Some(removed) = inner.entries.remove(key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+            }
+        }
+
+        fs::rename(tmp_path, final_path)?;
+        let seq = inner.alloc_seq();
+        inner.entries.insert(
+            key.clone(),
+            CasEntry {
+                size_bytes,
+                pin_count: 0,
+                grace_until: now + grace,
+                last_used_seq: seq,
+            },
+        );
+        inner.total_bytes = inner.total_bytes.saturating_add(size_bytes);
+        self.evict_if_needed_locked(inner, Some(key));
+        Ok(())
+    }
+
+    fn evict_if_needed_locked(&self, inner: &mut CasIndex, skip_key: Option<&CasBlobKey>) -> u64 {
+        if inner.total_bytes <= self.max_bytes {
+            return 0;
+        }
+
+        let now = Instant::now();
+        let mut candidates: Vec<(u64, CasBlobKey, u64)> = inner
+            .entries
+            .iter()
+            .filter(|(k, entry)| {
+                skip_key != Some(*k) && entry.pin_count == 0 && entry.grace_until <= now
+            })
+            .map(|(k, entry)| (entry.last_used_seq, k.clone(), entry.size_bytes))
+            .collect();
+
+        candidates.sort_by_key(|(seq, _, _)| *seq);
+
+        let mut evicted = 0u64;
+        for (_seq, key, size_bytes) in candidates {
+            if inner.total_bytes <= self.max_bytes {
+                break;
+            }
+            if inner.entries.remove(&key).is_some() {
+                inner.total_bytes = inner.total_bytes.saturating_sub(size_bytes);
+                if let Ok(path) = Self::blob_path_in(&self.root, self.mode, &key) {
+                    let _ = fs::remove_file(path);
+                }
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+}
+
+pub fn compress_chunk(raw: &[u8]) -> Result<Vec<u8>, CasError> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    zstd::bulk::compress(raw, 3).map_err(|e| CasError::Codec(e.to_string()))
+}
+
+pub fn decompress_chunk(zstd_data: &[u8], raw_len: usize) -> Result<Vec<u8>, CasError> {
+    if raw_len > CHUNK_SIZE_BYTES {
+        return Err(CasError::Codec(format!(
+            "chunk raw_len {raw_len} exceeds CHUNK_SIZE_BYTES ({CHUNK_SIZE_BYTES})"
+        )));
+    }
+    if raw_len == 0 {
+        if !zstd_data.is_empty() {
+            return Err(CasError::Codec(
+                "non-empty zstd_data for 0-byte chunk".to_string(),
+            ));
+        }
+        return Ok(Vec::new());
+    }
+
+    let out = zstd::bulk::decompress(zstd_data, raw_len)
+        .map_err(|e| CasError::Codec(e.to_string()))?;
+    if out.len() != raw_len {
+        return Err(CasError::Codec(format!(
+            "decompressed length mismatch: expected {raw_len}, got {}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+pub fn encode_blob_chunks(digest: &str, data: &[u8]) -> Result<Vec<BlobChunk>, CasError> {
+    if data.is_empty() {
+        return Ok(vec![BlobChunk {
+            digest: digest.to_string(),
+            total_size: 0,
+            offset: 0,
+            zstd_data: Vec::new(),
+            raw_len: 0,
+        }]);
+    }
+
+    let total_size = data.len() as u64;
+    let mut chunks = Vec::with_capacity(data.len().div_ceil(CHUNK_SIZE_BYTES));
+    let mut offset = 0u64;
+    for (idx, slice) in data.chunks(CHUNK_SIZE_BYTES).enumerate() {
+        let compressed = compress_chunk(slice)?;
+        chunks.push(BlobChunk {
+            digest: if idx == 0 {
+                digest.to_string()
+            } else {
+                String::new()
+            },
+            total_size: if idx == 0 { total_size } else { 0 },
+            offset,
+            zstd_data: compressed,
+            raw_len: slice.len() as u32,
+        });
+        offset += slice.len() as u64;
+    }
+    Ok(chunks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use tempfile::TempDir;
+
+    use crate::proto::EMPTY_BLAKE3_HEX;
+
+    fn dir_is_empty(path: &Path) -> bool {
+        fs::read_dir(path)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn cas_put_get_and_digest_verification() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024 * 1024)
+            .unwrap();
+
+        let data = b"hello many-rusts cas";
+        let expected = blake3::hash(data).to_hex().to_string();
+        let digest = store
+            .put_bytes(Some(&expected), false, data, Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(digest, expected);
+
+        let key = CasBlobKey::new(digest.clone(), false);
+        assert!(store.contains_and_touch(&key));
+        assert_eq!(store.read_bytes(&key).unwrap(), data);
+        assert_eq!(
+            store.stats(),
+            CasStats {
+                blob_count: 1,
+                total_bytes: data.len() as u64,
+            }
+        );
+
+        let bad_data = b"corrupted payload";
+        let wrong_expected = "0".repeat(64);
+        let err = store
+            .put_bytes(Some(&wrong_expected), false, bad_data, Duration::ZERO)
+            .unwrap_err();
+        assert!(matches!(err, CasError::DigestMismatch { .. }));
+
+        let bad_digest = blake3::hash(bad_data).to_hex().to_string();
+        let bad_key = CasBlobKey::new(bad_digest, false);
+        assert!(!store.contains_and_touch(&bad_key));
+        assert!(!store.blob_path(&bad_key).unwrap().exists());
+        assert!(dir_is_empty(&dir.path().join("tmp")));
+    }
+
+    #[test]
+    fn cas_duplicate_put_preserves_pins_and_total_bytes() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024 * 1024)
+            .unwrap();
+
+        let data = b"duplicate blob payload";
+        let digest = store
+            .put_bytes(None, false, data, Duration::ZERO)
+            .unwrap();
+        let key = CasBlobKey::new(digest.clone(), false);
+        let _pin = store.pin(&key, Duration::from_secs(60)).unwrap();
+
+        let digest2 = store
+            .put_bytes(Some(&digest), false, data, Duration::ZERO)
+            .unwrap();
+        assert_eq!(digest2, digest);
+        assert_eq!(
+            store.stats(),
+            CasStats {
+                blob_count: 1,
+                total_bytes: data.len() as u64,
+            }
+        );
+
+        {
+            let inner = store.inner.lock().unwrap();
+            assert_eq!(inner.entries.get(&key).unwrap().pin_count, 1);
+        }
+    }
+
+    #[test]
+    fn cas_empty_blob_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024).unwrap();
+
+        let digest = store
+            .put_bytes(Some(EMPTY_BLAKE3_HEX), false, b"", Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(digest, EMPTY_BLAKE3_HEX);
+        assert_eq!(
+            store.read_bytes(&CasBlobKey::new(digest.clone(), false)).unwrap(),
+            b""
+        );
+
+        let chunks = encode_blob_chunks(&digest, b"").unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].digest, EMPTY_BLAKE3_HEX);
+        assert_eq!(chunks[0].total_size, 0);
+        assert_eq!(chunks[0].offset, 0);
+        assert_eq!(chunks[0].raw_len, 0);
+        assert!(chunks[0].zstd_data.is_empty());
+
+        let decoded = decompress_chunk(&chunks[0].zstd_data, chunks[0].raw_len as usize).unwrap();
+        assert!(decoded.is_empty());
+    }
+
+    #[test]
+    fn cas_streaming_writer_atomic_and_drop_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024 * 1024)
+            .unwrap();
+
+        let part1 = vec![b'a'; 4096];
+        let part2 = vec![b'b'; 8192];
+        let mut full = Vec::with_capacity(part1.len() + part2.len());
+        full.extend_from_slice(&part1);
+        full.extend_from_slice(&part2);
+        let digest = blake3::hash(&full).to_hex().to_string();
+
+        // Dropped uncommitted writer cleans up temp file.
+        {
+            let mut uncommitted = store.begin_write(digest.clone(), false).unwrap();
+            uncommitted.write_chunk(&part1).unwrap();
+            assert!(!dir_is_empty(&dir.path().join("tmp")));
+        }
+        assert!(dir_is_empty(&dir.path().join("tmp")));
+        assert!(!store.contains_and_touch(&CasBlobKey::new(digest.clone(), false)));
+
+        // Committed writer atomically publishes the blob.
+        let mut writer = store.begin_write(digest.clone(), false).unwrap();
+        writer.write_chunk(&part1).unwrap();
+        writer.write_chunk(&part2).unwrap();
+        let written = writer.commit(Duration::from_secs(10)).unwrap();
+        assert_eq!(written, full.len() as u64);
+        assert!(dir_is_empty(&dir.path().join("tmp")));
+        assert_eq!(
+            store.read_bytes(&CasBlobKey::new(digest, false)).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn cas_digest_and_exec_separate_inodes() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(
+            dir.path().to_path_buf(),
+            CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let data = b"#!/bin/sh\necho hi\n";
+        let d1 = store
+            .put_bytes(None, false, data, Duration::from_secs(10))
+            .unwrap();
+        let d2 = store
+            .put_bytes(None, true, data, Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(d1, d2);
+
+        let key_r = CasBlobKey::new(d1.clone(), false);
+        let key_x = CasBlobKey::new(d1, true);
+        let path_r = store.blob_path(&key_r).unwrap();
+        let path_x = store.blob_path(&key_x).unwrap();
+        assert_ne!(path_r, path_x);
+
+        let meta_r = fs::metadata(&path_r).unwrap();
+        let meta_x = fs::metadata(&path_x).unwrap();
+        assert_ne!(meta_r.ino(), meta_x.ino());
+        assert_eq!(meta_r.mode() & 0o777, 0o444);
+        assert_eq!(meta_x.mode() & 0o777, 0o555);
+        assert_eq!(
+            store.stats(),
+            CasStats {
+                blob_count: 2,
+                total_bytes: (data.len() * 2) as u64,
+            }
+        );
+    }
+
+    #[test]
+    fn cas_lru_eviction_respects_pins_and_grace() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 100).unwrap();
+
+        let a = vec![1u8; 40];
+        let b = vec![2u8; 40];
+        let c = vec![3u8; 40];
+        let d = vec![4u8; 40];
+
+        let da = store.put_bytes(None, false, &a, Duration::ZERO).unwrap();
+        let db = store.put_bytes(None, false, &b, Duration::ZERO).unwrap();
+        let ka = CasBlobKey::new(da, false);
+        let kb = CasBlobKey::new(db, false);
+
+        // Pin B; A remains unpinned and oldest.
+        let pin_b = store.pin(&kb, Duration::ZERO).unwrap();
+
+        // Put C with a 60s grace period; total reaches 120 > 100, so A is evicted.
+        let dc = store
+            .put_bytes(None, false, &c, Duration::from_secs(60))
+            .unwrap();
+        let kc = CasBlobKey::new(dc, false);
+        assert!(!store.contains_and_touch(&ka));
+        assert!(store.contains_and_touch(&kb));
+        assert!(store.contains_and_touch(&kc));
+        assert_eq!(store.stats().total_bytes, 80);
+
+        // Put D (40 bytes) with short grace: total reaches 120 > 100.
+        // B is pinned, C has 60s grace, D is the just-committed blob (skipped).
+        let dd = store
+            .put_bytes(None, false, &d, Duration::from_millis(25))
+            .unwrap();
+        let kd = CasBlobKey::new(dd, false);
+        assert!(store.contains_and_touch(&kb));
+        assert!(store.contains_and_touch(&kc));
+        assert!(store.contains_and_touch(&kd));
+        assert_eq!(store.stats().total_bytes, 120);
+
+        // Even after dropping pin_b, B is evicted first (oldest seq), bringing total to 80 <= 100.
+        // First test grace protection while pinned: evict_if_needed() cannot evict B yet.
+        assert_eq!(store.evict_if_needed(), 0);
+
+        drop(pin_b);
+        assert_eq!(store.evict_if_needed(), 1);
+        assert!(!store.contains_and_touch(&kb));
+        assert!(store.contains_and_touch(&kc));
+        assert!(store.contains_and_touch(&kd));
+        assert_eq!(store.stats().total_bytes, 80);
+
+        // Verify grace expiration allows eviction of D when another blob exceeds max_bytes.
+        std::thread::sleep(Duration::from_millis(35));
+        let e = vec![5u8; 40];
+        let de = store.put_bytes(None, false, &e, Duration::ZERO).unwrap();
+        let ke = CasBlobKey::new(de, false);
+        assert!(!store.contains_and_touch(&kd));
+        assert!(store.contains_and_touch(&kc));
+        assert!(store.contains_and_touch(&ke));
+        assert_eq!(store.stats().total_bytes, 80);
+    }
+
+    #[test]
+    fn cas_startup_scan_rebuilds_index() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(
+            dir.path().to_path_buf(),
+            CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let data_r = b"regular file content";
+        let data_x = b"exec file content";
+        let dr = store
+            .put_bytes(None, false, data_r, Duration::from_secs(10))
+            .unwrap();
+        let dx = store
+            .put_bytes(None, true, data_x, Duration::from_secs(10))
+            .unwrap();
+        let expected_stats = store.stats();
+        drop(store);
+
+        // Leave a stale file in tmp/ to ensure startup cleans it.
+        fs::write(dir.path().join("tmp").join("stale-temp"), b"junk").unwrap();
+
+        let reopened = CasStore::open(
+            dir.path().to_path_buf(),
+            CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+        assert!(dir_is_empty(&dir.path().join("tmp")));
+        assert_eq!(reopened.stats(), expected_stats);
+
+        let kr = CasBlobKey::new(dr, false);
+        let kx = CasBlobKey::new(dx, true);
+        assert_eq!(reopened.read_bytes(&kr).unwrap(), data_r);
+        assert_eq!(reopened.read_bytes(&kx).unwrap(), data_x);
+        assert!(reopened.find_missing(&[kr, kx]).is_empty());
+    }
+
+    #[test]
+    fn cas_read_missing_returns_not_found() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024).unwrap();
+
+        let missing_key = CasBlobKey::new("a".repeat(64), false);
+        let err = store.read_bytes(&missing_key).unwrap_err();
+        assert!(matches!(err, CasError::NotFound(_)));
+    }
+
+    #[test]
+    fn cas_decompress_rejects_oversized_and_malformed() {
+        let err_oversized = decompress_chunk(b"123", CHUNK_SIZE_BYTES + 1).unwrap_err();
+        assert!(matches!(err_oversized, CasError::Codec(_)));
+
+        let err_nonempty_zero = decompress_chunk(b"123", 0).unwrap_err();
+        assert!(matches!(err_nonempty_zero, CasError::Codec(_)));
+
+        let err_corrupt = decompress_chunk(b"not-valid-zstd-frame", 16).unwrap_err();
+        assert!(matches!(err_corrupt, CasError::Codec(_)));
+    }
+
+    #[test]
+    fn cas_zstd_chunk_roundtrip_multi_mib() {
+        let total_len = 2 * 1024 * 1024 + 512 * 1024;
+        let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+
+        let chunks = encode_blob_chunks(&digest, &payload).unwrap();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].digest, digest);
+        assert_eq!(chunks[0].total_size, total_len as u64);
+        assert_eq!(chunks[0].offset, 0);
+        assert_eq!(chunks[0].raw_len as usize, CHUNK_SIZE_BYTES);
+        assert!(chunks[1].digest.is_empty());
+        assert_eq!(chunks[1].total_size, 0);
+        assert_eq!(chunks[1].offset as usize, CHUNK_SIZE_BYTES);
+        assert_eq!(chunks[1].raw_len as usize, CHUNK_SIZE_BYTES);
+        assert_eq!(chunks[2].offset as usize, 2 * CHUNK_SIZE_BYTES);
+        assert_eq!(chunks[2].raw_len as usize, 512 * 1024);
+
+        let mut reconstructed = Vec::with_capacity(total_len);
+        for chunk in &chunks {
+            let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+            reconstructed.extend_from_slice(&raw);
+        }
+        assert_eq!(reconstructed, payload);
+    }
+}
