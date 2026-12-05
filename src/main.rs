@@ -1,15 +1,24 @@
-use many_rusts::cli::{Command, Invocation, parse_invocation};
+use std::path::Path;
+use std::process::ExitCode;
+
+use many_rusts::cli::{Cli, Command, Invocation, parse_invocation};
+use many_rusts::client::wrap::{run_status, run_wrap};
 use many_rusts::config::Config;
+use many_rusts::coordinator::run_coordinator;
+use many_rusts::worker::run_worker;
 use tracing_subscriber::EnvFilter;
 
 fn init_tracing(is_wrapper: bool) {
     let default_level = if is_wrapper { "warn" } else { "info" };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init();
 }
 
-fn main() -> anyhow::Result<()> {
+fn run() -> anyhow::Result<i32> {
     let raw_args: Vec<String> = std::env::args().collect();
     let wrapper_mode_env = std::env::var("MANY_RUSTS_WRAPPER_MODE").ok().as_deref() == Some("1");
 
@@ -21,45 +30,96 @@ fn main() -> anyhow::Result<()> {
     let is_wrapper = matches!(
         invocation,
         Invocation::Wrapper { .. }
-            | Invocation::Command(many_rusts::cli::Cli {
+            | Invocation::Command(Cli {
                 command: Command::Wrap { .. },
                 ..
             })
     );
     init_tracing(is_wrapper);
 
+    let cwd = std::env::current_dir()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
     match invocation {
         Invocation::Wrapper { rustc_path, args } => {
-            let _config = Config::load(None)?;
-            anyhow::bail!(
-                "wrapper mode ({}, {} args) not yet wired (Phase 5)",
-                rustc_path.display(),
-                args.len()
-            );
+            let config = Config::load(None)?;
+            rt.block_on(run_wrap(&config, &rustc_path, &args, &cwd))
         }
         Invocation::Command(cli) => {
             let mut config = Config::load(cli.config.as_deref())?;
             if cli.no_cache {
                 config.client.no_cache = true;
             }
-            let _ = config;
             match cli.command {
-                Command::Coordinator { .. } => {
-                    anyhow::bail!("coordinator subcommand not yet wired (Phase 5)")
+                Command::Coordinator { listen, data_dir } => {
+                    if let Some(l) = listen {
+                        config.coordinator.listen_addr = l;
+                    }
+                    if let Some(d) = data_dir {
+                        config.data_dir = Some(d);
+                    }
+                    rt.block_on(run_coordinator(&config))?;
+                    Ok(0)
                 }
-                Command::Worker { .. } => {
-                    anyhow::bail!("worker subcommand not yet wired (Phase 5)")
+                Command::Worker {
+                    coordinator,
+                    data_dir,
+                    work_dir,
+                    max_jobs,
+                    allow_root,
+                } => {
+                    if let Some(c) = coordinator {
+                        config.worker.coordinator_url = c;
+                    }
+                    if let Some(d) = data_dir {
+                        config.data_dir = Some(d);
+                    }
+                    if let Some(w) = work_dir {
+                        config.worker.work_dir = Some(w);
+                    }
+                    if let Some(m) = max_jobs {
+                        config.worker.max_concurrent_jobs = m;
+                    }
+                    if allow_root {
+                        config.worker.allow_root = true;
+                    }
+                    rt.block_on(run_worker(&config))?;
+                    Ok(0)
                 }
-                Command::Wrap { .. } => {
-                    anyhow::bail!("wrap subcommand not yet wired (Phase 5)")
+                Command::Wrap { args } => {
+                    let Some((rustc, rest)) = args.split_first() else {
+                        anyhow::bail!("wrap requires a compiler path");
+                    };
+                    rt.block_on(run_wrap(&config, Path::new(rustc), rest, &cwd))
                 }
-                Command::Status { .. } => {
-                    anyhow::bail!("status subcommand not yet wired (Phase 5)")
+                Command::Status { coordinator } => {
+                    if let Some(c) = coordinator {
+                        config.client.coordinator_url = c;
+                    }
+                    rt.block_on(run_status(&config))?;
+                    Ok(0)
                 }
                 Command::Cargo { .. } | Command::Daemon => {
-                    anyhow::bail!("cargo/daemon subcommands are deferred to Milestone 2b")
+                    eprintln!("many-rusts: cargo/daemon subcommands will be implemented in Milestone 2b");
+                    Ok(2)
                 }
             }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(code) => {
+            let byte = u8::try_from(code).unwrap_or(1);
+            ExitCode::from(if byte == 0 { 1 } else { byte })
+        }
+        Err(err) => {
+            eprintln!("Error: {err:#}");
+            ExitCode::FAILURE
         }
     }
 }
