@@ -581,7 +581,7 @@ impl CoordinatorState {
                     .copied()
                     .filter(|w| {
                         (!w.has_calibrated_speed
-                            || worker_effective_speed_for(w, job_ref_ms) >= threshold)
+                            || worker_effective_cpu_speed_for(w, job_ref_ms) >= threshold)
                             && (req.estimated_duration_ms == 0
                                 || !w.has_calibrated_speed
                                 || w.last_rtt_ms <= 0.0
@@ -594,7 +594,7 @@ impl CoordinatorState {
                     let best_id = pick_best(&free_candidates).expect("free_candidates non-empty");
                     let chosen = inner.workers.get(&best_id).expect("chosen worker exists");
                     let speed_ok = !chosen.has_calibrated_speed
-                        || worker_effective_speed_for(chosen, job_ref_ms) >= threshold;
+                        || worker_effective_cpu_speed_for(chosen, job_ref_ms) >= threshold;
                     if speed_ok
                         && req.estimated_duration_ms > 0
                         && chosen.has_calibrated_speed
@@ -612,7 +612,7 @@ impl CoordinatorState {
                             "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
                             req.local_speed_score,
                             chosen.worker_id,
-                            worker_effective_speed_for(chosen, job_ref_ms),
+                            worker_effective_cpu_speed_for(chosen, job_ref_ms),
                             chosen.last_rtt_ms,
                         ))
                     }
@@ -635,7 +635,7 @@ impl CoordinatorState {
             let is_slow_spillover = req.local_speed_score.is_finite()
                 && req.local_speed_score > 0.0
                 && worker.has_calibrated_speed
-                && worker_effective_speed_for(worker, job_ref_ms)
+                && worker_effective_cpu_speed_for(worker, job_ref_ms)
                     < req.local_speed_score * LOCAL_FIRST_RATIO;
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
@@ -885,7 +885,7 @@ impl CoordinatorState {
         let shard_ref_ms = (req.estimated_duration_ms as f64).max(SHARDED_JOB_DURATION_REF_MS);
         let candidate_speed = |w: &WorkerSessionEntry| -> f64 {
             if w.has_calibrated_speed {
-                worker_effective_speed_for(w, shard_ref_ms)
+                worker_effective_cpu_speed_for(w, shard_ref_ms)
             } else {
                 local_speed
             }
@@ -1180,14 +1180,9 @@ fn recompute_throughput_factors(inner: &mut RegistryInner) {
     }
 }
 
-fn worker_effective_speed_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> f64 {
+fn worker_effective_cpu_speed_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> f64 {
     let base = if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
         w.last_speed_score
-    } else {
-        1.0
-    };
-    let tf = if w.throughput_factor.is_finite() && w.throughput_factor > 0.0 {
-        w.throughput_factor
     } else {
         1.0
     };
@@ -1197,7 +1192,16 @@ fn worker_effective_speed_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> f
         0.0
     };
     let denom_ms = ref_duration_ms.max(200.0);
-    (base * tf) / (1.0 + (2.0 * rtt_ms) / denom_ms)
+    base / (1.0 + (2.0 * rtt_ms) / denom_ms)
+}
+
+fn worker_effective_speed_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> f64 {
+    let tf = if w.throughput_factor.is_finite() && w.throughput_factor > 0.0 {
+        w.throughput_factor
+    } else {
+        1.0
+    };
+    worker_effective_cpu_speed_for(w, ref_duration_ms) * tf
 }
 
 fn worker_weight_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> (f64, usize) {
@@ -1808,7 +1812,11 @@ mod tests {
             other => panic!("expected Assigned on w-fast-wan for cold crate, got {other:?}"),
         }
 
-        // 2. Multi-second crate (4000ms) dispatches remotely, NOT slow spillover.
+        // 2. Multi-second crate (4000ms) dispatches remotely even if throughput_factor dipped from heavy jobs.
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.workers.get_mut("w-fast-wan").unwrap().throughput_factor = 0.4;
+        }
         let mut req_heavy = sharding_request();
         req_heavy.estimated_duration_ms = 4_000;
         req_heavy.local_idle_slots = 4;

@@ -138,6 +138,11 @@ pub async fn run_cargo(
 
     let exe = std::env::current_exe().context("failed to locate current executable")?;
     cmd.env("RUSTC_WRAPPER", exe);
+    if std::env::var_os("CARGO_INCREMENTAL").is_none()
+        && std::env::var_os("CARGO_BUILD_INCREMENTAL").is_none()
+    {
+        cmd.env("CARGO_INCREMENTAL", "0");
+    }
 
     if let Some(p) = cli_config_path {
         let resolved = lexical_normalize(&cwd.join(p));
