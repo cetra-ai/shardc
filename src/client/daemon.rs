@@ -43,6 +43,7 @@ const DAG_PRUNE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 const CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SPAWN_POLL_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR: usize = 65_536;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum DaemonRequest {
@@ -369,6 +370,7 @@ struct DaemonState {
     handoff_claims: Arc<std::sync::Mutex<VecDeque<(Instant, LocalSlotClaim)>>>,
     normal_permit_waiters: Arc<AtomicUsize>,
     speculative_notify: Arc<Notify>,
+    known_remote_digests: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl DaemonState {
@@ -472,10 +474,74 @@ impl DaemonState {
     }
 
     async fn evict_channel(&self, coordinator_url: &str, expected_gen: u64) {
-        let mut guard = self.channels.lock().await;
-        if let Some((channel_gen, _)) = guard.get(coordinator_url)
-            && *channel_gen == expected_gen
+        let evicted = {
+            let mut guard = self.channels.lock().await;
+            if let Some((channel_gen, _)) = guard.get(coordinator_url)
+                && *channel_gen == expected_gen
+            {
+                guard.remove(coordinator_url);
+                true
+            } else {
+                false
+            }
+        };
+        if evicted {
+            self.clear_remote_digests(coordinator_url);
+        }
+    }
+
+    fn is_remote_digest_known(&self, coordinator_url: &str, digest: &str) -> bool {
+        if digest.is_empty() {
+            return false;
+        }
+        self.known_remote_digests
+            .lock()
+            .map(|guard| {
+                guard
+                    .get(coordinator_url)
+                    .is_some_and(|set| set.contains(digest))
+            })
+            .unwrap_or(false)
+    }
+
+    fn mark_remote_digests_known<I: IntoIterator<Item = String>>(
+        &self,
+        coordinator_url: &str,
+        digests: I,
+    ) {
+        let mut iter = digests.into_iter().filter(|d| !d.is_empty()).peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        if let Ok(mut guard) = self.known_remote_digests.lock() {
+            let set = guard.entry(coordinator_url.to_string()).or_default();
+            if set.len() >= MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR {
+                set.clear();
+            }
+            for digest in iter {
+                if set.len() >= MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR {
+                    set.clear();
+                }
+                set.insert(digest);
+            }
+        }
+    }
+
+    fn forget_remote_digests(&self, coordinator_url: &str, digests: &[String]) {
+        if digests.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.known_remote_digests.lock()
+            && let Some(set) = guard.get_mut(coordinator_url)
         {
+            for digest in digests {
+                set.remove(digest);
+            }
+        }
+    }
+
+    fn clear_remote_digests(&self, coordinator_url: &str) {
+        if let Ok(mut guard) = self.known_remote_digests.lock() {
             guard.remove(coordinator_url);
         }
     }
@@ -637,6 +703,7 @@ pub async fn run_daemon_with_shutdown(
         handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
         normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
         speculative_notify: Arc::new(Notify::new()),
+        known_remote_digests: std::sync::Mutex::new(HashMap::new()),
     });
 
     let tick_interval = idle_timeout
@@ -1189,6 +1256,9 @@ async fn execute_remote_pipeline(
             && !entry.digest.is_empty()
             && seen_digests.insert(entry.digest.clone())
         {
+            if state.is_remote_digest_known(coordinator_url, &entry.digest) {
+                continue;
+            }
             let Some(path) = input_blob_paths.get(&entry.digest).cloned() else {
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("missing local path for input digest {}", entry.digest),
@@ -1261,6 +1331,10 @@ async fn execute_remote_pipeline(
                         };
                         match download_action_outputs(&cas_client, &result, preloaded).await {
                             Ok(output_blobs) => {
+                                state.mark_remote_digests_known(
+                                    coordinator_url,
+                                    output_blobs.keys().cloned(),
+                                );
                                 local_claim.take();
                                 return RemotePipelineOutcome::Completed {
                                     result,
@@ -1269,6 +1343,10 @@ async fn execute_remote_pipeline(
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
+                                state.forget_remote_digests(
+                                    coordinator_url,
+                                    std::slice::from_ref(&digest),
+                                );
                                 tracing::warn!(
                                     %digest,
                                     "action cache output missing from CAS; falling through to Execute"
@@ -1319,7 +1397,7 @@ async fn execute_remote_pipeline(
 
         let missing = match cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
-                digests: non_inlined_digests,
+                digests: non_inlined_digests.clone(),
             })
             .await
         {
@@ -1333,6 +1411,15 @@ async fn execute_remote_pipeline(
                 };
             }
         };
+
+        let missing_set: HashSet<&str> = missing.iter().map(String::as_str).collect();
+        state.mark_remote_digests_known(
+            coordinator_url,
+            non_inlined_digests
+                .iter()
+                .filter(|d| !missing_set.contains(d.as_str()))
+                .cloned(),
+        );
 
         if let Err(err) =
             upload_missing_blobs_from_paths(&cas_client, input_blob_paths, &missing).await
@@ -1349,6 +1436,7 @@ async fn execute_remote_pipeline(
                 }
             }
         }
+        state.mark_remote_digests_known(coordinator_url, missing.iter().cloned());
     }
 
     // Step 4: Up to 2 attempts of streaming Execute.
@@ -1366,6 +1454,7 @@ async fn execute_remote_pipeline(
         };
 
         let mut retry_missing: Option<Vec<String>> = None;
+        let mut inline_inputs_marked = false;
         let mut pipelined_blobs: HashMap<String, Vec<u8>> = HashMap::new();
         loop {
             let msg = match stream.message().await {
@@ -1382,6 +1471,23 @@ async fn execute_remote_pipeline(
             let Some(ev) = msg else {
                 break;
             };
+
+            if matches!(
+                ev.event,
+                Some(
+                    execute_event::Event::AcceptedJobId(_)
+                        | execute_event::Event::PipelinedMetadata(_)
+                        | execute_event::Event::Completed(_)
+                )
+            ) && !inline_inputs_marked
+                && !req.inline_inputs.is_empty()
+            {
+                state.mark_remote_digests_known(
+                    coordinator_url,
+                    req.inline_inputs.iter().map(|b| b.digest.clone()),
+                );
+                inline_inputs_marked = true;
+            }
 
             match ev.event {
                 Some(execute_event::Event::AcceptedJobId(_)) => {
@@ -1436,6 +1542,10 @@ async fn execute_remote_pipeline(
                         }
                     };
                     if let Some(data) = data_opt {
+                        state.mark_remote_digests_known(
+                            coordinator_url,
+                            std::iter::once(meta.digest.clone()),
+                        );
                         pipelined_blobs.insert(meta.digest.clone(), data.clone());
                         if let Some(ref tx) = pm_tx {
                             let _ = tx
@@ -1450,6 +1560,7 @@ async fn execute_remote_pipeline(
                     }
                 }
                 Some(execute_event::Event::MissingBlobs(missing)) => {
+                    state.forget_remote_digests(coordinator_url, &missing.digests);
                     retry_missing = Some(missing.digests);
                     break;
                 }
@@ -1471,6 +1582,10 @@ async fn execute_remote_pipeline(
                         }
                         match download_action_outputs(&cas_client, &result, preloaded).await {
                             Ok(output_blobs) => {
+                                state.mark_remote_digests_known(
+                                    coordinator_url,
+                                    output_blobs.keys().cloned(),
+                                );
                                 return RemotePipelineOutcome::Completed {
                                     result,
                                     output_blobs,
@@ -1478,6 +1593,10 @@ async fn execute_remote_pipeline(
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
+                                state.forget_remote_digests(
+                                    coordinator_url,
+                                    std::slice::from_ref(&digest),
+                                );
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output {digest} missing from CAS"),
                                 };
@@ -1539,6 +1658,14 @@ async fn execute_remote_pipeline(
                         return RemotePipelineOutcome::Fallback { reason };
                     }
                 }
+            }
+            state.mark_remote_digests_known(coordinator_url, missing_digests.iter().cloned());
+            if !req.inline_inputs.is_empty() {
+                state.mark_remote_digests_known(
+                    coordinator_url,
+                    req.inline_inputs.iter().map(|b| b.digest.clone()),
+                );
+                req.inline_inputs.clear();
             }
             continue;
         }
@@ -2718,6 +2845,7 @@ esac
             handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
+            known_remote_digests: std::sync::Mutex::new(HashMap::new()),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -2783,6 +2911,7 @@ esac
             handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
+            known_remote_digests: std::sync::Mutex::new(HashMap::new()),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -2890,5 +3019,295 @@ esac
         let p5 = recv_permit(open_permit_stream(&state, DaemonRequest::AcquireLocalPermit).await).await;
         p5.release(false).await;
         assert_eq!(state.jobserver.free_slots_estimate(), 1);
+    }
+
+    #[tokio::test]
+    async fn daemon_known_remote_digests_skips_reinlining_and_recovers_on_eviction() {
+        use crate::cas::CasBlobKey;
+        use crate::coordinator::service::serve_coordinator_on_listener;
+        use crate::coordinator::state::CoordinatorState;
+        use crate::proto::worker_service_client::WorkerServiceClient;
+        use crate::proto::{
+            InputFile, JobCompleted, OutputFile, PROTOCOL_VERSION, ToolchainInfo, WorkerRegister,
+            WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let (rpc_shutdown_tx, _rx) = watch::channel(false);
+        let state = DaemonState {
+            jobserver,
+            hash_cache: Arc::new(FileHashCache::new(16)),
+            probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            channels: Mutex::new(HashMap::new()),
+            next_channel_gen: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            rpc_shutdown_tx,
+            local_speed_score: 4.0,
+            pending_local_claims: Arc::new(AtomicUsize::new(0)),
+            handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+            speculative_notify: Arc::new(Notify::new()),
+            known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+        };
+
+        // 1. Unit behavior: mark, check, forget, clear, and bounding.
+        let coord_a = "http://coord-a:50051";
+        let coord_b = "http://coord-b:50051";
+        state.mark_remote_digests_known(
+            coord_a,
+            vec!["d1".to_string(), String::new(), "d2".to_string()],
+        );
+        assert!(state.is_remote_digest_known(coord_a, "d1"));
+        assert!(state.is_remote_digest_known(coord_a, "d2"));
+        assert!(!state.is_remote_digest_known(coord_a, ""));
+        assert!(!state.is_remote_digest_known(coord_b, "d1"));
+
+        state.forget_remote_digests(coord_a, &["d1".to_string()]);
+        assert!(!state.is_remote_digest_known(coord_a, "d1"));
+        assert!(state.is_remote_digest_known(coord_a, "d2"));
+
+        state.clear_remote_digests(coord_a);
+        assert!(!state.is_remote_digest_known(coord_a, "d2"));
+
+        let coord_bound = "http://coord-bound:50051";
+        state.mark_remote_digests_known(
+            coord_bound,
+            (0..MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR).map(|i| format!("digest-{i:05}")),
+        );
+        assert!(state.is_remote_digest_known(coord_bound, "digest-00000"));
+        assert!(state.is_remote_digest_known(
+            coord_bound,
+            &format!("digest-{:05}", MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR - 1)
+        ));
+        state.mark_remote_digests_known(coord_bound, std::iter::once("digest-overflow".to_string()));
+        assert!(!state.is_remote_digest_known(coord_bound, "digest-00000"));
+        assert!(state.is_remote_digest_known(coord_bound, "digest-overflow"));
+
+        // 2. Real in-process Coordinator setup.
+        let coord_dir = tempfile::tempdir().unwrap();
+        let coord_cfg = Config {
+            data_dir: Some(coord_dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let coord_state = CoordinatorState::open(&coord_cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+        let server_state = Arc::clone(&coord_state);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, server_state).await;
+        });
+
+        // evict_channel only clears known digests when expected_gen matches.
+        let (channel_gen, channel) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        state.mark_remote_digests_known(&coord_url, std::iter::once("stale-digest".to_string()));
+        state.evict_channel(&coord_url, channel_gen + 99).await;
+        assert!(state.is_remote_digest_known(&coord_url, "stale-digest"));
+        state.evict_channel(&coord_url, channel_gen).await;
+        assert!(!state.is_remote_digest_known(&coord_url, "stale-digest"));
+
+        // Register a mock worker that produces a CAS output blob per job.
+        let mut worker_client = WorkerServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let (worker_tx, worker_rx_in) = mpsc::channel(32);
+        let toolchain = ToolchainInfo {
+            rustc_release: "1.85.0".to_string(),
+            commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+            commit_date: "2025-02-17".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "19.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+        };
+        worker_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "mock-worker-1".to_string(),
+                    cpu_cores: 2,
+                    max_concurrent_jobs: 2,
+                    toolchains: vec![toolchain.clone()],
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 10.0,
+                    rtt_ms: 0.0,
+                })),
+            })
+            .await
+            .unwrap();
+        let mut worker_stream = worker_client
+            .worker_session(ReceiverStream::new(worker_rx_in))
+            .await
+            .unwrap()
+            .into_inner();
+        match worker_stream.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::Registered(_)) => {}
+            other => panic!("expected WorkerRegistered, got {other:?}"),
+        }
+
+        let worker_cas = Arc::clone(&coord_state.cas);
+        let worker_jobs = Arc::new(AtomicUsize::new(0));
+        let worker_jobs_ref = Arc::clone(&worker_jobs);
+        let worker_task = tokio::spawn(async move {
+            while let Ok(Some(msg)) = worker_stream.message().await {
+                if let Some(coordinator_to_worker::Msg::AssignJob(aj)) = msg.msg {
+                    let seq = worker_jobs_ref.fetch_add(1, Ordering::Relaxed);
+                    let out_bytes = format!("compiled-output-{seq}").into_bytes();
+                    let out_digest = worker_cas
+                        .put_bytes(None, false, &out_bytes, Duration::from_secs(60))
+                        .unwrap();
+                    worker_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                                job_id: aj.job_id,
+                                result: Some(ActionResult {
+                                    exit_code: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    outputs: vec![OutputFile {
+                                        rel_path: format!("libout_{seq}.rlib"),
+                                        digest: out_digest,
+                                        size_bytes: out_bytes.len() as u64,
+                                        is_executable: false,
+                                    }],
+                                }),
+                                duration_ms: 1,
+                                inline_outputs: Vec::new(),
+                            })),
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dep_bytes = b"shared-dependency-rlib-bytes-for-many-rusts".to_vec();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+        let dep_path = src_dir.path().join("libdep.rlib");
+        std::fs::write(&dep_path, &dep_bytes).unwrap();
+
+        let make_req = |crate_name: &str, src_digest: &str| ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: toolchain.rustc_release.clone(),
+            rustc_commit_hash: toolchain.commit_hash.clone(),
+            rustc_commit_date: toolchain.commit_date.clone(),
+            host_triple: toolchain.host_triple.clone(),
+            target_triple: toolchain.host_triple.clone(),
+            llvm_version: toolchain.llvm_version.clone(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                crate_name.to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "/__many_rusts__/src/lib.rs".to_string(),
+            ],
+            normalized_env: Vec::new(),
+            input_manifest: vec![
+                InputFile {
+                    canonical_path: "deps/libdep.rlib".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: dep_digest.clone(),
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest.to_string(),
+                    symlink_target: String::new(),
+                },
+            ],
+            no_cache: false,
+            client_glibc: None,
+            local_idle_slots: 0,
+            rustup_toolchain_hint: None,
+            local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
+        };
+
+        // Run 1: dep_digest is unknown -> inlined and marked known on completion.
+        let src1_bytes = b"pub fn one() -> i32 { 1 }".to_vec();
+        let src1_digest = blake3::hash(&src1_bytes).to_hex().to_string();
+        let src1_path = src_dir.path().join("lib1.rs");
+        std::fs::write(&src1_path, &src1_bytes).unwrap();
+        let mut paths1 = HashMap::new();
+        paths1.insert(dep_digest.clone(), dep_path.clone());
+        paths1.insert(src1_digest.clone(), src1_path);
+        let req1 = make_req("crate_one", &src1_digest);
+        let key1 = compute_action_key(&req1);
+        let out1 = execute_remote_pipeline(&state, &coord_url, req1, &key1, &paths1, None, None).await;
+        match out1 {
+            RemotePipelineOutcome::Completed {
+                result,
+                output_blobs,
+                from_action_cache,
+            } => {
+                assert_eq!(result.exit_code, 0);
+                assert!(!from_action_cache);
+                for out_digest in output_blobs.keys() {
+                    assert!(state.is_remote_digest_known(&coord_url, out_digest));
+                }
+            }
+            RemotePipelineOutcome::Fallback { reason } => panic!("run 1 fallback: {reason}"),
+        }
+        assert!(state.is_remote_digest_known(&coord_url, &dep_digest));
+        assert!(state.is_remote_digest_known(&coord_url, &src1_digest));
+
+        // Run 2: dep_digest is known -> skipped completely (even without dep_digest in paths2!).
+        let src2_bytes = b"pub fn two() -> i32 { 2 }".to_vec();
+        let src2_digest = blake3::hash(&src2_bytes).to_hex().to_string();
+        let src2_path = src_dir.path().join("lib2.rs");
+        std::fs::write(&src2_path, &src2_bytes).unwrap();
+        let mut paths2 = HashMap::new();
+        paths2.insert(src2_digest.clone(), src2_path);
+        let req2 = make_req("crate_two", &src2_digest);
+        let key2 = compute_action_key(&req2);
+        let out2 = execute_remote_pipeline(&state, &coord_url, req2, &key2, &paths2, None, None).await;
+        match out2 {
+            RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
+            RemotePipelineOutcome::Fallback { reason } => panic!("run 2 fallback: {reason}"),
+        }
+        assert!(state.is_remote_digest_known(&coord_url, &src2_digest));
+
+        // Run 3: Evict dep_digest from Coordinator CAS while DaemonState still thinks it's known.
+        // Execute returns MissingBlobs on attempt 0; execute_remote_pipeline forgets, uploads,
+        // clears req.inline_inputs, and succeeds on attempt 1.
+        let cas_blob_path = coord_state
+            .cas
+            .blob_path(&CasBlobKey::new(&dep_digest, false))
+            .unwrap();
+        std::fs::remove_file(&cas_blob_path).unwrap();
+        assert!(state.is_remote_digest_known(&coord_url, &dep_digest));
+
+        let src3_bytes = b"pub fn three() -> i32 { 3 }".to_vec();
+        let src3_digest = blake3::hash(&src3_bytes).to_hex().to_string();
+        let src3_path = src_dir.path().join("lib3.rs");
+        std::fs::write(&src3_path, &src3_bytes).unwrap();
+        let mut paths3 = HashMap::new();
+        paths3.insert(dep_digest.clone(), dep_path);
+        paths3.insert(src3_digest.clone(), src3_path);
+        let req3 = make_req("crate_three", &src3_digest);
+        let key3 = compute_action_key(&req3);
+        let out3 = execute_remote_pipeline(&state, &coord_url, req3, &key3, &paths3, None, None).await;
+        match out3 {
+            RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
+            RemotePipelineOutcome::Fallback { reason } => panic!("run 3 fallback: {reason}"),
+        }
+        assert!(
+            coord_state
+                .cas
+                .contains_and_touch(&CasBlobKey::new(&dep_digest, false))
+        );
+        assert!(state.is_remote_digest_known(&coord_url, &dep_digest));
+        assert!(state.is_remote_digest_known(&coord_url, &src3_digest));
+        assert_eq!(worker_jobs.load(Ordering::Relaxed), 3);
+
+        worker_task.abort();
+        server_task.abort();
     }
 }
