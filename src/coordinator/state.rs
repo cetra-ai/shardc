@@ -154,8 +154,7 @@ impl CoordinatorState {
         } else {
             1.0
         };
-        let has_calibrated_speed = (reg.speed_score.is_finite() && reg.speed_score > 0.0)
-            || (reg.rtt_ms.is_finite() && reg.rtt_ms > 0.0);
+        let has_calibrated_speed = reg.speed_score.is_finite() && reg.speed_score > 0.0;
         let last_rtt_ms = if reg.rtt_ms.is_finite() && reg.rtt_ms > 0.0 {
             reg.rtt_ms
         } else {
@@ -251,7 +250,6 @@ impl CoordinatorState {
             }
             if hb.rtt_ms.is_finite() && hb.rtt_ms > 0.0 {
                 worker.last_rtt_ms = hb.rtt_ms;
-                worker.has_calibrated_speed = true;
             }
         }
     }
@@ -344,7 +342,7 @@ impl CoordinatorState {
 
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         let mut has_busy_match = false;
-        let chosen_id = inner
+        let free_candidates: Vec<&WorkerSessionEntry> = inner
             .workers
             .values()
             .filter(|w| {
@@ -355,25 +353,38 @@ impl CoordinatorState {
                 has_busy_match = true;
                 w.active_jobs.len() < w.max_concurrent_jobs as usize
             })
-            .max_by(|a, b| {
-                let (wa, fa) = worker_weight(a);
-                let (wb, fb) = worker_weight(b);
-                wa.total_cmp(&wb)
-                    .then_with(|| fa.cmp(&fb))
-                    .then_with(|| b.worker_id.cmp(&a.worker_id))
-            })
-            .map(|w| w.worker_id.clone());
+            .collect();
 
-        if let Some(chosen_id) = chosen_id {
+        let pick_best = |list: &[&WorkerSessionEntry]| -> Option<String> {
+            list.iter()
+                .copied()
+                .max_by(|a, b| {
+                    let (wa, fa) = worker_weight(a);
+                    let (wb, fb) = worker_weight(b);
+                    wa.total_cmp(&wb)
+                        .then_with(|| fa.cmp(&fb))
+                        .then_with(|| b.worker_id.cmp(&a.worker_id))
+                })
+                .map(|w| w.worker_id.clone())
+        };
+
+        if !free_candidates.is_empty() {
             const LOCAL_FIRST_RATIO: f64 = 0.75;
+            let chosen_id = if req.local_idle_slots > 0
+                && req.local_speed_score.is_finite()
+                && req.local_speed_score > 0.0
             {
-                let chosen = inner.workers.get(&chosen_id).expect("chosen worker exists");
-                if req.local_idle_slots > 0
-                    && req.local_speed_score.is_finite()
-                    && req.local_speed_score > 0.0
-                    && chosen.has_calibrated_speed
-                    && worker_effective_speed(chosen) < req.local_speed_score * LOCAL_FIRST_RATIO
-                {
+                let threshold = req.local_speed_score * LOCAL_FIRST_RATIO;
+                let fast_enough: Vec<&WorkerSessionEntry> = free_candidates
+                    .iter()
+                    .copied()
+                    .filter(|w| !w.has_calibrated_speed || worker_effective_speed(w) >= threshold)
+                    .collect();
+                if !fast_enough.is_empty() {
+                    pick_best(&fast_enough).expect("fast_enough non-empty")
+                } else {
+                    let best_id = pick_best(&free_candidates).expect("free_candidates non-empty");
+                    let chosen = inner.workers.get(&best_id).expect("chosen worker exists");
                     return AssignDecision::PreferLocal(format!(
                         "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
                         req.local_speed_score,
@@ -382,7 +393,9 @@ impl CoordinatorState {
                         chosen.last_rtt_ms,
                     ));
                 }
-            }
+            } else {
+                pick_best(&free_candidates).expect("free_candidates non-empty")
+            };
 
             let job_id = Uuid::new_v4().to_string();
             let (outcome_tx, outcome_rx) = oneshot::channel();

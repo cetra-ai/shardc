@@ -836,7 +836,7 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let rtt = if w.rtt_ms > 0.0 {
+            let rtt = if w.rtt_ms.is_finite() && w.rtt_ms > 0.0 {
                 format!(", rtt={:.1}ms", w.rtt_ms)
             } else {
                 String::new()

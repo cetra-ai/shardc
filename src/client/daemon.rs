@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -302,10 +302,64 @@ struct DaemonState {
     rpc_shutdown_tx: watch::Sender<bool>,
     local_speed_score: f64,
     pending_local_claims: Arc<AtomicUsize>,
+    handoff_claims: Arc<std::sync::Mutex<VecDeque<(Instant, LocalSlotClaim)>>>,
 }
 
 impl DaemonState {
+    fn expire_stale_handoff_claims(&self) {
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        if let Ok(mut queue) = self.handoff_claims.lock() {
+            while let Some((deadline, _)) = queue.front() {
+                if *deadline <= now {
+                    if let Some((_, claim)) = queue.pop_front() {
+                        expired.push(claim);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        drop(expired);
+    }
+
+    fn park_handoff_claim(&self, claim: LocalSlotClaim) {
+        const HANDOFF_TTL: Duration = Duration::from_millis(100);
+        let deadline = Instant::now() + HANDOFF_TTL;
+        if let Ok(mut queue) = self.handoff_claims.lock() {
+            queue.push_back((deadline, claim));
+        }
+        let queue_ref = Arc::clone(&self.handoff_claims);
+        tokio::spawn(async move {
+            tokio::time::sleep(HANDOFF_TTL).await;
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            if let Ok(mut queue) = queue_ref.lock() {
+                while let Some((dl, _)) = queue.front() {
+                    if *dl <= now {
+                        if let Some((_, c)) = queue.pop_front() {
+                            expired.push(c);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            drop(expired);
+        });
+    }
+
+    fn consume_handoff_claim(&self) {
+        let popped = self
+            .handoff_claims
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front());
+        drop(popped);
+    }
+
     fn try_claim_local_slot(&self) -> Option<(LocalSlotClaim, u32)> {
+        self.expire_stale_handoff_claims();
         let free = self.jobserver.free_slots_estimate() as usize;
         let prev = self
             .pending_local_claims
@@ -513,6 +567,7 @@ pub async fn run_daemon_with_shutdown(
         rpc_shutdown_tx,
         local_speed_score,
         pending_local_claims: Arc::new(AtomicUsize::new(0)),
+        handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
     });
 
     let tick_interval = idle_timeout
@@ -585,7 +640,10 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 }
                 res = state.jobserver.acquire() => {
                     match res {
-                        Ok(lease) => lease,
+                        Ok(lease) => {
+                            state.consume_handoff_claim();
+                            lease
+                        }
                         Err(err) => {
                             let _ = write_json_frame(
                                 &mut write_half,
@@ -1079,10 +1137,7 @@ async fn execute_remote_pipeline(
                 }
                 Some(execute_event::Event::TryLocalReason(reason)) => {
                     if let Some(claim) = local_claim.take() {
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            drop(claim);
-                        });
+                        state.park_handoff_claim(claim);
                     }
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator advised TryLocal: {reason}"),
@@ -2225,6 +2280,7 @@ esac
             rpc_shutdown_tx,
             local_speed_score: 4.0,
             pending_local_claims: Arc::new(AtomicUsize::new(0)),
+            handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -2238,7 +2294,12 @@ esac
         assert_eq!(slots3, 1);
         assert!(state.try_claim_local_slot().is_none());
 
-        drop(c2);
+        // Park c2 as a TryLocal handoff claim, then consume it immediately on permit acquire.
+        state.park_handoff_claim(c2);
+        assert_eq!(state.pending_local_claims.load(Ordering::Relaxed), 2);
+        state.consume_handoff_claim();
+        assert_eq!(state.pending_local_claims.load(Ordering::Relaxed), 1);
+
         drop(c3);
         assert_eq!(state.pending_local_claims.load(Ordering::Relaxed), 0);
     }

@@ -2121,7 +2121,7 @@ mod tests {
             .msg
         {
             Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected AssignJob on w-lan within 15% margin, got {other:?}"),
+            other => panic!("expected AssignJob on w-lan within 25% margin, got {other:?}"),
         };
         send_success_completion(&coord, &lan_tx, j_lan).await;
         assert!(matches!(
