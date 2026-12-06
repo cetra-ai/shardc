@@ -10,19 +10,28 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::cas::{CasBlobKey, CasError, CasStore, PinGuard, decompress_chunk, encode_blob_chunks};
 use crate::config::Config;
-use crate::coordinator::state::{CoordinatorState, JobOutcome};
+use crate::coordinator::state::{AssignDecision, AssignedJob, CoordinatorState, JobOutcome};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent,
     ExecuteRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, InputKind, MAX_GRPC_MESSAGE_BYTES,
-    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, UploadBlobResponse, WorkerRegistered,
-    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
+    GetActionResultResponse, GetClusterStatusRequest, InputKind, InstallToolchain,
+    MAX_GRPC_MESSAGE_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, UploadBlobResponse,
+    WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
+    worker_to_coordinator,
 };
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
+
+struct TaskAbortGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for TaskAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Clone)]
 struct CasServiceImpl {
@@ -359,89 +368,207 @@ async fn run_execute_task(
         return;
     }
 
-    let Some(assigned) = state.assign_job(&req) else {
-        let _ = send_execute_event(
-            &tx,
-            execute_event::Event::UnavailableReason(
-                "no eligible online worker available".to_string(),
-            ),
-        )
-        .await;
-        return;
-    };
-
-    if !send_execute_event(&tx, execute_event::Event::AcceptedJobId(assigned.job_id.clone())).await
-    {
-        state
-            .cancel_job(&assigned.job_id, "client disconnected")
-            .await;
-        return;
-    }
-
-    let assign_msg = CoordinatorToWorker {
-        msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
-            job_id: assigned.job_id.clone(),
-            request: Some(req.clone()),
-        })),
-    };
-    if assigned.worker_tx.send(Ok(assign_msg)).await.is_err() {
-        state
-            .cancel_job(&assigned.job_id, "worker channel closed")
-            .await;
-        let _ = send_execute_event(
-            &tx,
-            execute_event::Event::UnavailableReason("worker channel closed".to_string()),
-        )
-        .await;
-        return;
-    }
-
-    let outcome = tokio::select! {
-        res = assigned.outcome_rx => {
-            match res {
-                Ok(outcome) => outcome,
-                Err(_) => JobOutcome::Failed("worker job channel dropped".to_string()),
-            }
-        }
-        _ = tx.closed() => {
-            state.cancel_job(&assigned.job_id, "client disconnected").await;
-            return;
-        }
-    };
-
-    // Keep input_pins alive until after output verification/emission.
     let _pins_guard = input_pins;
 
-    match outcome {
-        JobOutcome::Completed(result) => {
-            if result.exit_code == 0 {
-                match verify_and_pin_outputs(&state.cas, &result.outputs) {
-                    Ok(_output_pins) => {
-                        if !req.no_cache
-                            && let Err(e) = state.action_cache.put(&action_key, &result)
-                        {
-                            tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
-                        }
-                        let _ =
-                            send_execute_event(&tx, execute_event::Event::Completed(result)).await;
-                    }
-                    Err(e) => {
-                        tracing::warn!(%action_key, error = %e, "completed job outputs missing from CAS");
+    let mut exclude_worker_id: Option<String> = None;
+    let mut last_failure_reason: Option<String> = None;
+
+    for attempt in 0..2 {
+        let queue_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(state.config.queue_wait_ms);
+
+        let assigned = loop {
+            let notified = state.slot_notify().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            match state.try_assign_job(&req, exclude_worker_id.as_deref()) {
+                AssignDecision::Assigned(job) => break job,
+                AssignDecision::Busy => {
+                    if req.local_idle_slots > 0 {
                         let _ = send_execute_event(
                             &tx,
-                            execute_event::Event::UnavailableReason(
-                                "job outputs missing from CAS".to_string(),
+                            execute_event::Event::TryLocalReason(
+                                "all eligible workers busy; local cores idle".to_string(),
                             ),
                         )
                         .await;
+                        return;
+                    }
+                    if tokio::time::Instant::now() >= queue_deadline {
+                        let _ = send_execute_event(
+                            &tx,
+                            execute_event::Event::UnavailableReason(
+                                last_failure_reason.unwrap_or_else(|| {
+                                    "all eligible workers busy after queue wait".to_string()
+                                }),
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = tokio::time::sleep_until(queue_deadline) => {
+                            let _ = send_execute_event(
+                                &tx,
+                                execute_event::Event::UnavailableReason(
+                                    last_failure_reason.unwrap_or_else(|| {
+                                        "all eligible workers busy after queue wait".to_string()
+                                    }),
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
+                        _ = &mut notified => {}
                     }
                 }
-            } else {
-                let _ = send_execute_event(&tx, execute_event::Event::Completed(result)).await;
+                AssignDecision::NoEligibleWorker {
+                    auto_install_targets,
+                } => {
+                    if attempt == 0 && !auto_install_targets.is_empty() {
+                        let install_msg = CoordinatorToWorker {
+                            msg: Some(coordinator_to_worker::Msg::InstallToolchain(
+                                InstallToolchain {
+                                    rustc_release: req.rustc_release.clone(),
+                                    commit_hash: req.rustc_commit_hash.clone(),
+                                    commit_date: req.rustc_commit_date.clone(),
+                                    host_triple: req.host_triple.clone(),
+                                    target_triple: req.target_triple.clone(),
+                                    rustup_toolchain_hint: req.rustup_toolchain_hint.clone(),
+                                },
+                            )),
+                        };
+                        for target in auto_install_targets {
+                            let _ = target.try_send(Ok(install_msg.clone()));
+                        }
+                    }
+                    let _ = send_execute_event(
+                        &tx,
+                        execute_event::Event::UnavailableReason(
+                            last_failure_reason.unwrap_or_else(|| {
+                                "no eligible online worker available".to_string()
+                            }),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
             }
+        };
+
+        if !send_execute_event(
+            &tx,
+            execute_event::Event::AcceptedJobId(assigned.job_id.clone()),
+        )
+        .await
+        {
+            state
+                .cancel_job(&assigned.job_id, "client disconnected")
+                .await;
+            return;
         }
-        JobOutcome::Failed(reason) => {
-            let _ = send_execute_event(&tx, execute_event::Event::UnavailableReason(reason)).await;
+
+        let AssignedJob {
+            job_id,
+            worker_id,
+            worker_tx,
+            outcome_rx,
+        } = assigned;
+
+        let assign_msg = CoordinatorToWorker {
+            msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
+                job_id: job_id.clone(),
+                request: Some(req.clone()),
+            })),
+        };
+        let send_res = worker_tx.send(Ok(assign_msg)).await;
+        drop(worker_tx);
+        if send_res.is_err() {
+            state.cancel_job(&job_id, "worker channel closed").await;
+            if attempt == 0 {
+                exclude_worker_id = Some(worker_id);
+                last_failure_reason = Some("worker channel closed".to_string());
+                continue;
+            }
+            let _ = send_execute_event(
+                &tx,
+                execute_event::Event::UnavailableReason("worker channel closed".to_string()),
+            )
+            .await;
+            return;
+        }
+
+        let outcome = tokio::select! {
+            res = outcome_rx => {
+                match res {
+                    Ok(outcome) => outcome,
+                    Err(_) => JobOutcome::Failed("worker job channel dropped".to_string()),
+                }
+            }
+            _ = tx.closed() => {
+                state.cancel_job(&job_id, "client disconnected").await;
+                return;
+            }
+        };
+
+        match outcome {
+            JobOutcome::Completed(result) => {
+                if result.exit_code == 0 {
+                    match verify_and_pin_outputs(&state.cas, &result.outputs) {
+                        Ok(_output_pins) => {
+                            if !req.no_cache
+                                && let Err(e) = state.action_cache.put(&action_key, &result)
+                            {
+                                tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
+                            }
+                            let _ = send_execute_event(
+                                &tx,
+                                execute_event::Event::Completed(result),
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(%action_key, %worker_id, error = %e, "completed job outputs missing from CAS");
+                            if attempt == 0 {
+                                exclude_worker_id = Some(worker_id);
+                                last_failure_reason =
+                                    Some("job outputs missing from CAS".to_string());
+                                continue;
+                            }
+                            let _ = send_execute_event(
+                                &tx,
+                                execute_event::Event::UnavailableReason(
+                                    "job outputs missing from CAS".to_string(),
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                } else {
+                    let _ = send_execute_event(&tx, execute_event::Event::Completed(result)).await;
+                    return;
+                }
+            }
+            JobOutcome::Failed(reason) => {
+                if attempt == 0 {
+                    tracing::warn!(
+                        %action_key,
+                        %worker_id,
+                        %reason,
+                        "worker job failed; retrying on another worker"
+                    );
+                    exclude_worker_id = Some(worker_id);
+                    last_failure_reason = Some(reason);
+                    continue;
+                }
+                let _ =
+                    send_execute_event(&tx, execute_event::Event::UnavailableReason(reason)).await;
+                return;
+            }
         }
     }
 }
@@ -525,6 +652,9 @@ impl WorkerService for WorkerServiceImpl {
                                         JobOutcome::Failed(err.reason),
                                     );
                                 }
+                                Some(worker_to_coordinator::Msg::UpdateToolchains(upd)) => {
+                                    state.update_toolchains(&worker_id, session_id, upd.toolchains);
+                                }
                                 Some(worker_to_coordinator::Msg::Register(_)) => {
                                     tracing::warn!(
                                         %worker_id,
@@ -565,6 +695,22 @@ pub async fn serve_coordinator_on_listener(
     listener: TcpListener,
     state: Arc<CoordinatorState>,
 ) -> anyhow::Result<()> {
+    let reaper_state = Arc::clone(&state);
+    let reaper_interval = (Duration::from_secs(state.config.lease_ttl_secs.max(1)) / 3)
+        .clamp(Duration::from_millis(50), Duration::from_secs(1));
+    let _reaper_guard = TaskAbortGuard(tokio::spawn(async move {
+        let mut interval = tokio::time::interval(reaper_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let evicted = reaper_state.expire_stale_workers(std::time::Instant::now());
+            if !evicted.is_empty() {
+                tracing::warn!(?evicted, "evicted workers with expired heartbeat leases");
+            }
+        }
+    }));
+
     let cas_svc = CasServiceServer::new(CasServiceImpl {
         state: Arc::clone(&state),
     })
@@ -599,8 +745,8 @@ mod tests {
     use crate::proto::execution_service_client::ExecutionServiceClient;
     use crate::proto::worker_service_client::WorkerServiceClient;
     use crate::proto::{
-        ActionResult, EMPTY_BLAKE3_HEX, GlibcVersion, InputFile, JobCompleted, PROTOCOL_VERSION,
-        ToolchainInfo, WorkerRegister,
+        ActionResult, EMPTY_BLAKE3_HEX, GlibcVersion, InputFile, JobCompleted, JobExecutionError,
+        PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister,
     };
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
@@ -620,12 +766,15 @@ mod tests {
         }
     }
 
-    async fn spawn_test_coordinator() -> TestCoordinator {
+    async fn spawn_test_coordinator_with_config(
+        mutate: impl FnOnce(&mut Config),
+    ) -> TestCoordinator {
         let dir = TempDir::new().unwrap();
-        let config = Config {
+        let mut config = Config {
             data_dir: Some(dir.path().to_path_buf()),
             ..Config::default()
         };
+        mutate(&mut config);
         let state = CoordinatorState::open(&config).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -646,6 +795,10 @@ mod tests {
             channel,
             server_task,
         }
+    }
+
+    async fn spawn_test_coordinator() -> TestCoordinator {
+        spawn_test_coordinator_with_config(|_| {}).await
     }
 
     fn cas_client(ch: Channel) -> CasServiceClient<Channel> {
@@ -682,6 +835,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             rustc_release: "1.85.0".to_string(),
             rustc_commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+            rustc_commit_date: "2025-02-17".to_string(),
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             llvm_version: "19.1".to_string(),
@@ -699,9 +853,13 @@ mod tests {
         }
     }
 
-    async fn connect_mock_worker(
+    async fn connect_mock_worker_opts(
         ch: Channel,
         worker_id: &str,
+        max_concurrent_jobs: u32,
+        speed_score: f64,
+        auto_install_toolchains: bool,
+        toolchains: Vec<ToolchainInfo>,
         glibc_version: Option<GlibcVersion>,
     ) -> (
         mpsc::Sender<WorkerToCoordinator>,
@@ -712,11 +870,12 @@ mod tests {
         tx.send(WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
                 worker_id: worker_id.to_string(),
-                cpu_cores: 4,
-                max_concurrent_jobs: 1,
-                toolchains: vec![sample_toolchain()],
+                cpu_cores: max_concurrent_jobs,
+                max_concurrent_jobs,
+                toolchains,
                 glibc_version,
-                auto_install_toolchains: false,
+                auto_install_toolchains,
+                speed_score,
             })),
         })
         .await
@@ -737,6 +896,26 @@ mod tests {
         }
 
         (tx, resp_stream)
+    }
+
+    async fn connect_mock_worker(
+        ch: Channel,
+        worker_id: &str,
+        glibc_version: Option<GlibcVersion>,
+    ) -> (
+        mpsc::Sender<WorkerToCoordinator>,
+        tonic::Streaming<CoordinatorToWorker>,
+    ) {
+        connect_mock_worker_opts(
+            ch,
+            worker_id,
+            1,
+            0.0,
+            false,
+            vec![sample_toolchain()],
+            glibc_version,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -1195,5 +1374,599 @@ mod tests {
         assert_eq!(status.workers.len(), 1);
         assert_eq!(status.workers[0].active_jobs, 0);
         assert_eq!(status.total_active_jobs, 0);
+    }
+
+    fn make_rs_request(coord: &TestCoordinator, code: &[u8], no_cache: bool) -> ExecuteRequest {
+        let rs_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, code, Duration::from_secs(60))
+            .unwrap();
+        let mut req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: rs_digest,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        req.no_cache = no_cache;
+        req
+    }
+
+    async fn recv_terminal_event(
+        stream: &mut tonic::Streaming<ExecuteEvent>,
+    ) -> execute_event::Event {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), stream.message())
+                .await
+                .expect("timed out waiting for ExecuteEvent")
+                .expect("Execute stream gRPC error")
+                .expect("Execute stream ended without terminal event");
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(other) => return other,
+                None => panic!("ExecuteEvent with None"),
+            }
+        }
+    }
+
+    async fn send_success_completion(
+        coord: &TestCoordinator,
+        worker_tx: &mpsc::Sender<WorkerToCoordinator>,
+        job_id: String,
+    ) {
+        let out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"rlib-out", Duration::from_secs(60))
+            .unwrap();
+        worker_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libfoo.rlib".to_string(),
+                            digest: out_digest,
+                            size_bytes: 8,
+                            is_executable: false,
+                        }],
+                    }),
+                    duration_ms: 5,
+                })),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn coordinator_speed_weighted_scheduler_prefers_faster_worker() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (slow_tx, mut slow_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-slow",
+            2,
+            0.5,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        let (fast_tx, mut fast_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-fast",
+            2,
+            4.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let status = exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.workers.len(), 2);
+        assert_eq!(status.workers[0].worker_id, "w-fast");
+        assert!((status.workers[0].speed_score - 4.0).abs() < f64::EPSILON);
+        assert_eq!(status.workers[1].worker_id, "w-slow");
+        assert!((status.workers[1].speed_score - 0.5).abs() < f64::EPSILON);
+
+        // Job 1 & 2 should both land on w-fast (weights: 4.0 and 3.0 vs w-slow's 0.5).
+        let mut s1 = exec
+            .execute(make_rs_request(&coord, b"pub fn j1() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j1 = match fast_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on w-fast, got {other:?}"),
+        };
+
+        let mut s2 = exec
+            .execute(make_rs_request(&coord, b"pub fn j2() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j2 = match fast_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected 2nd AssignJob on w-fast, got {other:?}"),
+        };
+
+        // Job 3 overflows to w-slow while w-fast is 2/2 busy.
+        let mut s3 = exec
+            .execute(make_rs_request(&coord, b"pub fn j3() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j3 = match slow_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected overflow AssignJob on w-slow, got {other:?}"),
+        };
+
+        send_success_completion(&coord, &fast_tx, j1).await;
+        send_success_completion(&coord, &fast_tx, j2).await;
+        send_success_completion(&coord, &slow_tx, j3).await;
+
+        assert!(matches!(
+            recv_terminal_event(&mut s1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert!(matches!(
+            recv_terminal_event(&mut s2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert!(matches!(
+            recv_terminal_event(&mut s3).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+    }
+
+    #[tokio::test]
+    async fn coordinator_try_local_when_busy_and_local_idle_else_queues() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.queue_wait_ms = 2000;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker(coord.channel.clone(), "w-busy", None).await;
+
+        // Hold the only slot on w-busy.
+        let mut s1 = exec
+            .execute(make_rs_request(&coord, b"pub fn hold() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j1 = match w_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        // With local_idle_slots > 0, coordinator immediately emits TryLocalReason.
+        let mut req_try_local = make_rs_request(&coord, b"pub fn local() {}", true);
+        req_try_local.local_idle_slots = 2;
+        let mut s_local = exec.execute(req_try_local).await.unwrap().into_inner();
+        let ev_local = tokio::time::timeout(Duration::from_millis(500), s_local.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev_local.event,
+            Some(execute_event::Event::TryLocalReason(_))
+        ));
+
+        // With local_idle_slots == 0, coordinator queues and wakes as soon as j1 finishes.
+        let mut req_queue = make_rs_request(&coord, b"pub fn queued() {}", true);
+        req_queue.local_idle_slots = 0;
+        let mut s_queued = exec.execute(req_queue).await.unwrap().into_inner();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_success_completion(&coord, &w_tx, j1).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let j_queued = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected queued AssignJob, got {other:?}"),
+        };
+        send_success_completion(&coord, &w_tx, j_queued).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_queued).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // Also verify queue timeout emits UnavailableReason when worker stays busy.
+        let coord_short = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.queue_wait_ms = 120;
+        })
+        .await;
+        let mut exec_short = exec_client(coord_short.channel.clone());
+        let (_w2_tx, mut w2_rx) =
+            connect_mock_worker(coord_short.channel.clone(), "w-full", None).await;
+        let _hold = exec_short
+            .execute(make_rs_request(&coord_short, b"pub fn block() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let _aj = w2_rx.message().await.unwrap().unwrap();
+
+        let mut s_timeout = exec_short
+            .execute(make_rs_request(&coord_short, b"pub fn wait_timeout() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_timeout).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn coordinator_retries_once_on_different_worker_and_never_retries_compile_error() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (w1_tx, mut w1_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w1",
+            1,
+            5.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        let (w2_tx, mut w2_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w2",
+            1,
+            1.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        // 1. Disconnect failover: w1 drops right after receiving AssignJob -> w2 completes it.
+        let mut s_disc = exec
+            .execute(make_rs_request(&coord, b"pub fn disc() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let _aj_disc = w1_rx.message().await.unwrap().unwrap();
+        drop(w1_tx);
+        drop(w1_rx);
+
+        let j_disc_w2 = match tokio::time::timeout(Duration::from_secs(2), w2_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected failover AssignJob on w2, got {other:?}"),
+        };
+        send_success_completion(&coord, &w2_tx, j_disc_w2).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_disc).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // Reconnect w1 (higher speed_score) so it is picked first again.
+        let (w1_tx, mut w1_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w1",
+            1,
+            5.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        // 2. JobExecutionError failover: w1 sends JobError -> retries on w2 -> succeeds.
+        let mut s_err = exec
+            .execute(make_rs_request(&coord, b"pub fn jerr() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j_err_w1 = match w1_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on w1, got {other:?}"),
+        };
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobError(JobExecutionError {
+                    job_id: j_err_w1,
+                    reason: "OOM killed".to_string(),
+                })),
+            })
+            .await
+            .unwrap();
+        let j_err_w2 = match tokio::time::timeout(Duration::from_secs(2), w2_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected failover AssignJob on w2, got {other:?}"),
+        };
+        send_success_completion(&coord, &w2_tx, j_err_w2).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_err).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // 3. Normal compile error (exit_code != 0) is NEVER retried.
+        let mut s_compile = exec
+            .execute(make_rs_request(&coord, b"pub fn bad_rust() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j_compile_w1 = match w1_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on w1, got {other:?}"),
+        };
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: j_compile_w1,
+                    result: Some(ActionResult {
+                        exit_code: 1,
+                        stdout: Vec::new(),
+                        stderr: b"error[E0308]: mismatched types".to_vec(),
+                        outputs: Vec::new(),
+                    }),
+                    duration_ms: 4,
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_compile).await,
+            execute_event::Event::Completed(r) if r.exit_code == 1
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), w2_rx.message())
+                .await
+                .is_err(),
+            "w2 must not receive a retry for normal compile error"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_heartbeat_lease_expiration_evicts_and_fails_over() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.lease_ttl_secs = 1;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (_stall_tx, mut stall_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-stall",
+            1,
+            5.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        let (healthy_tx, mut healthy_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-healthy",
+            1,
+            1.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let hb_tx = healthy_tx.clone();
+        let hb_task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(150));
+            loop {
+                tick.tick().await;
+                if hb_tx
+                    .send(WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                            active_jobs: 0,
+                            speed_score: 1.0,
+                        })),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut stream = exec
+            .execute(make_rs_request(&coord, b"pub fn lease() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+
+        // w-stall accepts the job and hangs (never replies or sends heartbeats).
+        let _stall_aj = match stall_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w-stall, got {other:?}"),
+        };
+
+        // Reaper evicts w-stall after 1s lease TTL and fails over the job to w-healthy.
+        let healthy_job_id = match tokio::time::timeout(Duration::from_secs(4), healthy_rx.message())
+            .await
+            .expect("timed out waiting for failover AssignJob on w-healthy")
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected failover AssignJob on w-healthy, got {other:?}"),
+        };
+
+        send_success_completion(&coord, &healthy_tx, healthy_job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut stream).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let status = exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.workers.len(), 1);
+        assert_eq!(status.workers[0].worker_id, "w-healthy");
+
+        hb_task.abort();
+    }
+
+    #[tokio::test]
+    async fn coordinator_auto_install_trigger_dedup_and_update_toolchains() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (auto_tx, mut auto_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-auto",
+            1,
+            2.0,
+            true,
+            Vec::new(),
+            None,
+        )
+        .await;
+        let (_no_auto_tx, mut no_auto_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-no-auto",
+            1,
+            2.0,
+            false,
+            Vec::new(),
+            None,
+        )
+        .await;
+
+        let mut req = make_rs_request(&coord, b"pub fn auto_install() {}", false);
+        req.rustup_toolchain_hint = Some("1.85.0".to_string());
+
+        // First request: no eligible worker -> immediate Unavailable + InstallToolchain on w-auto.
+        let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s1).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+
+        let install_msg = tokio::time::timeout(Duration::from_secs(2), auto_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match install_msg.msg {
+            Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
+                assert_eq!(inst.rustc_release, "1.85.0");
+                assert_eq!(inst.commit_hash, req.rustc_commit_hash);
+                assert_eq!(inst.commit_date, "2025-02-17");
+                assert_eq!(inst.host_triple, "x86_64-unknown-linux-gnu");
+                assert_eq!(inst.target_triple, "x86_64-unknown-linux-gnu");
+                assert_eq!(inst.rustup_toolchain_hint.as_deref(), Some("1.85.0"));
+            }
+            other => panic!("expected InstallToolchain, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), no_auto_rx.message())
+                .await
+                .is_err(),
+            "worker with auto_install_toolchains=false must not receive InstallToolchain"
+        );
+
+        // Second request within cooldown: deduplicated (no second InstallToolchain).
+        let mut s2 = exec.execute(req.clone()).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s2).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), auto_rx.message())
+                .await
+                .is_err(),
+            "InstallToolchain must be deduplicated during cooldown"
+        );
+
+        // Worker finishes install and sends UpdateToolchains.
+        auto_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
+                    UpdateToolchains {
+                        toolchains: vec![sample_toolchain()],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        // Poll GetClusterStatus until the newly added toolchain is visible.
+        let mut visible = false;
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "w-auto" && !w.toolchains.is_empty())
+            {
+                visible = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(visible, "updated toolchain did not appear in cluster status");
+
+        // Follow-up Execute now dispatches to w-auto and completes.
+        let mut s3 = exec.execute(req).await.unwrap().into_inner();
+        let job_id = match tokio::time::timeout(Duration::from_secs(2), auto_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob after UpdateToolchains, got {other:?}"),
+        };
+        send_success_completion(&coord, &auto_tx, job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s3).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
     }
 }

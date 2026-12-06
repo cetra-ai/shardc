@@ -70,7 +70,9 @@ fn run() -> anyhow::Result<i32> {
                     data_dir,
                     work_dir,
                     max_jobs,
+                    worker_id,
                     allow_root,
+                    auto_install_toolchains,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -84,8 +86,14 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(m) = max_jobs {
                         config.worker.max_concurrent_jobs = m;
                     }
+                    if let Some(id) = worker_id.filter(|s| !s.is_empty()) {
+                        config.worker.worker_id = Some(id);
+                    }
                     if allow_root {
                         config.worker.allow_root = true;
+                    }
+                    if auto_install_toolchains {
+                        config.worker.auto_install_toolchains = true;
                     }
                     rt.block_on(run_worker(&config))?;
                     Ok(0)

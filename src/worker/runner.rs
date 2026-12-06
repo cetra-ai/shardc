@@ -149,6 +149,7 @@ pub async fn run_worker_with_shutdown(
                 toolchains: toolchain_infos.clone(),
                 glibc_version,
                 auto_install_toolchains: config.worker.auto_install_toolchains,
+                speed_score: 0.0,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -310,7 +311,9 @@ pub async fn run_worker_with_shutdown(
                                     let _ = tx.send(());
                                 }
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
+                            Some(coordinator_to_worker::Msg::Registered(_))
+                            | Some(coordinator_to_worker::Msg::InstallToolchain(_))
+                            | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");

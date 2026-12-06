@@ -55,6 +55,7 @@ pub struct CoordinatorConfig {
     pub action_cache_max_bytes: u64,
     pub heartbeat_interval_secs: u64,
     pub lease_ttl_secs: u64,
+    pub queue_wait_ms: u64,
 }
 
 impl Default for CoordinatorConfig {
@@ -66,14 +67,23 @@ impl Default for CoordinatorConfig {
             action_cache_max_bytes: 1024 * 1024 * 1024,
             heartbeat_interval_secs: 3,
             lease_ttl_secs: 10,
+            queue_wait_ms: 2000,
         }
     }
+}
+
+pub fn default_worker_max_concurrent_jobs() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .max(1)
 }
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct WorkerConfig {
     pub coordinator_url: String,
+    pub worker_id: Option<String>,
     pub work_dir: Option<PathBuf>,
     pub cas_max_bytes: u64,
     pub max_concurrent_jobs: u32,
@@ -86,9 +96,10 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             coordinator_url: "http://127.0.0.1:9876".to_string(),
+            worker_id: None,
             work_dir: None,
             cas_max_bytes: 20 * 1024 * 1024 * 1024,
-            max_concurrent_jobs: 1,
+            max_concurrent_jobs: default_worker_max_concurrent_jobs(),
             job_timeout_secs: 300,
             allow_root: false,
             auto_install_toolchains: false,
@@ -157,8 +168,23 @@ impl Config {
             config.coordinator.cas_max_bytes =
                 parse_env_int("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS") {
+            config.coordinator.queue_wait_ms =
+                parse_env_int("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS", &val)?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_MAX_JOBS") {
+            config.worker.max_concurrent_jobs =
+                parse_env_int("MANY_RUSTS_WORKER_MAX_JOBS", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_AUTO_INSTALL") {
+            config.worker.auto_install_toolchains =
+                parse_env_bool("MANY_RUSTS_WORKER_AUTO_INSTALL", &val)?;
+        }
+        if let Some(worker_id) = env("MANY_RUSTS_WORKER_ID").filter(|s| !s.is_empty()) {
+            config.worker.worker_id = Some(worker_id);
         }
         if let Some(val) = env("MANY_RUSTS_MAX_LOCAL_JOBS") {
             config.client.max_local_jobs = Some(parse_env_int("MANY_RUSTS_MAX_LOCAL_JOBS", &val)?);
@@ -318,8 +344,14 @@ mod tests {
         assert_eq!(cfg.worker.coordinator_url, "http://127.0.0.1:9876");
         assert_eq!(cfg.coordinator.listen_addr, "0.0.0.0:9876");
         assert_eq!(cfg.coordinator.cas_max_bytes, 50 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.coordinator.queue_wait_ms, 2000);
         assert_eq!(cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
-        assert_eq!(cfg.worker.max_concurrent_jobs, 1);
+        assert_eq!(
+            cfg.worker.max_concurrent_jobs,
+            default_worker_max_concurrent_jobs()
+        );
+        assert!(cfg.worker.worker_id.is_none());
+        assert!(!cfg.worker.auto_install_toolchains);
 
         cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
         assert_eq!(
@@ -363,6 +395,12 @@ max_cargo_jobs = 16
 [worker]
 coordinator_url = "http://toml-worker-coord:9876"
 cas_max_bytes = 1000
+worker_id = "toml-worker"
+max_concurrent_jobs = 2
+auto_install_toolchains = false
+
+[coordinator]
+queue_wait_ms = 5000
 "#
         )
         .unwrap();
@@ -373,7 +411,11 @@ cas_max_bytes = 1000
         vars.insert("MANY_RUSTS_DISABLE", "0");
         vars.insert("MANY_RUSTS_COLOCATED_WORKER", "True");
         vars.insert("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES", "123456");
+        vars.insert("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS", "3500");
         vars.insert("MANY_RUSTS_WORKER_CAS_MAX_BYTES", "654321");
+        vars.insert("MANY_RUSTS_WORKER_MAX_JOBS", "12");
+        vars.insert("MANY_RUSTS_WORKER_AUTO_INSTALL", "true");
+        vars.insert("MANY_RUSTS_WORKER_ID", "env-worker-01");
         vars.insert("MANY_RUSTS_MAX_LOCAL_JOBS", "8");
         vars.insert("MANY_RUSTS_MAX_CARGO_JOBS", "32");
         vars.insert("MANY_RUSTS_WORK_DIR", "/env/work");
@@ -390,7 +432,11 @@ cas_max_bytes = 1000
         assert!(!cfg.client.disable);
         assert!(cfg.client.colocated_worker);
         assert_eq!(cfg.coordinator.cas_max_bytes, 123_456);
+        assert_eq!(cfg.coordinator.queue_wait_ms, 3500);
         assert_eq!(cfg.worker.cas_max_bytes, 654_321);
+        assert_eq!(cfg.worker.max_concurrent_jobs, 12);
+        assert!(cfg.worker.auto_install_toolchains);
+        assert_eq!(cfg.worker.worker_id.as_deref(), Some("env-worker-01"));
         assert_eq!(cfg.client.max_local_jobs, Some(8));
         assert_eq!(cfg.client.max_cargo_jobs, 32);
         assert_eq!(cfg.worker_work_dir(), PathBuf::from("/env/work"));

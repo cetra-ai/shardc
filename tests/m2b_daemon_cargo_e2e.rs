@@ -321,6 +321,7 @@ impl MockWorkerHandle {
                     toolchains,
                     glibc_version,
                     auto_install_toolchains: false,
+                    speed_score: 0.0,
                 })),
             })
             .await
@@ -373,7 +374,9 @@ impl MockWorkerHandle {
                                 Some(coordinator_to_worker::Msg::CancelJob(cancel)) => {
                                     on_cancel(cancel);
                                 }
-                                Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
+                                Some(coordinator_to_worker::Msg::Registered(_))
+                                | Some(coordinator_to_worker::Msg::InstallToolchain(_))
+                                | None => {}
                             },
                             Ok(None) | Err(_) => break,
                         }

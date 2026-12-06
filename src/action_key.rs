@@ -117,6 +117,7 @@ mod tests {
             }),
             local_idle_slots: 4,
             rustup_toolchain_hint: Some("stable".to_string()),
+            rustc_commit_date: "2025-02-17".to_string(),
         }
     }
 
@@ -145,6 +146,15 @@ mod tests {
         });
         req2.local_idle_slots = 0;
         req2.rustup_toolchain_hint = Some("nightly-2026-01-01".to_string());
+
+        assert_eq!(compute_action_key(&req1), compute_action_key(&req2));
+    }
+
+    #[test]
+    fn action_key_ignores_commit_date() {
+        let req1 = sample_request();
+        let mut req2 = sample_request();
+        req2.rustc_commit_date = "2026-11-03".to_string();
 
         assert_eq!(compute_action_key(&req1), compute_action_key(&req2));
     }

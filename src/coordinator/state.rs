@@ -1,8 +1,10 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tonic::Status;
 use uuid::Uuid;
 
@@ -14,6 +16,8 @@ use crate::proto::{
     ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
 
+const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
+
 #[derive(Debug)]
 pub enum JobOutcome {
     Completed(ActionResult),
@@ -23,8 +27,18 @@ pub enum JobOutcome {
 #[derive(Debug)]
 pub struct AssignedJob {
     pub job_id: String,
+    pub worker_id: String,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub outcome_rx: oneshot::Receiver<JobOutcome>,
+}
+
+#[derive(Debug)]
+pub enum AssignDecision {
+    Assigned(AssignedJob),
+    Busy,
+    NoEligibleWorker {
+        auto_install_targets: Vec<mpsc::Sender<Result<CoordinatorToWorker, Status>>>,
+    },
 }
 
 #[derive(Debug)]
@@ -37,6 +51,8 @@ struct WorkerSessionEntry {
     glibc_version: Option<GlibcVersion>,
     active_jobs: HashSet<String>,
     last_speed_score: f64,
+    auto_install_toolchains: bool,
+    last_heartbeat: Instant,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -52,6 +68,7 @@ struct InFlightJob {
 struct RegistryInner {
     workers: HashMap<String, WorkerSessionEntry>,
     in_flight_jobs: HashMap<String, InFlightJob>,
+    auto_install_history: HashMap<(String, String, String), Instant>,
 }
 
 #[derive(Debug)]
@@ -60,6 +77,7 @@ pub struct CoordinatorState {
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
     inner: Mutex<RegistryInner>,
+    slot_notify: Notify,
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
     next_session_id: AtomicU64,
@@ -76,6 +94,7 @@ impl CoordinatorState {
             action_cache,
             config,
             inner: Mutex::new(RegistryInner::default()),
+            slot_notify: Notify::new(),
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
@@ -116,6 +135,10 @@ impl CoordinatorState {
         self.action_cache_misses.load(Ordering::Relaxed)
     }
 
+    pub fn slot_notify(&self) -> &Notify {
+        &self.slot_notify
+    }
+
     pub fn register_worker(
         &self,
         session_id: u64,
@@ -123,17 +146,27 @@ impl CoordinatorState {
         tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
         shutdown_tx: oneshot::Sender<()>,
     ) {
+        let initial_speed = if reg.speed_score.is_finite() && reg.speed_score > 0.0 {
+            reg.speed_score
+        } else {
+            1.0
+        };
         let (orphaned_senders, old_shutdown_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            inner
+                .auto_install_history
+                .retain(|(wid, _, _), _| wid != &reg.worker_id);
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
                 cpu_cores: reg.cpu_cores,
-                max_concurrent_jobs: reg.max_concurrent_jobs,
+                max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 toolchains: reg.toolchains,
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
-                last_speed_score: 1.0,
+                last_speed_score: initial_speed,
+                auto_install_toolchains: reg.auto_install_toolchains,
+                last_heartbeat: Instant::now(),
                 tx,
                 shutdown_tx: Some(shutdown_tx),
             };
@@ -160,6 +193,7 @@ impl CoordinatorState {
         for outcome_tx in orphaned_senders {
             let _ = outcome_tx.send(JobOutcome::Failed("worker session replaced".to_string()));
         }
+        self.slot_notify.notify_waiters();
     }
 
     pub fn unregister_worker_session(&self, worker_id: &str, session_id: u64) {
@@ -173,6 +207,9 @@ impl CoordinatorState {
                 return;
             }
             let old = inner.workers.remove(worker_id).expect("checked above");
+            inner
+                .auto_install_history
+                .retain(|(wid, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
             for job_id in old.active_jobs {
                 if let Some(existing) = inner.in_flight_jobs.get(&job_id)
@@ -188,23 +225,101 @@ impl CoordinatorState {
         for outcome_tx in orphaned_senders {
             let _ = outcome_tx.send(JobOutcome::Failed("worker disconnected".to_string()));
         }
+        self.slot_notify.notify_waiters();
     }
 
     pub fn update_heartbeat(&self, worker_id: &str, session_id: u64, hb: WorkerHeartbeat) {
-        if !hb.speed_score.is_finite() {
-            return;
-        }
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if let Some(worker) = inner.workers.get_mut(worker_id)
             && worker.session_id == session_id
         {
-            worker.last_speed_score = hb.speed_score;
+            worker.last_heartbeat = Instant::now();
+            if hb.speed_score.is_finite() && hb.speed_score > 0.0 {
+                worker.last_speed_score = hb.speed_score;
+            }
         }
     }
 
-    pub fn assign_job(&self, req: &ExecuteRequest) -> Option<AssignedJob> {
-        if req.rustc_commit_hash == "unknown" {
-            return None;
+    pub fn update_toolchains(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        toolchains: Vec<ToolchainInfo>,
+    ) {
+        let updated = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            if let Some(worker) = inner.workers.get_mut(worker_id)
+                && worker.session_id == session_id
+            {
+                worker.toolchains = toolchains;
+                worker.last_heartbeat = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.slot_notify.notify_waiters();
+        }
+    }
+
+    pub fn expire_stale_workers(&self, now: Instant) -> Vec<String> {
+        let lease_ttl = Duration::from_secs(self.config.lease_ttl_secs.max(1));
+        let (evicted_ids, shutdown_txs, orphaned_senders) = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let expired_ids: Vec<String> = inner
+                .workers
+                .iter()
+                .filter(|(_, w)| now.saturating_duration_since(w.last_heartbeat) >= lease_ttl)
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            let mut shutdown_txs = Vec::new();
+            let mut senders = Vec::new();
+            for worker_id in &expired_ids {
+                if let Some(mut old) = inner.workers.remove(worker_id) {
+                    if let Some(stx) = old.shutdown_tx.take() {
+                        shutdown_txs.push(stx);
+                    }
+                    for job_id in old.active_jobs {
+                        if let Some(existing) = inner.in_flight_jobs.get(&job_id)
+                            && existing.session_id == old.session_id
+                            && let Some(job) = inner.in_flight_jobs.remove(&job_id)
+                        {
+                            senders.push(job.outcome_tx);
+                        }
+                    }
+                    inner
+                        .auto_install_history
+                        .retain(|(wid, _, _), _| wid != worker_id);
+                }
+            }
+            (expired_ids, shutdown_txs, senders)
+        };
+
+        for stx in shutdown_txs {
+            let _ = stx.send(());
+        }
+        for outcome_tx in orphaned_senders {
+            let _ = outcome_tx.send(JobOutcome::Failed(
+                "worker heartbeat lease expired".to_string(),
+            ));
+        }
+        if !evicted_ids.is_empty() {
+            self.slot_notify.notify_waiters();
+        }
+        evicted_ids
+    }
+
+    pub fn try_assign_job(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+    ) -> AssignDecision {
+        if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
+            return AssignDecision::NoEligibleWorker {
+                auto_install_targets: Vec::new(),
+            };
         }
         let needs_glibc = req
             .input_manifest
@@ -212,41 +327,92 @@ impl CoordinatorState {
             .any(|f| f.canonical_path.ends_with(".so"));
 
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let mut has_busy_match = false;
         let chosen_id = inner
             .workers
             .values()
-            .filter(|w| is_worker_eligible(w, req, needs_glibc))
+            .filter(|w| {
+                exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
+                    && matches_requirements(w, req, needs_glibc)
+            })
+            .filter(|w| {
+                has_busy_match = true;
+                w.active_jobs.len() < w.max_concurrent_jobs as usize
+            })
             .max_by(|a, b| {
-                let free_a = (a.max_concurrent_jobs as usize).saturating_sub(a.active_jobs.len());
-                let free_b = (b.max_concurrent_jobs as usize).saturating_sub(b.active_jobs.len());
-                free_a
-                    .cmp(&free_b)
-                    .then_with(|| a.last_speed_score.total_cmp(&b.last_speed_score))
+                let (wa, fa) = worker_weight(a);
+                let (wb, fb) = worker_weight(b);
+                wa.total_cmp(&wb)
+                    .then_with(|| fa.cmp(&fb))
                     .then_with(|| b.worker_id.cmp(&a.worker_id))
             })
-            .map(|w| w.worker_id.clone())?;
+            .map(|w| w.worker_id.clone());
 
-        let job_id = Uuid::new_v4().to_string();
-        let (outcome_tx, outcome_rx) = oneshot::channel();
-        let (worker_id, session_id, worker_tx) = {
-            let worker = inner.workers.get_mut(&chosen_id)?;
+        if let Some(chosen_id) = chosen_id {
+            let job_id = Uuid::new_v4().to_string();
+            let (outcome_tx, outcome_rx) = oneshot::channel();
+            let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
-            (worker.worker_id.clone(), worker.session_id, worker.tx.clone())
-        };
-        inner.in_flight_jobs.insert(
-            job_id.clone(),
-            InFlightJob {
+            let worker_id = worker.worker_id.clone();
+            let session_id = worker.session_id;
+            let worker_tx = worker.tx.clone();
+            inner.in_flight_jobs.insert(
+                job_id.clone(),
+                InFlightJob {
+                    worker_id: worker_id.clone(),
+                    session_id,
+                    outcome_tx,
+                },
+            );
+            return AssignDecision::Assigned(AssignedJob {
+                job_id,
                 worker_id,
-                session_id,
-                outcome_tx,
-            },
-        );
+                worker_tx,
+                outcome_rx,
+            });
+        }
 
-        Some(AssignedJob {
-            job_id,
-            worker_tx,
-            outcome_rx,
-        })
+        if has_busy_match {
+            return AssignDecision::Busy;
+        }
+
+        let mut auto_install_targets = Vec::new();
+        if exclude_worker_id.is_none() {
+            let now = Instant::now();
+            let RegistryInner {
+                workers,
+                auto_install_history,
+                ..
+            } = &mut *inner;
+            auto_install_history
+                .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
+            for w in workers.values() {
+                if !w.auto_install_toolchains {
+                    continue;
+                }
+                if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), req.client_glibc.as_ref()) {
+                    continue;
+                }
+                if !w.toolchains.is_empty()
+                    && !w.toolchains.iter().any(|tc| tc.host_triple == req.host_triple)
+                {
+                    continue;
+                }
+                let key = (
+                    w.worker_id.clone(),
+                    req.rustc_commit_hash.clone(),
+                    req.target_triple.clone(),
+                );
+                if let Entry::Vacant(e) = auto_install_history.entry(key) {
+                    e.insert(now);
+                    auto_install_targets.push(w.tx.clone());
+                }
+            }
+        }
+
+        AssignDecision::NoEligibleWorker {
+            auto_install_targets,
+        }
     }
 
     pub fn finish_job(&self, session_id: u64, job_id: &str, outcome: JobOutcome) {
@@ -263,15 +429,17 @@ impl CoordinatorState {
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
+                worker.last_heartbeat = Instant::now();
             }
             job.outcome_tx
         };
 
         let _ = outcome_tx.send(outcome);
+        self.slot_notify.notify_waiters();
     }
 
     pub async fn cancel_job(&self, job_id: &str, reason: &str) {
-        let worker_tx = {
+        let (removed, worker_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let Some(job) = inner.in_flight_jobs.remove(job_id) else {
                 return;
@@ -280,12 +448,15 @@ impl CoordinatorState {
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
-                Some(worker.tx.clone())
+                (true, Some(worker.tx.clone()))
             } else {
-                None
+                (true, None)
             }
         };
 
+        if removed {
+            self.slot_notify.notify_waiters();
+        }
         if let Some(tx) = worker_tx {
             let msg = CoordinatorToWorker {
                 msg: Some(coordinator_to_worker::Msg::CancelJob(CancelJob {
@@ -323,6 +494,10 @@ impl CoordinatorState {
                     active_jobs: active,
                     toolchains: w.toolchains.clone(),
                     glibc_version: w.glibc_version,
+                    speed_score: w.last_speed_score,
+                    auto_install_toolchains: w.auto_install_toolchains,
+                    last_heartbeat_ms_ago: u64::try_from(w.last_heartbeat.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -352,12 +527,24 @@ fn glibc_at_least(worker: Option<&GlibcVersion>, client: Option<&GlibcVersion>) 
     }
 }
 
-fn is_worker_eligible(
+fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {
+    let max_jobs = w.max_concurrent_jobs.max(1) as usize;
+    let free = max_jobs.saturating_sub(w.active_jobs.len());
+    let ratio = (free as f64) / (max_jobs as f64);
+    let speed = if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
+        w.last_speed_score
+    } else {
+        1.0
+    };
+    (speed * (0.5 + 0.5 * ratio), free)
+}
+
+fn matches_requirements(
     worker: &WorkerSessionEntry,
     req: &ExecuteRequest,
     needs_glibc: bool,
 ) -> bool {
-    if worker.active_jobs.len() >= worker.max_concurrent_jobs as usize {
+    if worker.max_concurrent_jobs == 0 {
         return false;
     }
     if needs_glibc && !glibc_at_least(worker.glibc_version.as_ref(), req.client_glibc.as_ref()) {

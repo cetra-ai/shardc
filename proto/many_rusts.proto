@@ -95,6 +95,9 @@ message WorkerSummary {
   uint32 active_jobs = 4;
   repeated ToolchainInfo toolchains = 5;
   optional GlibcVersion glibc_version = 6;
+  double speed_score = 7;
+  bool auto_install_toolchains = 8;
+  uint64 last_heartbeat_ms_ago = 9;
 }
 
 message ClusterStatus {
@@ -131,6 +134,7 @@ message ExecuteRequest {
   optional GlibcVersion client_glibc = 11;
   uint32 local_idle_slots = 12;
   optional string rustup_toolchain_hint = 13;
+  string rustc_commit_date = 14;
 }
 
 message MissingBlobsEvent {
@@ -162,6 +166,7 @@ message WorkerRegister {
   repeated ToolchainInfo toolchains = 4;
   optional GlibcVersion glibc_version = 5;
   bool auto_install_toolchains = 6;
+  double speed_score = 7;
 }
 
 message WorkerHeartbeat {
@@ -180,12 +185,26 @@ message JobExecutionError {
   string reason = 2;
 }
 
+message UpdateToolchains {
+  repeated ToolchainInfo toolchains = 1;
+}
+
+message InstallToolchain {
+  string rustc_release = 1;
+  string commit_hash = 2;
+  string commit_date = 3;
+  string host_triple = 4;
+  string target_triple = 5;
+  optional string rustup_toolchain_hint = 6;
+}
+
 message WorkerToCoordinator {
   oneof msg {
     WorkerRegister register = 1;
     WorkerHeartbeat heartbeat = 2;
     JobCompleted job_completed = 3;
     JobExecutionError job_error = 4;
+    UpdateToolchains update_toolchains = 5;
   }
 }
 
@@ -209,6 +228,7 @@ message CoordinatorToWorker {
     WorkerRegistered registered = 1;
     AssignJob assign_job = 2;
     CancelJob cancel_job = 3;
+    InstallToolchain install_toolchain = 4;
   }
 }
 

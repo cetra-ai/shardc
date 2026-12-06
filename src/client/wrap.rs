@@ -378,6 +378,7 @@ async fn run_wrap_inner(
                 ProbedToolchain {
                     release: tc.release,
                     commit_hash: tc.commit_hash,
+                    commit_date: tc.commit_date,
                     host_triple: tc.host_triple,
                     llvm_version: tc.llvm_version,
                 },
@@ -582,6 +583,7 @@ async fn run_wrap_inner(
         protocol_version: PROTOCOL_VERSION,
         rustc_release: toolchain.release,
         rustc_commit_hash: toolchain.commit_hash,
+        rustc_commit_date: toolchain.commit_date,
         host_triple: toolchain.host_triple,
         target_triple,
         llvm_version: toolchain.llvm_version,
@@ -1127,6 +1129,7 @@ async fn run_local_with_dag(
 struct ProbedToolchain {
     release: String,
     commit_hash: String,
+    commit_date: String,
     host_triple: String,
     llvm_version: String,
 }
@@ -1220,12 +1223,13 @@ async fn verify_driver_and_probe(
         return None;
     }
     let vv_str = String::from_utf8_lossy(&vv_out.stdout);
-    let (release, commit_hash, _commit_date, host_triple, llvm_version) =
+    let (release, commit_hash, commit_date, host_triple, llvm_version) =
         parse_rustc_vv(&vv_str)?;
 
     Some(ProbedToolchain {
         release,
         commit_hash,
+        commit_date,
         host_triple,
         llvm_version,
     })

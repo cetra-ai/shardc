@@ -41,7 +41,11 @@ pub enum Command {
         #[arg(long)]
         max_jobs: Option<u32>,
         #[arg(long)]
+        worker_id: Option<String>,
+        #[arg(long)]
         allow_root: bool,
+        #[arg(long)]
+        auto_install_toolchains: bool,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -271,6 +275,65 @@ mod tests {
                     assert_eq!(idle_timeout, Some(120));
                 }
                 other => panic!("expected Daemon, got {other:?}"),
+            },
+            Invocation::Wrapper { .. } => panic!("expected Command"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_worker_auto_install_and_worker_id() {
+        let inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "worker",
+                "--coordinator",
+                "http://10.0.0.1:9876",
+                "--max-jobs",
+                "8",
+                "--worker-id",
+                "rig-01",
+                "--auto-install-toolchains",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    coordinator,
+                    data_dir,
+                    work_dir,
+                    max_jobs,
+                    worker_id,
+                    allow_root,
+                    auto_install_toolchains,
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
+                    assert!(data_dir.is_none());
+                    assert!(work_dir.is_none());
+                    assert_eq!(max_jobs, Some(8));
+                    assert_eq!(worker_id.as_deref(), Some("rig-01"));
+                    assert!(!allow_root);
+                    assert!(auto_install_toolchains);
+                }
+                other => panic!("expected Worker, got {other:?}"),
+            },
+            Invocation::Wrapper { .. } => panic!("expected Command"),
+        }
+
+        let inv_default =
+            parse_invocation(&args(&["many-rusts", "worker"]), false).unwrap();
+        match inv_default {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    worker_id,
+                    auto_install_toolchains,
+                    ..
+                } => {
+                    assert!(worker_id.is_none());
+                    assert!(!auto_install_toolchains);
+                }
+                other => panic!("expected Worker, got {other:?}"),
             },
             Invocation::Wrapper { .. } => panic!("expected Command"),
         }
