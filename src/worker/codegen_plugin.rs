@@ -315,8 +315,16 @@ fn prepare_build_tempdir(plugins_dir: &Path) -> anyhow::Result<(TempDir, PathBuf
     Ok((temp_dir, tmp_src, tmp_out))
 }
 
+fn parse_rustc_minor_version(rustc_release: &str) -> Option<u32> {
+    let base = rustc_release.split('-').next()?;
+    let mut parts = base.split('.');
+    let _major = parts.next()?.parse::<u32>().ok()?;
+    parts.next()?.parse::<u32>().ok()
+}
+
 fn plugin_rustc_args(
     rustc_bin: &Path,
+    rustc_release: &str,
     tmp_out: &Path,
     tmp_src: &Path,
 ) -> Vec<std::ffi::OsString> {
@@ -331,6 +339,10 @@ fn plugin_rustc_args(
         "prefer-dynamic".into(),
         "-O".into(),
     ];
+    if parse_rustc_minor_version(rustc_release).is_some_and(|minor| minor >= 102) {
+        args.push("--cfg".into());
+        args.push("many_rusts_rustc_102".into());
+    }
     if let Some(sysroot) = rustc_bin.parent().and_then(Path::parent) {
         let mut native_dir = std::ffi::OsString::from("native=");
         native_dir.push(sysroot.join("lib"));
@@ -458,7 +470,7 @@ pub fn ensure_plugin_built(
     }
 
     let (temp_dir, tmp_src, tmp_out) = prepare_build_tempdir(plugins_dir)?;
-    let args = plugin_rustc_args(rustc_bin, &tmp_out, &tmp_src);
+    let args = plugin_rustc_args(rustc_bin, rustc_release, &tmp_out, &tmp_src);
     let output = Command::new(rustc_bin)
         .args(&args)
         .env_clear()
@@ -516,7 +528,7 @@ pub async fn ensure_plugin_built_async(
     }
 
     let (temp_dir, tmp_src, tmp_out) = prepare_build_tempdir(&plugins_dir)?;
-    let args = plugin_rustc_args(&rustc_bin, &tmp_out, &tmp_src);
+    let args = plugin_rustc_args(&rustc_bin, &rustc_release, &tmp_out, &tmp_src);
     let output = tokio::process::Command::new(&rustc_bin)
         .args(&args)
         .kill_on_drop(true)

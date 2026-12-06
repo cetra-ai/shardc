@@ -26,11 +26,22 @@ use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, 
 use rustc_errors::DiagCtxtHandle;
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::creader::MetadataLoaderDyn;
+#[cfg(many_rusts_rustc_102)]
+use rustc_middle::dep_graph::IncrCompSession;
+#[cfg(not(many_rusts_rustc_102))]
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
+#[cfg(many_rusts_rustc_102)]
+use rustc_session::config::{OutputFilenames, PrintRequest};
+#[cfg(not(many_rusts_rustc_102))]
 use rustc_session::config::{OutputFilenames, OutputType, PrintRequest};
+#[cfg(many_rusts_rustc_102)]
+use rustc_session::output::OutputType;
+#[cfg(many_rusts_rustc_102)]
+use rustc_session::{CodegenBackendInit, EarlySession, Session};
+#[cfg(not(many_rusts_rustc_102))]
 use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
 use rustc_structures::CrateType;
 
@@ -477,6 +488,48 @@ fn wait_ipc_and_import(
     Ok(())
 }
 
+fn handle_post_join_codegen(
+    compiled: &mut CompiledModules,
+    sess: &Session,
+    outputs: &OutputFilenames,
+) {
+    let mode = match parse_mode() {
+        Ok(Mode::Passthrough) => return,
+        Ok(m) => m,
+        Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
+    };
+
+    match mode {
+        Mode::Passthrough => {}
+        Mode::Shard => {
+            let (shard_idx, shard_total) = match parse_shard() {
+                Ok(v) => v,
+                Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
+            };
+            let shard_dir = match require_non_empty_env(ENV_CGU_SHARD_DIR) {
+                Ok(d) => d,
+                Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
+            };
+            if let Err(msg) = export_shard(compiled, shard_idx, shard_total, &shard_dir) {
+                fail_with_sentinel(sess.dcx(), &msg);
+            }
+        }
+        Mode::Assemble => {
+            let ipc_socket = match require_non_empty_env(ENV_CGU_IPC_SOCKET) {
+                Ok(p) => p,
+                Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
+            };
+            let shard_dir = match require_non_empty_env(ENV_CGU_SHARD_DIR) {
+                Ok(d) => d,
+                Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
+            };
+            if let Err(msg) = wait_ipc_and_import(compiled, outputs, &ipc_socket, &shard_dir) {
+                fail_with_sentinel(sess.dcx(), &msg);
+            }
+        }
+    }
+}
+
 impl CodegenBackend for ManyRustsCodegenBackend {
     fn name(&self) -> &'static str {
         self.inner.name()
@@ -533,6 +586,7 @@ impl CodegenBackend for ManyRustsCodegenBackend {
         providers.queries.collect_and_partition_mono_items = sharded_collect;
     }
 
+    #[cfg(not(many_rusts_rustc_102))]
     fn join_codegen(
         &self,
         ongoing_codegen: Box<dyn Any>,
@@ -548,46 +602,28 @@ impl CodegenBackend for ManyRustsCodegenBackend {
             outputs,
             crate_info,
         );
-
-        let mode = match parse_mode() {
-            Ok(Mode::Passthrough) => return (compiled, work_products),
-            Ok(m) => m,
-            Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
-        };
-
-        match mode {
-            Mode::Passthrough => {}
-            Mode::Shard => {
-                let (shard_idx, shard_total) = match parse_shard() {
-                    Ok(v) => v,
-                    Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
-                };
-                let shard_dir = match require_non_empty_env(ENV_CGU_SHARD_DIR) {
-                    Ok(d) => d,
-                    Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
-                };
-                if let Err(msg) = export_shard(&compiled, shard_idx, shard_total, &shard_dir) {
-                    fail_with_sentinel(sess.dcx(), &msg);
-                }
-            }
-            Mode::Assemble => {
-                let ipc_socket = match require_non_empty_env(ENV_CGU_IPC_SOCKET) {
-                    Ok(p) => p,
-                    Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
-                };
-                let shard_dir = match require_non_empty_env(ENV_CGU_SHARD_DIR) {
-                    Ok(d) => d,
-                    Err(msg) => fail_with_sentinel(sess.dcx(), &msg),
-                };
-                if let Err(msg) =
-                    wait_ipc_and_import(&mut compiled, outputs, &ipc_socket, &shard_dir)
-                {
-                    fail_with_sentinel(sess.dcx(), &msg);
-                }
-            }
-        }
-
+        handle_post_join_codegen(&mut compiled, sess, outputs);
         (compiled, work_products)
+    }
+
+    #[cfg(many_rusts_rustc_102)]
+    fn join_codegen(
+        &self,
+        ongoing_codegen: Box<dyn Any>,
+        sess: &Session,
+        incr_comp_session: Option<&mut IncrCompSession>,
+        outputs: &OutputFilenames,
+        crate_info: &CrateInfo,
+    ) -> CompiledModules {
+        let mut compiled = self.inner.join_codegen(
+            ongoing_codegen,
+            sess,
+            incr_comp_session,
+            outputs,
+            crate_info,
+        );
+        handle_post_join_codegen(&mut compiled, sess, outputs);
+        compiled
     }
 
     fn link(
