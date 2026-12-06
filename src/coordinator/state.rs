@@ -26,7 +26,6 @@ pub enum JobEvent {
     Completed {
         result: ActionResult,
         inline_outputs: Vec<InlineBlob>,
-        #[allow(dead_code)]
         duration_ms: u64,
     },
     Failed(String),
@@ -61,6 +60,8 @@ struct WorkerSessionEntry {
     active_jobs: HashSet<String>,
     last_speed_score: f64,
     last_rtt_ms: f64,
+    job_ms_ewma: Option<f64>,
+    throughput_factor: f64,
     has_calibrated_speed: bool,
     auto_install_toolchains: bool,
     last_heartbeat: Instant,
@@ -81,6 +82,7 @@ struct RegistryInner {
     workers: HashMap<String, WorkerSessionEntry>,
     in_flight_jobs: HashMap<String, InFlightJob>,
     auto_install_history: HashMap<(String, String, String), Instant>,
+    cluster_job_ms_ewma: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -187,6 +189,8 @@ impl CoordinatorState {
                 active_jobs: HashSet::new(),
                 last_speed_score: initial_speed,
                 last_rtt_ms,
+                job_ms_ewma: None,
+                throughput_factor: 1.0,
                 has_calibrated_speed,
                 auto_install_toolchains: reg.auto_install_toolchains,
                 last_heartbeat: Instant::now(),
@@ -206,6 +210,7 @@ impl CoordinatorState {
                         senders.push(job.event_tx);
                     }
                 }
+                recompute_throughput_factors(&mut inner);
             }
             (senders, old_shutdown)
         };
@@ -230,6 +235,7 @@ impl CoordinatorState {
                 return;
             }
             let old = inner.workers.remove(worker_id).expect("checked above");
+            recompute_throughput_factors(&mut inner);
             inner
                 .auto_install_history
                 .retain(|(wid, _, _), _| wid != worker_id);
@@ -319,6 +325,9 @@ impl CoordinatorState {
                         .auto_install_history
                         .retain(|(wid, _, _), _| wid != worker_id);
                 }
+            }
+            if !expired_ids.is_empty() {
+                recompute_throughput_factors(&mut inner);
             }
             (expired_ids, shutdown_txs, senders)
         };
@@ -514,11 +523,36 @@ impl CoordinatorState {
                 return;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
+            let throughput_sample = match &event {
+                JobEvent::Completed {
+                    result,
+                    duration_ms,
+                    ..
+                } if result.exit_code == 0 && *duration_ms >= 50 => Some(*duration_ms as f64),
+                _ => None,
+            };
+            let mut updated_worker = false;
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
                 worker.last_heartbeat = Instant::now();
+                if let Some(sample) = throughput_sample {
+                    const WORKER_ALPHA: f64 = 0.30;
+                    worker.job_ms_ewma = Some(match worker.job_ms_ewma {
+                        Some(prev) => (1.0 - WORKER_ALPHA) * prev + WORKER_ALPHA * sample,
+                        None => sample,
+                    });
+                    updated_worker = true;
+                }
+            }
+            if updated_worker && let Some(sample) = throughput_sample {
+                const CLUSTER_ALPHA: f64 = 0.15;
+                inner.cluster_job_ms_ewma = Some(match inner.cluster_job_ms_ewma {
+                    Some(prev) => (1.0 - CLUSTER_ALPHA) * prev + CLUSTER_ALPHA * sample,
+                    None => sample,
+                });
+                recompute_throughput_factors(&mut inner);
             }
             job.event_tx
         };
@@ -585,7 +619,7 @@ impl CoordinatorState {
                     active_jobs: active,
                     toolchains: w.toolchains.clone(),
                     glibc_version: w.glibc_version,
-                    speed_score: w.last_speed_score,
+                    speed_score: w.last_speed_score * w.throughput_factor,
                     auto_install_toolchains: w.auto_install_toolchains,
                     last_heartbeat_ms_ago: u64::try_from(w.last_heartbeat.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
@@ -619,9 +653,45 @@ fn glibc_at_least(worker: Option<&GlibcVersion>, client: Option<&GlibcVersion>) 
     }
 }
 
+fn recompute_throughput_factors(inner: &mut RegistryInner) {
+    let sampled_count = inner
+        .workers
+        .values()
+        .filter(|w| w.job_ms_ewma.is_some())
+        .count();
+    let cluster_ewma = inner
+        .cluster_job_ms_ewma
+        .filter(|v| v.is_finite() && *v > 0.0);
+    if sampled_count < 2 {
+        for w in inner.workers.values_mut() {
+            w.throughput_factor = 1.0;
+        }
+        return;
+    }
+    let Some(cluster_ewma) = cluster_ewma else {
+        for w in inner.workers.values_mut() {
+            w.throughput_factor = 1.0;
+        }
+        return;
+    };
+    for w in inner.workers.values_mut() {
+        w.throughput_factor = match w.job_ms_ewma {
+            Some(w_ewma) if w_ewma.is_finite() && w_ewma > 0.0 => {
+                (cluster_ewma / w_ewma).clamp(0.25, 2.0)
+            }
+            _ => 1.0,
+        };
+    }
+}
+
 fn worker_effective_speed(w: &WorkerSessionEntry) -> f64 {
-    let speed = if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
+    let base = if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
         w.last_speed_score
+    } else {
+        1.0
+    };
+    let tf = if w.throughput_factor.is_finite() && w.throughput_factor > 0.0 {
+        w.throughput_factor
     } else {
         1.0
     };
@@ -630,7 +700,7 @@ fn worker_effective_speed(w: &WorkerSessionEntry) -> f64 {
     } else {
         0.0
     };
-    speed / (1.0 + rtt_ms / 100.0)
+    (base * tf) / (1.0 + rtt_ms / 100.0)
 }
 
 fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {

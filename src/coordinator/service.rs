@@ -21,10 +21,11 @@ use crate::proto::{
     AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent,
     ExecuteRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, InstallToolchain, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, PipelinedMetadataEvent, UploadBlobResponse, WorkerRegistered,
-    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
+    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputKind, InstallToolchain,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, UploadBlobResponse,
+    WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
+    worker_to_coordinator,
 };
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
@@ -1035,7 +1036,16 @@ impl WorkerService for WorkerServiceImpl {
                         match msg_res {
                             Ok(Some(msg)) => match msg.msg {
                                 Some(worker_to_coordinator::Msg::Heartbeat(hb)) => {
+                                    let ping_seq = hb.ping_seq;
                                     state.update_heartbeat(&worker_id, session_id, hb);
+                                    if ping_seq > 0 {
+                                        let ack_msg = CoordinatorToWorker {
+                                            msg: Some(coordinator_to_worker::Msg::HeartbeatAck(
+                                                HeartbeatAck { ping_seq },
+                                            )),
+                                        };
+                                        let _ = tx.try_send(Ok(ack_msg));
+                                    }
                                 }
                                 Some(worker_to_coordinator::Msg::JobCompleted(done)) => {
                                     let event = match done.result {
@@ -2836,5 +2846,273 @@ mod tests {
             }
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn coordinator_heartbeat_ack_echoes_ping_seq() {
+        let coord = spawn_test_coordinator().await;
+        let (w_tx, mut w_rx) = connect_mock_worker(coord.channel.clone(), "w-hb-ack", None).await;
+
+        // ping_seq == 0 must not generate HeartbeatAck; subsequent ping_seq > 0 must echo.
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 2.5,
+                rtt_ms: 1.0,
+                ping_seq: 0,
+            })),
+        })
+        .await
+        .unwrap();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 2.5,
+                rtt_ms: 1.0,
+                ping_seq: 42,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let ack1 = tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ack1.msg,
+            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 42 }))
+        ));
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                active_jobs: 1,
+                speed_score: 2.5,
+                rtt_ms: 2.0,
+                ping_seq: 99,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let ack2 = tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ack2.msg,
+            Some(coordinator_to_worker::Msg::HeartbeatAck(HeartbeatAck { ping_seq: 99 }))
+        ));
+    }
+
+    async fn send_success_completion_with_duration(
+        coord: &TestCoordinator,
+        worker_tx: &mpsc::Sender<WorkerToCoordinator>,
+        job_id: String,
+        duration_ms: u64,
+    ) {
+        let out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"rlib-out", Duration::from_secs(60))
+            .unwrap();
+        worker_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libfoo.rlib".to_string(),
+                            digest: out_digest,
+                            size_bytes: 8,
+                            is_executable: false,
+                        }],
+                    }),
+                    duration_ms,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn coordinator_throughput_ewma_shifts_routing_from_slow_worker_to_fast_worker() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // 1. Single worker cluster keeps throughput_factor == 1.0 across varying job durations.
+        let (wa_tx, mut wa_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-a",
+            2,
+            4.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        for (idx, dur) in [100u64, 4000u64].into_iter().enumerate() {
+            let req = make_rs_request(&coord, format!("pub fn single_{idx}() {{}}").as_bytes(), true);
+            let mut s = exec.execute(req).await.unwrap().into_inner();
+            let job_id = match tokio::time::timeout(Duration::from_secs(2), wa_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+                other => panic!("expected AssignJob on w-a, got {other:?}"),
+            };
+            send_success_completion_with_duration(&coord, &wa_tx, job_id, dur).await;
+            assert!(matches!(
+                recv_terminal_event(&mut s).await,
+                execute_event::Event::Completed(r) if r.exit_code == 0
+            ));
+        }
+
+        let single_status = exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(single_status.workers.len(), 1);
+        assert!(
+            (single_status.workers[0].speed_score - 4.0).abs() < 1e-9,
+            "single worker must keep throughput_factor == 1.0, got speed_score={}",
+            single_status.workers[0].speed_score
+        );
+
+        // 2. Connect second worker w-b with identical initial speed_score = 4.0.
+        //    (Tie-breaker prefers "w-a" < "w-b" when effective speeds are equal.)
+        let (wb_tx, mut wb_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-b",
+            2,
+            4.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        // Fill all 4 cluster slots concurrently (2 on w-a, 2 on w-b).
+        let mut streams = Vec::new();
+        for idx in 0..4usize {
+            let req = make_rs_request(&coord, format!("pub fn multi_{idx}() {{}}").as_bytes(), true);
+            streams.push(exec.execute(req).await.unwrap().into_inner());
+        }
+
+        let mut wa_jobs = Vec::new();
+        let mut wb_jobs = Vec::new();
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(2), wa_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => wa_jobs.push(aj.job_id),
+                other => panic!("expected AssignJob on w-a, got {other:?}"),
+            }
+            match tokio::time::timeout(Duration::from_secs(2), wb_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => wb_jobs.push(aj.job_id),
+                other => panic!("expected AssignJob on w-b, got {other:?}"),
+            }
+        }
+
+        // w-a is slow (4000ms), w-b is fast (100ms).
+        for j in wa_jobs {
+            send_success_completion_with_duration(&coord, &wa_tx, j, 4000).await;
+        }
+        for j in wb_jobs {
+            send_success_completion_with_duration(&coord, &wb_tx, j, 100).await;
+        }
+        for s in &mut streams {
+            assert!(matches!(
+                recv_terminal_event(s).await,
+                execute_event::Event::Completed(r) if r.exit_code == 0
+            ));
+        }
+
+        let multi_status = exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        let wa_summary = multi_status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-a")
+            .unwrap();
+        let wb_summary = multi_status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-b")
+            .unwrap();
+        assert!(
+            wb_summary.speed_score > 4.0 && wa_summary.speed_score < 4.0,
+            "expected w-b boosted and w-a penalized, got w-a={}, w-b={}",
+            wa_summary.speed_score,
+            wb_summary.speed_score
+        );
+
+        // 3. With both workers idle, routing now prefers fast w-b over slow w-a.
+        let req_next = make_rs_request(&coord, b"pub fn route_fast() {}", true);
+        let mut s_next = exec.execute(req_next).await.unwrap().into_inner();
+        let fast_job_id = match tokio::time::timeout(Duration::from_secs(2), wb_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob routed to fast w-b, got {other:?}"),
+        };
+        send_success_completion_with_duration(&coord, &wb_tx, fast_job_id, 100).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_next).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // 4. Disconnecting w-a drops sampled worker count to 1, resetting w-b's throughput_factor to 1.0.
+        drop(wa_tx);
+        let mut reset_observed = false;
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status.workers.len() == 1
+                && status.workers[0].worker_id == "w-b"
+                && (status.workers[0].speed_score - 4.0).abs() < 1e-9
+            {
+                reset_observed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reset_observed,
+            "w-b speed_score did not reset to 4.0 after w-a disconnected"
+        );
+        drop(wb_tx);
     }
 }

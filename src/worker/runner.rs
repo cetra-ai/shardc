@@ -171,6 +171,15 @@ fn update_speed_score_error(score: &AtomicU64) {
     });
 }
 
+fn update_rtt_ewma(prev_ms: f64, sample_ms: f64) -> f64 {
+    let clamped = sample_ms.clamp(0.05, 60_000.0);
+    if prev_ms.is_finite() && prev_ms > 0.0 {
+        0.7 * prev_ms + 0.3 * clamped
+    } else {
+        clamped
+    }
+}
+
 fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<ToolchainInfo> {
     let mut aggregated: Vec<ToolchainInfo> = Vec::new();
     let mut index: HashMap<(String, String, String, String), usize> = HashMap::new();
@@ -407,7 +416,7 @@ pub async fn run_worker_with_shutdown(
                 continue;
             }
         };
-        let measured_rtt_ms = (reg_started.elapsed().as_secs_f64() * 1000.0).max(0.0);
+        let mut measured_rtt_ms = (reg_started.elapsed().as_secs_f64() * 1000.0).max(0.0);
 
         backoff = Duration::from_millis(500);
         *active_out_tx.lock().expect("active_out_tx mutex poisoned") = Some(out_tx.clone());
@@ -472,6 +481,8 @@ pub async fn run_worker_with_shutdown(
             Arc::new(Mutex::new(HashMap::new()));
         let mut job_tasks: JoinSet<()> = JoinSet::new();
         let mut should_shutdown = false;
+        let mut next_ping_seq: u64 = 1;
+        let mut pending_pings: HashMap<u64, Instant> = HashMap::new();
 
         loop {
             while job_tasks.try_join_next().is_some() {}
@@ -482,12 +493,29 @@ pub async fn run_worker_with_shutdown(
                     break;
                 }
                 _ = hb_interval.tick() => {
+                    let now = Instant::now();
+                    pending_pings.retain(|_, sent_at| {
+                        now.saturating_duration_since(*sent_at) < Duration::from_secs(30)
+                    });
+                    while pending_pings.len() >= 16 {
+                        let Some(oldest_seq) = pending_pings
+                            .iter()
+                            .min_by_key(|(_, ts)| *ts)
+                            .map(|(&seq, _)| seq)
+                        else {
+                            break;
+                        };
+                        pending_pings.remove(&oldest_seq);
+                    }
+                    let seq = next_ping_seq;
+                    next_ping_seq = next_ping_seq.wrapping_add(1).max(1);
+                    pending_pings.insert(seq, now);
                     let hb = WorkerToCoordinator {
                         msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                             active_jobs: active_jobs.load(Ordering::Relaxed),
                             speed_score: load_speed_score(&speed_score),
                             rtt_ms: measured_rtt_ms,
-                            ping_seq: 0,
+                            ping_seq: seq,
                         })),
                     };
                     if out_tx.send(hb).await.is_err() {
@@ -674,9 +702,13 @@ pub async fn run_worker_with_shutdown(
                                     }
                                 });
                             }
-                            Some(coordinator_to_worker::Msg::HeartbeatAck(_))
-                            | Some(coordinator_to_worker::Msg::Registered(_))
-                            | None => {}
+                            Some(coordinator_to_worker::Msg::HeartbeatAck(ack)) => {
+                                if let Some(sent_at) = pending_pings.remove(&ack.ping_seq) {
+                                    let sample_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                                    measured_rtt_ms = update_rtt_ewma(measured_rtt_ms, sample_ms);
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");
@@ -1276,6 +1308,25 @@ mod tests {
         update_speed_score_error(&score);
         let after_err = load_speed_score(&score);
         assert!((after_err - (3.4 * 0.85)).abs() < 1e-9, "got {after_err}");
+    }
+
+    #[test]
+    fn worker_rtt_ewma_update_smooths_samples() {
+        // Non-positive or non-finite prior RTT initializes from the clamped sample.
+        assert!((update_rtt_ewma(0.0, 12.5) - 12.5).abs() < 1e-9);
+        assert!((update_rtt_ewma(-5.0, 12.5) - 12.5).abs() < 1e-9);
+        assert!((update_rtt_ewma(f64::NAN, 12.5) - 12.5).abs() < 1e-9);
+
+        // Clamps samples to [0.05, 60_000.0].
+        assert!((update_rtt_ewma(0.0, 0.001) - 0.05).abs() < 1e-9);
+        assert!((update_rtt_ewma(0.0, 120_000.0) - 60_000.0).abs() < 1e-9);
+
+        // Smooths finite positive prior with 0.7 * prev + 0.3 * clamped.
+        let next = update_rtt_ewma(10.0, 20.0);
+        assert!((next - 13.0).abs() < 1e-9, "got {next}");
+
+        let clamped_next = update_rtt_ewma(10.0, 0.001);
+        assert!((clamped_next - (0.7 * 10.0 + 0.3 * 0.05)).abs() < 1e-9);
     }
 
     #[test]
