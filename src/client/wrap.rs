@@ -15,7 +15,7 @@ use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::action_key::compute_action_key;
-use crate::cas::{CasStore, decompress_chunk, encode_blob_chunks};
+use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
     Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, expand_response_files,
     lexical_normalize,
@@ -35,7 +35,7 @@ use crate::proto::{
     ActionResult, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
     HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, MAX_GRPC_MESSAGE_BYTES,
-    PROTOCOL_VERSION, execute_event,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, PROTOCOL_VERSION, execute_event,
 };
 use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
 
@@ -2536,17 +2536,9 @@ async fn finalize_remote_success(
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
-        CasStore::validate_digest(&blob.digest).map_err(|e| MaterializeError::Other(e.into()))?;
-        let actual = blake3::hash(&blob.data).to_hex().to_string();
-        if actual != blob.digest {
-            return Err(MaterializeError::Other(anyhow::anyhow!(
-                "inline output digest mismatch: expected {}, got {actual}",
-                blob.digest
-            )));
-        }
-        preloaded
-            .entry(blob.digest.clone())
-            .or_insert_with(|| blob.data.clone());
+        let (digest, raw) = decode_inline_blob(blob.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+            .map_err(|e| MaterializeError::Other(e.into()))?;
+        preloaded.entry(digest).or_insert(raw);
     }
 
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();

@@ -10,7 +10,8 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::cas::{
-    CasBlobKey, CasError, CasStore, HotChunkCache, PinGuard, decompress_chunk, encode_blob_chunks,
+    CasBlobKey, CasError, CasStore, HotChunkCache, PinGuard, decode_inline_blob, decompress_chunk,
+    encode_blob_chunks, encode_inline_blob,
 };
 use crate::config::Config;
 use crate::coordinator::state::{AssignDecision, AssignedJob, CoordinatorState, JobEvent};
@@ -56,6 +57,9 @@ struct WorkerServiceImpl {
 fn cas_err_to_status(err: CasError) -> Status {
     match err {
         CasError::InvalidDigest(msg) | CasError::Codec(msg) => Status::invalid_argument(msg),
+        CasError::ChunkTooLarge { actual, max } => {
+            Status::invalid_argument(format!("chunk size {actual} exceeds limit {max}"))
+        }
         CasError::DigestMismatch { expected, actual } => {
             Status::invalid_argument(format!("digest mismatch: expected {expected}, got {actual}"))
         }
@@ -85,27 +89,20 @@ fn ingest_inline_blobs_blocking(
     let mut pins = Vec::with_capacity(blobs.len());
     let mut verified_bytes = HashMap::with_capacity(blobs.len());
     for blob in blobs {
-        CasStore::validate_digest(&blob.digest)?;
-        let actual = blake3::hash(&blob.data).to_hex().to_string();
-        if actual != blob.digest {
-            anyhow::bail!(
-                "inline blob digest mismatch: expected {}, got {actual}",
-                blob.digest
-            );
-        }
-        if verified_bytes.contains_key(&blob.digest) {
+        let (digest, raw) = decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
+        if verified_bytes.contains_key(&digest) {
             continue;
         }
-        let key = CasBlobKey::new(&blob.digest, false);
+        let key = CasBlobKey::new(&digest, false);
         let pin = match cas.pin(&key, CAS_PIN_GRACE) {
             Ok(pin) => pin,
             Err(_) => {
-                cas.put_bytes(Some(&blob.digest), false, &blob.data, CAS_PIN_GRACE)?;
+                cas.put_bytes(Some(&digest), false, &raw, CAS_PIN_GRACE)?;
                 cas.pin(&key, CAS_PIN_GRACE)?
             }
         };
         pins.push(pin);
-        verified_bytes.insert(blob.digest, blob.data);
+        verified_bytes.insert(digest, raw);
     }
     Ok((pins, verified_bytes))
 }
@@ -114,12 +111,16 @@ fn collect_inline_outputs_blocking(
     cas: Arc<CasStore>,
     outputs: &[OutputFile],
     mut preloaded: HashMap<String, Vec<u8>>,
+    skip_digests: &HashSet<String>,
 ) -> Vec<InlineBlob> {
     let mut seen = HashSet::with_capacity(outputs.len());
     let mut running_total = 0usize;
     let mut inline_blobs = Vec::new();
     for out in outputs {
         if out.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+            continue;
+        }
+        if skip_digests.contains(&out.digest) {
             continue;
         }
         if !seen.insert(out.digest.clone()) {
@@ -140,10 +141,7 @@ fn collect_inline_outputs_blocking(
             continue;
         }
         running_total += data.len();
-        inline_blobs.push(InlineBlob {
-            digest: out.digest.clone(),
-            data,
-        });
+        inline_blobs.push(encode_inline_blob(out.digest.clone(), data));
     }
     inline_blobs
 }
@@ -433,7 +431,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 let cas = Arc::clone(&self.state.cas);
                 let outputs = result.outputs.clone();
                 let inline_blobs = tokio::task::spawn_blocking(move || {
-                    collect_inline_outputs_blocking(cas, &outputs, HashMap::new())
+                    collect_inline_outputs_blocking(cas, &outputs, HashMap::new(), &HashSet::new())
                 })
                 .await
                 .unwrap_or_default();
@@ -511,7 +509,12 @@ async fn run_execute_task(
                     let cas = Arc::clone(&state.cas);
                     let outputs = cached.outputs.clone();
                     let inline_blobs = tokio::task::spawn_blocking(move || {
-                        collect_inline_outputs_blocking(cas, &outputs, HashMap::new())
+                        collect_inline_outputs_blocking(
+                            cas,
+                            &outputs,
+                            HashMap::new(),
+                            &HashSet::new(),
+                        )
                     })
                     .await
                     .unwrap_or_default();
@@ -738,6 +741,7 @@ async fn run_execute_task(
         }
 
         let mut pipelined_emitted = false;
+        let mut pipelined_inlined_digests: HashSet<String> = HashSet::new();
         loop {
             let ev = tokio::select! {
                 ev = event_rx.recv() => ev,
@@ -758,7 +762,7 @@ async fn run_execute_task(
                     }
                     let mut out_inline: Vec<InlineBlob> = Vec::new();
                     if let Some(inline) = pm.inline_blob {
-                        if inline.digest != meta.digest || inline.data.len() as u64 != meta.size_bytes {
+                        if inline.digest != meta.digest {
                             tracing::warn!(
                                 %action_key,
                                 %worker_id,
@@ -775,14 +779,23 @@ async fn run_execute_task(
                         .await
                         {
                             Ok(Ok((pins, mut verified_map))) => {
+                                let Some(data) = verified_map.remove(&meta.digest) else {
+                                    continue;
+                                };
+                                if data.len() as u64 != meta.size_bytes {
+                                    tracing::warn!(
+                                        %action_key,
+                                        %worker_id,
+                                        meta_digest = %meta.digest,
+                                        expected_size = meta.size_bytes,
+                                        actual_size = data.len(),
+                                        "worker pipelined inline metadata size mismatch"
+                                    );
+                                    continue;
+                                }
                                 _pipelined_pins.extend(pins);
-                                if let Some(data) = verified_map.remove(&meta.digest)
-                                    && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
-                                {
-                                    out_inline.push(InlineBlob {
-                                        digest: meta.digest.clone(),
-                                        data,
-                                    });
+                                if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
+                                    out_inline.push(encode_inline_blob(meta.digest.clone(), data));
                                 }
                             }
                             Ok(Err(err)) => {
@@ -813,14 +826,12 @@ async fn run_execute_task(
                                 && data.len() as u64 == meta.size_bytes
                                 && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
                             {
-                                out_inline.push(InlineBlob {
-                                    digest: meta.digest.clone(),
-                                    data,
-                                });
+                                out_inline.push(encode_inline_blob(meta.digest.clone(), data));
                             }
                         }
                     }
 
+                    let inlined_digest = (!out_inline.is_empty()).then(|| meta.digest.clone());
                     if !send_execute_event_with_blobs(
                         &tx,
                         execute_event::Event::PipelinedMetadata(PipelinedMetadataEvent {
@@ -833,6 +844,9 @@ async fn run_execute_task(
                     {
                         state.cancel_job(&job_id, "client disconnected").await;
                         return;
+                    }
+                    if let Some(digest) = inlined_digest {
+                        pipelined_inlined_digests.insert(digest);
                     }
                     pipelined_emitted = true;
                 }
@@ -900,7 +914,12 @@ async fn run_execute_task(
                                 let cas = Arc::clone(&state.cas);
                                 let outputs = result.outputs.clone();
                                 let out_inline_blobs = tokio::task::spawn_blocking(move || {
-                                    collect_inline_outputs_blocking(cas, &outputs, verified_inline_map)
+                                    collect_inline_outputs_blocking(
+                                        cas,
+                                        &outputs,
+                                        verified_inline_map,
+                                        &pipelined_inlined_digests,
+                                    )
                                 })
                                 .await
                                 .unwrap_or_default();
@@ -2635,6 +2654,8 @@ mod tests {
         bad_req.inline_inputs = vec![InlineBlob {
             digest: src_digest.clone(),
             data: b"tampered".to_vec(),
+            is_zstd: false,
+            raw_len: 0,
         }];
         let mut s_bad = exec2.execute(bad_req).await.unwrap().into_inner();
         assert!(matches!(
@@ -2653,10 +2674,7 @@ mod tests {
             }],
             None,
         );
-        good_req.inline_inputs = vec![InlineBlob {
-            digest: src_digest.clone(),
-            data: src_bytes.clone(),
-        }];
+        good_req.inline_inputs = vec![encode_inline_blob(src_digest.clone(), src_bytes.clone())];
         let action_key = compute_action_key(&good_req);
 
         let mut s_good = exec2.execute(good_req).await.unwrap().into_inner();
@@ -2672,8 +2690,13 @@ mod tests {
         };
         let req_on_worker = assign.request.unwrap();
         assert_eq!(req_on_worker.inline_inputs.len(), 1);
-        assert_eq!(req_on_worker.inline_inputs[0].digest, src_digest);
-        assert_eq!(req_on_worker.inline_inputs[0].data, src_bytes);
+        let (in_digest, in_decoded) = decode_inline_blob(
+            req_on_worker.inline_inputs[0].clone(),
+            MAX_INLINE_OUTPUT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(in_digest, src_digest);
+        assert_eq!(in_decoded, src_bytes);
 
         let out_bytes = b"inline-rlib-bytes".to_vec();
         let out_digest = blake3::hash(&out_bytes).to_hex().to_string();
@@ -2692,10 +2715,7 @@ mod tests {
                     }],
                 }),
                 duration_ms: 3,
-                inline_outputs: vec![InlineBlob {
-                    digest: out_digest.clone(),
-                    data: out_bytes.clone(),
-                }],
+                inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
             })),
         })
         .await
@@ -2710,8 +2730,13 @@ mod tests {
         }
         let completed_ev = completed_ev.expect("expected Completed event");
         assert_eq!(completed_ev.inline_blobs.len(), 1);
-        assert_eq!(completed_ev.inline_blobs[0].digest, out_digest);
-        assert_eq!(completed_ev.inline_blobs[0].data, out_bytes);
+        let (comp_digest, comp_decoded) = decode_inline_blob(
+            completed_ev.inline_blobs[0].clone(),
+            MAX_INLINE_OUTPUT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(comp_digest, out_digest);
+        assert_eq!(comp_decoded, out_bytes);
 
         // Subsequent GetActionResult hit also returns inline_blobs.
         let gar = exec2
@@ -2721,8 +2746,13 @@ mod tests {
             .into_inner();
         assert!(gar.hit);
         assert_eq!(gar.inline_blobs.len(), 1);
-        assert_eq!(gar.inline_blobs[0].digest, out_digest);
-        assert_eq!(gar.inline_blobs[0].data, out_bytes);
+        let (gar_digest, gar_decoded) = decode_inline_blob(
+            gar.inline_blobs[0].clone(),
+            MAX_INLINE_OUTPUT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(gar_digest, out_digest);
+        assert_eq!(gar_decoded, out_bytes);
     }
 
     #[tokio::test]
@@ -2755,7 +2785,7 @@ mod tests {
             other => panic!("expected AssignJob, got {other:?}"),
         };
 
-        let rmeta_bytes = b"pipelined-rmeta-bytes".to_vec();
+        let rmeta_bytes = b"pipelined-rmeta-bytes-".repeat(64);
         let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
         let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__many_rusts__/emit/libpipe.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
 
@@ -2770,10 +2800,10 @@ mod tests {
                         is_executable: false,
                     }),
                     json_artifact_line: json_line.clone(),
-                    inline_blob: Some(InlineBlob {
-                        digest: rmeta_digest.clone(),
-                        data: rmeta_bytes.clone(),
-                    }),
+                    inline_blob: Some(encode_inline_blob(
+                        rmeta_digest.clone(),
+                        rmeta_bytes.clone(),
+                    )),
                 },
             )),
         })
@@ -2802,8 +2832,11 @@ mod tests {
         assert_eq!(pm_meta.digest, rmeta_digest);
         assert_eq!(pm.json_artifact_line, json_line);
         assert_eq!(pm_blobs.len(), 1);
-        assert_eq!(pm_blobs[0].digest, rmeta_digest);
-        assert_eq!(pm_blobs[0].data, rmeta_bytes);
+        assert!(pm_blobs[0].is_zstd);
+        let (pm_blob_digest, pm_blob_bytes) =
+            decode_inline_blob(pm_blobs[0].clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES).unwrap();
+        assert_eq!(pm_blob_digest, rmeta_digest);
+        assert_eq!(pm_blob_bytes, rmeta_bytes);
 
         let rlib_bytes = b"final-rlib-bytes".to_vec();
         let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
@@ -2830,23 +2863,49 @@ mod tests {
                     ],
                 }),
                 duration_ms: 5,
-                inline_outputs: vec![InlineBlob {
-                    digest: rlib_digest.clone(),
-                    data: rlib_bytes,
-                }],
+                inline_outputs: vec![encode_inline_blob(
+                    rlib_digest.clone(),
+                    rlib_bytes.clone(),
+                )],
             })),
         })
         .await
         .unwrap();
 
-        let terminal = recv_terminal_event(&mut exec_stream).await;
-        match terminal {
-            execute_event::Event::Completed(res) => {
-                assert_eq!(res.exit_code, 0);
-                assert_eq!(res.outputs.len(), 2);
+        let mut completed_ev = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), exec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                completed_ev = Some(ev);
+                break;
             }
-            other => panic!("expected Completed, got {other:?}"),
         }
+        let completed_ev = completed_ev.expect("expected Completed event");
+        let res = match completed_ev.event {
+            Some(execute_event::Event::Completed(res)) => res,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.outputs.len(), 2);
+        assert!(res.outputs.iter().any(|o| o.digest == rmeta_digest));
+        assert!(
+            !completed_ev
+                .inline_blobs
+                .iter()
+                .any(|b| b.digest == rmeta_digest),
+            "already-pipelined .rmeta must not be re-inlined on Completed"
+        );
+        assert_eq!(completed_ev.inline_blobs.len(), 1);
+        let (comp_rlib_digest, comp_rlib_bytes) = decode_inline_blob(
+            completed_ev.inline_blobs[0].clone(),
+            MAX_INLINE_OUTPUT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(comp_rlib_digest, rlib_digest);
+        assert_eq!(comp_rlib_bytes, rlib_bytes);
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@ use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::action_key::compute_action_key;
-use crate::cas::{CasStore, decompress_chunk, encode_blob_chunks};
+use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks, encode_inline_blob};
 use crate::client::cache::{
     CachedToolchainProbe, FileHashCache, ProbeCache, prune_expired_dag_files,
 };
@@ -31,7 +31,7 @@ use crate::proto::{
     GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    execute_event,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, execute_event,
 };
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
@@ -1203,7 +1203,7 @@ fn read_inline_inputs_blocking(
                 path.display()
             ));
         }
-        out.push(InlineBlob { digest, data });
+        out.push(encode_inline_blob(digest, data));
     }
     Ok(out)
 }
@@ -1211,15 +1211,8 @@ fn read_inline_inputs_blocking(
 fn verify_inline_blobs(inline_blobs: Vec<InlineBlob>) -> Result<HashMap<String, Vec<u8>>, anyhow::Error> {
     let mut map = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
-        CasStore::validate_digest(&blob.digest)?;
-        let actual = blake3::hash(&blob.data).to_hex().to_string();
-        if actual != blob.digest {
-            anyhow::bail!(
-                "inline output blob digest mismatch: expected {}, got {actual}",
-                blob.digest
-            );
-        }
-        map.entry(blob.digest).or_insert(blob.data);
+        let (digest, raw) = decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
+        map.entry(digest).or_insert(raw);
     }
     Ok(map)
 }

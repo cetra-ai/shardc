@@ -152,6 +152,8 @@ mod tests {
         req2.inline_inputs = vec![InlineBlob {
             digest: "b".repeat(64),
             data: b"inline-payload".to_vec(),
+            is_zstd: false,
+            raw_len: 0,
         }];
 
         assert_eq!(compute_action_key(&req1), compute_action_key(&req2));

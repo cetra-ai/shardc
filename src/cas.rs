@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::proto::{BlobChunk, CHUNK_SIZE_BYTES};
+use crate::proto::{BlobChunk, CHUNK_SIZE_BYTES, InlineBlob};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CasKeyMode {
@@ -42,6 +42,8 @@ pub enum CasError {
     NotFound(String),
     #[error("zstd codec error: {0}")]
     Codec(String),
+    #[error("chunk size {actual} exceeds limit {max}")]
+    ChunkTooLarge { actual: u64, max: usize },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -704,6 +706,64 @@ pub fn encode_blob_chunks(digest: &str, data: &[u8]) -> Result<Vec<BlobChunk>, C
     Ok(chunks)
 }
 
+pub const INLINE_ZSTD_THRESHOLD_BYTES: usize = 1024;
+
+pub fn encode_inline_blob(digest: String, raw: Vec<u8>) -> InlineBlob {
+    if raw.len() >= INLINE_ZSTD_THRESHOLD_BYTES
+        && let Ok(compressed) = zstd::bulk::compress(&raw, 1)
+        && compressed.len() < raw.len()
+    {
+        return InlineBlob {
+            digest,
+            data: compressed,
+            is_zstd: true,
+            raw_len: raw.len() as u64,
+        };
+    }
+    InlineBlob {
+        digest,
+        data: raw,
+        is_zstd: false,
+        raw_len: 0,
+    }
+}
+
+pub fn decode_inline_blob(
+    blob: InlineBlob,
+    max_raw_bytes: usize,
+) -> Result<(String, Vec<u8>), CasError> {
+    CasStore::validate_digest(&blob.digest)?;
+    let raw = if blob.is_zstd {
+        if blob.raw_len > max_raw_bytes as u64 {
+            return Err(CasError::ChunkTooLarge {
+                actual: blob.raw_len,
+                max: max_raw_bytes,
+            });
+        }
+        let raw_len = usize::try_from(blob.raw_len).map_err(|_| CasError::ChunkTooLarge {
+            actual: blob.raw_len,
+            max: max_raw_bytes,
+        })?;
+        decompress_chunk(&blob.data, raw_len)?
+    } else {
+        if blob.data.len() > max_raw_bytes {
+            return Err(CasError::ChunkTooLarge {
+                actual: blob.data.len() as u64,
+                max: max_raw_bytes,
+            });
+        }
+        blob.data
+    };
+    let actual = blake3::hash(&raw).to_hex().to_string();
+    if actual != blob.digest {
+        return Err(CasError::DigestMismatch {
+            expected: blob.digest,
+            actual,
+        });
+    }
+    Ok((blob.digest, raw))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotCacheStats {
     pub hits: u64,
@@ -1230,5 +1290,102 @@ mod tests {
         assert!(cache.get("k0").is_none());
         assert_eq!(cache.stats().entries, 3);
         assert_eq!(cache.stats().total_bytes, 300);
+    }
+
+    #[test]
+    fn inline_blob_below_threshold_stays_raw() {
+        let raw = vec![b'a'; INLINE_ZSTD_THRESHOLD_BYTES - 1];
+        let digest = blake3::hash(&raw).to_hex().to_string();
+        let blob = encode_inline_blob(digest.clone(), raw.clone());
+        assert!(!blob.is_zstd);
+        assert_eq!(blob.raw_len, 0);
+        assert_eq!(blob.data, raw);
+
+        let (decoded_digest, decoded_raw) = decode_inline_blob(blob, 4096).unwrap();
+        assert_eq!(decoded_digest, digest);
+        assert_eq!(decoded_raw, raw);
+    }
+
+    #[test]
+    fn inline_blob_compressible_above_threshold_uses_zstd() {
+        let raw = vec![b'z'; 4096];
+        let digest = blake3::hash(&raw).to_hex().to_string();
+        let blob = encode_inline_blob(digest.clone(), raw.clone());
+        assert!(blob.is_zstd);
+        assert_eq!(blob.raw_len, raw.len() as u64);
+        assert!(blob.data.len() < raw.len());
+
+        let (decoded_digest, decoded_raw) = decode_inline_blob(blob, 4096).unwrap();
+        assert_eq!(decoded_digest, digest);
+        assert_eq!(decoded_raw, raw);
+    }
+
+    #[test]
+    fn inline_blob_incompressible_data_falls_back_to_raw() {
+        let mut raw = vec![0u8; 2048];
+        blake3::Hasher::new()
+            .update(b"incompressible-inline-blob-seed")
+            .finalize_xof()
+            .fill(&mut raw);
+        let digest = blake3::hash(&raw).to_hex().to_string();
+        let blob = encode_inline_blob(digest.clone(), raw.clone());
+        assert!(!blob.is_zstd);
+        assert_eq!(blob.raw_len, 0);
+        assert_eq!(blob.data, raw);
+
+        let (decoded_digest, decoded_raw) = decode_inline_blob(blob, 4096).unwrap();
+        assert_eq!(decoded_digest, digest);
+        assert_eq!(decoded_raw, raw);
+    }
+
+    #[test]
+    fn inline_blob_rejects_zip_bomb_and_oversized_raw() {
+        let raw = vec![b'b'; 2048];
+        let digest = blake3::hash(&raw).to_hex().to_string();
+        let mut zstd_blob = encode_inline_blob(digest.clone(), raw.clone());
+        assert!(zstd_blob.is_zstd);
+        zstd_blob.raw_len = 10_000_000;
+        let err = decode_inline_blob(zstd_blob, 4096).unwrap_err();
+        assert!(matches!(
+            err,
+            CasError::ChunkTooLarge {
+                actual: 10_000_000,
+                max: 4096
+            }
+        ));
+
+        let raw_blob = InlineBlob {
+            digest,
+            data: raw,
+            is_zstd: false,
+            raw_len: 0,
+        };
+        let err_raw = decode_inline_blob(raw_blob, 1024).unwrap_err();
+        assert!(matches!(
+            err_raw,
+            CasError::ChunkTooLarge {
+                actual: 2048,
+                max: 1024
+            }
+        ));
+    }
+
+    #[test]
+    fn inline_blob_rejects_blake3_mismatch() {
+        let raw = vec![b'c'; 2048];
+        let wrong_digest = "0".repeat(64);
+        let zstd_blob = encode_inline_blob(wrong_digest.clone(), raw.clone());
+        assert!(zstd_blob.is_zstd);
+        let err_zstd = decode_inline_blob(zstd_blob, 4096).unwrap_err();
+        assert!(matches!(err_zstd, CasError::DigestMismatch { .. }));
+
+        let raw_blob = InlineBlob {
+            digest: wrong_digest,
+            data: b"small".to_vec(),
+            is_zstd: false,
+            raw_len: 0,
+        };
+        let err_raw = decode_inline_blob(raw_blob, 4096).unwrap_err();
+        assert!(matches!(err_raw, CasError::DigestMismatch { .. }));
     }
 }

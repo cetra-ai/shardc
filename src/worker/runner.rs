@@ -10,7 +10,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
-use crate::cas::{CasBlobKey, CasStore, PinGuard, decompress_chunk, encode_blob_chunks};
+use crate::cas::{
+    CasBlobKey, CasStore, PinGuard, decode_inline_blob, decompress_chunk, encode_blob_chunks,
+};
 use crate::config::Config;
 use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
@@ -18,7 +20,8 @@ use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
     DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
     InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError, JobPipelinedMetadata,
-    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, ToolchainInfo, UpdateToolchains,
+    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    ToolchainInfo, UpdateToolchains,
     WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker,
     worker_to_coordinator,
 };
@@ -1068,15 +1071,8 @@ async fn pull_missing_inputs(
             let mut inline_map: HashMap<String, Vec<u8>> =
                 HashMap::with_capacity(inline_owned.len());
             for blob in inline_owned {
-                CasStore::validate_digest(&blob.digest)?;
-                let actual = blake3::hash(&blob.data).to_hex().to_string();
-                if actual != blob.digest {
-                    anyhow::bail!(
-                        "inline input digest mismatch: expected {}, got {actual}",
-                        blob.digest
-                    );
-                }
-                inline_map.entry(blob.digest).or_insert(blob.data);
+                let (digest, raw) = decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
+                inline_map.entry(digest).or_insert(raw);
             }
 
             let mut pins = Vec::with_capacity(keys.len());

@@ -50,8 +50,10 @@ message ActionResult {
 }
 
 message InlineBlob {
-  string digest = 1; // 64-char lowercase BLAKE3 hex of uncompressed bytes
-  bytes data = 2;    // raw uncompressed bytes
+  string digest = 1;  // 64-char lowercase BLAKE3 hex of uncompressed bytes
+  bytes data = 2;     // raw bytes (is_zstd == false) or zstd-compressed bytes (is_zstd == true)
+  bool is_zstd = 3;   // true when `data` is zstd-compressed
+  uint64 raw_len = 4; // uncompressed byte length when `is_zstd == true`
 }
 
 // --- CAS Service ---

@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use walkdir::WalkDir;
 
+use crate::cas::encode_inline_blob;
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, EnvVar, InlineBlob, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
@@ -415,10 +416,7 @@ impl Executor for LocalProcessExecutor {
                     let digest = blake3::hash(&data).to_hex().to_string();
                     let size_bytes = data.len() as u64;
                     let inline_blob = if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
-                        Some(InlineBlob {
-                            digest: digest.clone(),
-                            data,
-                        })
+                        Some(encode_inline_blob(digest.clone(), data))
                     } else {
                         if let Err(e) = uploader_c
                             .upload_blobs(vec![(digest.clone(), data)])
@@ -669,10 +667,7 @@ impl Executor for LocalProcessExecutor {
                     && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
                 {
                     inline_total_bytes += data.len();
-                    inline_outputs.push(InlineBlob {
-                        digest: digest.clone(),
-                        data,
-                    });
+                    inline_outputs.push(encode_inline_blob(digest.clone(), data));
                 } else if !already_uploaded.contains(&digest) {
                     to_upload.push((digest.clone(), data));
                 }
@@ -722,6 +717,7 @@ impl Executor for LocalProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cas::decode_inline_blob;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Instant;
@@ -833,7 +829,11 @@ mod tests {
         let d_bytes = inline_outputs
             .iter()
             .find(|b| b.digest == d_out.digest)
-            .map(|b| b.data.clone())
+            .map(|b| {
+                decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                    .expect("valid inline .d blob")
+                    .1
+            })
             .or_else(|| uploader.blobs.lock().unwrap().get(&d_out.digest).cloned())
             .expect("inlined or uploaded .d bytes");
         let d_text = String::from_utf8(d_bytes).unwrap();
@@ -1174,7 +1174,10 @@ mod tests {
         assert_eq!(batches[0][0].0, expected_dup_digest);
         assert_eq!(inline_outputs.len(), 1);
         assert_eq!(inline_outputs[0].digest, expected_d_digest);
-        assert_eq!(inline_outputs[0].data, b"dep: /__many_rusts__/src/lib.rs\n");
+        let (_, decoded_d) =
+            decode_inline_blob(inline_outputs[0].clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                .expect("valid inline .d blob");
+        assert_eq!(decoded_d, b"dep: /__many_rusts__/src/lib.rs\n");
     }
 
     #[tokio::test]
@@ -1226,6 +1229,10 @@ mod tests {
         };
         assert_eq!(res_small.outputs.len(), 2);
         assert_eq!(inlines_small.len(), 2);
+        for blob in &inlines_small {
+            decode_inline_blob(blob.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                .expect("small inline output must decode");
+        }
         assert!(
             uploader_small.batches.lock().unwrap().is_empty(),
             "upload_blobs must not be called when all outputs fit inline"
@@ -1270,6 +1277,11 @@ mod tests {
         assert_eq!(res_mixed.outputs.len(), 5);
         // Each file is 250 KiB + 1 byte <= 256 KiB; 4 fit in 1 MiB (1000 KiB + 4 <= 1024 KiB), 5th overflows.
         assert_eq!(inlines_mixed.len(), 4);
+        for blob in &inlines_mixed {
+            let (_, decoded) = decode_inline_blob(blob.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                .expect("mixed inline output must decode");
+            assert_eq!(decoded.len(), 250 * 1024 + 1);
+        }
         let batches = uploader_mixed.batches.lock().unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].len(), 1);
@@ -1402,9 +1414,13 @@ mod tests {
 
         let inline = pm.inline_blob.expect("small .rmeta should be inlined");
         assert_eq!(inline.digest, pm.metadata.digest);
-        assert_eq!(inline.data.len() as u64, pm.metadata.size_bytes);
+        let (decoded_digest, decoded_bytes) =
+            decode_inline_blob(inline, MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                .expect("valid pipelined inline .rmeta");
+        assert_eq!(decoded_digest, pm.metadata.digest);
+        assert_eq!(decoded_bytes.len() as u64, pm.metadata.size_bytes);
         assert_eq!(
-            blake3::hash(&inline.data).to_hex().to_string(),
+            blake3::hash(&decoded_bytes).to_hex().to_string(),
             pm.metadata.digest
         );
         assert!(
@@ -1412,12 +1428,14 @@ mod tests {
                 .iter()
                 .any(|o| o.rel_path == pm.metadata.rel_path && o.digest == pm.metadata.digest)
         );
-        assert!(
-            inline_outputs
-                .iter()
-                .any(|b| b.digest == pm.metadata.digest),
-            "Completed.inline_outputs must remain self-contained"
-        );
+        let completed_rmeta = inline_outputs
+            .iter()
+            .find(|b| b.digest == pm.metadata.digest)
+            .expect("Completed.inline_outputs must remain self-contained");
+        let (_, completed_decoded) =
+            decode_inline_blob(completed_rmeta.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                .expect("valid Completed inline .rmeta");
+        assert_eq!(completed_decoded, decoded_bytes);
     }
 
     #[tokio::test]

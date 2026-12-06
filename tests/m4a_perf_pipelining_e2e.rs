@@ -6,7 +6,7 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::cas::{decompress_chunk, encode_blob_chunks};
+use many_rusts::cas::{decompress_chunk, encode_blob_chunks, encode_inline_blob};
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::client::dag::DagStore;
 use many_rusts::config::Config;
@@ -16,7 +16,7 @@ use many_rusts::proto::execution_service_client::ExecutionServiceClient;
 use many_rusts::proto::worker_service_client::WorkerServiceClient;
 use many_rusts::proto::{
     ActionResult, AssignJob, CancelJob, ClusterStatus, DownloadBlobRequest, ExecuteEvent,
-    ExecuteRequest, GetClusterStatusRequest, HeartbeatAck, InlineBlob, InputFile, InputKind,
+    ExecuteRequest, GetClusterStatusRequest, HeartbeatAck, InputFile, InputKind,
     InstallToolchain, JobCompleted, JobPipelinedMetadata, MAX_GRPC_MESSAGE_BYTES, OutputFile,
     PROTOCOL_VERSION, ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
     coordinator_to_worker, execute_event, worker_to_coordinator,
@@ -879,10 +879,10 @@ async fn e2e_m4a_pipelined_metadata_arrives_before_completed_and_cancels_hedge()
                             is_executable: false,
                         }),
                         json_artifact_line: meta_json_with_nl.clone(),
-                        inline_blob: Some(InlineBlob {
-                            digest: rmeta_digest_c.clone(),
-                            data: rmeta_bytes_c,
-                        }),
+                        inline_blob: Some(encode_inline_blob(
+                            rmeta_digest_c.clone(),
+                            rmeta_bytes_c,
+                        )),
                     },
                 )),
             })
