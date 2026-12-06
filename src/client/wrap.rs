@@ -679,15 +679,19 @@ async fn run_wrap_inner(
 
     let resolved_deps_opt = if let Some(dc) = daemon {
         dag_store
-            .resolve_transitive_closure_with_daemon(
+            .resolve_transitive_closure_with_daemon_mode(
                 &classified.direct_externs,
                 &classified.dep_search_dirs,
                 dc,
+                true,
             )
             .await
     } else {
-        dag_store
-            .resolve_transitive_closure(&classified.direct_externs, &classified.dep_search_dirs)
+        dag_store.resolve_transitive_closure_with_mode(
+            &classified.direct_externs,
+            &classified.dep_search_dirs,
+            true,
+        )
     };
     let Some(resolved_deps) = resolved_deps_opt else {
         tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
@@ -1436,27 +1440,64 @@ fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
     Some(entries)
 }
 
+fn record_emitted_rmeta_pairs(
+    dag_store: &DagStore,
+    emitted: &[(PathBuf, ArtifactKind, String)],
+) {
+    let mut rmetas: HashMap<(Option<PathBuf>, std::ffi::OsString), (String, String)> =
+        HashMap::new();
+    for (path, kind, digest) in emitted {
+        if *kind == ArtifactKind::Rmeta
+            && let Some(stem) = path.file_stem()
+            && let Some(filename) = path.file_name().and_then(|f| f.to_str())
+        {
+            rmetas.insert(
+                (path.parent().map(Path::to_path_buf), stem.to_os_string()),
+                (filename.to_string(), digest.clone()),
+            );
+        }
+    }
+    if rmetas.is_empty() {
+        return;
+    }
+    for (path, kind, rlib_digest) in emitted {
+        if *kind == ArtifactKind::Rlib
+            && let Some(stem) = path.file_stem()
+            && let Some((rmeta_filename, rmeta_digest)) =
+                rmetas.get(&(path.parent().map(Path::to_path_buf), stem.to_os_string()))
+            && let Err(err) = dag_store.record_rmeta_pair(rlib_digest, rmeta_filename, rmeta_digest)
+        {
+            tracing::warn!(
+                error = %err,
+                rlib = %path.display(),
+                %rlib_digest,
+                %rmeta_filename,
+                %rmeta_digest,
+                "failed to record .rlib -> .rmeta pair in DAG store"
+            );
+        }
+    }
+}
+
 fn maybe_record_local_json_artifact(
     line: &[u8],
     cwd: &Path,
     dag_store: &DagStore,
     entries: &[DepEntry],
-) {
+) -> Option<(PathBuf, ArtifactKind, String)> {
     let trimmed = line.trim_ascii();
     if !trimmed.starts_with(b"{") {
-        return;
+        return None;
     }
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
-        return;
+        return None;
     };
     if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact") {
-        return;
+        return None;
     }
-    let Some(artifact_str) = val.get("artifact").and_then(|v| v.as_str()) else {
-        return;
-    };
+    let artifact_str = val.get("artifact").and_then(|v| v.as_str())?;
     if artifact_str.is_empty() {
-        return;
+        return None;
     }
 
     let artifact_path = lexical_normalize(&cwd.join(artifact_str));
@@ -1465,7 +1506,7 @@ fn maybe_record_local_json_artifact(
         kind,
         ArtifactKind::Rmeta | ArtifactKind::Rlib | ArtifactKind::So | ArtifactKind::Dylib
     ) {
-        return;
+        return None;
     }
 
     let digest = match DagStore::hash_file(&artifact_path) {
@@ -1476,7 +1517,7 @@ fn maybe_record_local_json_artifact(
                 path = %artifact_path.display(),
                 "failed to hash local emitted artifact for DAG"
             );
-            return;
+            return None;
         }
     };
     if let Err(err) = dag_store.record(&digest, entries) {
@@ -1487,6 +1528,7 @@ fn maybe_record_local_json_artifact(
             "failed to record local DAG entry"
         );
     }
+    Some((artifact_path, kind, digest))
 }
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
@@ -1663,6 +1705,7 @@ fn promote_speculative_result(
     let stderr = rewrite_stderr_with_rules(&res.stderr_raw, &rules);
 
     if res.exit_code == 0 {
+        let mut emitted = Vec::new();
         for entry in walkdir::WalkDir::new(&staging_path).follow_links(false) {
             let entry = entry?;
             if !entry.file_type().is_file() {
@@ -1692,18 +1735,20 @@ fn promote_speculative_result(
                     None
                 };
                 fs::rename(entry.path(), &dest)?;
-                if let Some(d) = digest
-                    && let Err(err) = dag_store.record(&d, direct_dep_entries)
-                {
-                    tracing::warn!(
-                        error = %err,
-                        output = %rel_path.display(),
-                        digest = %d,
-                        "failed to record speculative local DAG entry"
-                    );
+                if let Some(d) = digest {
+                    if let Err(err) = dag_store.record(&d, direct_dep_entries) {
+                        tracing::warn!(
+                            error = %err,
+                            output = %rel_path.display(),
+                            digest = %d,
+                            "failed to record speculative local DAG entry"
+                        );
+                    }
+                    emitted.push((rel_path.to_path_buf(), kind, d));
                 }
             }
         }
+        record_emitted_rmeta_pairs(dag_store, &emitted);
     }
 
     drop(res.staging_dir);
@@ -2366,6 +2411,7 @@ async fn run_local_with_dag(
     let mut reader = BufReader::new(stderr_pipe);
     let mut line_buf = Vec::new();
     let mut captured_stderr = Vec::new();
+    let mut emitted = Vec::new();
 
     loop {
         line_buf.clear();
@@ -2373,8 +2419,10 @@ async fn run_local_with_dag(
         if n == 0 {
             break;
         }
-        if let Some(ref entries) = dep_entries {
-            maybe_record_local_json_artifact(&line_buf, cwd, dag_store, entries);
+        if let Some(ref entries) = dep_entries
+            && let Some(item) = maybe_record_local_json_artifact(&line_buf, cwd, dag_store, entries)
+        {
+            emitted.push(item);
         }
         if stream_stdio {
             if let Some(ref suppressed) = suppressed_norm
@@ -2413,10 +2461,11 @@ async fn run_local_with_dag(
     stdout_guard.0 = None;
 
     let exit_code = exit_code_from_status(status);
-    if exit_code == 0
-        && let (Some(dc), Some(key)) = (daemon, crate_time_key)
-    {
-        let _ = dc.record_crate_time(key, compile_ms).await;
+    if exit_code == 0 {
+        record_emitted_rmeta_pairs(dag_store, &emitted);
+        if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
+            let _ = dc.record_crate_time(key, compile_ms).await;
+        }
     }
 
     Ok(WrapOutput {
@@ -3290,14 +3339,18 @@ async fn try_client_assembler_sharding(
                 let exit_code = exit_code_from_status(status);
                 if exit_code == 0 {
                     if dag_ctx_opt.is_some() && local_link.dag_ctx.json_artifacts_requested {
+                        let mut emitted = Vec::new();
                         for line in stderr.split_inclusive(|&b| b == b'\n') {
-                            maybe_record_local_json_artifact(
+                            if let Some(item) = maybe_record_local_json_artifact(
                                 line,
                                 cwd,
                                 dag_store,
                                 &resolved_deps.direct_dep_entries,
-                            );
+                            ) {
+                                emitted.push(item);
+                            }
                         }
+                        record_emitted_rmeta_pairs(dag_store, &emitted);
                     }
                     drop(shard_dir);
                     return Ok(Some(WrapOutput {
@@ -3841,7 +3894,15 @@ fn materialize_remote_outputs(
     }
 
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
+    let mut emitted = Vec::new();
     for entry in &staged {
+        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
+            emitted.push((
+                entry.rel_path.clone(),
+                entry.kind,
+                entry.digest.to_string(),
+            ));
+        }
         if let Some(pm) = pipelined_emitted
             && entry.rel_path == pm.rel_path
             && entry.digest == pm.digest
@@ -3859,6 +3920,7 @@ fn materialize_remote_outputs(
             );
         }
     }
+    record_emitted_rmeta_pairs(dag_store, &emitted);
 
     let mut stderr = rewrite_stderr(&result.stderr, mapping);
     if stream_stdio

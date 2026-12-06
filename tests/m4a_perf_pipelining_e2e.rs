@@ -6,9 +6,9 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::cas::{decompress_chunk, encode_blob_chunks, encode_inline_blob};
+use many_rusts::cas::{CasBlobKey, decompress_chunk, encode_blob_chunks, encode_inline_blob};
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::dag::DagStore;
+use many_rusts::client::dag::{DagStore, RmetaPair};
 use many_rusts::config::Config;
 use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
 use many_rusts::proto::cas_service_client::CasServiceClient;
@@ -1525,4 +1525,197 @@ async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
         let _ = child.start_kill();
     }
     w_slow.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_m4a_remote_rlib_uses_rmeta_inputs_and_unifies_action_cache_key() {
+    let env = ClientTestEnv::new().await;
+    let proj = TempDir::new().unwrap();
+    let deps_dir = proj.path().join("deps");
+    let b_out1 = proj.path().join("b_out1");
+    let b_out2 = proj.path().join("b_out2");
+    fs::create_dir_all(&deps_dir).unwrap();
+    fs::create_dir_all(&b_out1).unwrap();
+    fs::create_dir_all(&b_out2).unwrap();
+
+    write_file(
+        &proj.path().join("a.rs"),
+        "pub fn crate_a_value() -> i32 { 42 }\n#[inline(never)] pub fn crate_a_work(x: i32) -> i32 { x.wrapping_mul(3).wrapping_add(7) }\n",
+    );
+    write_file(
+        &proj.path().join("b.rs"),
+        "pub fn crate_b_value() -> i32 { a::crate_a_value() + a::crate_a_work(1) }\n",
+    );
+
+    // Compile crate A locally via `wrap` (pointing at an unreachable coordinator port)
+    // so `liba.rmeta` and `liba.rlib` exist on disk and in DagStore without populating Coordinator CAS.
+    let unused_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused_coord_url = format!("http://{}", unused_listener.local_addr().unwrap());
+    drop(unused_listener);
+
+    let a_wrap_out = env
+        .many_rusts_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "a",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=dep-info,metadata,link",
+                "--error-format=json",
+                "--json=artifacts",
+                "--out-dir",
+                deps_dir.to_str().unwrap(),
+                "a.rs",
+            ],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &unused_coord_url)
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&a_wrap_out, "local wrap compile of crate A");
+
+    let a_rmeta_path = deps_dir.join("liba.rmeta");
+    let a_rlib_path = deps_dir.join("liba.rlib");
+    assert!(a_rmeta_path.is_file());
+    assert!(a_rlib_path.is_file());
+    assert!(
+        fs::metadata(&a_rlib_path).unwrap().len() > fs::metadata(&a_rmeta_path).unwrap().len(),
+        "expected liba.rlib to be larger than liba.rmeta"
+    );
+
+    let a_rmeta_digest = DagStore::hash_file(&a_rmeta_path).unwrap();
+    let a_rlib_digest = DagStore::hash_file(&a_rlib_path).unwrap();
+    let dag_store = DagStore::new(env.client_data_dir.join("client").join("dag"));
+    assert!(dag_store.load(&a_rmeta_digest).unwrap().is_some());
+    assert!(dag_store.load(&a_rlib_digest).unwrap().is_some());
+    assert_eq!(
+        dag_store.load_rmeta_pair(&a_rlib_digest).unwrap(),
+        Some(RmetaPair {
+            filename: "liba.rmeta".to_string(),
+            digest: a_rmeta_digest.clone(),
+        })
+    );
+
+    // Start Coordinator + RealWorker for remote compilation of crate B.
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("worker-m4a-rmeta"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let dep_search_arg = format!("dependency={}", deps_dir.display());
+    let extern_rlib_arg = format!("a={}", a_rlib_path.display());
+    let extern_rmeta_arg = format!("a={}", a_rmeta_path.display());
+
+    // 1. Compile B remotely with `--extern a=.../liba.rlib` (non-pipelined form).
+    let b_wrap_rlib = env
+        .many_rusts_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "b",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=dep-info,metadata,link",
+                "--error-format=json",
+                "--json=artifacts",
+                "-L",
+                &dep_search_arg,
+                "--extern",
+                &extern_rlib_arg,
+                "--out-dir",
+                b_out1.to_str().unwrap(),
+                "b.rs",
+            ],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&b_wrap_rlib, "remote wrap compile of crate B via .rlib extern");
+
+    let b_rlib1 = b_out1.join("libb.rlib");
+    assert!(b_rlib1.is_file() && fs::metadata(&b_rlib1).unwrap().len() > 0);
+
+    let st1 = coord.status().await;
+    assert!(
+        st1.action_cache_entries >= 1,
+        "expected Action Cache populated after B compile, got {}",
+        st1.action_cache_entries
+    );
+    assert!(
+        !coord
+            .state
+            .cas
+            .contains_and_touch(&CasBlobKey::new(&a_rlib_digest, false)),
+        "liba.rlib must NOT be uploaded to Coordinator CAS when sibling liba.rmeta is substituted"
+    );
+    assert!(
+        coord
+            .state
+            .cas
+            .contains_and_touch(&CasBlobKey::new(&a_rmeta_digest, false)),
+        "liba.rmeta MUST be present in Coordinator CAS as the substituted input"
+    );
+
+    // 2. Compile B again with `--extern a=.../liba.rmeta` (pipelined form) -> Action Cache HIT!
+    let b_wrap_rmeta = env
+        .many_rusts_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "b",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=dep-info,metadata,link",
+                "--error-format=json",
+                "--json=artifacts",
+                "-L",
+                &dep_search_arg,
+                "--extern",
+                &extern_rmeta_arg,
+                "--out-dir",
+                b_out2.to_str().unwrap(),
+                "b.rs",
+            ],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(
+        &b_wrap_rmeta,
+        "remote wrap compile of crate B via .rmeta extern",
+    );
+
+    let b_rlib2 = b_out2.join("libb.rlib");
+    assert_eq!(fs::read(&b_rlib1).unwrap(), fs::read(&b_rlib2).unwrap());
+
+    let st2 = coord.status().await;
+    assert_eq!(
+        st2.action_cache_hits,
+        st1.action_cache_hits + 1,
+        "expected Action Cache hit when switching from --extern liba.rlib to --extern liba.rmeta (before={}, after={})",
+        st1.action_cache_hits,
+        st2.action_cache_hits
+    );
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
 }
