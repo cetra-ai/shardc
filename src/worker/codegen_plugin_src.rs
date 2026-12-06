@@ -200,8 +200,16 @@ fn copy_file(src: &Path, dst: &Path) -> Result<(), String> {
             .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
     }
     fs::copy(src, dst)
-        .map(|_| ())
-        .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))
+        .map_err(|e| format!("failed to copy {} -> {}: {e}", src.display(), dst.display()))?;
+    // CAS blobs are stored read-only (0o444); ensure the copied output in `emit_dir`
+    // is writable so `rustc` does not reject it as read-only during assembly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("failed to chmod 0o644 {}: {e}", dst.display()))?;
+    }
+    Ok(())
 }
 
 fn parse_imported_manifest(contents: &str) -> Result<Vec<ImportedModule>, String> {

@@ -473,6 +473,40 @@ pub fn classify_rustc_args(
             continue;
         }
 
+        // Allow only the safe, non-path Cargo nightly `-Z embed-metadata[=...]` flag;
+        // all other `-Z` flags remain hard local-only.
+        if arg == "-Z" || arg.starts_with("-Z") {
+            let (z_val, two) = if arg == "-Z" {
+                let Some(next) = expanded.get(i + 1) else {
+                    local_only!("local-only probe, help, or unsupported flag");
+                };
+                (next.as_str(), true)
+            } else {
+                (&arg[2..], false)
+            };
+            let (raw_key, opt_val) = match z_val.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (z_val, None),
+            };
+            let key_norm = raw_key.replace('_', "-");
+            let allowed = key_norm == "embed-metadata"
+                && opt_val.is_none_or(|v| {
+                    matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "yes" | "no" | "true" | "false" | "y" | "n" | "on" | "off"
+                    )
+                });
+            if !allowed {
+                local_only!("local-only probe, help, or unsupported flag");
+            }
+            normalized_args.push(arg.clone());
+            if two {
+                normalized_args.push(z_val.to_string());
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+
         // Probe / help / stdin / hard unsupported flags
         if matches!(
             arg.as_str(),
@@ -483,8 +517,6 @@ pub fn classify_rustc_args(
             || arg.starts_with("--explain=")
             || arg == "--sysroot"
             || arg.starts_with("--sysroot=")
-            || arg == "-Z"
-            || arg.starts_with("-Z")
             || arg == "-o"
             || arg.starts_with("-o")
         {
@@ -1649,5 +1681,49 @@ mod tests {
             ),
             Classification::LocalOnly { .. }
         ));
+    }
+
+    #[test]
+    fn classify_allows_cargo_z_embed_metadata_and_rejects_other_z_flags() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        fs::write(cwd.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        for ok_args in [
+            s(&["--crate-type", "lib", "-Z", "embed-metadata=no", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Zembed-metadata=no", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "embed_metadata=yes", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "embed-metadata", "lib.rs"]),
+        ] {
+            match classify_rustc_args(&ok_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(c) => {
+                    assert!(
+                        c.normalized_args
+                            .iter()
+                            .any(|a| a.contains("embed-metadata") || a.contains("embed_metadata")),
+                        "expected -Z embed-metadata preserved in {:?}",
+                        c.normalized_args
+                    );
+                }
+                Classification::LocalOnly { reason, .. } => {
+                    panic!("expected RemoteEligible for {ok_args:?}, got LocalOnly: {reason}");
+                }
+            }
+        }
+
+        for bad_args in [
+            s(&["--crate-type", "rlib", "-Z", "help", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "codegen-backend=cranelift", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z", "embed-metadata=bogus", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Z"]),
+        ] {
+            assert!(
+                matches!(
+                    classify_rustc_args(&bad_args, cwd, Some(cwd), None, None, &[]),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly for {bad_args:?}"
+            );
+        }
     }
 }
