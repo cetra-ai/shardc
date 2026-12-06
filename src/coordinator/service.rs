@@ -13,7 +13,7 @@ use crate::cas::{
     CasBlobKey, CasError, CasStore, HotChunkCache, PinGuard, decompress_chunk, encode_blob_chunks,
 };
 use crate::config::Config;
-use crate::coordinator::state::{AssignDecision, AssignedJob, CoordinatorState, JobOutcome};
+use crate::coordinator::state::{AssignDecision, AssignedJob, CoordinatorState, JobEvent};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
@@ -23,8 +23,8 @@ use crate::proto::{
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, InstallToolchain, MAX_GRPC_MESSAGE_BYTES,
     MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, UploadBlobResponse, WorkerRegistered, WorkerToCoordinator,
-    coordinator_to_worker, execute_event, worker_to_coordinator,
+    PROTOCOL_VERSION, PipelinedMetadataEvent, UploadBlobResponse, WorkerRegistered,
+    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
 };
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
@@ -604,8 +604,9 @@ async fn run_execute_task(
 
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
+    let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
 
-    for attempt in 0..2 {
+    'attempt: for attempt in 0..2 {
         let queue_deadline =
             tokio::time::Instant::now() + Duration::from_millis(state.config.queue_wait_ms);
 
@@ -711,7 +712,7 @@ async fn run_execute_task(
             job_id,
             worker_id,
             worker_tx,
-            outcome_rx,
+            mut event_rx,
         } = assigned;
 
         let assign_msg = CoordinatorToWorker {
@@ -727,7 +728,7 @@ async fn run_execute_task(
             if attempt == 0 {
                 exclude_worker_id = Some(worker_id);
                 last_failure_reason = Some("worker channel closed".to_string());
-                continue;
+                continue 'attempt;
             }
             let _ = send_execute_event(
                 &tx,
@@ -737,133 +738,237 @@ async fn run_execute_task(
             return;
         }
 
-        let outcome = tokio::select! {
-            res = outcome_rx => {
-                match res {
-                    Ok(outcome) => outcome,
-                    Err(_) => JobOutcome::Failed("worker job channel dropped".to_string()),
+        let mut pipelined_emitted = false;
+        loop {
+            let ev = tokio::select! {
+                ev = event_rx.recv() => ev,
+                _ = tx.closed() => {
+                    state.cancel_job(&job_id, "client disconnected").await;
+                    return;
                 }
-            }
-            _ = tx.closed() => {
-                state.cancel_job(&job_id, "client disconnected").await;
-                return;
-            }
-        };
+            };
 
-        match outcome {
-            JobOutcome::Completed {
-                result,
-                inline_outputs,
-            } => {
-                if result.exit_code == 0 {
-                    let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
+            match ev {
+                Some(JobEvent::PipelinedMetadata(pm)) => {
+                    let Some(meta) = pm.metadata else {
+                        continue;
+                    };
+                    if CasStore::validate_digest(&meta.digest).is_err() {
+                        tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata has invalid digest");
+                        continue;
+                    }
+                    let mut out_inline: Vec<InlineBlob> = Vec::new();
+                    if let Some(inline) = pm.inline_blob {
+                        if inline.digest != meta.digest || inline.data.len() as u64 != meta.size_bytes {
+                            tracing::warn!(
+                                %action_key,
+                                %worker_id,
+                                meta_digest = %meta.digest,
+                                inline_digest = %inline.digest,
+                                "worker pipelined inline metadata mismatch"
+                            );
+                            continue;
+                        }
                         let cas = Arc::clone(&state.cas);
                         match tokio::task::spawn_blocking(move || {
-                            ingest_inline_blobs_blocking(cas, inline_outputs)
+                            ingest_inline_blobs_blocking(cas, vec![inline])
                         })
                         .await
                         {
-                            Ok(Ok(pair)) => pair,
-                            Ok(Err(err)) => {
-                                tracing::warn!(%action_key, %worker_id, error = %err, "worker inline output verification failed");
-                                if attempt == 0 {
-                                    exclude_worker_id = Some(worker_id);
-                                    last_failure_reason = Some(format!(
-                                        "worker inline output verification failed: {err}"
-                                    ));
-                                    continue;
+                            Ok(Ok((pins, mut verified_map))) => {
+                                _pipelined_pins.extend(pins);
+                                if let Some(data) = verified_map.remove(&meta.digest)
+                                    && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                                {
+                                    out_inline.push(InlineBlob {
+                                        digest: meta.digest.clone(),
+                                        data,
+                                    });
                                 }
-                                let _ = send_execute_event(
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(%action_key, %worker_id, error = %err, "worker pipelined inline metadata ingest failed");
+                                continue;
+                            }
+                            Err(err) => {
+                                tracing::warn!(%action_key, %worker_id, error = %err, "worker pipelined inline metadata task failed");
+                                continue;
+                            }
+                        }
+                    } else {
+                        let key = CasBlobKey::new(meta.digest.clone(), false);
+                        match state.cas.pin(&key, CAS_PIN_GRACE) {
+                            Ok(pin) => _pipelined_pins.push(pin),
+                            Err(err) => {
+                                tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "worker pipelined metadata missing from CAS");
+                                continue;
+                            }
+                        }
+                        if meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+                            let cas = Arc::clone(&state.cas);
+                            let digest = meta.digest.clone();
+                            if let Ok(Ok(data)) = tokio::task::spawn_blocking(move || {
+                                cas.read_bytes(&CasBlobKey::new(digest, false))
+                            })
+                            .await
+                                && data.len() as u64 == meta.size_bytes
+                                && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                            {
+                                out_inline.push(InlineBlob {
+                                    digest: meta.digest.clone(),
+                                    data,
+                                });
+                            }
+                        }
+                    }
+
+                    if !send_execute_event_with_blobs(
+                        &tx,
+                        execute_event::Event::PipelinedMetadata(PipelinedMetadataEvent {
+                            metadata: Some(meta),
+                            json_artifact_line: pm.json_artifact_line,
+                        }),
+                        out_inline,
+                    )
+                    .await
+                    {
+                        state.cancel_job(&job_id, "client disconnected").await;
+                        return;
+                    }
+                    pipelined_emitted = true;
+                }
+                Some(JobEvent::Completed {
+                    result,
+                    inline_outputs,
+                    ..
+                }) => {
+                    if result.exit_code == 0 {
+                        let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
+                            let cas = Arc::clone(&state.cas);
+                            match tokio::task::spawn_blocking(move || {
+                                ingest_inline_blobs_blocking(cas, inline_outputs)
+                            })
+                            .await
+                            {
+                                Ok(Ok(pair)) => pair,
+                                Ok(Err(err)) => {
+                                    tracing::warn!(%action_key, %worker_id, error = %err, "worker inline output verification failed");
+                                    if attempt == 0 && !pipelined_emitted {
+                                        exclude_worker_id = Some(worker_id);
+                                        last_failure_reason = Some(format!(
+                                            "worker inline output verification failed: {err}"
+                                        ));
+                                        continue 'attempt;
+                                    }
+                                    let _ = send_execute_event(
+                                        &tx,
+                                        execute_event::Event::UnavailableReason(format!(
+                                            "worker inline output verification failed: {err}"
+                                        )),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%action_key, %worker_id, error = %err, "inline output ingest task failed");
+                                    if attempt == 0 && !pipelined_emitted {
+                                        exclude_worker_id = Some(worker_id);
+                                        last_failure_reason =
+                                            Some(format!("inline output ingest task failed: {err}"));
+                                        continue 'attempt;
+                                    }
+                                    let _ = send_execute_event(
+                                        &tx,
+                                        execute_event::Event::UnavailableReason(format!(
+                                            "inline output ingest task failed: {err}"
+                                        )),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            (Vec::new(), HashMap::new())
+                        };
+
+                        match verify_and_pin_outputs(&state.cas, &result.outputs) {
+                            Ok(_output_pins) => {
+                                if !req.no_cache
+                                    && let Err(e) = state.action_cache.put(&action_key, &result)
+                                {
+                                    tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
+                                }
+                                let cas = Arc::clone(&state.cas);
+                                let outputs = result.outputs.clone();
+                                let out_inline_blobs = tokio::task::spawn_blocking(move || {
+                                    collect_inline_outputs_blocking(cas, &outputs, verified_inline_map)
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let _ = send_execute_event_with_blobs(
                                     &tx,
-                                    execute_event::Event::UnavailableReason(format!(
-                                        "worker inline output verification failed: {err}"
-                                    )),
+                                    execute_event::Event::Completed(result),
+                                    out_inline_blobs,
                                 )
                                 .await;
                                 return;
                             }
-                            Err(err) => {
-                                tracing::warn!(%action_key, %worker_id, error = %err, "inline output ingest task failed");
-                                if attempt == 0 {
+                            Err(e) => {
+                                tracing::warn!(%action_key, %worker_id, error = %e, "completed job outputs missing from CAS");
+                                if attempt == 0 && !pipelined_emitted {
                                     exclude_worker_id = Some(worker_id);
                                     last_failure_reason =
-                                        Some(format!("inline output ingest task failed: {err}"));
-                                    continue;
+                                        Some("job outputs missing from CAS".to_string());
+                                    continue 'attempt;
                                 }
                                 let _ = send_execute_event(
                                     &tx,
-                                    execute_event::Event::UnavailableReason(format!(
-                                        "inline output ingest task failed: {err}"
-                                    )),
+                                    execute_event::Event::UnavailableReason(
+                                        "job outputs missing from CAS".to_string(),
+                                    ),
                                 )
                                 .await;
                                 return;
                             }
                         }
                     } else {
-                        (Vec::new(), HashMap::new())
-                    };
-
-                    match verify_and_pin_outputs(&state.cas, &result.outputs) {
-                        Ok(_output_pins) => {
-                            if !req.no_cache
-                                && let Err(e) = state.action_cache.put(&action_key, &result)
-                            {
-                                tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
-                            }
-                            let cas = Arc::clone(&state.cas);
-                            let outputs = result.outputs.clone();
-                            let out_inline_blobs = tokio::task::spawn_blocking(move || {
-                                collect_inline_outputs_blocking(cas, &outputs, verified_inline_map)
-                            })
-                            .await
-                            .unwrap_or_default();
-                            let _ = send_execute_event_with_blobs(
-                                &tx,
-                                execute_event::Event::Completed(result),
-                                out_inline_blobs,
-                            )
-                            .await;
-                            return;
-                        }
-                        Err(e) => {
-                            tracing::warn!(%action_key, %worker_id, error = %e, "completed job outputs missing from CAS");
-                            if attempt == 0 {
-                                exclude_worker_id = Some(worker_id);
-                                last_failure_reason =
-                                    Some("job outputs missing from CAS".to_string());
-                                continue;
-                            }
-                            let _ = send_execute_event(
-                                &tx,
-                                execute_event::Event::UnavailableReason(
-                                    "job outputs missing from CAS".to_string(),
-                                ),
-                            )
-                            .await;
-                            return;
-                        }
+                        let _ = send_execute_event(&tx, execute_event::Event::Completed(result)).await;
+                        return;
                     }
-                } else {
-                    let _ = send_execute_event(&tx, execute_event::Event::Completed(result)).await;
+                }
+                Some(JobEvent::Failed(reason)) => {
+                    if attempt == 0 && !pipelined_emitted {
+                        tracing::warn!(
+                            %action_key,
+                            %worker_id,
+                            %reason,
+                            "worker job failed; retrying on another worker"
+                        );
+                        exclude_worker_id = Some(worker_id);
+                        last_failure_reason = Some(reason);
+                        continue 'attempt;
+                    }
+                    let _ =
+                        send_execute_event(&tx, execute_event::Event::UnavailableReason(reason)).await;
                     return;
                 }
-            }
-            JobOutcome::Failed(reason) => {
-                if attempt == 0 {
-                    tracing::warn!(
-                        %action_key,
-                        %worker_id,
-                        %reason,
-                        "worker job failed; retrying on another worker"
-                    );
-                    exclude_worker_id = Some(worker_id);
-                    last_failure_reason = Some(reason);
-                    continue;
+                None => {
+                    let reason = "worker job channel dropped".to_string();
+                    if attempt == 0 && !pipelined_emitted {
+                        tracing::warn!(
+                            %action_key,
+                            %worker_id,
+                            %reason,
+                            "worker job channel dropped; retrying on another worker"
+                        );
+                        exclude_worker_id = Some(worker_id);
+                        last_failure_reason = Some(reason);
+                        continue 'attempt;
+                    }
+                    let _ =
+                        send_execute_event(&tx, execute_event::Event::UnavailableReason(reason)).await;
+                    return;
                 }
-                let _ =
-                    send_execute_event(&tx, execute_event::Event::UnavailableReason(reason)).await;
-                return;
             }
         }
     }
@@ -933,23 +1038,26 @@ impl WorkerService for WorkerServiceImpl {
                                     state.update_heartbeat(&worker_id, session_id, hb);
                                 }
                                 Some(worker_to_coordinator::Msg::JobCompleted(done)) => {
-                                    let outcome = match done.result {
-                                        Some(res) => JobOutcome::Completed {
+                                    let event = match done.result {
+                                        Some(res) => JobEvent::Completed {
                                             result: res,
                                             inline_outputs: done.inline_outputs,
+                                            duration_ms: done.duration_ms,
                                         },
-                                        None => JobOutcome::Failed(
+                                        None => JobEvent::Failed(
                                             "worker sent JobCompleted without result".to_string(),
                                         ),
                                     };
-                                    state.finish_job(session_id, &done.job_id, outcome);
+                                    state.finish_job(session_id, &done.job_id, event);
                                 }
-                                Some(worker_to_coordinator::Msg::JobPipelinedMetadata(_)) => {}
+                                Some(worker_to_coordinator::Msg::JobPipelinedMetadata(pm)) => {
+                                    state.emit_pipelined_metadata(session_id, pm);
+                                }
                                 Some(worker_to_coordinator::Msg::JobError(err)) => {
                                     state.finish_job(
                                         session_id,
                                         &err.job_id,
-                                        JobOutcome::Failed(err.reason),
+                                        JobEvent::Failed(err.reason),
                                     );
                                 }
                                 Some(worker_to_coordinator::Msg::UpdateToolchains(upd)) => {
@@ -1048,7 +1156,8 @@ mod tests {
     use crate::proto::worker_service_client::WorkerServiceClient;
     use crate::proto::{
         ActionResult, EMPTY_BLAKE3_HEX, GlibcVersion, InputFile, JobCompleted, JobExecutionError,
-        PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister,
+        JobPipelinedMetadata, PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains, WorkerHeartbeat,
+        WorkerRegister,
     };
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
@@ -2603,5 +2712,129 @@ mod tests {
         assert_eq!(gar.inline_blobs.len(), 1);
         assert_eq!(gar.inline_blobs[0].digest, out_digest);
         assert_eq!(gar.inline_blobs[0].data, out_bytes);
+    }
+
+    #[tokio::test]
+    async fn coordinator_forwards_pipelined_metadata_before_completed() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-pipe",
+            2,
+            4.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let req = sample_execute_request(Vec::new(), None);
+        let mut exec_stream = exec.execute(req).await.unwrap().into_inner();
+
+        let assign = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let rmeta_bytes = b"pipelined-rmeta-bytes".to_vec();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__many_rusts__/emit/libpipe.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "libpipe.rmeta".to_string(),
+                        digest: rmeta_digest.clone(),
+                        size_bytes: rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: json_line.clone(),
+                    inline_blob: Some(InlineBlob {
+                        digest: rmeta_digest.clone(),
+                        data: rmeta_bytes.clone(),
+                    }),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+
+        // Client receives PipelinedMetadata BEFORE JobCompleted is sent.
+        let mut got_pipelined = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), exec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    got_pipelined = Some((pm, ev.inline_blobs));
+                    break;
+                }
+                other => panic!("expected PipelinedMetadata before Completed, got {other:?}"),
+            }
+        }
+        let (pm, pm_blobs) = got_pipelined.expect("expected PipelinedMetadata event");
+        let pm_meta = pm.metadata.unwrap();
+        assert_eq!(pm_meta.rel_path, "libpipe.rmeta");
+        assert_eq!(pm_meta.digest, rmeta_digest);
+        assert_eq!(pm.json_artifact_line, json_line);
+        assert_eq!(pm_blobs.len(), 1);
+        assert_eq!(pm_blobs[0].digest, rmeta_digest);
+        assert_eq!(pm_blobs[0].data, rmeta_bytes);
+
+        let rlib_bytes = b"final-rlib-bytes".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: json_line,
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libpipe.rmeta".to_string(),
+                            digest: rmeta_digest.clone(),
+                            size_bytes: rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libpipe.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                }),
+                duration_ms: 5,
+                inline_outputs: vec![InlineBlob {
+                    digest: rlib_digest.clone(),
+                    data: rlib_bytes,
+                }],
+            })),
+        })
+        .await
+        .unwrap();
+
+        let terminal = recv_terminal_event(&mut exec_stream).await;
+        match terminal {
+            execute_event::Event::Completed(res) => {
+                assert_eq!(res.exit_code, 0);
+                assert_eq!(res.outputs.len(), 2);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 }

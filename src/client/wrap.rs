@@ -21,7 +21,7 @@ use crate::client::classify::{
     lexical_normalize,
 };
 use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
-use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
+use crate::client::daemon::{DaemonClient, PipelinedMetadataDelivery, RemoteDaemonOutcome};
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
 use crate::client::rewrite::{
@@ -166,6 +166,7 @@ pub async fn run_wrap(
             &dag_store,
             None,
             None,
+            None,
         )
         .await?
     } else {
@@ -186,6 +187,7 @@ pub async fn run_wrap(
                 &dag_store,
                 None,
                 daemon.as_ref(),
+                None,
             )
             .await?
         } else {
@@ -318,6 +320,7 @@ async fn run_wrap_inner(
             &dag_store,
             None,
             None,
+            None,
         )
         .await;
     }
@@ -369,6 +372,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 dag_ctx_opt,
                 daemon,
+                None,
             )
             .await;
         }
@@ -400,6 +404,7 @@ async fn run_wrap_inner(
                     &dag_store,
                     Some(&fallback_dag_ctx),
                     daemon,
+                    None,
                 )
                 .await;
             }
@@ -419,6 +424,7 @@ async fn run_wrap_inner(
                         &dag_store,
                         Some(&fallback_dag_ctx),
                         daemon,
+                        None,
                     )
                     .await;
                 };
@@ -439,6 +445,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 Some(&fallback_dag_ctx),
                 daemon,
+                None,
             )
             .await;
         };
@@ -470,6 +477,7 @@ async fn run_wrap_inner(
             &dag_store,
             Some(&fallback_dag_ctx),
             daemon,
+            None,
         )
         .await;
     };
@@ -491,6 +499,7 @@ async fn run_wrap_inner(
             &dag_store,
             Some(&fallback_dag_ctx),
             daemon,
+            None,
         )
         .await;
     }
@@ -527,6 +536,7 @@ async fn run_wrap_inner(
             &dag_store,
             Some(&fallback_dag_ctx),
             daemon,
+            None,
         )
         .await;
     };
@@ -548,6 +558,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 Some(&fallback_dag_ctx),
                 daemon,
+                None,
             )
             .await;
         };
@@ -631,17 +642,24 @@ async fn run_wrap_inner(
     };
 
     if let Some(dc) = daemon {
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel::<PipelinedMetadataDelivery>(4);
+        let mut pm_closed = false;
+        let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+
         let winner_out: Option<WrapOutput> = if !config.client.colocated_worker
             && config.client.speculative_hedge_delay_ms > 0
         {
             let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
             let hedge_started = Arc::new(AtomicBool::new(false));
             let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
-            let mut remote_fut = Box::pin(dc.execute_remote(
+            let mut hedge_cancel_tx = Some(hedge_cancel_tx);
+            let mut hedge_done = false;
+            let mut remote_fut = Box::pin(dc.execute_remote_streaming(
                 &config.client.coordinator_url,
                 &req,
                 &collected.blob_paths,
                 config.client.colocated_worker,
+                Some(pm_tx),
             ));
             let mut hedge_fut = Box::pin(run_speculative_local(
                 rustc_path,
@@ -656,117 +674,186 @@ async fn run_wrap_inner(
                 Arc::clone(&hedge_started),
             ));
 
-            tokio::select! {
-                remote_res = &mut remote_fut => {
-                    if let Some(out) = try_finalize_remote(
-                        remote_res,
-                        &mapping,
-                        manifest_dir,
-                        cwd,
-                        client_env,
-                        &dag_store,
-                        &resolved_deps.direct_dep_entries,
-                    ) {
-                        let _ = hedge_cancel_tx.send(());
-                        let _ = hedge_fut.await;
-                        Some(out)
-                    } else {
-                        drop(remote_fut);
-                        if hedge_started.load(Ordering::Acquire) {
-                            match hedge_fut.await {
-                                Ok(spec_res) => match promote_speculative_result(
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = pm_rx.recv(), if !pm_closed => {
+                        match msg {
+                            Some(delivery) => {
+                                if pipelined_emitted.is_none()
+                                    && let Some(emitted) = handle_pipelined_metadata(
+                                        delivery,
+                                        &mapping,
+                                        &dag_store,
+                                        &resolved_deps.direct_dep_entries,
+                                        stream_stdio,
+                                    )
+                                {
+                                    pipelined_emitted = Some(emitted);
+                                    if let Some(tx) = hedge_cancel_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    if !hedge_done {
+                                        let _ = (&mut hedge_fut).await;
+                                        hedge_done = true;
+                                    }
+                                }
+                            }
+                            None => {
+                                pm_closed = true;
+                            }
+                        }
+                    }
+                    remote_res = &mut remote_fut => {
+                        if let Some(out) = try_finalize_remote(
+                            remote_res,
+                            &mapping,
+                            manifest_dir,
+                            cwd,
+                            client_env,
+                            &dag_store,
+                            &resolved_deps.direct_dep_entries,
+                            pipelined_emitted.as_ref(),
+                            stream_stdio,
+                        ) {
+                            if let Some(tx) = hedge_cancel_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if !hedge_done {
+                                let _ = (&mut hedge_fut).await;
+                            }
+                            break Some(out);
+                        } else {
+                            drop(remote_fut);
+                            if pipelined_emitted.is_none()
+                                && !hedge_done
+                                && hedge_started.load(Ordering::Acquire)
+                            {
+                                match (&mut hedge_fut).await {
+                                    Ok(spec_res) => match promote_speculative_result(
+                                        spec_res,
+                                        &mapping.emit_root,
+                                        &dag_store,
+                                        &resolved_deps.direct_dep_entries,
+                                    ) {
+                                        Ok(out) => break Some(out),
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "failed to promote speculative local outputs; falling back locally"
+                                            );
+                                            break None;
+                                        }
+                                    },
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "speculative local compilation failed after remote fallback; falling back locally"
+                                        );
+                                        break None;
+                                    }
+                                }
+                            } else {
+                                if let Some(tx) = hedge_cancel_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                if !hedge_done {
+                                    let _ = (&mut hedge_fut).await;
+                                }
+                                break None;
+                            }
+                        }
+                    }
+                    hedge_res = &mut hedge_fut, if !hedge_done => {
+                        hedge_done = true;
+                        match hedge_res {
+                            Ok(spec_res) => {
+                                drop(remote_fut);
+                                match promote_speculative_result(
                                     spec_res,
                                     &mapping.emit_root,
                                     &dag_store,
                                     &resolved_deps.direct_dep_entries,
                                 ) {
-                                    Ok(out) => Some(out),
+                                    Ok(out) => break Some(out),
                                     Err(err) => {
                                         tracing::warn!(
                                             error = %err,
                                             "failed to promote speculative local outputs; falling back locally"
                                         );
-                                        None
+                                        break None;
                                     }
-                                },
-                                Err(err) => {
-                                    tracing::debug!(
-                                        error = %err,
-                                        "speculative local compilation failed after remote fallback; falling back locally"
-                                    );
-                                    None
                                 }
                             }
-                        } else {
-                            let _ = hedge_cancel_tx.send(());
-                            let _ = hedge_fut.await;
-                            None
-                        }
-                    }
-                }
-                hedge_res = &mut hedge_fut => {
-                    match hedge_res {
-                        Ok(spec_res) => {
-                            drop(remote_fut);
-                            match promote_speculative_result(
-                                spec_res,
-                                &mapping.emit_root,
-                                &dag_store,
-                                &resolved_deps.direct_dep_entries,
-                            ) {
-                                Ok(out) => Some(out),
-                                Err(err) => {
-                                    tracing::warn!(
-                                        error = %err,
-                                        "failed to promote speculative local outputs; falling back locally"
-                                    );
-                                    None
-                                }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "speculative local compilation failed; awaiting remote result"
+                                );
                             }
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                error = %err,
-                                "speculative local compilation failed; awaiting remote result"
-                            );
-                            let remote_res = remote_fut.await;
-                            try_finalize_remote(
-                                remote_res,
-                                &mapping,
-                                manifest_dir,
-                                cwd,
-                                client_env,
-                                &dag_store,
-                                &resolved_deps.direct_dep_entries,
-                            )
                         }
                     }
                 }
             }
         } else {
-            let remote_res = dc
-                .execute_remote(
-                    &config.client.coordinator_url,
-                    &req,
-                    &collected.blob_paths,
-                    config.client.colocated_worker,
-                )
-                .await;
-            try_finalize_remote(
-                remote_res,
-                &mapping,
-                manifest_dir,
-                cwd,
-                client_env,
-                &dag_store,
-                &resolved_deps.direct_dep_entries,
-            )
+            let mut remote_fut = Box::pin(dc.execute_remote_streaming(
+                &config.client.coordinator_url,
+                &req,
+                &collected.blob_paths,
+                config.client.colocated_worker,
+                Some(pm_tx),
+            ));
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = pm_rx.recv(), if !pm_closed => {
+                        match msg {
+                            Some(delivery) => {
+                                if pipelined_emitted.is_none()
+                                    && let Some(emitted) = handle_pipelined_metadata(
+                                        delivery,
+                                        &mapping,
+                                        &dag_store,
+                                        &resolved_deps.direct_dep_entries,
+                                        stream_stdio,
+                                    )
+                                {
+                                    pipelined_emitted = Some(emitted);
+                                }
+                            }
+                            None => {
+                                pm_closed = true;
+                            }
+                        }
+                    }
+                    remote_res = &mut remote_fut => {
+                        break try_finalize_remote(
+                            remote_res,
+                            &mapping,
+                            manifest_dir,
+                            cwd,
+                            client_env,
+                            &dag_store,
+                            &resolved_deps.direct_dep_entries,
+                            pipelined_emitted.as_ref(),
+                            stream_stdio,
+                        );
+                    }
+                }
+            }
         };
 
         if let Some(out) = winner_out {
             return Ok(out);
         }
 
+        let suppress_emitted_metadata_path = if stream_stdio {
+            pipelined_emitted
+                .as_ref()
+                .map(|p| p.rewritten_artifact_path.as_str())
+        } else {
+            None
+        };
         return run_local_with_dag(
             config,
             rustc_path,
@@ -778,6 +865,7 @@ async fn run_wrap_inner(
             &dag_store,
             Some(&fallback_dag_ctx),
             daemon,
+            suppress_emitted_metadata_path,
         )
         .await;
     }
@@ -811,6 +899,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 Some(&fallback_dag_ctx),
                 daemon,
+                None,
             )
             .await
         }
@@ -827,6 +916,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 Some(&fallback_dag_ctx),
                 daemon,
+                None,
             )
             .await
         }
@@ -1486,6 +1576,111 @@ async fn run_speculative_local(
     })
 }
 
+#[derive(Debug, Clone)]
+struct EmittedPipelinedMetadata {
+    rel_path: PathBuf,
+    digest: String,
+    rewritten_artifact_path: String,
+}
+
+fn strip_emitted_metadata_json_line(stderr: &[u8], emitted_artifact_path: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stderr.len());
+    for line in stderr.split_inclusive(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed.starts_with(b"{")
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed)
+            && val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
+            && val.get("emit").and_then(|v| v.as_str()) == Some("metadata")
+            && val.get("artifact").and_then(|v| v.as_str()) == Some(emitted_artifact_path)
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+fn is_matching_metadata_artifact_line(
+    line: &[u8],
+    cwd: &Path,
+    suppressed_norm: &Path,
+) -> bool {
+    let trimmed = line.trim_ascii();
+    if !trimmed.starts_with(b"{") {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact")
+        || val.get("emit").and_then(|v| v.as_str()) != Some("metadata")
+    {
+        return false;
+    }
+    let Some(artifact_str) = val.get("artifact").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    !artifact_str.is_empty() && lexical_normalize(&cwd.join(artifact_str)) == suppressed_norm
+}
+
+fn handle_pipelined_metadata(
+    delivery: PipelinedMetadataDelivery,
+    mapping: &PathMapping,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
+    stream_stdio: bool,
+) -> Option<EmittedPipelinedMetadata> {
+    let rel_path = validate_output_rel_path(&delivery.rel_path).ok()?;
+    let rewritten_line = rewrite_stderr(&delivery.json_artifact_line, mapping);
+    let val = serde_json::from_slice::<serde_json::Value>(rewritten_line.trim_ascii()).ok()?;
+    if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact")
+        || val.get("emit").and_then(|v| v.as_str()) != Some("metadata")
+    {
+        return None;
+    }
+    let rewritten_artifact_path = val.get("artifact")?.as_str()?.to_string();
+    if rewritten_artifact_path.is_empty() {
+        return None;
+    }
+
+    let dest = mapping.emit_root.join(&rel_path);
+    let dest_parent = dest.parent()?;
+    fs::create_dir_all(dest_parent).ok()?;
+
+    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent).ok()?;
+    tmp.write_all(&delivery.data).ok()?;
+    tmp.as_file().flush().ok()?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))
+        .ok()?;
+    tmp.persist(&dest).ok()?;
+
+    if let Err(err) = dag_store.record(&delivery.digest, direct_dep_entries) {
+        tracing::warn!(
+            error = %err,
+            output = %rel_path.display(),
+            digest = %delivery.digest,
+            "failed to record pipelined remote DAG entry"
+        );
+    }
+
+    if stream_stdio {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(&rewritten_line);
+        if !rewritten_line.ends_with(b"\n") {
+            let _ = stderr.write_all(b"\n");
+        }
+        let _ = stderr.flush();
+    }
+
+    Some(EmittedPipelinedMetadata {
+        rel_path,
+        digest: delivery.digest,
+        rewritten_artifact_path,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_finalize_remote(
     remote_res: anyhow::Result<RemoteDaemonOutcome>,
     mapping: &PathMapping,
@@ -1494,6 +1689,8 @@ fn try_finalize_remote(
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
+    pipelined_emitted: Option<&EmittedPipelinedMetadata>,
+    stream_stdio: bool,
 ) -> Option<WrapOutput> {
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
@@ -1509,6 +1706,8 @@ fn try_finalize_remote(
                     client_env,
                     dag_store,
                     direct_dep_entries,
+                    pipelined_emitted,
+                    stream_stdio,
                 ) {
                     Ok(out) => return Some(out),
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -1531,13 +1730,21 @@ fn try_finalize_remote(
                     }
                 }
             } else {
-                let stderr = rewrite_stderr(&result.stderr, mapping);
+                let mut stderr = rewrite_stderr(&result.stderr, mapping);
                 if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
                     tracing::debug!(
                         exit_code = result.exit_code,
                         "remote compile error matched local fallback heuristic; falling back"
                     );
                 } else {
+                    if stream_stdio
+                        && let Some(pm) = pipelined_emitted
+                    {
+                        stderr = strip_emitted_metadata_json_line(
+                            &stderr,
+                            &pm.rewritten_artifact_path,
+                        );
+                    }
                     return Some(WrapOutput {
                         exit_code: result.exit_code,
                         stdout: result.stdout,
@@ -1571,9 +1778,12 @@ async fn run_local_with_dag(
     dag_store: &DagStore,
     dag_ctx: Option<&DagLocalContext>,
     daemon: Option<&DaemonClient>,
+    suppress_emitted_metadata_path: Option<&str>,
 ) -> anyhow::Result<WrapOutput> {
-    let intercept_json =
-        !config.client.disable && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested);
+    let intercept_json = (!config.client.disable
+        && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested))
+        || suppress_emitted_metadata_path.is_some();
+    let suppressed_norm = suppress_emitted_metadata_path.map(|p| lexical_normalize(&cwd.join(p)));
     let dep_entries = if intercept_json {
         dag_ctx.and_then(pre_hash_direct_externs)
     } else {
@@ -1725,6 +1935,11 @@ async fn run_local_with_dag(
             maybe_record_local_json_artifact(&line_buf, cwd, dag_store, entries);
         }
         if stream_stdio {
+            if let Some(ref suppressed) = suppressed_norm
+                && is_matching_metadata_artifact_line(&line_buf, cwd, suppressed)
+            {
+                continue;
+            }
             let mut stderr = std::io::stderr().lock();
             stderr.write_all(&line_buf)?;
             stderr.flush()?;
@@ -2196,6 +2411,7 @@ fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_remote_outputs(
     result: &ActionResult,
     output_blobs: &HashMap<String, Vec<u8>>,
@@ -2203,6 +2419,8 @@ fn materialize_remote_outputs(
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
+    pipelined_emitted: Option<&EmittedPipelinedMetadata>,
+    stream_stdio: bool,
 ) -> Result<WrapOutput, MaterializeError> {
     struct StagedOutput<'a> {
         rel_path: PathBuf,
@@ -2247,6 +2465,12 @@ fn materialize_remote_outputs(
     }
 
     for entry in &staged {
+        if let Some(pm) = pipelined_emitted
+            && entry.rel_path == pm.rel_path
+            && entry.digest == pm.digest
+        {
+            continue;
+        }
         let dest = mapping.emit_root.join(&entry.rel_path);
         let dest_parent = dest
             .parent()
@@ -2270,6 +2494,12 @@ fn materialize_remote_outputs(
 
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
     for entry in &staged {
+        if let Some(pm) = pipelined_emitted
+            && entry.rel_path == pm.rel_path
+            && entry.digest == pm.digest
+        {
+            continue;
+        }
         if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib)
             && let Err(err) = dag_store.record(entry.digest, direct_dep_entries)
         {
@@ -2282,7 +2512,12 @@ fn materialize_remote_outputs(
         }
     }
 
-    let stderr = rewrite_stderr(&result.stderr, mapping);
+    let mut stderr = rewrite_stderr(&result.stderr, mapping);
+    if stream_stdio
+        && let Some(pm) = pipelined_emitted
+    {
+        stderr = strip_emitted_metadata_json_line(&stderr, &pm.rewritten_artifact_path);
+    }
     Ok(WrapOutput {
         exit_code: result.exit_code,
         stdout: result.stdout.clone(),
@@ -2350,6 +2585,8 @@ async fn finalize_remote_success(
         client_env,
         dag_store,
         direct_dep_entries,
+        None,
+        false,
     )
 }
 
@@ -2706,6 +2943,7 @@ mod tests {
             false,
             &dag_store,
             Some(&dag_ctx),
+            None,
             None,
         )
         .await
@@ -3226,5 +3464,30 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn wrap_strip_emitted_metadata_json_line_removes_only_matching_metadata() {
+        let meta_match = r#"{"$message_type":"artifact","artifact":"/work/target/debug/deps/libfoo.rmeta","emit":"metadata"}"#;
+        let meta_other = r#"{"$message_type":"artifact","artifact":"/work/target/debug/deps/libbar.rmeta","emit":"metadata"}"#;
+        let link_line = r#"{"$message_type":"artifact","artifact":"/work/target/debug/deps/libfoo.rlib","emit":"link"}"#;
+        let diag_line = r#"{"$message_type":"diagnostic","message":"unused variable"}"#;
+        let plain_line = "warning: something else";
+
+        let input = format!("{meta_match}\n{diag_line}\n{meta_other}\n{link_line}\n{plain_line}\n");
+        let stripped = strip_emitted_metadata_json_line(
+            input.as_bytes(),
+            "/work/target/debug/deps/libfoo.rmeta",
+        );
+        let expected = format!("{diag_line}\n{meta_other}\n{link_line}\n{plain_line}\n");
+        assert_eq!(String::from_utf8(stripped).unwrap(), expected);
+
+        // Preserves absence of trailing newline on remaining lines.
+        let no_trail = format!("{meta_match}\n{link_line}");
+        let stripped_no_trail = strip_emitted_metadata_json_line(
+            no_trail.as_bytes(),
+            "/work/target/debug/deps/libfoo.rmeta",
+        );
+        assert_eq!(String::from_utf8(stripped_no_trail).unwrap(), link_line);
     }
 }

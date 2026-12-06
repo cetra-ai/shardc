@@ -12,7 +12,7 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify, oneshot, watch};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
@@ -104,10 +104,24 @@ pub enum DaemonResponse {
         glibc: Option<(u32, u32)>,
     },
     HashedFiles { digests: Vec<Option<String>> },
+    ExecuteRemotePipelinedMetadata {
+        rel_path: String,
+        digest: String,
+        size_bytes: u64,
+        json_artifact_line: Vec<u8>,
+    },
     ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
     ShutdownAck,
     Error { message: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct PipelinedMetadataDelivery {
+    pub rel_path: String,
+    pub digest: String,
+    pub data: Vec<u8>,
+    pub json_artifact_line: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -893,17 +907,46 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 Finished(RemotePipelineOutcome),
             }
 
-            let selected = tokio::select! {
-                biased;
-                () = wait_for_uds_eof(&mut read_half) => SelectOutcome::Cancelled,
-                res = execute_remote_pipeline(
-                    &state,
-                    &coordinator_url,
-                    exec_req,
-                    &action_key,
-                    &input_blob_paths,
-                    local_claim,
-                ) => SelectOutcome::Finished(res),
+            let (pm_tx, mut pm_rx) = mpsc::channel::<PipelinedMetadataDelivery>(4);
+            let mut pm_closed = false;
+            let pipeline_fut = execute_remote_pipeline(
+                &state,
+                &coordinator_url,
+                exec_req,
+                &action_key,
+                &input_blob_paths,
+                local_claim,
+                Some(pm_tx),
+            );
+            tokio::pin!(pipeline_fut);
+
+            let selected = loop {
+                tokio::select! {
+                    biased;
+                    () = wait_for_uds_eof(&mut read_half) => break SelectOutcome::Cancelled,
+                    res = &mut pipeline_fut => break SelectOutcome::Finished(res),
+                    msg = pm_rx.recv(), if !pm_closed => match msg {
+                        Some(pm) => {
+                            let resp = DaemonResponse::ExecuteRemotePipelinedMetadata {
+                                rel_path: pm.rel_path,
+                                digest: pm.digest.clone(),
+                                size_bytes: pm.data.len() as u64,
+                                json_artifact_line: pm.json_artifact_line,
+                            };
+                            if write_json_frame(&mut write_half, &resp).await.is_err() {
+                                return Ok(());
+                            }
+                            let mut single_blob = HashMap::with_capacity(1);
+                            single_blob.insert(pm.digest, pm.data);
+                            if write_binary_blobs(&mut write_half, &single_blob).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                        None => {
+                            pm_closed = true;
+                        }
+                    }
+                }
             };
 
             match selected {
@@ -1013,6 +1056,7 @@ enum RemotePipelineOutcome {
     },
 }
 
+#[derive(Debug)]
 enum OutputDownloadError {
     NotFound(String),
     Transport(tonic::Status),
@@ -1120,6 +1164,7 @@ async fn execute_remote_pipeline(
     action_key: &str,
     input_blob_paths: &HashMap<String, PathBuf>,
     mut local_claim: Option<LocalSlotClaim>,
+    pm_tx: Option<mpsc::Sender<PipelinedMetadataDelivery>>,
 ) -> RemotePipelineOutcome {
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
@@ -1321,6 +1366,7 @@ async fn execute_remote_pipeline(
         };
 
         let mut retry_missing: Option<Vec<String>> = None;
+        let mut pipelined_blobs: HashMap<String, Vec<u8>> = HashMap::new();
         loop {
             let msg = match stream.message().await {
                 Ok(m) => m,
@@ -1341,7 +1387,68 @@ async fn execute_remote_pipeline(
                 Some(execute_event::Event::AcceptedJobId(_)) => {
                     local_claim.take();
                 }
-                Some(execute_event::Event::PipelinedMetadata(_)) => {}
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    local_claim.take();
+                    let Some(meta) = pm.metadata else {
+                        continue;
+                    };
+                    if CasStore::validate_digest(&meta.digest).is_err() {
+                        tracing::warn!(
+                            digest = %meta.digest,
+                            "ignoring pipelined metadata with invalid digest"
+                        );
+                        continue;
+                    }
+                    let inline_res = verify_inline_blobs(ev.inline_blobs);
+                    let data_opt = match inline_res {
+                        Ok(mut map) => {
+                            if let Some(bytes) = map.remove(&meta.digest)
+                                && bytes.len() as u64 == meta.size_bytes
+                            {
+                                Some(bytes)
+                            } else {
+                                match download_verified_blob(
+                                    &cas_client,
+                                    &meta.digest,
+                                    meta.size_bytes,
+                                )
+                                .await
+                                {
+                                    Ok(bytes) => Some(bytes),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            digest = %meta.digest,
+                                            error = ?err,
+                                            "failed downloading pipelined metadata blob"
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                digest = %meta.digest,
+                                error = %err,
+                                "pipelined inline metadata verification failed"
+                            );
+                            None
+                        }
+                    };
+                    if let Some(data) = data_opt {
+                        pipelined_blobs.insert(meta.digest.clone(), data.clone());
+                        if let Some(ref tx) = pm_tx {
+                            let _ = tx
+                                .send(PipelinedMetadataDelivery {
+                                    rel_path: meta.rel_path,
+                                    digest: meta.digest,
+                                    data,
+                                    json_artifact_line: pm.json_artifact_line,
+                                })
+                                .await;
+                        }
+                    }
+                }
                 Some(execute_event::Event::MissingBlobs(missing)) => {
                     retry_missing = Some(missing.digests);
                     break;
@@ -1349,7 +1456,7 @@ async fn execute_remote_pipeline(
                 Some(execute_event::Event::Completed(result)) => {
                     local_claim.take();
                     if result.exit_code == 0 {
-                        let preloaded = match verify_inline_blobs(ev.inline_blobs) {
+                        let mut preloaded = match verify_inline_blobs(ev.inline_blobs) {
                             Ok(map) => map,
                             Err(err) => {
                                 return RemotePipelineOutcome::Fallback {
@@ -1359,6 +1466,9 @@ async fn execute_remote_pipeline(
                                 };
                             }
                         };
+                        for (digest, data) in pipelined_blobs {
+                            preloaded.entry(digest).or_insert(data);
+                        }
                         match download_action_outputs(&cas_client, &result, preloaded).await {
                             Ok(output_blobs) => {
                                 return RemotePipelineOutcome::Completed {
@@ -1985,6 +2095,24 @@ impl DaemonClient {
         input_blob_paths: &HashMap<String, PathBuf>,
         colocated_worker: bool,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
+        self.execute_remote_streaming(
+            coordinator_url,
+            req,
+            input_blob_paths,
+            colocated_worker,
+            None,
+        )
+        .await
+    }
+
+    pub async fn execute_remote_streaming(
+        &self,
+        coordinator_url: &str,
+        req: &ExecuteRequest,
+        input_blob_paths: &HashMap<String, PathBuf>,
+        colocated_worker: bool,
+        on_pipelined: Option<mpsc::Sender<PipelinedMetadataDelivery>>,
+    ) -> anyhow::Result<RemoteDaemonOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -2006,32 +2134,55 @@ impl DaemonClient {
         )
         .await?;
 
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::ExecuteRemoteResult { outcome } => match outcome {
-                RemoteDaemonOutcomeWire::Completed {
-                    result,
-                    output_blob_count,
-                    from_action_cache,
+        loop {
+            match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+                DaemonResponse::ExecuteRemotePipelinedMetadata {
+                    rel_path,
+                    digest,
+                    size_bytes,
+                    json_artifact_line,
                 } => {
-                    let action_result = ActionResult::decode(result.prost_bytes.as_slice())
-                        .context("failed to decode ActionResult from daemon")?;
-                    let output_blobs = if output_blob_count > 0 {
-                        read_binary_blobs(&mut stream, output_blob_count).await?
-                    } else {
-                        HashMap::new()
-                    };
-                    Ok(RemoteDaemonOutcome::Completed {
-                        result: action_result,
-                        output_blobs,
+                    let mut blobs = read_binary_blobs(&mut stream, 1).await?;
+                    if let Some(ref tx) = on_pipelined
+                        && let Some(data) = blobs.remove(&digest)
+                        && data.len() as u64 == size_bytes
+                    {
+                        let _ = tx
+                            .send(PipelinedMetadataDelivery {
+                                rel_path,
+                                digest,
+                                data,
+                                json_artifact_line,
+                            })
+                            .await;
+                    }
+                }
+                DaemonResponse::ExecuteRemoteResult { outcome } => match outcome {
+                    RemoteDaemonOutcomeWire::Completed {
+                        result,
+                        output_blob_count,
                         from_action_cache,
-                    })
-                }
-                RemoteDaemonOutcomeWire::Fallback { reason } => {
-                    Ok(RemoteDaemonOutcome::Fallback { reason })
-                }
-            },
-            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+                    } => {
+                        let action_result = ActionResult::decode(result.prost_bytes.as_slice())
+                            .context("failed to decode ActionResult from daemon")?;
+                        let output_blobs = if output_blob_count > 0 {
+                            read_binary_blobs(&mut stream, output_blob_count).await?
+                        } else {
+                            HashMap::new()
+                        };
+                        return Ok(RemoteDaemonOutcome::Completed {
+                            result: action_result,
+                            output_blobs,
+                            from_action_cache,
+                        });
+                    }
+                    RemoteDaemonOutcomeWire::Fallback { reason } => {
+                        return Ok(RemoteDaemonOutcome::Fallback { reason });
+                    }
+                },
+                DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+                other => anyhow::bail!("unexpected daemon response: {other:?}"),
+            }
         }
     }
 

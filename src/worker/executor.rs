@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use walkdir::WalkDir;
 
 use crate::proto::{
@@ -37,6 +37,13 @@ pub enum ExecutionOutcome {
     ExecutionError(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct PipelinedMetadataEmit {
+    pub metadata: OutputFile,
+    pub json_artifact_line: Vec<u8>,
+    pub inline_blob: Option<InlineBlob>,
+}
+
 pub struct ExecutionContext {
     pub job_id: String,
     pub rustc_bin: PathBuf,
@@ -45,6 +52,75 @@ pub struct ExecutionContext {
     pub normalized_env: Vec<EnvVar>,
     pub timeout: Duration,
     pub jobserver_fifo: Option<PathBuf>,
+    pub pipelined_tx: Option<tokio::sync::mpsc::Sender<PipelinedMetadataEmit>>,
+}
+
+pub fn should_pipeline_rmeta(normalized_args: &[String]) -> bool {
+    let mut has_json_artifacts = false;
+    let mut has_emit_metadata = false;
+    let mut has_emit_link = false;
+
+    let mut i = 0;
+    while i < normalized_args.len() {
+        let arg = &normalized_args[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--json=") {
+            if val.split(',').any(|t| t == "artifacts") {
+                has_json_artifacts = true;
+            }
+        } else if arg == "--json" {
+            if let Some(val) = normalized_args.get(i + 1)
+                && val != "--"
+            {
+                if val.split(',').any(|t| t == "artifacts") {
+                    has_json_artifacts = true;
+                }
+                i += 1;
+            }
+        } else if let Some(val) = arg.strip_prefix("--emit=") {
+            for tok in val.split(',') {
+                let kind = tok.split('=').next().unwrap_or(tok);
+                if kind == "metadata" {
+                    has_emit_metadata = true;
+                } else if kind == "link" {
+                    has_emit_link = true;
+                }
+            }
+        } else if arg == "--emit"
+            && let Some(val) = normalized_args.get(i + 1)
+            && val != "--"
+        {
+            for tok in val.split(',') {
+                let kind = tok.split('=').next().unwrap_or(tok);
+                if kind == "metadata" {
+                    has_emit_metadata = true;
+                } else if kind == "link" {
+                    has_emit_link = true;
+                }
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+
+    has_json_artifacts && has_emit_metadata && has_emit_link
+}
+
+fn relative_slash_path(base: &Path, target: &Path) -> Option<String> {
+    let rel = target.strip_prefix(base).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg.to_str()?),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 #[async_trait::async_trait]
@@ -279,10 +355,113 @@ impl Executor for LocalProcessExecutor {
             let mut buf = Vec::new();
             stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
         });
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
-        });
+        let pipelined_tx = if should_pipeline_rmeta(&ctx.normalized_args) {
+            ctx.pipelined_tx
+        } else {
+            drop(ctx.pipelined_tx);
+            None
+        };
+        let pipelined_uploaded_digests: Arc<std::sync::Mutex<HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let stderr_task = if let Some(pipelined_tx) = pipelined_tx {
+            let emit_dir = ctx.sandbox.emit_dir.clone();
+            let sandbox_root = sandbox_root_str.to_string();
+            let uploader_c = Arc::clone(&cas_uploader);
+            let uploaded_digests_c = Arc::clone(&pipelined_uploaded_digests);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr_pipe);
+                let mut stderr_raw = Vec::new();
+                let mut line_buf = Vec::new();
+                loop {
+                    line_buf.clear();
+                    let n = reader.read_until(b'\n', &mut line_buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    stderr_raw.extend_from_slice(&line_buf);
+                    let trimmed = line_buf.trim_ascii();
+                    if !trimmed.starts_with(b"{") {
+                        continue;
+                    }
+                    let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+                        continue;
+                    };
+                    if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact")
+                        || val.get("emit").and_then(|v| v.as_str()) != Some("metadata")
+                    {
+                        continue;
+                    }
+                    let Some(artifact_str) = val.get("artifact").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if !artifact_str.ends_with(".rmeta") {
+                        continue;
+                    }
+                    let artifact_path = Path::new(artifact_str);
+                    let Some(rel_path) = relative_slash_path(&emit_dir, artifact_path) else {
+                        continue;
+                    };
+                    let data = match tokio::fs::read(artifact_path).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            tracing::debug!(
+                                path = %artifact_path.display(),
+                                error = %e,
+                                "failed reading pipelined .rmeta artifact"
+                            );
+                            continue;
+                        }
+                    };
+                    let digest = blake3::hash(&data).to_hex().to_string();
+                    let size_bytes = data.len() as u64;
+                    let inline_blob = if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
+                        Some(InlineBlob {
+                            digest: digest.clone(),
+                            data,
+                        })
+                    } else {
+                        if let Err(e) = uploader_c
+                            .upload_blobs(vec![(digest.clone(), data)])
+                            .await
+                        {
+                            tracing::debug!(
+                                %digest,
+                                error = %e,
+                                "failed uploading pipelined .rmeta artifact"
+                            );
+                            continue;
+                        }
+                        uploaded_digests_c
+                            .lock()
+                            .expect("pipelined_uploaded_digests mutex poisoned")
+                            .insert(digest.clone());
+                        None
+                    };
+                    let json_artifact_line = normalize_worker_stderr(&line_buf, &sandbox_root);
+                    if let Err(e) = pipelined_tx
+                        .send(PipelinedMetadataEmit {
+                            metadata: OutputFile {
+                                rel_path,
+                                digest,
+                                size_bytes,
+                                is_executable: false,
+                            },
+                            json_artifact_line,
+                            inline_blob,
+                        })
+                        .await
+                    {
+                        tracing::debug!(error = %e, "failed sending pipelined metadata event");
+                    }
+                }
+                Ok::<Vec<u8>, std::io::Error>(stderr_raw)
+            })
+        } else {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
+            })
+        };
         let mut pg_guard = ProcessGroupGuard::new(
             pid,
             stdout_task.abort_handle(),
@@ -449,6 +628,10 @@ impl Executor for LocalProcessExecutor {
         }
         emitted.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let already_uploaded = pipelined_uploaded_digests
+            .lock()
+            .expect("pipelined_uploaded_digests mutex poisoned")
+            .clone();
         let escaped_sandbox = sandbox_root_str.replace(' ', "\\ ");
         let mut seen_digests = HashSet::new();
         let mut inline_outputs: Vec<InlineBlob> = Vec::new();
@@ -490,7 +673,7 @@ impl Executor for LocalProcessExecutor {
                         digest: digest.clone(),
                         data,
                     });
-                } else {
+                } else if !already_uploaded.contains(&digest) {
                     to_upload.push((digest.clone(), data));
                 }
             }
@@ -622,6 +805,7 @@ mod tests {
                     normalized_env: Vec::new(),
                     timeout: Duration::from_secs(30),
                     jobserver_fifo: None,
+                    pipelined_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -703,6 +887,7 @@ mod tests {
                     normalized_env: Vec::new(),
                     timeout: Duration::from_secs(30),
                     jobserver_fifo: None,
+                    pipelined_tx: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -760,6 +945,7 @@ mod tests {
                     normalized_env: Vec::new(),
                     timeout: Duration::from_millis(150),
                     jobserver_fifo: None,
+                    pipelined_tx: None,
                 },
                 cancel_rx,
                 uploader,
@@ -824,6 +1010,7 @@ mod tests {
                     ],
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: Some(fifo_path.clone()),
+                    pipelined_tx: None,
                 },
                 cancel_rx,
                 uploader,
@@ -959,6 +1146,7 @@ mod tests {
                     normalized_env: Vec::new(),
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: None,
+                    pipelined_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1023,6 +1211,7 @@ mod tests {
                     normalized_env: Vec::new(),
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: None,
+                    pipelined_tx: None,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -1065,6 +1254,7 @@ mod tests {
                     normalized_env: Vec::new(),
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: None,
+                    pipelined_tx: None,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -1083,5 +1273,224 @@ mod tests {
         let batches = uploader_mixed.batches.lock().unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].len(), 1);
+    }
+
+    #[test]
+    fn executor_should_pipeline_rmeta_detection() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(should_pipeline_rmeta(&s(&[
+            "--json=diagnostic-rendered-ansi,artifacts",
+            "--emit=dep-info,metadata,link",
+        ])));
+        assert!(should_pipeline_rmeta(&s(&[
+            "--json",
+            "artifacts",
+            "--emit",
+            "dep-info,metadata=foo.rmeta,link",
+        ])));
+        assert!(!should_pipeline_rmeta(&s(&[
+            "--json=artifacts",
+            "--emit=dep-info,metadata",
+        ])));
+        assert!(!should_pipeline_rmeta(&s(&[
+            "--emit=dep-info,metadata,link",
+            "--",
+            "--json=artifacts",
+        ])));
+        assert!(!should_pipeline_rmeta(&s(&[
+            "--json=artifacts",
+            "--",
+            "--emit=metadata,link",
+        ])));
+        assert!(!should_pipeline_rmeta(&s(&[
+            "--json=diagnostic-short",
+            "--emit=metadata,link",
+        ])));
+    }
+
+    #[tokio::test]
+    async fn executor_emits_pipelined_metadata_during_real_rustc_build() {
+        let toolchains = discover_toolchains();
+        let tc = toolchains
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let src = b"pub fn mul(a: i32, b: i32) -> i32 { a * b }\n";
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, src, Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "job_pipe",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let sandbox_str = sb.job_dir.to_string_lossy().to_string();
+
+        let uploader = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_pipe".to_string(),
+                    rustc_bin: tc.rustc_bin,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "pipe_lib".to_string(),
+                        "--crate-type".to_string(),
+                        "rlib".to_string(),
+                        "--emit=dep-info,metadata,link".to_string(),
+                        "--error-format=json".to_string(),
+                        "--json=artifacts".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        format!("{CANONICAL_PREFIX}/src/lib.rs"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let (res, inline_outputs) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_eq!(res.exit_code, 0);
+
+        let pm = pm_rx
+            .recv()
+            .await
+            .expect("expected PipelinedMetadataEmit for real rustc build");
+        assert!(pm.metadata.rel_path.ends_with(".rmeta"));
+        let line_str = String::from_utf8(pm.json_artifact_line).unwrap();
+        assert!(!line_str.contains(&sandbox_str));
+        let parsed: serde_json::Value = serde_json::from_str(line_str.trim()).unwrap();
+        assert_eq!(parsed["$message_type"].as_str(), Some("artifact"));
+        assert_eq!(parsed["emit"].as_str(), Some("metadata"));
+        assert_eq!(
+            parsed["artifact"].as_str(),
+            Some(format!("{CANONICAL_PREFIX}/emit/{}", pm.metadata.rel_path).as_str())
+        );
+
+        let inline = pm.inline_blob.expect("small .rmeta should be inlined");
+        assert_eq!(inline.digest, pm.metadata.digest);
+        assert_eq!(inline.data.len() as u64, pm.metadata.size_bytes);
+        assert_eq!(
+            blake3::hash(&inline.data).to_hex().to_string(),
+            pm.metadata.digest
+        );
+        assert!(
+            res.outputs
+                .iter()
+                .any(|o| o.rel_path == pm.metadata.rel_path && o.digest == pm.metadata.digest)
+        );
+        assert!(
+            inline_outputs
+                .iter()
+                .any(|b| b.digest == pm.metadata.digest),
+            "Completed.inline_outputs must remain self-contained"
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_deduplicates_large_pipelined_rmeta_upload() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("fake-rustc-large-rmeta.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\ndd if=/dev/zero bs=1024 count=300 of=\"$out_dir/libbig.rmeta\" 2>/dev/null\ndd if=/dev/urandom bs=1024 count=300 of=\"$out_dir/libbig.rlib\" 2>/dev/null\nprintf '{\"$message_type\":\"artifact\",\"artifact\":\"%s/libbig.rmeta\",\"emit\":\"metadata\"}\\n' \"$out_dir\" >&2\nprintf '{\"$message_type\":\"artifact\",\"artifact\":\"%s/libbig.rlib\",\"emit\":\"link\"}\\n' \"$out_dir\" >&2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_pipe_large", &[]).unwrap();
+        let emit_arg = sb.emit_dir.to_string_lossy().into_owned();
+        let uploader = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_pipe_large".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--emit=metadata,link".to_string(),
+                        "--json=artifacts".to_string(),
+                        emit_arg,
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                },
+                cancel_rx,
+                uploader.clone(),
+            )
+            .await;
+
+        let (res, _) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        let pm = pm_rx.recv().await.expect("expected pipelined large .rmeta");
+        assert!(pm.inline_blob.is_none());
+
+        let rmeta_digest = pm.metadata.digest;
+        let rlib_digest = res
+            .outputs
+            .iter()
+            .find(|o| o.rel_path == "libbig.rlib")
+            .unwrap()
+            .digest
+            .clone();
+
+        let batches = uploader.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[0][0].0, rmeta_digest);
+        assert_eq!(batches[1].len(), 1);
+        assert_eq!(batches[1][0].0, rlib_digest);
     }
 }

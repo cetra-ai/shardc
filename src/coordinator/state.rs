@@ -13,17 +13,21 @@ use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::proto::{
     ActionResult, CancelJob, ClusterStatus, CoordinatorToWorker, ExecuteRequest, GlibcVersion,
-    InlineBlob, ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary,
-    coordinator_to_worker,
+    InlineBlob, JobPipelinedMetadata, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
+    WorkerSummary, coordinator_to_worker,
 };
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
+const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
 
 #[derive(Debug)]
-pub enum JobOutcome {
+pub enum JobEvent {
+    PipelinedMetadata(JobPipelinedMetadata),
     Completed {
         result: ActionResult,
         inline_outputs: Vec<InlineBlob>,
+        #[allow(dead_code)]
+        duration_ms: u64,
     },
     Failed(String),
 }
@@ -33,7 +37,7 @@ pub struct AssignedJob {
     pub job_id: String,
     pub worker_id: String,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
-    pub outcome_rx: oneshot::Receiver<JobOutcome>,
+    pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
 }
 
 #[derive(Debug)]
@@ -68,7 +72,8 @@ struct WorkerSessionEntry {
 struct InFlightJob {
     worker_id: String,
     session_id: u64,
-    outcome_tx: oneshot::Sender<JobOutcome>,
+    event_tx: mpsc::UnboundedSender<JobEvent>,
+    pipelined_sent: u8,
 }
 
 #[derive(Debug, Default)]
@@ -198,7 +203,7 @@ impl CoordinatorState {
                         && existing.session_id == old.session_id
                         && let Some(job) = inner.in_flight_jobs.remove(&job_id)
                     {
-                        senders.push(job.outcome_tx);
+                        senders.push(job.event_tx);
                     }
                 }
             }
@@ -208,8 +213,8 @@ impl CoordinatorState {
         if let Some(old_tx) = old_shutdown_tx {
             let _ = old_tx.send(());
         }
-        for outcome_tx in orphaned_senders {
-            let _ = outcome_tx.send(JobOutcome::Failed("worker session replaced".to_string()));
+        for event_tx in orphaned_senders {
+            let _ = event_tx.send(JobEvent::Failed("worker session replaced".to_string()));
         }
         self.slot_notify.notify_waiters();
     }
@@ -234,14 +239,14 @@ impl CoordinatorState {
                     && existing.session_id == session_id
                     && let Some(job) = inner.in_flight_jobs.remove(&job_id)
                 {
-                    senders.push(job.outcome_tx);
+                    senders.push(job.event_tx);
                 }
             }
             senders
         };
 
-        for outcome_tx in orphaned_senders {
-            let _ = outcome_tx.send(JobOutcome::Failed("worker disconnected".to_string()));
+        for event_tx in orphaned_senders {
+            let _ = event_tx.send(JobEvent::Failed("worker disconnected".to_string()));
         }
         self.slot_notify.notify_waiters();
     }
@@ -307,7 +312,7 @@ impl CoordinatorState {
                             && existing.session_id == old.session_id
                             && let Some(job) = inner.in_flight_jobs.remove(&job_id)
                         {
-                            senders.push(job.outcome_tx);
+                            senders.push(job.event_tx);
                         }
                     }
                     inner
@@ -321,8 +326,8 @@ impl CoordinatorState {
         for stx in shutdown_txs {
             let _ = stx.send(());
         }
-        for outcome_tx in orphaned_senders {
-            let _ = outcome_tx.send(JobOutcome::Failed(
+        for event_tx in orphaned_senders {
+            let _ = event_tx.send(JobEvent::Failed(
                 "worker heartbeat lease expired".to_string(),
             ));
         }
@@ -405,7 +410,7 @@ impl CoordinatorState {
             };
 
             let job_id = Uuid::new_v4().to_string();
-            let (outcome_tx, outcome_rx) = oneshot::channel();
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
@@ -416,14 +421,15 @@ impl CoordinatorState {
                 InFlightJob {
                     worker_id: worker_id.clone(),
                     session_id,
-                    outcome_tx,
+                    event_tx,
+                    pipelined_sent: 0,
                 },
             );
             return AssignDecision::Assigned(AssignedJob {
                 job_id,
                 worker_id,
                 worker_tx,
-                outcome_rx,
+                event_rx,
             });
         }
 
@@ -470,8 +476,36 @@ impl CoordinatorState {
         }
     }
 
-    pub fn finish_job(&self, session_id: u64, job_id: &str, outcome: JobOutcome) {
-        let outcome_tx = {
+    pub fn emit_pipelined_metadata(&self, session_id: u64, pm: JobPipelinedMetadata) {
+        let event_tx = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let RegistryInner {
+                workers,
+                in_flight_jobs,
+                ..
+            } = &mut *inner;
+            let Some(job) = in_flight_jobs.get_mut(&pm.job_id) else {
+                return;
+            };
+            if job.session_id != session_id {
+                return;
+            }
+            if let Some(worker) = workers.get_mut(&job.worker_id)
+                && worker.session_id == session_id
+            {
+                worker.last_heartbeat = Instant::now();
+            }
+            if job.pipelined_sent >= MAX_PIPELINED_EVENTS_PER_JOB {
+                return;
+            }
+            job.pipelined_sent += 1;
+            job.event_tx.clone()
+        };
+        let _ = event_tx.send(JobEvent::PipelinedMetadata(pm));
+    }
+
+    pub fn finish_job(&self, session_id: u64, job_id: &str, event: JobEvent) {
+        let event_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let Some(existing) = inner.in_flight_jobs.get(job_id) else {
                 return;
@@ -486,10 +520,10 @@ impl CoordinatorState {
                 worker.active_jobs.remove(job_id);
                 worker.last_heartbeat = Instant::now();
             }
-            job.outcome_tx
+            job.event_tx
         };
 
-        let _ = outcome_tx.send(outcome);
+        let _ = event_tx.send(event);
         self.slot_notify.notify_waiters();
     }
 

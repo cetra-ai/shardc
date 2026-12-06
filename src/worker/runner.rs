@@ -17,13 +17,14 @@ use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
     DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
-    InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
+    InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError, JobPipelinedMetadata,
     MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, ToolchainInfo, UpdateToolchains,
     WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker,
     worker_to_coordinator,
 };
 use crate::worker::executor::{
     ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploader,
+    PipelinedMetadataEmit,
 };
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
@@ -875,6 +876,27 @@ async fn run_assigned_job(
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader { cas_client });
+    let (pipelined_tx, mut pipelined_rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
+    let out_tx_c = out_tx.clone();
+    let job_id_c = job_id.clone();
+    let forwarder_task = tokio::spawn(async move {
+        while let Some(pm) = pipelined_rx.recv().await {
+            let msg = WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                    JobPipelinedMetadata {
+                        job_id: job_id_c.clone(),
+                        metadata: Some(pm.metadata),
+                        json_artifact_line: pm.json_artifact_line,
+                        inline_blob: pm.inline_blob,
+                    },
+                )),
+            };
+            if out_tx_c.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let start = Instant::now();
     let outcome = executor
         .execute(
@@ -886,6 +908,7 @@ async fn run_assigned_job(
                 normalized_env: req.normalized_env,
                 timeout: job_timeout,
                 jobserver_fifo: Some(lease.fifo_path().to_path_buf()),
+                pipelined_tx: Some(pipelined_tx),
             },
             cancel_rx,
             uploader,
@@ -894,8 +917,14 @@ async fn run_assigned_job(
     let duration_ms = start.elapsed().as_millis() as u64;
 
     match &outcome {
-        ExecutionOutcome::Completed { .. } => lease.release_normal(),
-        ExecutionOutcome::ExecutionError(_) => lease.release_abnormal(),
+        ExecutionOutcome::Completed { .. } => {
+            lease.release_normal();
+            let _ = forwarder_task.await;
+        }
+        ExecutionOutcome::ExecutionError(_) => {
+            lease.release_abnormal();
+            forwarder_task.abort();
+        }
     }
 
     let removed_cancel = remove_cancel(&active_cancels, &job_id);
