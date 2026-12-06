@@ -1,0 +1,1908 @@
+use std::collections::{HashMap, HashSet};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use prost::Message;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::unix::OwnedReadHalf;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, oneshot, watch};
+use tonic::Code;
+use tonic::transport::{Channel, Endpoint};
+
+use crate::action_key::compute_action_key;
+use crate::cas::{CasStore, decompress_chunk, encode_blob_chunks};
+use crate::client::cache::{
+    CachedToolchainProbe, FileHashCache, ProbeCache, prune_expired_dag_files,
+};
+use crate::config::Config;
+use crate::jobserver::EpochJobserver;
+use crate::proto::cas_service_client::CasServiceClient;
+use crate::proto::execution_service_client::ExecutionServiceClient;
+use crate::proto::{
+    ActionResult, ClusterStatus, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
+    GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, InputKind,
+    MAX_GRPC_MESSAGE_BYTES, execute_event,
+};
+
+const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
+const MAX_BLOB_DIGEST_BYTES: usize = 1024;
+const MAX_BINARY_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const FILE_HASH_CACHE_MAX_ENTRIES: usize = 50_000;
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
+const DAG_PRUNE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+const CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const SPAWN_POLL_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum DaemonRequest {
+    AcquireLocalPermit,
+    ReleaseLocalPermit {
+        signal_killed: bool,
+    },
+    ProbeDriver {
+        rustc_path: PathBuf,
+        cwd: PathBuf,
+        client_env: HashMap<String, String>,
+    },
+    HashFiles {
+        paths: Vec<PathBuf>,
+    },
+    ExecuteRemote {
+        coordinator_url: String,
+        request: SerializedExecuteRequest,
+        input_blob_paths: HashMap<String, PathBuf>,
+        colocated_worker: bool,
+    },
+    GetClusterStatus {
+        coordinator_url: String,
+        host_triple: Option<String>,
+        timeout_ms: u64,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SerializedExecuteRequest {
+    pub prost_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SerializedActionResult {
+    pub prost_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum RemoteDaemonOutcomeWire {
+    Completed {
+        result: SerializedActionResult,
+        output_blob_count: u32,
+        from_action_cache: bool,
+    },
+    Fallback {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum DaemonResponse {
+    LocalPermitGranted { fifo_path: PathBuf },
+    LocalPermitReleased,
+    ProbeResult {
+        toolchain: Option<CachedToolchainProbe>,
+        glibc: Option<(u32, u32)>,
+    },
+    HashedFiles { digests: Vec<Option<String>> },
+    ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
+    ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
+    ShutdownAck,
+    Error { message: String },
+}
+
+#[derive(Debug)]
+pub enum RemoteDaemonOutcome {
+    Completed {
+        result: ActionResult,
+        output_blobs: HashMap<String, Vec<u8>>,
+        from_action_cache: bool,
+    },
+    Fallback {
+        reason: String,
+    },
+}
+
+async fn write_json_frame<W, T>(writer: &mut W, msg: &T) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: serde::Serialize,
+{
+    let payload = serde_json::to_vec(msg)?;
+    if payload.len() > MAX_UDS_FRAME_BYTES {
+        anyhow::bail!(
+            "UDS frame size {} exceeds maximum {}",
+            payload.len(),
+            MAX_UDS_FRAME_BYTES
+        );
+    }
+    let len = u32::try_from(payload.len()).context("UDS frame length exceeds u32::MAX")?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn read_json_frame_opt<R, T>(reader: &mut R) -> anyhow::Result<Option<T>>
+where
+    R: AsyncRead + Unpin,
+    T: serde::de::DeserializeOwned,
+{
+    let mut len_buf = [0u8; 4];
+    let mut read_so_far = 0usize;
+    while read_so_far < 4 {
+        let n = reader.read(&mut len_buf[read_so_far..]).await?;
+        if n == 0 {
+            if read_so_far == 0 {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated UDS frame length",
+            )
+            .into());
+        }
+        read_so_far += n;
+    }
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_UDS_FRAME_BYTES {
+        anyhow::bail!(
+            "UDS frame length {len} exceeds maximum {MAX_UDS_FRAME_BYTES}"
+        );
+    }
+
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    let parsed = serde_json::from_slice::<T>(&payload)?;
+    Ok(Some(parsed))
+}
+
+async fn read_json_frame<R, T>(reader: &mut R) -> anyhow::Result<T>
+where
+    R: AsyncRead + Unpin,
+    T: serde::de::DeserializeOwned,
+{
+    read_json_frame_opt(reader)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unexpected EOF reading UDS frame"))
+}
+
+async fn write_binary_blobs<W>(
+    writer: &mut W,
+    blobs: &HashMap<String, Vec<u8>>,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    for (digest, data) in blobs {
+        let digest_bytes = digest.as_bytes();
+        let digest_len = u32::try_from(digest_bytes.len())
+            .context("output blob digest length exceeds u32::MAX")?;
+        let data_len =
+            u64::try_from(data.len()).context("output blob length exceeds u64::MAX")?;
+        writer.write_all(&digest_len.to_be_bytes()).await?;
+        writer.write_all(digest_bytes).await?;
+        writer.write_all(&data_len.to_be_bytes()).await?;
+        writer.write_all(data).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn read_binary_blobs<R>(
+    reader: &mut R,
+    count: u32,
+) -> anyhow::Result<HashMap<String, Vec<u8>>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut blobs = HashMap::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut digest_len_buf = [0u8; 4];
+        reader.read_exact(&mut digest_len_buf).await?;
+        let digest_len = u32::from_be_bytes(digest_len_buf) as usize;
+        if digest_len > MAX_BLOB_DIGEST_BYTES {
+            anyhow::bail!(
+                "binary blob digest length {digest_len} exceeds maximum {MAX_BLOB_DIGEST_BYTES}"
+            );
+        }
+        let mut digest_bytes = vec![0u8; digest_len];
+        reader.read_exact(&mut digest_bytes).await?;
+        let digest =
+            String::from_utf8(digest_bytes).context("invalid UTF-8 in binary blob digest")?;
+
+        let mut data_len_buf = [0u8; 8];
+        reader.read_exact(&mut data_len_buf).await?;
+        let data_len_u64 = u64::from_be_bytes(data_len_buf);
+        if data_len_u64 > MAX_BINARY_BLOB_BYTES {
+            anyhow::bail!(
+                "binary blob size {data_len_u64} exceeds maximum {MAX_BINARY_BLOB_BYTES}"
+            );
+        }
+        let data_len = usize::try_from(data_len_u64)
+            .context("binary blob size exceeds platform usize")?;
+        let mut data = vec![0u8; data_len];
+        reader.read_exact(&mut data).await?;
+        blobs.insert(digest, data);
+    }
+    Ok(blobs)
+}
+
+async fn wait_for_uds_eof(read_half: &mut OwnedReadHalf) {
+    let mut buf = [0u8; 64];
+    loop {
+        match read_half.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
+    }
+}
+
+fn normalize_socket_parent(socket_path: &Path) -> PathBuf {
+    socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+struct SocketFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for SocketFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct DaemonState {
+    jobserver: EpochJobserver,
+    hash_cache: Arc<FileHashCache>,
+    probe_cache: ProbeCache,
+    channels: Mutex<HashMap<String, Channel>>,
+    active_conns: AtomicUsize,
+    last_activity: std::sync::Mutex<Instant>,
+    rpc_shutdown_tx: watch::Sender<bool>,
+}
+
+impl DaemonState {
+    async fn get_or_connect_channel(&self, coordinator_url: &str) -> anyhow::Result<Channel> {
+        {
+            let guard = self.channels.lock().await;
+            if let Some(ch) = guard.get(coordinator_url) {
+                return Ok(ch.clone());
+            }
+        }
+
+        let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
+            .connect_timeout(CHANNEL_CONNECT_TIMEOUT);
+        let channel = endpoint
+            .connect()
+            .await
+            .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+
+        let mut guard = self.channels.lock().await;
+        let entry = guard
+            .entry(coordinator_url.to_string())
+            .or_insert_with(|| channel.clone());
+        Ok(entry.clone())
+    }
+
+    async fn evict_channel(&self, coordinator_url: &str) {
+        let mut guard = self.channels.lock().await;
+        guard.remove(coordinator_url);
+    }
+}
+
+struct ConnGuard {
+    state: Arc<DaemonState>,
+}
+
+impl ConnGuard {
+    fn new(state: Arc<DaemonState>) -> Self {
+        state.active_conns.fetch_add(1, Ordering::SeqCst);
+        *state
+            .last_activity
+            .lock()
+            .expect("daemon last_activity mutex poisoned") = Instant::now();
+        Self { state }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        *self
+            .state
+            .last_activity
+            .lock()
+            .expect("daemon last_activity mutex poisoned") = Instant::now();
+        self.state.active_conns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub async fn run_daemon(
+    config: &Config,
+    socket_override: Option<&Path>,
+    idle_timeout_override: Option<u64>,
+) -> anyhow::Result<()> {
+    let socket_path = match socket_override {
+        Some(p) => p.to_path_buf(),
+        None => config.resolved_daemon_socket()?,
+    };
+    let idle_secs = idle_timeout_override.unwrap_or(config.client.daemon_idle_timeout_secs);
+    let idle_timeout = Duration::from_secs(idle_secs);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        let _ = shutdown_tx.send(());
+    });
+
+    run_daemon_with_shutdown(config, socket_path, idle_timeout, shutdown_rx).await
+}
+
+pub async fn run_daemon_with_shutdown(
+    config: &Config,
+    socket_path: PathBuf,
+    idle_timeout: Duration,
+    mut shutdown: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    let socket_parent = normalize_socket_parent(&socket_path);
+    std::fs::create_dir_all(&socket_parent).with_context(|| {
+        format!(
+            "failed to create daemon socket parent directory {}",
+            socket_parent.display()
+        )
+    })?;
+
+    if std::fs::symlink_metadata(&socket_path).is_ok() {
+        if UnixStream::connect(&socket_path).await.is_ok() {
+            anyhow::bail!("daemon already running at {}", socket_path.display());
+        }
+        match std::fs::remove_file(&socket_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to remove stale daemon socket {}",
+                        socket_path.display()
+                    )
+                });
+            }
+        }
+    }
+
+    let budget = config
+        .client
+        .max_local_jobs
+        .map(|n| n as usize)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        });
+    let jobserver = EpochJobserver::new(socket_parent, budget)?;
+
+    let listener = UnixListener::bind(&socket_path).with_context(|| {
+        format!(
+            "failed to bind daemon Unix socket at {}",
+            socket_path.display()
+        )
+    })?;
+    let _socket_guard = SocketFileGuard {
+        path: socket_path.clone(),
+    };
+
+    let dag_dir = config.client_dag_dir();
+    tokio::task::spawn_blocking(move || {
+        let deleted = prune_expired_dag_files(&dag_dir, DAG_PRUNE_MAX_AGE);
+        if deleted > 0 {
+            tracing::debug!(deleted, "pruned expired client DAG files");
+        }
+    });
+
+    let (rpc_shutdown_tx, mut rpc_shutdown_rx) = watch::channel(false);
+    let state = Arc::new(DaemonState {
+        jobserver,
+        hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
+        probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+        channels: Mutex::new(HashMap::new()),
+        active_conns: AtomicUsize::new(0),
+        last_activity: std::sync::Mutex::new(Instant::now()),
+        rpc_shutdown_tx,
+    });
+
+    let tick_interval = idle_timeout
+        .min(Duration::from_secs(1))
+        .max(Duration::from_millis(25));
+    let mut idle_tick = tokio::time::interval(tick_interval);
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        let conn_guard = ConnGuard::new(state.clone());
+                        let conn_state = state.clone();
+                        tokio::spawn(async move {
+                            let _guard = conn_guard;
+                            if let Err(err) = handle_connection(conn_state, stream).await {
+                                tracing::debug!(error = %err, "daemon UDS connection closed");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "daemon UDS accept error");
+                    }
+                }
+            }
+            _ = &mut shutdown => {
+                tracing::info!("daemon received OS shutdown signal");
+                break;
+            }
+            res = rpc_shutdown_rx.changed() => {
+                if res.is_err() || *rpc_shutdown_rx.borrow() {
+                    tracing::info!("daemon received Shutdown RPC");
+                    break;
+                }
+            }
+            _ = idle_tick.tick() => {
+                if state.active_conns.load(Ordering::SeqCst) == 0 {
+                    let elapsed = state
+                        .last_activity
+                        .lock()
+                        .expect("daemon last_activity mutex poisoned")
+                        .elapsed();
+                    if elapsed >= idle_timeout {
+                        tracing::info!(?idle_timeout, "daemon idle timeout reached; shutting down");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyhow::Result<()> {
+    let (mut read_half, mut write_half) = stream.into_split();
+    let Some(req) = read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await? else {
+        return Ok(());
+    };
+
+    match req {
+        DaemonRequest::AcquireLocalPermit => {
+            let lease = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    return Ok(());
+                }
+                res = state.jobserver.acquire() => {
+                    match res {
+                        Ok(lease) => lease,
+                        Err(err) => {
+                            let _ = write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::Error {
+                                    message: format!("failed to acquire local jobserver permit: {err:#}"),
+                                },
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    }
+                }
+            };
+
+            let fifo_path = lease.fifo_path().to_path_buf();
+            if write_json_frame(
+                &mut write_half,
+                &DaemonResponse::LocalPermitGranted { fifo_path },
+            )
+            .await
+            .is_err()
+            {
+                // Dropping `lease` calls `release_abnormal` if UDS write fails.
+                return Ok(());
+            }
+
+            match read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await {
+                Ok(Some(DaemonRequest::ReleaseLocalPermit { signal_killed })) => {
+                    if signal_killed {
+                        lease.release_abnormal();
+                    } else {
+                        lease.release_normal();
+                    }
+                    let _ = write_json_frame(&mut write_half, &DaemonResponse::LocalPermitReleased)
+                        .await;
+                }
+                Ok(Some(other)) => {
+                    lease.release_abnormal();
+                    let _ = write_json_frame(
+                        &mut write_half,
+                        &DaemonResponse::Error {
+                            message: format!(
+                                "unexpected request while holding local permit: {other:?}"
+                            ),
+                        },
+                    )
+                    .await;
+                }
+                Ok(None) | Err(_) => {
+                    lease.release_abnormal();
+                }
+            }
+        }
+
+        DaemonRequest::ReleaseLocalPermit { .. } => {
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::Error {
+                    message: "ReleaseLocalPermit sent without AcquireLocalPermit".to_string(),
+                },
+            )
+            .await?;
+        }
+
+        DaemonRequest::ProbeDriver {
+            rustc_path,
+            cwd,
+            client_env,
+        } => {
+            let toolchain = state
+                .probe_cache
+                .probe_driver(&rustc_path, &cwd, &client_env)
+                .await;
+            let glibc_state = state.clone();
+            let glibc = tokio::task::spawn_blocking(move || {
+                glibc_state
+                    .probe_cache
+                    .cached_glibc()
+                    .map(|g| (g.major, g.minor))
+            })
+            .await
+            .ok()
+            .flatten();
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::ProbeResult { toolchain, glibc },
+            )
+            .await?;
+        }
+
+        DaemonRequest::HashFiles { paths } => {
+            let hash_cache = state.hash_cache.clone();
+            let digests = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .map(|path| hash_cache.hash_file(&path).ok())
+                    .collect::<Vec<Option<String>>>()
+            })
+            .await
+            .context("HashFiles blocking task failed")?;
+            write_json_frame(&mut write_half, &DaemonResponse::HashedFiles { digests }).await?;
+        }
+
+        DaemonRequest::ExecuteRemote {
+            coordinator_url,
+            request,
+            input_blob_paths,
+            colocated_worker,
+        } => {
+            let mut exec_req = match ExecuteRequest::decode(request.prost_bytes.as_slice()) {
+                Ok(r) => r,
+                Err(err) => {
+                    write_json_frame(
+                        &mut write_half,
+                        &DaemonResponse::Error {
+                            message: format!("invalid ExecuteRequest protobuf: {err}"),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            exec_req.local_idle_slots = if colocated_worker {
+                0
+            } else {
+                state.jobserver.free_slots_estimate()
+            };
+            let action_key = compute_action_key(&exec_req);
+
+            enum SelectOutcome {
+                Cancelled,
+                Finished(RemotePipelineOutcome),
+            }
+
+            let selected = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => SelectOutcome::Cancelled,
+                res = execute_remote_pipeline(
+                    &state,
+                    &coordinator_url,
+                    &exec_req,
+                    &action_key,
+                    &input_blob_paths,
+                ) => SelectOutcome::Finished(res),
+            };
+
+            match selected {
+                SelectOutcome::Cancelled => {
+                    tracing::debug!(%action_key, "UDS disconnected during ExecuteRemote; gRPC stream cancelled");
+                    return Ok(());
+                }
+                SelectOutcome::Finished(RemotePipelineOutcome::Completed {
+                    result,
+                    output_blobs,
+                    from_action_cache,
+                }) => {
+                    let output_blob_count = u32::try_from(output_blobs.len())
+                        .context("output blob count exceeds u32::MAX")?;
+                    let resp = DaemonResponse::ExecuteRemoteResult {
+                        outcome: RemoteDaemonOutcomeWire::Completed {
+                            result: SerializedActionResult {
+                                prost_bytes: result.encode_to_vec(),
+                            },
+                            output_blob_count,
+                            from_action_cache,
+                        },
+                    };
+                    write_json_frame(&mut write_half, &resp).await?;
+                    if output_blob_count > 0 {
+                        write_binary_blobs(&mut write_half, &output_blobs).await?;
+                    }
+                }
+                SelectOutcome::Finished(RemotePipelineOutcome::Fallback { reason }) => {
+                    let resp = DaemonResponse::ExecuteRemoteResult {
+                        outcome: RemoteDaemonOutcomeWire::Fallback { reason },
+                    };
+                    write_json_frame(&mut write_half, &resp).await?;
+                }
+            }
+        }
+
+        DaemonRequest::GetClusterStatus {
+            coordinator_url,
+            host_triple,
+            timeout_ms,
+        } => {
+            let fut = async {
+                let channel = state.get_or_connect_channel(&coordinator_url).await?;
+                let mut client = ExecutionServiceClient::new(channel)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+                match client
+                    .get_cluster_status(GetClusterStatusRequest { host_triple })
+                    .await
+                {
+                    Ok(resp) => Ok::<_, anyhow::Error>(resp.into_inner()),
+                    Err(status) => {
+                        if is_transport_status(&status) {
+                            state.evict_channel(&coordinator_url).await;
+                        }
+                        Err(status.into())
+                    }
+                }
+            };
+
+            let prost_bytes =
+                match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+                    Ok(Ok(status)) => Some(status.encode_to_vec()),
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            %coordinator_url,
+                            error = %err,
+                            "GetClusterStatus RPC failed"
+                        );
+                        None
+                    }
+                    Err(_elapsed) => {
+                        tracing::debug!(
+                            %coordinator_url,
+                            timeout_ms,
+                            "GetClusterStatus timed out"
+                        );
+                        state.evict_channel(&coordinator_url).await;
+                        None
+                    }
+                };
+
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::ClusterStatusResult { prost_bytes },
+            )
+            .await?;
+        }
+
+        DaemonRequest::Shutdown => {
+            let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
+            let _ = state.rpc_shutdown_tx.send(true);
+        }
+    }
+
+    Ok(())
+}
+
+enum RemotePipelineOutcome {
+    Completed {
+        result: ActionResult,
+        output_blobs: HashMap<String, Vec<u8>>,
+        from_action_cache: bool,
+    },
+    Fallback {
+        reason: String,
+    },
+}
+
+enum OutputDownloadError {
+    NotFound(String),
+    Transport(tonic::Status),
+    Other(anyhow::Error),
+}
+
+enum UploadError {
+    Transport(tonic::Status),
+    Other(String),
+}
+
+fn is_transport_status(status: &tonic::Status) -> bool {
+    if matches!(
+        status.code(),
+        Code::Unavailable | Code::Unknown | Code::DeadlineExceeded | Code::Aborted
+    ) {
+        return true;
+    }
+    let msg = status.message().to_ascii_lowercase();
+    msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("transport error")
+        || msg.contains("h2 protocol error")
+}
+
+async fn execute_remote_pipeline(
+    state: &DaemonState,
+    coordinator_url: &str,
+    req: &ExecuteRequest,
+    action_key: &str,
+    input_blob_paths: &HashMap<String, PathBuf>,
+) -> RemotePipelineOutcome {
+    let channel = match state.get_or_connect_channel(coordinator_url).await {
+        Ok(ch) => ch,
+        Err(err) => {
+            return RemotePipelineOutcome::Fallback {
+                reason: format!("coordinator connect failed: {err:#}"),
+            };
+        }
+    };
+
+    let mut cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let mut exec_client = ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    // Step 2: Action cache lookup when `!req.no_cache`.
+    if !req.no_cache {
+        match exec_client
+            .get_action_result(GetActionResultRequest {
+                action_key: action_key.to_string(),
+            })
+            .await
+        {
+            Ok(resp) => {
+                let resp = resp.into_inner();
+                if resp.hit
+                    && let Some(result) = resp.result
+                    && result.exit_code == 0
+                {
+                    match download_action_outputs(&cas_client, &result).await {
+                        Ok(output_blobs) => {
+                            return RemotePipelineOutcome::Completed {
+                                result,
+                                output_blobs,
+                                from_action_cache: true,
+                            };
+                        }
+                        Err(OutputDownloadError::NotFound(digest)) => {
+                            tracing::warn!(
+                                %digest,
+                                "action cache output missing from CAS; falling through to Execute"
+                            );
+                        }
+                        Err(OutputDownloadError::Transport(status)) => {
+                            state.evict_channel(coordinator_url).await;
+                            return RemotePipelineOutcome::Fallback {
+                                reason: format!("action cache output download failed: {status}"),
+                            };
+                        }
+                        Err(OutputDownloadError::Other(err)) => {
+                            return RemotePipelineOutcome::Fallback {
+                                reason: format!(
+                                    "action cache output verification failed: {err:#}"
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+            Err(status) => {
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url).await;
+                }
+                return RemotePipelineOutcome::Fallback {
+                    reason: format!("GetActionResult failed: {status}"),
+                };
+            }
+        }
+    }
+
+    // Step 3: FindMissingBlobs + TOCTOU-checked upload for unique regular inputs.
+    let mut seen_digests = HashSet::new();
+    let mut all_digests = Vec::new();
+    for entry in &req.input_manifest {
+        if entry.kind == InputKind::Regular as i32
+            && !entry.digest.is_empty()
+            && seen_digests.insert(entry.digest.clone())
+        {
+            all_digests.push(entry.digest.clone());
+        }
+    }
+
+    if !all_digests.is_empty() {
+        let missing = match cas_client
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: all_digests,
+            })
+            .await
+        {
+            Ok(resp) => resp.into_inner().missing_digests,
+            Err(status) => {
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url).await;
+                }
+                return RemotePipelineOutcome::Fallback {
+                    reason: format!("FindMissingBlobs failed: {status}"),
+                };
+            }
+        };
+
+        if let Err(err) =
+            upload_missing_blobs_from_paths(&mut cas_client, input_blob_paths, &missing).await
+        {
+            match err {
+                UploadError::Transport(status) => {
+                    state.evict_channel(coordinator_url).await;
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("UploadBlob failed: {status}"),
+                    };
+                }
+                UploadError::Other(reason) => {
+                    return RemotePipelineOutcome::Fallback { reason };
+                }
+            }
+        }
+    }
+
+    // Step 4: Up to 2 attempts of streaming Execute.
+    for attempt in 0..2 {
+        let mut stream = match exec_client.execute(req.clone()).await {
+            Ok(resp) => resp.into_inner(),
+            Err(status) => {
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url).await;
+                }
+                return RemotePipelineOutcome::Fallback {
+                    reason: format!("Execute RPC failed: {status}"),
+                };
+            }
+        };
+
+        let mut retry_missing: Option<Vec<String>> = None;
+        loop {
+            let msg = match stream.message().await {
+                Ok(m) => m,
+                Err(status) => {
+                    if is_transport_status(&status) {
+                        state.evict_channel(coordinator_url).await;
+                    }
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("Execute stream error: {status}"),
+                    };
+                }
+            };
+            let Some(ev) = msg else {
+                break;
+            };
+
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => {}
+                Some(execute_event::Event::MissingBlobs(missing)) => {
+                    retry_missing = Some(missing.digests);
+                    break;
+                }
+                Some(execute_event::Event::Completed(result)) => {
+                    if result.exit_code == 0 {
+                        match download_action_outputs(&cas_client, &result).await {
+                            Ok(output_blobs) => {
+                                return RemotePipelineOutcome::Completed {
+                                    result,
+                                    output_blobs,
+                                    from_action_cache: false,
+                                };
+                            }
+                            Err(OutputDownloadError::NotFound(digest)) => {
+                                return RemotePipelineOutcome::Fallback {
+                                    reason: format!("executed output {digest} missing from CAS"),
+                                };
+                            }
+                            Err(OutputDownloadError::Transport(status)) => {
+                                state.evict_channel(coordinator_url).await;
+                                return RemotePipelineOutcome::Fallback {
+                                    reason: format!("executed output download failed: {status}"),
+                                };
+                            }
+                            Err(OutputDownloadError::Other(err)) => {
+                                return RemotePipelineOutcome::Fallback {
+                                    reason: format!(
+                                        "executed output verification failed: {err:#}"
+                                    ),
+                                };
+                            }
+                        }
+                    } else {
+                        return RemotePipelineOutcome::Completed {
+                            result,
+                            output_blobs: HashMap::new(),
+                            from_action_cache: false,
+                        };
+                    }
+                }
+                Some(execute_event::Event::TryLocalReason(reason)) => {
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("coordinator advised TryLocal: {reason}"),
+                    };
+                }
+                Some(execute_event::Event::UnavailableReason(reason)) => {
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("coordinator unavailable: {reason}"),
+                    };
+                }
+                None => {}
+            }
+        }
+
+        if let Some(missing_digests) = retry_missing
+            && attempt == 0
+        {
+            if let Err(err) =
+                upload_missing_blobs_from_paths(&mut cas_client, input_blob_paths, &missing_digests)
+                    .await
+            {
+                match err {
+                    UploadError::Transport(status) => {
+                        state.evict_channel(coordinator_url).await;
+                        return RemotePipelineOutcome::Fallback {
+                            reason: format!("retry UploadBlob failed: {status}"),
+                        };
+                    }
+                    UploadError::Other(reason) => {
+                        return RemotePipelineOutcome::Fallback { reason };
+                    }
+                }
+            }
+            continue;
+        }
+
+        return RemotePipelineOutcome::Fallback {
+            reason: "Execute stream ended without completion".to_string(),
+        };
+    }
+
+    RemotePipelineOutcome::Fallback {
+        reason: "Execute failed after retry".to_string(),
+    }
+}
+
+async fn upload_missing_blobs_from_paths(
+    cas_client: &mut CasServiceClient<Channel>,
+    input_blob_paths: &HashMap<String, PathBuf>,
+    missing_digests: &[String],
+) -> Result<(), UploadError> {
+    for digest in missing_digests {
+        let Some(path) = input_blob_paths.get(digest).cloned() else {
+            return Err(UploadError::Other(format!(
+                "missing local path for input digest {digest}"
+            )));
+        };
+        let expected_digest = digest.clone();
+        let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
+            let bytes = std::fs::read(&path).map_err(|e| {
+                format!(
+                    "failed to read input blob {} for {expected_digest}: {e}",
+                    path.display()
+                )
+            })?;
+            let actual = blake3::hash(&bytes).to_hex().to_string();
+            if actual != expected_digest {
+                return Err(format!(
+                    "TOCTOU digest mismatch for {}: expected {expected_digest}, got {actual}",
+                    path.display()
+                ));
+            }
+            encode_blob_chunks(&expected_digest, &bytes)
+                .map_err(|e| format!("failed to encode chunks for {expected_digest}: {e}"))
+        })
+        .await
+        .map_err(|e| UploadError::Other(format!("upload prep task failed: {e}")))?
+        .map_err(UploadError::Other)?;
+
+        if let Err(status) = cas_client.upload_blob(tokio_stream::iter(chunks)).await {
+            if is_transport_status(&status) {
+                return Err(UploadError::Transport(status));
+            }
+            return Err(UploadError::Other(format!(
+                "UploadBlob failed for {digest}: {status}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn download_action_outputs(
+    cas_client: &CasServiceClient<Channel>,
+    result: &ActionResult,
+) -> Result<HashMap<String, Vec<u8>>, OutputDownloadError> {
+    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    for output in &result.outputs {
+        if let Some(existing) = output_blobs.get(&output.digest) {
+            if existing.len() as u64 != output.size_bytes {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "duplicate output digest {} size mismatch: cached {} vs {}",
+                    output.digest,
+                    existing.len(),
+                    output.size_bytes
+                )));
+            }
+            continue;
+        }
+        let data = download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
+        output_blobs.insert(output.digest.clone(), data);
+    }
+    Ok(output_blobs)
+}
+
+async fn download_verified_blob(
+    cas_client: &CasServiceClient<Channel>,
+    digest: &str,
+    expected_size: u64,
+) -> Result<Vec<u8>, OutputDownloadError> {
+    CasStore::validate_digest(digest).map_err(|e| OutputDownloadError::Other(e.into()))?;
+
+    let mut client = cas_client.clone();
+    let mut stream = match client
+        .download_blob(DownloadBlobRequest {
+            digest: digest.to_string(),
+        })
+        .await
+    {
+        Ok(resp) => resp.into_inner(),
+        Err(status) if status.code() == Code::NotFound => {
+            return Err(OutputDownloadError::NotFound(digest.to_string()));
+        }
+        Err(status) if is_transport_status(&status) => {
+            return Err(OutputDownloadError::Transport(status));
+        }
+        Err(status) => return Err(OutputDownloadError::Other(status.into())),
+    };
+
+    let initial_cap = usize::try_from(expected_size)
+        .unwrap_or(usize::MAX)
+        .min(16 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut chunk_idx = 0usize;
+    let mut declared_total = 0u64;
+    let mut expected_offset = 0u64;
+
+    loop {
+        let maybe_chunk = match stream.message().await {
+            Ok(c) => c,
+            Err(status) if status.code() == Code::NotFound => {
+                return Err(OutputDownloadError::NotFound(digest.to_string()));
+            }
+            Err(status) if is_transport_status(&status) => {
+                return Err(OutputDownloadError::Transport(status));
+            }
+            Err(status) => return Err(OutputDownloadError::Other(status.into())),
+        };
+        let Some(chunk) = maybe_chunk else {
+            break;
+        };
+
+        if chunk_idx == 0 {
+            if chunk.digest != digest {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk 0 digest mismatch: expected {}, got {}",
+                    digest,
+                    chunk.digest
+                )));
+            }
+            if chunk.offset != 0 {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk 0 offset must be 0, got {}",
+                    chunk.offset
+                )));
+            }
+            declared_total = chunk.total_size;
+        } else {
+            if !chunk.digest.is_empty() && chunk.digest != digest {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk {chunk_idx} digest mismatch: expected {}, got {}",
+                    digest,
+                    chunk.digest
+                )));
+            }
+            if chunk.total_size != 0 && chunk.total_size != declared_total {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {}, got {}",
+                    declared_total,
+                    chunk.total_size
+                )));
+            }
+            if declared_total == 0 || chunk.raw_len == 0 {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob unexpected empty or trailing chunk {chunk_idx} for {digest}"
+                )));
+            }
+        }
+
+        if chunk.offset != expected_offset {
+            return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "DownloadBlob non-contiguous offset: expected {}, got {}",
+                expected_offset,
+                chunk.offset
+            )));
+        }
+
+        let raw_len = usize::try_from(chunk.raw_len).map_err(|_| {
+            OutputDownloadError::Other(anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))
+        })?;
+        let raw = decompress_chunk(&chunk.zstd_data, raw_len)
+            .map_err(|e| OutputDownloadError::Other(e.into()))?;
+        let next_offset = expected_offset
+            .checked_add(raw.len() as u64)
+            .ok_or_else(|| {
+                OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob size overflow for {digest}"
+                ))
+            })?;
+        if next_offset > declared_total {
+            return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "DownloadBlob exceeded declared total_size for {digest}: {next_offset} > {declared_total}"
+            )));
+        }
+        buf.extend_from_slice(&raw);
+        expected_offset = next_offset;
+        chunk_idx += 1;
+    }
+
+    if chunk_idx == 0 {
+        return Err(OutputDownloadError::Other(anyhow::anyhow!(
+            "empty DownloadBlob stream for {digest}"
+        )));
+    }
+    if expected_offset != declared_total || expected_offset != expected_size {
+        return Err(OutputDownloadError::Other(anyhow::anyhow!(
+            "DownloadBlob size mismatch for {digest}: got {expected_offset}, declared {declared_total}, expected {expected_size}"
+        )));
+    }
+
+    let actual_digest = blake3::hash(&buf).to_hex().to_string();
+    if actual_digest != digest {
+        return Err(OutputDownloadError::Other(anyhow::anyhow!(
+            "DownloadBlob BLAKE3 mismatch: expected {digest}, got {actual_digest}"
+        )));
+    }
+
+    Ok(buf)
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonClient {
+    socket_path: PathBuf,
+}
+
+#[derive(Debug)]
+pub struct LocalPermitHandle {
+    pub fifo_path: PathBuf,
+    stream: Option<UnixStream>,
+}
+
+impl LocalPermitHandle {
+    pub fn fifo_path(&self) -> &Path {
+        &self.fifo_path
+    }
+
+    pub async fn release(mut self, signal_killed: bool) {
+        if let Some(mut stream) = self.stream.take()
+            && write_json_frame(
+                &mut stream,
+                &DaemonRequest::ReleaseLocalPermit { signal_killed },
+            )
+            .await
+            .is_ok()
+        {
+            let _ = read_json_frame::<_, DaemonResponse>(&mut stream).await;
+        }
+    }
+}
+
+impl DaemonClient {
+    pub async fn connect_or_spawn(config: &Config) -> anyhow::Result<Self> {
+        let socket_path = config.resolved_daemon_socket()?;
+        let idle_secs = config.client.daemon_idle_timeout_secs.to_string();
+        let data_dir = config.data_dir.clone();
+        let max_local_jobs = config.client.max_local_jobs;
+
+        Self::connect_or_spawn_with(socket_path, move |sock| async move {
+            let exe = std::env::current_exe().context("failed to locate current executable")?;
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.arg("daemon")
+                .arg("--socket")
+                .arg(&sock)
+                .arg("--idle-timeout")
+                .arg(&idle_secs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .env_remove("MANY_RUSTS_WRAPPER_MODE")
+                .env_remove("MANY_RUSTS_DISABLE")
+                .env_remove("MANY_RUSTS_CONFIG");
+            if let Some(ref dd) = data_dir {
+                cmd.env("MANY_RUSTS_DATA_DIR", dd);
+            }
+            if let Some(mj) = max_local_jobs {
+                cmd.env("MANY_RUSTS_MAX_LOCAL_JOBS", mj.to_string());
+            }
+            // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon into
+            // its own session so terminal signals sent to a foreground job do not kill it.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.spawn()
+                .context("failed to spawn many-rusts daemon process")?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn connect_or_spawn_with<F, Fut>(
+        socket_path: PathBuf,
+        spawn_fn: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        if UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok(Self { socket_path });
+        }
+
+        let socket_parent = normalize_socket_parent(&socket_path);
+        std::fs::create_dir_all(&socket_parent).with_context(|| {
+            format!(
+                "failed to create daemon socket parent directory {}",
+                socket_parent.display()
+            )
+        })?;
+
+        let lock_path = socket_parent.join("daemon.lock");
+        let _lock_file = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .with_context(|| {
+                    format!("failed to open daemon lockfile {}", lock_path.display())
+                })?;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to lock daemon lockfile {}", lock_path.display())
+                });
+            }
+            Ok(file)
+        })
+        .await
+        .context("daemon lockfile task panicked")??;
+
+        if UnixStream::connect(&socket_path).await.is_ok() {
+            return Ok(Self { socket_path });
+        }
+
+        match std::fs::remove_file(&socket_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to remove stale daemon socket {}",
+                        socket_path.display()
+                    )
+                });
+            }
+        }
+
+        spawn_fn(socket_path.clone()).await?;
+
+        let deadline = tokio::time::Instant::now() + SPAWN_POLL_TIMEOUT;
+        loop {
+            if UnixStream::connect(&socket_path).await.is_ok() {
+                return Ok(Self { socket_path });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "timed out waiting for daemon socket {} to become ready",
+                    socket_path.display()
+                );
+            }
+            tokio::time::sleep(SPAWN_POLL_INTERVAL).await;
+        }
+    }
+
+    pub fn for_socket(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+        }
+    }
+
+    pub async fn acquire_local_permit(&self) -> anyhow::Result<LocalPermitHandle> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(&mut stream, &DaemonRequest::AcquireLocalPermit).await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::LocalPermitGranted { fifo_path } => Ok(LocalPermitHandle {
+                fifo_path,
+                stream: Some(stream),
+            }),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn probe_driver(
+        &self,
+        rustc_path: &Path,
+        cwd: &Path,
+        client_env: &HashMap<String, String>,
+    ) -> anyhow::Result<(Option<CachedToolchainProbe>, Option<GlibcVersion>)> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ProbeDriver {
+                rustc_path: rustc_path.to_path_buf(),
+                cwd: cwd.to_path_buf(),
+                client_env: client_env.clone(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ProbeResult { toolchain, glibc } => Ok((
+                toolchain,
+                glibc.map(|(major, minor)| GlibcVersion { major, minor }),
+            )),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::HashFiles {
+                paths: paths.to_vec(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::HashedFiles { digests } => Ok(digests),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn execute_remote(
+        &self,
+        coordinator_url: &str,
+        req: &ExecuteRequest,
+        input_blob_paths: &HashMap<String, PathBuf>,
+        colocated_worker: bool,
+    ) -> anyhow::Result<RemoteDaemonOutcome> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ExecuteRemote {
+                coordinator_url: coordinator_url.to_string(),
+                request: SerializedExecuteRequest {
+                    prost_bytes: req.encode_to_vec(),
+                },
+                input_blob_paths: input_blob_paths.clone(),
+                colocated_worker,
+            },
+        )
+        .await?;
+
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ExecuteRemoteResult { outcome } => match outcome {
+                RemoteDaemonOutcomeWire::Completed {
+                    result,
+                    output_blob_count,
+                    from_action_cache,
+                } => {
+                    let action_result = ActionResult::decode(result.prost_bytes.as_slice())
+                        .context("failed to decode ActionResult from daemon")?;
+                    let output_blobs = if output_blob_count > 0 {
+                        read_binary_blobs(&mut stream, output_blob_count).await?
+                    } else {
+                        HashMap::new()
+                    };
+                    Ok(RemoteDaemonOutcome::Completed {
+                        result: action_result,
+                        output_blobs,
+                        from_action_cache,
+                    })
+                }
+                RemoteDaemonOutcomeWire::Fallback { reason } => {
+                    Ok(RemoteDaemonOutcome::Fallback { reason })
+                }
+            },
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn get_cluster_status(
+        &self,
+        coordinator_url: &str,
+        host_triple: Option<String>,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<ClusterStatus>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::GetClusterStatus {
+                coordinator_url: coordinator_url.to_string(),
+                host_triple,
+                timeout_ms,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ClusterStatusResult { prost_bytes } => match prost_bytes {
+                Some(bytes) => {
+                    let status = ClusterStatus::decode(bytes.as_slice())
+                        .context("failed to decode ClusterStatus from daemon")?;
+                    Ok(Some(status))
+                }
+                None => Ok(None),
+            },
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(&mut stream, &DaemonRequest::Shutdown).await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ShutdownAck => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::sync::Barrier;
+
+    fn test_config(data_dir: &Path, max_local_jobs: Option<u32>) -> Config {
+        Config {
+            data_dir: Some(data_dir.to_path_buf()),
+            client: crate::config::ClientConfig {
+                max_local_jobs,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn wait_socket_ready(socket_path: &Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if UnixStream::connect(socket_path).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("daemon socket {} never became ready", socket_path.display());
+    }
+
+    #[tokio::test]
+    async fn daemon_permit_acquire_release_and_disconnect_rotates_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("daemon.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let p1 = client.acquire_local_permit().await.unwrap();
+        let p2 = client.acquire_local_permit().await.unwrap();
+        let e0_fifo = p1.fifo_path().to_path_buf();
+        assert_eq!(p2.fifo_path(), e0_fifo.as_path());
+        assert!(e0_fifo.exists());
+
+        // 3rd permit must block while budget 2 is full.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.acquire_local_permit())
+                .await
+                .is_err()
+        );
+
+        // Drop p1 without calling release() -> simulates shim death / abnormal disconnect.
+        drop(p1);
+
+        // Epoch rotates immediately, giving 1 available slot while p2 is draining.
+        let p3 = tokio::time::timeout(Duration::from_secs(2), client.acquire_local_permit())
+            .await
+            .unwrap()
+            .unwrap();
+        let e1_fifo = p3.fifo_path().to_path_buf();
+        assert_ne!(e1_fifo, e0_fifo);
+
+        // 2nd slot in new epoch is blocked until p2 finishes draining.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), client.acquire_local_permit())
+                .await
+                .is_err()
+        );
+
+        // Releasing draining p2 cleanly restores full budget of 2 in the new epoch.
+        p2.release(false).await;
+        let p4 = tokio::time::timeout(Duration::from_secs(2), client.acquire_local_permit())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p4.fifo_path(), e1_fifo.as_path());
+
+        p3.release(false).await;
+        p4.release(false).await;
+
+        // Confirm full budget of 2 is still usable.
+        let a = client.acquire_local_permit().await.unwrap();
+        let b = client.acquire_local_permit().await.unwrap();
+        assert_eq!(a.fifo_path(), e1_fifo.as_path());
+        assert_eq!(b.fifo_path(), e1_fifo.as_path());
+        a.release(false).await;
+        b.release(false).await;
+
+        let _ = shutdown_tx.send(());
+        daemon_task.await.unwrap().unwrap();
+        assert!(!socket_path.exists());
+    }
+
+    #[tokio::test]
+    async fn daemon_probe_and_hash_caches_work_over_uds() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let sysroot_bin = dir.path().join("sysroot").join("bin");
+        let project_dir = dir.path().join("project");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&sysroot_bin).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let sysroot_rustc = sysroot_bin.join("rustc");
+        std::fs::write(&sysroot_rustc, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&sysroot_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_rustc = bin_dir.join("rustc");
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-V")
+    echo "rustc 1.88.0 (6b00bc388 2025-06-23)"
+    ;;
+  "-vV")
+    echo "rustc 1.88.0 (6b00bc388 2025-06-23)"
+    echo "binary: rustc"
+    echo "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc"
+    echo "commit-date: 2025-06-23"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.88.0"
+    echo "LLVM version: 20.1.5"
+    ;;
+  "--print sysroot")
+    echo "{sysroot}"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            sysroot = dir.path().join("sysroot").display(),
+        );
+        std::fs::write(&fake_rustc, script).unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sample_file = project_dir.join("lib.rs");
+        let payload = b"pub fn answer() -> u32 { 42 }\n";
+        std::fs::write(&sample_file, payload).unwrap();
+        let missing_file = project_dir.join("does_not_exist.rs");
+
+        let socket_path = dir.path().join("daemon.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert("HOME".to_string(), home_dir.to_string_lossy().into_owned());
+
+        let (probe1, glibc1) = client
+            .probe_driver(Path::new("rustc"), &project_dir, &env)
+            .await
+            .unwrap();
+        let probe1 = probe1.expect("fake rustc probe should succeed");
+        assert_eq!(probe1.release, "1.88.0");
+        assert_eq!(probe1.host_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(probe1.llvm_version, "20.1.5");
+        assert_eq!(probe1.sysroot_rustc, sysroot_rustc);
+        assert_eq!(
+            glibc1,
+            crate::worker::toolchain::detect_glibc_version()
+        );
+
+        let (probe2, _) = client
+            .probe_driver(Path::new("rustc"), &project_dir, &env)
+            .await
+            .unwrap();
+        assert_eq!(probe2, Some(probe1));
+
+        let hashes = client
+            .hash_files(&[sample_file.clone(), missing_file.clone()])
+            .await
+            .unwrap();
+        let expected_hash = blake3::hash(payload).to_hex().to_string();
+        assert_eq!(hashes, vec![Some(expected_hash), None]);
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_idle_timeout_exits_and_removes_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("idle.sock");
+        let cfg = test_config(dir.path(), Some(1));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(
+                &cfg,
+                daemon_sock,
+                Duration::from_millis(200),
+                shutdown_rx,
+            )
+            .await
+        });
+
+        wait_socket_ready(&socket_path).await;
+        assert!(socket_path.exists());
+
+        tokio::time::timeout(Duration::from_secs(3), daemon_task)
+            .await
+            .expect("daemon should exit after idle timeout")
+            .unwrap()
+            .unwrap();
+
+        assert!(!socket_path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn daemon_concurrent_connect_or_spawn_with_spawns_single_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("concurrent.sock");
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let daemon_handle = Arc::new(Mutex::new(None));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let sock = socket_path.clone();
+            let count = spawn_count.clone();
+            let handle_slot = daemon_handle.clone();
+            let data_dir = dir.path().to_path_buf();
+            let b = barrier.clone();
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                DaemonClient::connect_or_spawn_with(sock, move |spawn_sock| async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let cfg = test_config(&data_dir, Some(2));
+                    let (tx, rx) = oneshot::channel();
+                    let jh = tokio::spawn(async move {
+                        run_daemon_with_shutdown(
+                            &cfg,
+                            spawn_sock,
+                            Duration::from_secs(30),
+                            rx,
+                        )
+                        .await
+                    });
+                    *handle_slot.lock().await = Some((tx, jh));
+                    Ok(())
+                })
+                .await
+            }));
+        }
+
+        for task in tasks {
+            let client = task.await.unwrap().unwrap();
+            let digests = client.hash_files(&[]).await.unwrap();
+            assert!(digests.is_empty());
+        }
+
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        DaemonClient::for_socket(&socket_path)
+            .shutdown()
+            .await
+            .unwrap();
+        if let Some((_tx, jh)) = daemon_handle.lock().await.take() {
+            jh.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_binary_blob_framing_and_unreachable_cluster_status() {
+        // Test binary blob write/read roundtrip over an in-memory duplex stream.
+        let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+        let mut blobs = HashMap::new();
+        let d1 = blake3::hash(b"artifact-one").to_hex().to_string();
+        let d2 = blake3::hash(b"").to_hex().to_string();
+        blobs.insert(d1.clone(), b"artifact-one".to_vec());
+        blobs.insert(d2.clone(), Vec::new());
+
+        let expected = blobs.clone();
+        let write_task = tokio::spawn(async move {
+            write_binary_blobs(&mut writer, &blobs).await.unwrap();
+        });
+        let read_back = read_binary_blobs(&mut reader, 2).await.unwrap();
+        write_task.await.unwrap();
+        assert_eq!(read_back, expected);
+
+        // Test GetClusterStatus returns None within timeout on unreachable coordinator.
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("status.sock");
+        let cfg = test_config(dir.path(), Some(1));
+        let (_tx, rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let status = client
+            .get_cluster_status("http://127.0.0.1:1", None, Duration::from_millis(150))
+            .await
+            .unwrap();
+        assert!(status.is_none());
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+}
