@@ -19,6 +19,7 @@ pub enum ArtifactKind {
     Rmeta,
     Rlib,
     So,
+    Dylib,
     Other,
 }
 
@@ -28,8 +29,13 @@ impl ArtifactKind {
             Some("rmeta") => Self::Rmeta,
             Some("rlib") => Self::Rlib,
             Some("so") => Self::So,
+            Some("dylib") => Self::Dylib,
             _ => Self::Other,
         }
+    }
+
+    pub fn is_host_dylib(self) -> bool {
+        matches!(self, Self::So | Self::Dylib)
     }
 }
 
@@ -166,8 +172,8 @@ impl DagStore {
             let digest = Self::hash_file_memo(&mut hash_memo, &ext.path)?;
             let kind = ArtifactKind::from_path(&ext.path);
             let is_so = matches!(kind, ArtifactKind::So);
-            let is_executable =
-                is_so || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
+            let is_executable = kind.is_host_dylib()
+                || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
             if is_so {
                 has_so_inputs = true;
             }
@@ -226,7 +232,7 @@ impl DagStore {
                 let (dir_idx, matched_path) = matched?;
 
                 let is_so = matches!(entry.artifact_kind, ArtifactKind::So);
-                let is_executable = is_so
+                let is_executable = entry.artifact_kind.is_host_dylib()
                     || ((fs::metadata(&matched_path).ok()?.permissions().mode() & 0o111) != 0);
                 if is_so {
                     has_so_inputs = true;
@@ -347,8 +353,8 @@ impl DagStore {
             let digest = hash_memo.get(&ext.path)?.clone();
             let kind = ArtifactKind::from_path(&ext.path);
             let is_so = matches!(kind, ArtifactKind::So);
-            let is_executable =
-                is_so || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
+            let is_executable = kind.is_host_dylib()
+                || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
             if is_so {
                 has_so_inputs = true;
             }
@@ -429,7 +435,7 @@ impl DagStore {
                 let (dir_idx, matched_path) = matched?;
 
                 let is_so = matches!(entry.artifact_kind, ArtifactKind::So);
-                let is_executable = is_so
+                let is_executable = entry.artifact_kind.is_host_dylib()
                     || ((fs::metadata(&matched_path).ok()?.permissions().mode() & 0o111) != 0);
                 if is_so {
                     has_so_inputs = true;
@@ -666,5 +672,103 @@ mod tests {
         assert!(resolved.has_so_inputs);
         assert_eq!(resolved.files.len(), 1);
         assert_eq!(resolved.files[0].canonical_path, "deps/0/libmy_macro.so");
+    }
+
+    #[tokio::test]
+    async fn dag_records_and_resolves_dylib_executable_without_has_so_inputs() {
+        assert_eq!(
+            ArtifactKind::from_path(Path::new("libpm.dylib")),
+            ArtifactKind::Dylib
+        );
+        assert!(ArtifactKind::Dylib.is_host_dylib());
+        assert!(ArtifactKind::So.is_host_dylib());
+        assert!(!ArtifactKind::Rlib.is_host_dylib());
+        assert!(!ArtifactKind::Rmeta.is_host_dylib());
+        assert!(!ArtifactKind::Other.is_host_dylib());
+
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+
+        // Ensure 0644 permissions on the .dylib so `is_executable` is proven to come from `is_host_dylib()`.
+        let dylib_path = deps.join("libpm-123.dylib");
+        let rlib_path = deps.join("libconsumer-456.rlib");
+        let dylib_digest = write_and_hash(&dylib_path, b"macos dylib");
+        fs::set_permissions(&dylib_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let rlib_digest = write_and_hash(&rlib_path, b"consumer rlib");
+
+        dag.record(&dylib_digest, &[]).unwrap();
+        dag.record(
+            &rlib_digest,
+            &[DepEntry {
+                filename: "libpm-123.dylib".to_string(),
+                digest: dylib_digest.clone(),
+                artifact_kind: ArtifactKind::Dylib,
+            }],
+        )
+        .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "consumer=".to_string(),
+            crate_name: "consumer".to_string(),
+            path: rlib_path.clone(),
+        }];
+        let search_dirs = vec![SearchDir {
+            path: deps.clone(),
+            idx: 0,
+        }];
+
+        // Sync resolution path (transitive .dylib via .rlib)
+        let sync_resolved = dag
+            .resolve_transitive_closure(&direct_externs, &search_dirs)
+            .expect("sync transitive closure with .dylib should resolve");
+        assert!(!sync_resolved.has_so_inputs);
+        let sync_dylib = sync_resolved
+            .files
+            .iter()
+            .find(|f| f.canonical_path == "deps/0/libpm-123.dylib")
+            .unwrap();
+        assert!(sync_dylib.is_executable);
+        assert!(!sync_dylib.is_so);
+
+        // Daemon-batched resolution path (transitive .dylib via .rlib)
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused-daemon.sock"));
+        let daemon_resolved = dag
+            .resolve_transitive_closure_with_daemon(&direct_externs, &search_dirs, &daemon)
+            .await
+            .expect("daemon-batched transitive closure with .dylib should resolve");
+        assert!(!daemon_resolved.has_so_inputs);
+        let daemon_dylib = daemon_resolved
+            .files
+            .iter()
+            .find(|f| f.canonical_path == "deps/0/libpm-123.dylib")
+            .unwrap();
+        assert!(daemon_dylib.is_executable);
+        assert!(!daemon_dylib.is_so);
+
+        // Direct .dylib extern (both sync and daemon-batched)
+        let direct_dylib_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "pm=".to_string(),
+            crate_name: "pm".to_string(),
+            path: dylib_path,
+        }];
+        let direct_sync = dag
+            .resolve_transitive_closure(&direct_dylib_externs, &search_dirs)
+            .expect("sync direct .dylib should resolve");
+        assert!(!direct_sync.has_so_inputs);
+        assert!(direct_sync.files[0].is_executable);
+        assert!(!direct_sync.files[0].is_so);
+
+        let direct_daemon = dag
+            .resolve_transitive_closure_with_daemon(&direct_dylib_externs, &search_dirs, &daemon)
+            .await
+            .expect("daemon direct .dylib should resolve");
+        assert!(!direct_daemon.has_so_inputs);
+        assert!(direct_daemon.files[0].is_executable);
+        assert!(!direct_daemon.files[0].is_so);
     }
 }

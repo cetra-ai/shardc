@@ -299,6 +299,18 @@ fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext
     }
 }
 
+fn is_split_debuginfo_remote_supported(
+    mode: Option<&str>,
+    target_triple: &str,
+    is_metadata_only: bool,
+) -> bool {
+    match mode {
+        None | Some("off") => true,
+        Some("packed" | "unpacked") => is_metadata_only || target_triple.contains("-apple-"),
+        Some(_) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_wrap_inner(
     config: &Config,
@@ -461,6 +473,38 @@ async fn run_wrap_inner(
         (tc, None)
     };
 
+    let target_triple = classified
+        .target_triple
+        .clone()
+        .unwrap_or_else(|| toolchain.host_triple.clone());
+    if !is_split_debuginfo_remote_supported(
+        classified.split_debuginfo.as_deref(),
+        &target_triple,
+        classified.is_metadata_only,
+    ) {
+        tracing::debug!(
+            split_debuginfo = ?classified.split_debuginfo,
+            %target_triple,
+            is_metadata_only = classified.is_metadata_only,
+            "split-debuginfo mode unsupported for remote target; falling back locally"
+        );
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+            daemon,
+            None,
+            None,
+        )
+        .await;
+    }
+
     let resolved_deps_opt = if let Some(dc) = daemon {
         dag_store
             .resolve_transitive_closure_with_daemon(
@@ -602,10 +646,6 @@ async fn run_wrap_inner(
         &config.client.forward_env,
     );
 
-    let target_triple = classified
-        .target_triple
-        .clone()
-        .unwrap_or_else(|| toolchain.host_triple.clone());
     let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
         crate_time_key(
             name,
@@ -1058,7 +1098,24 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
             } else {
                 w.toolchains
                     .iter()
-                    .map(|tc| format!("{} ({})", tc.rustc_release, tc.host_triple))
+                    .map(|tc| {
+                        let extras: Vec<&str> = tc
+                            .target_triples
+                            .iter()
+                            .filter(|t| t.as_str() != tc.host_triple)
+                            .map(String::as_str)
+                            .collect();
+                        if extras.is_empty() {
+                            format!("{} ({})", tc.rustc_release, tc.host_triple)
+                        } else {
+                            format!(
+                                "{} ({} [+{}])",
+                                tc.rustc_release,
+                                tc.host_triple,
+                                extras.join(",")
+                            )
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -1178,7 +1235,7 @@ fn maybe_record_local_json_artifact(
     let kind = ArtifactKind::from_path(&artifact_path);
     if !matches!(
         kind,
-        ArtifactKind::Rmeta | ArtifactKind::Rlib | ArtifactKind::So
+        ArtifactKind::Rmeta | ArtifactKind::Rlib | ArtifactKind::So | ArtifactKind::Dylib
     ) {
         return;
     }
@@ -3662,5 +3719,138 @@ mod tests {
             compute_adaptive_hedge_delay(8_000, 10_000),
             Duration::from_millis(8_000)
         );
+    }
+
+    #[test]
+    fn wrap_split_debuginfo_policy_and_dylib_json_recording_and_status_cross_targets() {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        // 1. is_split_debuginfo_remote_supported policy
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            assert!(is_split_debuginfo_remote_supported(None, target, false));
+            assert!(is_split_debuginfo_remote_supported(Some("off"), target, false));
+            assert!(is_split_debuginfo_remote_supported(None, target, true));
+            assert!(is_split_debuginfo_remote_supported(Some("off"), target, true));
+            assert!(!is_split_debuginfo_remote_supported(Some("bogus"), target, true));
+            assert!(!is_split_debuginfo_remote_supported(Some("bogus"), target, false));
+        }
+        assert!(is_split_debuginfo_remote_supported(
+            Some("unpacked"),
+            "aarch64-apple-darwin",
+            false
+        ));
+        assert!(is_split_debuginfo_remote_supported(
+            Some("packed"),
+            "x86_64-apple-darwin",
+            false
+        ));
+        assert!(is_split_debuginfo_remote_supported(
+            Some("unpacked"),
+            "x86_64-unknown-linux-gnu",
+            true
+        ));
+        assert!(is_split_debuginfo_remote_supported(
+            Some("packed"),
+            "x86_64-unknown-linux-gnu",
+            true
+        ));
+        assert!(!is_split_debuginfo_remote_supported(
+            Some("unpacked"),
+            "x86_64-unknown-linux-gnu",
+            false
+        ));
+        assert!(!is_split_debuginfo_remote_supported(
+            Some("packed"),
+            "x86_64-unknown-linux-gnu",
+            false
+        ));
+
+        // 2. maybe_record_local_json_artifact records .dylib with empty edges [] for proc-macro crates
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        let dag_store = DagStore::new(cwd.join("dag"));
+        let dylib_path = cwd.join("target/debug/deps/libpm_test.dylib");
+        fs::create_dir_all(dylib_path.parent().unwrap()).unwrap();
+        fs::write(&dylib_path, b"fake mach-o dylib").unwrap();
+        let dylib_digest = DagStore::hash_file(&dylib_path).unwrap();
+
+        let pm_ctx = DagLocalContext {
+            is_proc_macro_crate: true,
+            json_artifacts_requested: true,
+            direct_extern_paths: vec![cwd.join("target/debug/deps/libsyn.rlib")],
+            out_dir: cwd.join("target/debug/deps"),
+            has_untracked_externs: false,
+        };
+        let pm_entries = pre_hash_direct_externs(&pm_ctx).unwrap();
+        assert!(pm_entries.is_empty());
+
+        let json_line = format!(
+            r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
+            dylib_path.display()
+        );
+        maybe_record_local_json_artifact(json_line.as_bytes(), cwd, &dag_store, &pm_entries);
+        let recorded = dag_store
+            .load(&dylib_digest)
+            .unwrap()
+            .expect(".dylib DAG entry should be recorded");
+        assert!(recorded.is_empty());
+
+        // 3. format_cluster_status displays [+extra_targets] when present and omits when only host_triple
+        let status = ClusterStatus {
+            workers: vec![
+                WorkerSummary {
+                    worker_id: "w-linux-cross".to_string(),
+                    cpu_cores: 16,
+                    max_concurrent_jobs: 16,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.90.0".to_string(),
+                        commit_hash: "def".to_string(),
+                        commit_date: "2025-10-01".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "21.1".to_string(),
+                        target_triples: vec![
+                            "x86_64-unknown-linux-gnu".to_string(),
+                            "aarch64-apple-darwin".to_string(),
+                        ],
+                    }],
+                    glibc_version: None,
+                    speed_score: 2.0,
+                    auto_install_toolchains: true,
+                    last_heartbeat_ms_ago: 100,
+                    rtt_ms: 0.0,
+                },
+                WorkerSummary {
+                    worker_id: "w-host-only".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.90.0".to_string(),
+                        commit_hash: "def".to_string(),
+                        commit_date: "2025-10-01".to_string(),
+                        host_triple: "aarch64-apple-darwin".to_string(),
+                        llvm_version: "21.1".to_string(),
+                        target_triples: vec!["aarch64-apple-darwin".to_string()],
+                    }],
+                    glibc_version: None,
+                    speed_score: 1.5,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 200,
+                    rtt_ms: 0.0,
+                },
+            ],
+            cluster_cores: 24,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+        };
+        let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
+        assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
+        assert!(rendered.contains("1.90.0 (aarch64-apple-darwin)"));
+        assert!(!rendered.contains("1.90.0 (aarch64-apple-darwin [+"));
     }
 }

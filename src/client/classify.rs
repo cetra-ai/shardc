@@ -40,6 +40,7 @@ pub struct ClassifiedRemote {
     pub target_triple: Option<String>,
     pub crate_name: Option<String>,
     pub opt_level: String,
+    pub split_debuginfo: Option<String>,
     pub is_metadata_only: bool,
     pub is_proc_macro_crate: bool,
     pub json_artifacts_requested: bool,
@@ -305,6 +306,16 @@ fn maybe_update_opt_level(val: &str, opt_level: &mut String) {
     }
 }
 
+fn maybe_update_split_debuginfo(val: &str, split_debuginfo: &mut Option<String>) {
+    if let Some(mode) = val
+        .strip_prefix("split-debuginfo=")
+        .or_else(|| val.strip_prefix("split_debuginfo="))
+        && !mode.is_empty()
+    {
+        *split_debuginfo = Some(mode.to_string());
+    }
+}
+
 fn check_codegen_value(val: &str) -> bool {
     let (key, opt_rhs) = val
         .split_once('=')
@@ -314,7 +325,7 @@ fn check_codegen_value(val: &str) -> bool {
     match norm_key.as_str() {
         "help" | "incremental" | "save-temps" | "profile-use" | "profile-sample-use" => false,
         "target-cpu" if opt_rhs == Some("native") => false,
-        "split-debuginfo" if opt_rhs != Some("off") => false,
+        "split-debuginfo" => matches!(opt_rhs, Some("off" | "packed" | "unpacked")),
         _ => true,
     }
 }
@@ -361,7 +372,7 @@ enum LibSearchKind<'a> {
     Dependency(&'a str),
     Crate(&'a str),
     Native(&'a str),
-    Framework,
+    Framework(&'a str),
     All(&'a str),
 }
 
@@ -418,6 +429,7 @@ pub fn classify_rustc_args(
     let mut target_triple: Option<String> = None;
     let mut crate_name: Option<String> = None;
     let mut opt_level = "0".to_string();
+    let mut split_debuginfo: Option<String> = None;
     let mut saw_out_dir = false;
     let mut input_rs_abs: Option<PathBuf> = None;
     let mut input_rs_arg_idx: Option<usize> = None;
@@ -552,10 +564,6 @@ pub fn classify_rustc_args(
                 local_only!("custom or empty target");
             }
             target_triple = Some(val.to_string());
-            normalized_args.push(arg.clone());
-            if two {
-                normalized_args.push(val.to_string());
-            }
             i += if two { 2 } else { 1 };
             continue;
         }
@@ -592,6 +600,7 @@ pub fn classify_rustc_args(
                 local_only!("unsupported codegen flag");
             }
             maybe_update_opt_level(val, &mut opt_level);
+            maybe_update_split_debuginfo(val, &mut split_debuginfo);
             normalized_args.push(arg.clone());
             normalized_args.push(val.clone());
             i += 2;
@@ -602,6 +611,7 @@ pub fn classify_rustc_args(
                 local_only!("unsupported codegen flag");
             }
             maybe_update_opt_level(val, &mut opt_level);
+            maybe_update_split_debuginfo(val, &mut split_debuginfo);
             normalized_args.push(arg.clone());
             i += 1;
             continue;
@@ -611,6 +621,7 @@ pub fn classify_rustc_args(
                 local_only!("unsupported codegen flag");
             }
             maybe_update_opt_level(val, &mut opt_level);
+            maybe_update_split_debuginfo(val, &mut split_debuginfo);
             normalized_args.push(arg.clone());
             i += 1;
             continue;
@@ -687,8 +698,8 @@ pub fn classify_rustc_args(
                 LibSearchKind::Crate(d)
             } else if let Some(d) = val.strip_prefix("native=") {
                 LibSearchKind::Native(d)
-            } else if val.strip_prefix("framework=").is_some() {
-                LibSearchKind::Framework
+            } else if let Some(d) = val.strip_prefix("framework=") {
+                LibSearchKind::Framework(d)
             } else if let Some(d) = val.strip_prefix("all=") {
                 LibSearchKind::All(d)
             } else {
@@ -696,8 +707,11 @@ pub fn classify_rustc_args(
             };
 
             match parsed_kind {
-                LibSearchKind::Framework => {
-                    local_only!("-L framework is local-only");
+                LibSearchKind::Framework(d) => {
+                    if d.is_empty() {
+                        local_only!("empty -L framework dir");
+                    }
+                    // Strip -L framework=<dir>; frameworks are resolved during final local linking.
                 }
                 LibSearchKind::Dependency(d) => {
                     if d.is_empty() {
@@ -1046,6 +1060,7 @@ pub fn classify_rustc_args(
         target_triple,
         crate_name,
         opt_level,
+        split_debuginfo,
         is_metadata_only,
         is_proc_macro_crate: dag_ctx.is_proc_macro_crate,
         json_artifacts_requested: dag_ctx.json_artifacts_requested,
@@ -1519,5 +1534,120 @@ mod tests {
             crate_time_key("serde", "0", "x86_64-unknown-linux-gnu", true),
             "serde|0|x86_64-unknown-linux-gnu|check"
         );
+    }
+
+    #[test]
+    fn classify_strips_target_and_framework_and_records_split_debuginfo() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::write(cwd.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        // --target <triple> and --target=<triple> set target_triple and are stripped from normalized_args.
+        for target_args in [
+            s(&["--crate-type", "rlib", "--target", "aarch64-apple-darwin", "lib.rs"]),
+            s(&["--crate-type", "rlib", "--target=aarch64-apple-darwin", "lib.rs"]),
+        ] {
+            match classify_rustc_args(&target_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(c) => {
+                    assert_eq!(c.target_triple.as_deref(), Some("aarch64-apple-darwin"));
+                    assert!(!c.normalized_args.iter().any(|a| a.contains("--target")));
+                    assert!(!c.normalized_args.iter().any(|a| a == "aarch64-apple-darwin"));
+                }
+                Classification::LocalOnly { reason, .. } => {
+                    panic!("expected RemoteEligible for {target_args:?}, got LocalOnly: {reason}");
+                }
+            }
+        }
+
+        // Custom target spec JSON remains LocalOnly.
+        assert!(matches!(
+            classify_rustc_args(
+                &s(&["--crate-type", "rlib", "--target", "custom.json", "lib.rs"]),
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+            ),
+            Classification::LocalOnly { .. }
+        ));
+
+        // -L framework=<dir> forms are stripped while returning RemoteEligible; empty -L framework= is LocalOnly.
+        for fw_args in [
+            s(&[
+                "--crate-type",
+                "rlib",
+                "-L",
+                "framework=/System/Library/Frameworks",
+                "lib.rs",
+            ]),
+            s(&[
+                "--crate-type",
+                "rlib",
+                "-Lframework=/Library/Frameworks",
+                "lib.rs",
+            ]),
+        ] {
+            match classify_rustc_args(&fw_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(c) => {
+                    assert!(!c.normalized_args.iter().any(|a| a.contains("framework=")));
+                    assert!(!c.normalized_args.iter().any(|a| a == "-L"));
+                }
+                Classification::LocalOnly { reason, .. } => {
+                    panic!("expected RemoteEligible for {fw_args:?}, got LocalOnly: {reason}");
+                }
+            }
+        }
+        assert!(matches!(
+            classify_rustc_args(
+                &s(&["--crate-type", "rlib", "-L", "framework=", "lib.rs"]),
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+            ),
+            Classification::LocalOnly { .. }
+        ));
+
+        // -C split-debuginfo=unpacked / packed return RemoteEligible with split_debuginfo populated; invalid is LocalOnly.
+        for (dbg_args, expected_mode) in [
+            (
+                s(&["--crate-type", "rlib", "-C", "split-debuginfo=unpacked", "lib.rs"]),
+                "unpacked",
+            ),
+            (
+                s(&["--crate-type", "rlib", "-C", "split-debuginfo=packed", "lib.rs"]),
+                "packed",
+            ),
+            (
+                s(&["--crate-type", "rlib", "--codegen=split_debuginfo=packed", "lib.rs"]),
+                "packed",
+            ),
+            (
+                s(&["--crate-type", "rlib", "-Csplit-debuginfo=unpacked", "lib.rs"]),
+                "unpacked",
+            ),
+        ] {
+            match classify_rustc_args(&dbg_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(c) => {
+                    assert_eq!(c.split_debuginfo.as_deref(), Some(expected_mode));
+                }
+                Classification::LocalOnly { reason, .. } => {
+                    panic!("expected RemoteEligible for {dbg_args:?}, got LocalOnly: {reason}");
+                }
+            }
+        }
+        assert!(matches!(
+            classify_rustc_args(
+                &s(&["--crate-type", "rlib", "-C", "split-debuginfo=bogus", "lib.rs"]),
+                cwd,
+                Some(cwd),
+                None,
+                None,
+                &[],
+            ),
+            Classification::LocalOnly { .. }
+        ));
     }
 }

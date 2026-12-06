@@ -62,13 +62,48 @@ pub fn compute_cargo_build_jobs(
     }
 }
 
-/// Sums `max_concurrent_jobs` across workers whose reported toolchains match `host_triple`,
-/// mirroring `CoordinatorState::cluster_status(Some(host_triple))`.
-pub fn matching_cluster_cores(status: &ClusterStatus, host_triple: &str) -> u32 {
+/// Extracts the effective `--target` triple from `cargo` CLI arguments before `--`,
+/// returning the last non-empty `--target <triple>` or `--target=<triple>` value.
+pub fn extract_cargo_target(args: &[String]) -> Option<String> {
+    let mut target = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--target" {
+            match args.get(i + 1).map(String::as_str) {
+                Some("--") | None => break,
+                Some(val) => {
+                    if !val.is_empty() {
+                        target = Some(val.to_string());
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(val) = arg.strip_prefix("--target=")
+            && !val.is_empty()
+        {
+            target = Some(val.to_string());
+        }
+        i += 1;
+    }
+    target
+}
+
+/// Sums `max_concurrent_jobs` across workers whose reported toolchains support `target_triple`.
+pub fn matching_cluster_cores(status: &ClusterStatus, target_triple: &str) -> u32 {
     status
         .workers
         .iter()
-        .filter(|w| w.toolchains.iter().any(|tc| tc.host_triple == host_triple))
+        .filter(|w| {
+            w.toolchains
+                .iter()
+                .any(|tc| tc.target_triples.iter().any(|t| t == target_triple))
+        })
         .fold(0u32, |acc, w| acc.saturating_add(w.max_concurrent_jobs))
 }
 
@@ -141,7 +176,15 @@ pub async fn run_cargo(
             if let Ok((Some(tc), _)) = probe_res
                 && let Ok(Some(status)) = status_res
             {
-                let cluster_cores = matching_cluster_cores(&status, &tc.host_triple);
+                let effective_target = extract_cargo_target(cargo_args)
+                    .or_else(|| {
+                        client_env
+                            .get("CARGO_BUILD_TARGET")
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| tc.host_triple.clone());
+                let cluster_cores = matching_cluster_cores(&status, &effective_target);
                 let local_cores = u32::try_from(
                     std::thread::available_parallelism()
                         .map(|n| n.get())
@@ -262,6 +305,113 @@ mod tests {
         assert_eq!(
             matching_cluster_cores(&status, "x86_64-apple-darwin"),
             0
+        );
+    }
+
+    #[test]
+    fn cargo_cmd_extracts_target_and_counts_cross_target_workers() {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        assert_eq!(
+            extract_cargo_target(&vec_args(&["build", "--target", "aarch64-apple-darwin"])),
+            Some("aarch64-apple-darwin".to_string())
+        );
+        assert_eq!(
+            extract_cargo_target(&vec_args(&["check", "--target=aarch64-apple-darwin"])),
+            Some("aarch64-apple-darwin".to_string())
+        );
+        assert_eq!(
+            extract_cargo_target(&vec_args(&[
+                "build",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--target=aarch64-apple-darwin",
+            ])),
+            Some("aarch64-apple-darwin".to_string())
+        );
+        assert_eq!(
+            extract_cargo_target(&vec_args(&[
+                "run",
+                "--",
+                "--target",
+                "aarch64-apple-darwin",
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_cargo_target(&vec_args(&[
+                "run",
+                "--target",
+                "--",
+                "--target",
+                "aarch64-apple-darwin",
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_cargo_target(&vec_args(&["build", "--target"])),
+            None
+        );
+
+        let linux_cross_worker = WorkerSummary {
+            worker_id: "w-linux-cross".to_string(),
+            cpu_cores: 16,
+            max_concurrent_jobs: 16,
+            active_jobs: 0,
+            toolchains: vec![ToolchainInfo {
+                rustc_release: "1.90.0".to_string(),
+                commit_hash: "abc".to_string(),
+                commit_date: "2025-10-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "21.1".to_string(),
+                target_triples: vec![
+                    "x86_64-unknown-linux-gnu".to_string(),
+                    "aarch64-apple-darwin".to_string(),
+                ],
+            }],
+            glibc_version: None,
+            speed_score: 1.0,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+        };
+        let linux_only_worker = WorkerSummary {
+            worker_id: "w-linux-only".to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![ToolchainInfo {
+                rustc_release: "1.90.0".to_string(),
+                commit_hash: "abc".to_string(),
+                commit_date: "2025-10-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "21.1".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+            glibc_version: None,
+            speed_score: 1.0,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+        };
+        let status = ClusterStatus {
+            workers: vec![linux_cross_worker, linux_only_worker],
+            cluster_cores: 24,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+        };
+
+        assert_eq!(
+            matching_cluster_cores(&status, "aarch64-apple-darwin"),
+            16
+        );
+        assert_eq!(
+            matching_cluster_cores(&status, "x86_64-unknown-linux-gnu"),
+            24
         );
     }
 }
