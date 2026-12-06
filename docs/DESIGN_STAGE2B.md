@@ -54,7 +54,7 @@ A minimal `rustc_private` dynamic library (`libmany_rusts_codegen.{so,dylib}`), 
 - **Two execution roles controlled by environment variables:**
   1. **`shard` role (Shards `1 .. K-1`):**
      - Compiles only its `1/K` CGU slice through stock `LlvmCodegenBackend::codegen_crate` and `join_codegen`.
-     - Exports every produced `CompiledModule`'s object file (`.o`), plus optional `global_asm_object` and `dwarf_object` if present, into a **dedicated shard output directory** (completely separate from `emit_dir` so `.rmeta` / `.d` are never conflated with shard objects), alongside a structured manifest JSON (`shard_index`, `shard_total`, `all_cgu_names`, and per-CGU entries `{ cgu_name, object, optional global_asm_object, optional dwarf_object }`). Even when `kept.is_empty()`, the shard still writes a valid manifest with empty entries so `W_0` never stalls.
+     - Exports every produced `CompiledModule`'s object file (`.o`), plus optional `global_asm_object` and `dwarf_object` if present, into a **dedicated shard output directory** (completely separate from `emit_dir` so `.rmeta` / `.d` are never conflated with shard objects), alongside a structured TSV manifest (`VERSION`, `SHARD`, `ALL_CGU`, and per-CGU `MODULE` entries with `cgu_name`, `object`, optional `global_asm_object`, and optional `dwarf_object`). Even when `kept.is_empty()`, the shard still writes a valid manifest with empty entries so `W_0` never stalls.
      - Returns immediately from `CodegenBackend::link` without invoking `ar` or any system linker.
   2. **`assemble` role (Shard `0`):**
      - Compiles its `0/K` CGU slice (plus `allocator_module`, `.rmeta`, and `.d`) through stock `LlvmCodegenBackend`.
