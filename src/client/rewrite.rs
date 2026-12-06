@@ -151,6 +151,30 @@ fn rewrite_json_value(val: &mut serde_json::Value, rules: &[(&[u8], &[u8])]) {
     }
 }
 
+/// Rewrites `stderr` (plain text and JSON diagnostic/artifact lines) using arbitrary
+/// `(from, to)` byte-prefix replacement pairs on path-segment boundaries.
+pub fn rewrite_stderr_with_rules(stderr: &[u8], rules: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stderr.len());
+    for line in stderr.split_inclusive(|&b| b == b'\n') {
+        let (body, ending) = split_line_and_ending(line);
+        let trimmed = body.trim_ascii();
+        if trimmed.starts_with(b"{")
+            && let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(trimmed)
+        {
+            rewrite_json_value(&mut val, rules);
+            if let Ok(serialized) = serde_json::to_vec(&val) {
+                out.extend_from_slice(&serialized);
+                out.extend_from_slice(ending);
+                continue;
+            }
+        }
+        let rewritten = rewrite_prefixes_boundary_safe(body, rules);
+        out.extend_from_slice(&rewritten);
+        out.extend_from_slice(ending);
+    }
+    out
+}
+
 /// Rewrites `stderr` line-by-line (preserving exact line endings), recursively
 /// rewriting every `Value::String` leaf in JSON diagnostic lines and falling
 /// back to boundary-safe plain-text rewriting otherwise.
@@ -160,24 +184,35 @@ pub fn rewrite_stderr(stderr: &[u8], mapping: &PathMapping) -> Vec<u8> {
         .iter()
         .map(|(k, v)| (k.as_slice(), v.as_slice()))
         .collect();
+    rewrite_stderr_with_rules(stderr, &rules)
+}
 
-    let mut out = Vec::with_capacity(stderr.len());
-    for line in stderr.split_inclusive(|&b| b == b'\n') {
+/// Rewrites a `.d` dep-info file using arbitrary `(from, to)` byte-prefix replacement pairs:
+/// - On non-comment lines, BOTH `from` and `to` are Makefile-space-escaped (`escape_makefile_spaces`)
+///   so staging paths inside directories containing spaces match `rustc`'s escaped `.d` output.
+/// - On `#` comment lines (including `# env-dep:`), unescaped `(from, to)` rules are applied.
+pub fn rewrite_dep_info_paths(dep_info: &[u8], rules: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let escaped_pairs: Vec<(Vec<u8>, Vec<u8>)> = rules
+        .iter()
+        .map(|(from, to)| (escape_makefile_spaces(from), escape_makefile_spaces(to)))
+        .collect();
+    let escaped_rules: Vec<(&[u8], &[u8])> = escaped_pairs
+        .iter()
+        .map(|(from, to)| (from.as_slice(), to.as_slice()))
+        .collect();
+
+    let mut out = Vec::with_capacity(dep_info.len());
+    for line in dep_info.split_inclusive(|&b| b == b'\n') {
         let (body, ending) = split_line_and_ending(line);
-        let trimmed = body.trim_ascii();
-        if trimmed.starts_with(b"{")
-            && let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(trimmed)
-        {
-            rewrite_json_value(&mut val, &rules);
-            if let Ok(serialized) = serde_json::to_vec(&val) {
-                out.extend_from_slice(&serialized);
-                out.extend_from_slice(ending);
-                continue;
-            }
+        if body.starts_with(b"#") {
+            let rewritten = rewrite_prefixes_boundary_safe(body, rules);
+            out.extend_from_slice(&rewritten);
+            out.extend_from_slice(ending);
+        } else {
+            let rewritten = rewrite_prefixes_boundary_safe(body, &escaped_rules);
+            out.extend_from_slice(&rewritten);
+            out.extend_from_slice(ending);
         }
-        let rewritten = rewrite_prefixes_boundary_safe(body, &rules);
-        out.extend_from_slice(&rewritten);
-        out.extend_from_slice(ending);
     }
     out
 }
@@ -910,5 +945,73 @@ mod tests {
             workspace_dir,
             &env,
         ));
+    }
+
+    #[test]
+    fn rewrite_dep_info_paths_and_stderr_rules_handle_spaces_and_json() {
+        let staging = "/client/my proj/target/debug/deps/.many-rusts-hedge-abc123";
+        let emit_root = "/client/my proj/target/debug/deps";
+        let rules = [(staging.as_bytes(), emit_root.as_bytes())];
+
+        let dep_in = concat!(
+            "/client/my\\ proj/target/debug/deps/.many-rusts-hedge-abc123/libfoo.rlib: ",
+            "/client/my\\ proj/src/lib.rs ",
+            "/client/my\\ proj/target/debug/deps/.many-rusts-hedge-abc1234/other.rlib\r\n",
+            "# comment /client/my proj/target/debug/deps/.many-rusts-hedge-abc123/extra.rs\n",
+            "# env-dep:OUT=/client/my proj/target/debug/deps/.many-rusts-hedge-abc123/sub",
+        );
+        let dep_out = rewrite_dep_info_paths(dep_in.as_bytes(), &rules);
+        let dep_str = String::from_utf8(dep_out).unwrap();
+        let dep_lines: Vec<&str> = dep_str.split_inclusive('\n').collect();
+        assert_eq!(dep_lines.len(), 3);
+        assert_eq!(
+            dep_lines[0],
+            "/client/my\\ proj/target/debug/deps/libfoo.rlib: /client/my\\ proj/src/lib.rs /client/my\\ proj/target/debug/deps/.many-rusts-hedge-abc1234/other.rlib\r\n"
+        );
+        assert_eq!(
+            dep_lines[1],
+            "# comment /client/my proj/target/debug/deps/extra.rs\n"
+        );
+        assert_eq!(
+            dep_lines[2],
+            "# env-dep:OUT=/client/my proj/target/debug/deps/sub"
+        );
+
+        let json_line = serde_json::json!({
+            "$message_type": "artifact",
+            "artifact": format!("{staging}/libfoo.rlib"),
+            "children": [
+                {"spans": [{"file_name": format!("{staging}/gen.rs")}]}
+            ],
+            "rendered": format!("note: {staging}/libfoo.rlib and {staging}9/keep.rlib")
+        });
+        let mut stderr_in = serde_json::to_vec(&json_line).unwrap();
+        stderr_in.extend_from_slice(b"\n");
+        stderr_in.extend_from_slice(
+            format!("\x1b[0m{staging}/libfoo.rmeta\r\n").as_bytes(),
+        );
+        stderr_in.extend_from_slice(format!("tail {staging}/out.d").as_bytes());
+
+        let stderr_out = rewrite_stderr_with_rules(&stderr_in, &rules);
+        let stderr_str = String::from_utf8(stderr_out).unwrap();
+        let err_lines: Vec<&str> = stderr_str.split_inclusive('\n').collect();
+        assert_eq!(err_lines.len(), 3);
+        let parsed: serde_json::Value = serde_json::from_str(err_lines[0].trim_end()).unwrap();
+        assert_eq!(
+            parsed["artifact"].as_str(),
+            Some("/client/my proj/target/debug/deps/libfoo.rlib")
+        );
+        assert_eq!(
+            parsed["children"][0]["spans"][0]["file_name"].as_str(),
+            Some("/client/my proj/target/debug/deps/gen.rs")
+        );
+        let rendered = parsed["rendered"].as_str().unwrap();
+        assert!(rendered.contains("/client/my proj/target/debug/deps/libfoo.rlib"));
+        assert!(rendered.contains(&format!("{staging}9/keep.rlib")));
+        assert_eq!(
+            err_lines[1],
+            "\x1b[0m/client/my proj/target/debug/deps/libfoo.rmeta\r\n"
+        );
+        assert_eq!(err_lines[2], "tail /client/my proj/target/debug/deps/out.d");
     }
 }

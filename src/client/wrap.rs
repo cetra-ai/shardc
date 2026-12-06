@@ -5,6 +5,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -15,15 +17,16 @@ use tonic::transport::{Channel, Endpoint};
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
-    Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, lexical_normalize,
+    Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, expand_response_files,
+    lexical_normalize,
 };
 use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
 use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
 use crate::client::rewrite::{
-    EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_stderr,
-    should_fallback_on_compile_error,
+    EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
+    rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
 };
 use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
@@ -627,74 +630,140 @@ async fn run_wrap_inner(
     };
 
     if let Some(dc) = daemon {
-        match dc
-            .execute_remote(
+        let winner_out: Option<WrapOutput> = if !config.client.colocated_worker
+            && config.client.speculative_hedge_delay_ms > 0
+        {
+            let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
+            let hedge_started = Arc::new(AtomicBool::new(false));
+            let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
+            let mut remote_fut = Box::pin(dc.execute_remote(
                 &config.client.coordinator_url,
                 &req,
                 &collected.blob_paths,
                 config.client.colocated_worker,
-            )
-            .await
-        {
-            Ok(RemoteDaemonOutcome::Completed {
-                result,
-                output_blobs,
-                ..
-            }) => {
-                if result.exit_code == 0 {
-                    match materialize_remote_outputs(
-                        &result,
-                        &output_blobs,
+            ));
+            let mut hedge_fut = Box::pin(run_speculative_local(
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                &mapping.emit_root,
+                dc,
+                hedge_delay,
+                hedge_cancel_rx,
+                Arc::clone(&hedge_started),
+            ));
+
+            tokio::select! {
+                remote_res = &mut remote_fut => {
+                    if let Some(out) = try_finalize_remote(
+                        remote_res,
                         &mapping,
+                        manifest_dir,
+                        cwd,
                         client_env,
                         &dag_store,
                         &resolved_deps.direct_dep_entries,
                     ) {
-                        Ok(out) => return Ok(out),
-                        Err(MaterializeError::EnvDepMismatch(mismatch)) => {
-                            tracing::warn!(
-                                key = %mismatch.key,
-                                "remote output failed # env-dep verification; falling back locally"
-                            );
-                        }
-                        Err(MaterializeError::NotFound(digest)) => {
-                            tracing::warn!(
-                                %digest,
-                                "remote output missing from daemon payload; falling back locally"
-                            );
-                        }
-                        Err(MaterializeError::Other(err)) => {
-                            tracing::warn!(
-                                error = %err,
-                                "failed to materialize remote outputs; falling back locally"
-                            );
+                        let _ = hedge_cancel_tx.send(());
+                        let _ = hedge_fut.await;
+                        Some(out)
+                    } else {
+                        drop(remote_fut);
+                        if hedge_started.load(Ordering::Acquire) {
+                            match hedge_fut.await {
+                                Ok(spec_res) => match promote_speculative_result(
+                                    spec_res,
+                                    &mapping.emit_root,
+                                    &dag_store,
+                                    &resolved_deps.direct_dep_entries,
+                                ) {
+                                    Ok(out) => Some(out),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "failed to promote speculative local outputs; falling back locally"
+                                        );
+                                        None
+                                    }
+                                },
+                                Err(err) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "speculative local compilation failed after remote fallback; falling back locally"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            let _ = hedge_cancel_tx.send(());
+                            let _ = hedge_fut.await;
+                            None
                         }
                     }
-                } else {
-                    let stderr = rewrite_stderr(&result.stderr, &mapping);
-                    if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
-                        tracing::debug!(
-                            exit_code = result.exit_code,
-                            "remote compile error matched local fallback heuristic; falling back"
-                        );
-                    } else {
-                        return Ok(WrapOutput {
-                            exit_code: result.exit_code,
-                            stdout: result.stdout,
-                            stderr,
-                        });
+                }
+                hedge_res = &mut hedge_fut => {
+                    match hedge_res {
+                        Ok(spec_res) => {
+                            drop(remote_fut);
+                            match promote_speculative_result(
+                                spec_res,
+                                &mapping.emit_root,
+                                &dag_store,
+                                &resolved_deps.direct_dep_entries,
+                            ) {
+                                Ok(out) => Some(out),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to promote speculative local outputs; falling back locally"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                "speculative local compilation failed; awaiting remote result"
+                            );
+                            let remote_res = remote_fut.await;
+                            try_finalize_remote(
+                                remote_res,
+                                &mapping,
+                                manifest_dir,
+                                cwd,
+                                client_env,
+                                &dag_store,
+                                &resolved_deps.direct_dep_entries,
+                            )
+                        }
                     }
                 }
             }
-            Ok(RemoteDaemonOutcome::Fallback { reason }) => {
-                tracing::debug!(%reason, "daemon remote execution advised local fallback");
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "daemon ExecuteRemote failed; falling back to local rustc"
-                );
-            }
+        } else {
+            let remote_res = dc
+                .execute_remote(
+                    &config.client.coordinator_url,
+                    &req,
+                    &collected.blob_paths,
+                    config.client.colocated_worker,
+                )
+                .await;
+            try_finalize_remote(
+                remote_res,
+                &mapping,
+                manifest_dir,
+                cwd,
+                client_env,
+                &dag_store,
+                &resolved_deps.direct_dep_entries,
+            )
+        };
+
+        if let Some(out) = winner_out {
+            return Ok(out);
         }
 
         return run_local_with_dag(
@@ -994,6 +1063,501 @@ impl<T> Drop for AbortTaskGuard<T> {
     }
 }
 
+fn resolve_local_program(
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+) -> PathBuf {
+    if !inherit_os_env {
+        resolve_driver_path(rustc_path, cwd, client_env, false).unwrap_or_else(|| {
+            if has_path_separator(rustc_path) && rustc_path.is_relative() {
+                cwd.join(rustc_path)
+            } else {
+                rustc_path.to_path_buf()
+            }
+        })
+    } else if has_path_separator(rustc_path) && rustc_path.is_relative() {
+        cwd.join(rustc_path)
+    } else {
+        rustc_path.to_path_buf()
+    }
+}
+
+fn rewrite_args_for_staging_out_dir(
+    args: &[String],
+    cwd: &Path,
+    staging_out_dir: &Path,
+) -> Option<Vec<String>> {
+    let expanded = expand_response_files(args, cwd).ok()?;
+    let staging_str = staging_out_dir.to_str()?;
+
+    let mut rewritten_args = Vec::with_capacity(expanded.len() + 2);
+    let mut double_dash_idx: Option<usize> = None;
+    let mut found = false;
+    let mut i = 0;
+
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            double_dash_idx = Some(rewritten_args.len());
+            rewritten_args.extend(expanded[i..].iter().cloned());
+            break;
+        } else if arg == "--out-dir" {
+            if i + 1 >= expanded.len() {
+                return None;
+            }
+            rewritten_args.push("--out-dir".to_string());
+            rewritten_args.push(staging_str.to_string());
+            found = true;
+            i += 2;
+        } else if arg.starts_with("--out-dir=") {
+            rewritten_args.push(format!("--out-dir={staging_str}"));
+            found = true;
+            i += 1;
+        } else if is_known_two_arg_flag(arg) {
+            rewritten_args.push(expanded[i].clone());
+            if i + 1 < expanded.len() {
+                rewritten_args.push(expanded[i + 1].clone());
+            }
+            i += 2;
+        } else {
+            rewritten_args.push(expanded[i].clone());
+            i += 1;
+        }
+    }
+
+    if !found {
+        let insert_at = double_dash_idx.unwrap_or(0);
+        rewritten_args.splice(
+            insert_at..insert_at,
+            ["--out-dir".to_string(), staging_str.to_string()],
+        );
+    }
+
+    Some(rewritten_args)
+}
+
+struct SpeculativeProcessGuard {
+    pid: Option<u32>,
+    stdout_abort: Option<tokio::task::AbortHandle>,
+    stderr_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl SpeculativeProcessGuard {
+    fn new(
+        pid: Option<u32>,
+        stdout_abort: tokio::task::AbortHandle,
+        stderr_abort: tokio::task::AbortHandle,
+    ) -> Self {
+        Self {
+            pid,
+            stdout_abort: Some(stdout_abort),
+            stderr_abort: Some(stderr_abort),
+        }
+    }
+
+    fn disarm_process(&mut self) {
+        self.pid = None;
+    }
+
+    fn disarm_readers(&mut self) {
+        self.stdout_abort = None;
+        self.stderr_abort = None;
+    }
+}
+
+impl Drop for SpeculativeProcessGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take()
+            && pid > 0
+        {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        if let Some(h) = self.stdout_abort.take() {
+            h.abort();
+        }
+        if let Some(h) = self.stderr_abort.take() {
+            h.abort();
+        }
+    }
+}
+
+struct SpeculativeCompileResult {
+    staging_dir: tempfile::TempDir,
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr_raw: Vec<u8>,
+}
+
+fn promote_speculative_result(
+    res: SpeculativeCompileResult,
+    emit_root: &Path,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
+) -> anyhow::Result<WrapOutput> {
+    let staging_path = res.staging_dir.path().to_path_buf();
+    let emit_bytes = emit_root.as_os_str().as_encoded_bytes();
+    let mut owned_pairs: Vec<(Vec<u8>, Vec<u8>)> = vec![(
+        staging_path.as_os_str().as_encoded_bytes().to_vec(),
+        emit_bytes.to_vec(),
+    )];
+    if let Ok(canon_staging) = fs::canonicalize(&staging_path)
+        && canon_staging != staging_path
+    {
+        owned_pairs.push((
+            canon_staging.as_os_str().as_encoded_bytes().to_vec(),
+            emit_bytes.to_vec(),
+        ));
+    }
+    let rules: Vec<(&[u8], &[u8])> = owned_pairs
+        .iter()
+        .map(|(from, to)| (from.as_slice(), to.as_slice()))
+        .collect();
+
+    let stderr = rewrite_stderr_with_rules(&res.stderr_raw, &rules);
+
+    if res.exit_code == 0 {
+        for entry in walkdir::WalkDir::new(&staging_path).follow_links(false) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel_path = entry.path().strip_prefix(&staging_path)?;
+            let dest = emit_root.join(rel_path);
+            let dest_parent = dest
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
+            fs::create_dir_all(dest_parent)?;
+
+            if rel_path.extension().and_then(|e| e.to_str()) == Some("d") {
+                let raw = fs::read(entry.path())?;
+                let rewritten = rewrite_dep_info_paths(&raw, &rules);
+                let perms = fs::metadata(entry.path())?.permissions();
+                let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
+                tmp.write_all(&rewritten)?;
+                tmp.as_file().flush()?;
+                tmp.as_file().set_permissions(perms)?;
+                tmp.persist(&dest).map_err(|e| e.error)?;
+            } else {
+                let kind = ArtifactKind::from_path(rel_path);
+                let digest = if matches!(kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
+                    DagStore::hash_file(entry.path()).ok()
+                } else {
+                    None
+                };
+                fs::rename(entry.path(), &dest)?;
+                if let Some(d) = digest
+                    && let Err(err) = dag_store.record(&d, direct_dep_entries)
+                {
+                    tracing::warn!(
+                        error = %err,
+                        output = %rel_path.display(),
+                        digest = %d,
+                        "failed to record speculative local DAG entry"
+                    );
+                }
+            }
+        }
+    }
+
+    drop(res.staging_dir);
+    Ok(WrapOutput {
+        exit_code: res.exit_code,
+        stdout: res.stdout,
+        stderr,
+    })
+}
+
+async fn recv_cancel(rx: tokio::sync::oneshot::Receiver<()>) {
+    if rx.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_speculative_local(
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    emit_root: &Path,
+    dc: &DaemonClient,
+    hedge_delay: Duration,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    hedge_started: Arc<AtomicBool>,
+) -> anyhow::Result<SpeculativeCompileResult> {
+    let cancel_fut = recv_cancel(cancel_rx);
+    tokio::pin!(cancel_fut);
+
+    tokio::select! {
+        biased;
+        _ = &mut cancel_fut => {
+            anyhow::bail!("hedge cancelled before delay");
+        }
+        _ = tokio::time::sleep(hedge_delay) => {}
+    }
+
+    let permit = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => {
+            anyhow::bail!("hedge cancelled while waiting for speculative permit");
+        }
+        res = dc.acquire_speculative_permit() => res?,
+    };
+
+    hedge_started.store(true, Ordering::Release);
+
+    if let Err(err) = fs::create_dir_all(emit_root) {
+        permit.release(false).await;
+        return Err(err.into());
+    }
+    let staging_dir = match tempfile::Builder::new()
+        .prefix(".many-rusts-hedge-")
+        .tempdir_in(emit_root)
+    {
+        Ok(dir) => dir,
+        Err(err) => {
+            permit.release(false).await;
+            return Err(err.into());
+        }
+    };
+
+    let Some(staged_args) = rewrite_args_for_staging_out_dir(args, cwd, staging_dir.path()) else {
+        drop(staging_dir);
+        permit.release(false).await;
+        anyhow::bail!("failed to rewrite args for speculative staging out-dir");
+    };
+
+    let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&staged_args).current_dir(cwd).process_group(0);
+    if !inherit_os_env {
+        cmd.env_clear().envs(client_env);
+    }
+    let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
+    makeflags.push(permit.fifo_path());
+    cmd.env_remove("MAKEFLAGS")
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env("CARGO_MAKEFLAGS", makeflags)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            drop(staging_dir);
+            permit.release(false).await;
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to execute speculative local rustc {}",
+                    program.display()
+                )
+            });
+        }
+    };
+
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
+    });
+    let mut pg_guard = SpeculativeProcessGuard::new(
+        pid,
+        stdout_task.abort_handle(),
+        stderr_task.abort_handle(),
+    );
+
+    enum SpeculativeWaitBranch {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+    }
+
+    let wait_branch = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => SpeculativeWaitBranch::Cancelled,
+        res = child.wait() => SpeculativeWaitBranch::Exited(res),
+    };
+
+    let status = match wait_branch {
+        SpeculativeWaitBranch::Cancelled => {
+            if let Some(p) = pid
+                && p > 0
+            {
+                unsafe {
+                    libc::kill(-(p as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.wait().await;
+            pg_guard.disarm_process();
+            drop(pg_guard);
+            drop(staging_dir);
+            permit.release(true).await;
+            anyhow::bail!("hedge cancelled");
+        }
+        SpeculativeWaitBranch::Exited(Err(err)) => {
+            drop(pg_guard);
+            drop(staging_dir);
+            permit.release(true).await;
+            return Err(err.into());
+        }
+        SpeculativeWaitBranch::Exited(Ok(status)) => {
+            pg_guard.disarm_process();
+            let signal_killed = status.signal().is_some();
+            permit.release(signal_killed).await;
+            if signal_killed {
+                drop(pg_guard);
+                drop(staging_dir);
+                anyhow::bail!("speculative local rustc terminated by signal");
+            }
+            status
+        }
+    };
+
+    let stdout_res = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => {
+            drop(pg_guard);
+            drop(staging_dir);
+            anyhow::bail!("hedge cancelled while reading stdout");
+        }
+        res = stdout_task => res,
+    };
+    let stdout = match stdout_res {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => return Err(err).context("failed reading speculative stdout"),
+        Err(err) => return Err(err).context("speculative stdout reader task failed"),
+    };
+
+    let stderr_res = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => {
+            drop(pg_guard);
+            drop(staging_dir);
+            anyhow::bail!("hedge cancelled while reading stderr");
+        }
+        res = stderr_task => res,
+    };
+    pg_guard.disarm_readers();
+    let stderr_raw = match stderr_res {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => return Err(err).context("failed reading speculative stderr"),
+        Err(err) => return Err(err).context("speculative stderr reader task failed"),
+    };
+
+    Ok(SpeculativeCompileResult {
+        staging_dir,
+        exit_code: exit_code_from_status(status),
+        stdout,
+        stderr_raw,
+    })
+}
+
+fn try_finalize_remote(
+    remote_res: anyhow::Result<RemoteDaemonOutcome>,
+    mapping: &PathMapping,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
+) -> Option<WrapOutput> {
+    match remote_res {
+        Ok(RemoteDaemonOutcome::Completed {
+            result,
+            output_blobs,
+            ..
+        }) => {
+            if result.exit_code == 0 {
+                match materialize_remote_outputs(
+                    &result,
+                    &output_blobs,
+                    mapping,
+                    client_env,
+                    dag_store,
+                    direct_dep_entries,
+                ) {
+                    Ok(out) => return Some(out),
+                    Err(MaterializeError::EnvDepMismatch(mismatch)) => {
+                        tracing::warn!(
+                            key = %mismatch.key,
+                            "remote output failed # env-dep verification; falling back locally"
+                        );
+                    }
+                    Err(MaterializeError::NotFound(digest)) => {
+                        tracing::warn!(
+                            %digest,
+                            "remote output missing from daemon payload; falling back locally"
+                        );
+                    }
+                    Err(MaterializeError::Other(err)) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to materialize remote outputs; falling back locally"
+                        );
+                    }
+                }
+            } else {
+                let stderr = rewrite_stderr(&result.stderr, mapping);
+                if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
+                    tracing::debug!(
+                        exit_code = result.exit_code,
+                        "remote compile error matched local fallback heuristic; falling back"
+                    );
+                } else {
+                    return Some(WrapOutput {
+                        exit_code: result.exit_code,
+                        stdout: result.stdout,
+                        stderr,
+                    });
+                }
+            }
+        }
+        Ok(RemoteDaemonOutcome::Fallback { reason }) => {
+            tracing::debug!(%reason, "daemon remote execution advised local fallback");
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "daemon ExecuteRemote failed; falling back to local rustc"
+            );
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_with_dag(
     config: &Config,
@@ -1024,19 +1588,7 @@ async fn run_local_with_dag(
         None
     };
 
-    let program = if !inherit_os_env {
-        resolve_driver_path(rustc_path, cwd, client_env, false).unwrap_or_else(|| {
-            if has_path_separator(rustc_path) && rustc_path.is_relative() {
-                cwd.join(rustc_path)
-            } else {
-                rustc_path.to_path_buf()
-            }
-        })
-    } else if has_path_separator(rustc_path) && rustc_path.is_relative() {
-        cwd.join(rustc_path)
-    } else {
-        rustc_path.to_path_buf()
-    };
+    let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
 
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(args).current_dir(cwd).kill_on_drop(true);
@@ -1772,7 +2324,6 @@ async fn finalize_remote_success(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::time::Instant;
 
     use crate::client::dag::ResolvedDeps;
@@ -2538,5 +3089,109 @@ mod tests {
         };
         let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
         assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
+    }
+
+    #[test]
+    fn wrap_rewrite_args_for_staging_out_dir_handles_variants_and_rsp() {
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path();
+        let staging = cwd.join("out/.many-rusts-hedge-xyz");
+        let staging_str = staging.to_string_lossy().into_owned();
+
+        // 1. Separate `--out-dir <dir>`
+        let out1 = rewrite_args_for_staging_out_dir(
+            &vec_args(&["--crate-type", "rlib", "--out-dir", "/orig/out", "lib.rs"]),
+            cwd,
+            &staging,
+        )
+        .unwrap();
+        assert_eq!(
+            out1,
+            vec_args(&["--crate-type", "rlib", "--out-dir", &staging_str, "lib.rs"])
+        );
+
+        // 2. Attached `--out-dir=<dir>`
+        let out2 = rewrite_args_for_staging_out_dir(
+            &vec_args(&["--crate-type=rlib", "--out-dir=/orig/out", "lib.rs"]),
+            cwd,
+            &staging,
+        )
+        .unwrap();
+        assert_eq!(
+            out2,
+            vec_args(&[
+                "--crate-type=rlib",
+                &format!("--out-dir={staging_str}"),
+                "lib.rs"
+            ])
+        );
+
+        // 3. Omitted `--out-dir`, no `--`
+        let out3 = rewrite_args_for_staging_out_dir(
+            &vec_args(&["--crate-type", "rlib", "lib.rs"]),
+            cwd,
+            &staging,
+        )
+        .unwrap();
+        assert_eq!(
+            out3,
+            vec_args(&["--out-dir", &staging_str, "--crate-type", "rlib", "lib.rs"])
+        );
+
+        // 4. Omitted `--out-dir` with `--` (two-arg flag values like `-o --` or `--crate-name --out-dir` must not be misread)
+        let out4 = rewrite_args_for_staging_out_dir(
+            &vec_args(&[
+                "--crate-name",
+                "--out-dir",
+                "-C",
+                "link-arg=--",
+                "--",
+                "lib.rs",
+                "--out-dir",
+                "/ignored",
+            ]),
+            cwd,
+            &staging,
+        )
+        .unwrap();
+        assert_eq!(
+            out4,
+            vec_args(&[
+                "--crate-name",
+                "--out-dir",
+                "-C",
+                "link-arg=--",
+                "--out-dir",
+                &staging_str,
+                "--",
+                "lib.rs",
+                "--out-dir",
+                "/ignored",
+            ])
+        );
+
+        // 5. `@args.rsp` expansion
+        let rsp_path = cwd.join("args.rsp");
+        fs::write(&rsp_path, "--crate-type\nrlib\n--out-dir\n/orig/out\nlib.rs\n").unwrap();
+        let out5 = rewrite_args_for_staging_out_dir(
+            &vec_args(&["@args.rsp"]),
+            cwd,
+            &staging,
+        )
+        .unwrap();
+        assert_eq!(
+            out5,
+            vec_args(&["--crate-type", "rlib", "--out-dir", &staging_str, "lib.rs"])
+        );
+
+        // 6. Dangling `--out-dir` without value returns None
+        assert!(
+            rewrite_args_for_staging_out_dir(
+                &vec_args(&["--crate-type", "rlib", "--out-dir"]),
+                cwd,
+                &staging,
+            )
+            .is_none()
+        );
     }
 }

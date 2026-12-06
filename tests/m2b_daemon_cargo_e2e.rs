@@ -47,6 +47,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "MANY_RUSTS_COLOCATED_WORKER",
     "MANY_RUSTS_MAX_LOCAL_JOBS",
     "MANY_RUSTS_MAX_CARGO_JOBS",
+    "MANY_RUSTS_HEDGE_DELAY_MS",
     "MANY_RUSTS_COORDINATOR",
     "MANY_RUSTS_DATA_DIR",
     "MANY_RUSTS_DAEMON_SOCKET",
@@ -746,6 +747,7 @@ async fn e2e_ctrl_c_shim_kill_cancels_remote_worker_job() {
             ],
         )
         .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

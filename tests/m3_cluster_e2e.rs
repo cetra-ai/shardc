@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use many_rusts::proto::{
     worker_to_coordinator,
 };
 use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::toolchain::detect_glibc_version;
+use many_rusts::worker::toolchain::{detect_glibc_version, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -47,6 +48,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "MANY_RUSTS_COLOCATED_WORKER",
     "MANY_RUSTS_MAX_LOCAL_JOBS",
     "MANY_RUSTS_MAX_CARGO_JOBS",
+    "MANY_RUSTS_HEDGE_DELAY_MS",
     "MANY_RUSTS_COORDINATOR",
     "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
     "MANY_RUSTS_WORKER_MAX_JOBS",
@@ -301,7 +303,7 @@ struct MockWorkerHandle {
     out_tx: mpsc::Sender<WorkerToCoordinator>,
     assign_rx: mpsc::Receiver<AssignJob>,
     install_rx: mpsc::Receiver<InstallToolchain>,
-    _cancel_rx: mpsc::Receiver<CancelJob>,
+    cancel_rx: mpsc::Receiver<CancelJob>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -418,7 +420,7 @@ impl MockWorkerHandle {
             out_tx,
             assign_rx,
             install_rx,
-            _cancel_rx: cancel_rx,
+            cancel_rx,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         }
@@ -1220,4 +1222,303 @@ async fn e2e_worker_jobserver_concurrent_jobs_real_rustc() {
     assert_eq!(st.action_cache_entries, 2);
 
     worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_speculative_hedge_beats_stalled_worker_and_cancels_remote() {
+    let mut coord = TestCoordinator::start().await;
+    let toolchains: Vec<ToolchainInfo> = discover_toolchains()
+        .into_iter()
+        .map(|tc| tc.info)
+        .collect();
+    let mut w_stalled = MockWorkerHandle::connect(
+        coord.channel.clone(),
+        MockWorkerOpts {
+            worker_id: "w-stalled",
+            max_concurrent_jobs: 2,
+            speed_score: 0.0,
+            auto_install_toolchains: false,
+            toolchains,
+            heartbeat_interval: Some(Duration::from_millis(500)),
+        },
+    )
+    .await;
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let proj = TempDir::new().unwrap();
+    let out_dir = proj.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    write_file(
+        &proj.path().join("lib.rs"),
+        "pub fn hedged_answer() -> i32 { 42 }\n",
+    );
+
+    let out_dir_str = out_dir.to_string_lossy().to_string();
+    let shim_child = env
+        .many_rusts_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "hedge_beat",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=dep-info,link",
+                "--out-dir",
+                &out_dir_str,
+                "lib.rs",
+            ],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "200")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let assigned = tokio::time::timeout(Duration::from_secs(5), w_stalled.assign_rx.recv())
+        .await
+        .expect("timed out waiting for stalled worker AssignJob")
+        .expect("assign_rx closed unexpectedly");
+
+    let output = tokio::time::timeout(Duration::from_secs(5), shim_child.wait_with_output())
+        .await
+        .expect("timed out waiting for speculative local hedge to complete (< 5s)")
+        .unwrap();
+    assert_output_ok(&output, "speculative hedge vs stalled worker");
+
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), w_stalled.cancel_rx.recv())
+        .await
+        .expect("timed out waiting for CancelJob on stalled worker")
+        .expect("cancel_rx closed unexpectedly");
+    assert_eq!(cancelled.job_id, assigned.job_id);
+
+    let rlib_path = out_dir.join("libhedge_beat.rlib");
+    let dep_path = out_dir.join("hedge_beat.d");
+    assert!(rlib_path.is_file() && fs::metadata(&rlib_path).unwrap().len() > 0);
+    assert!(dep_path.is_file());
+
+    let dep_contents = fs::read_to_string(&dep_path).unwrap();
+    assert!(
+        !dep_contents.contains(".many-rusts-hedge-"),
+        "dep-info leaked staging path:\n{dep_contents}"
+    );
+    assert!(
+        dep_contents.contains(&rlib_path.to_string_lossy().to_string()),
+        "dep-info missing promoted rlib path {}:\n{dep_contents}",
+        rlib_path.display()
+    );
+
+    for entry in fs::read_dir(&out_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".many-rusts-hedge-"),
+            "lingering staging directory {name} in {}",
+            out_dir.display()
+        );
+    }
+
+    let st = coord.status().await;
+    assert_eq!(st.action_cache_entries, 0);
+
+    env.shutdown_daemon().await;
+    w_stalled.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
+    let mut coord = TestCoordinator::start().await;
+    let toolchains: Vec<ToolchainInfo> = discover_toolchains()
+        .into_iter()
+        .map(|tc| tc.info)
+        .collect();
+    let mut w_remote = MockWorkerHandle::connect(
+        coord.channel.clone(),
+        MockWorkerOpts {
+            worker_id: "w-remote-win",
+            max_concurrent_jobs: 2,
+            speed_score: 0.0,
+            auto_install_toolchains: false,
+            toolchains,
+            heartbeat_interval: Some(Duration::from_millis(500)),
+        },
+    )
+    .await;
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let proj = TempDir::new().unwrap();
+    let out_dir = proj.path().join("out");
+    let pre_dir = proj.path().join("pre");
+    let bin_dir = proj.path().join("bin");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&pre_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    write_file(
+        &proj.path().join("lib.rs"),
+        "pub fn remote_wins() -> i32 { 99 }\n",
+    );
+
+    let real_rustc = if env.pin_stable_toolchain {
+        let out = Command::new("rustup")
+            .args(["which", "--toolchain", "stable", "rustc"])
+            .output()
+            .await
+            .unwrap();
+        assert_output_ok(&out, "rustup which --toolchain stable rustc");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    } else {
+        "rustc".to_string()
+    };
+
+    let pre_out = Command::new(&real_rustc)
+        .current_dir(proj.path())
+        .args([
+            "--crate-name",
+            "hedge_kill",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--out-dir",
+        ])
+        .arg(&pre_dir)
+        .arg("lib.rs")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&pre_out, "pre-compile real rlib for CAS");
+    let pre_rlib_bytes = fs::read(pre_dir.join("libhedge_kill.rlib")).unwrap();
+    assert!(!pre_rlib_bytes.is_empty());
+    let pre_rlib_digest = coord
+        .state
+        .cas
+        .put_bytes(None, false, &pre_rlib_bytes, Duration::from_secs(60))
+        .unwrap();
+
+    let fake_rustc = bin_dir.join("rustc");
+    let script = format!(
+        "#!/bin/sh\ncase \"${{1:-}}\" in\n  -V|-vV|--print|--print=*)\n    exec '{real_rustc}' \"$@\"\n    ;;\n  *)\n    exec sleep 60\n    ;;\nesac\n"
+    );
+    fs::write(&fake_rustc, script).unwrap();
+    fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let shim_child = env
+        .many_rusts_command(
+            proj.path(),
+            &[
+                "wrap",
+                fake_rustc.to_str().unwrap(),
+                "--crate-name",
+                "hedge_kill",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "lib.rs",
+            ],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "50")
+        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let assigned = tokio::time::timeout(Duration::from_secs(5), w_remote.assign_rx.recv())
+        .await
+        .expect("timed out waiting for remote AssignJob")
+        .expect("assign_rx closed unexpectedly");
+
+    let hedge_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let has_staging = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".many-rusts-hedge-")
+            });
+        if has_staging {
+            break;
+        }
+        assert!(
+            Instant::now() < hedge_deadline,
+            "timed out waiting for .many-rusts-hedge-* staging dir in {}",
+            out_dir.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    w_remote
+        .out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assigned.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libhedge_kill.rlib".to_string(),
+                        digest: pre_rlib_digest,
+                        size_bytes: pre_rlib_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                }),
+                duration_ms: 10,
+            })),
+        })
+        .await
+        .unwrap();
+
+    let output = tokio::time::timeout(Duration::from_secs(5), shim_child.wait_with_output())
+        .await
+        .expect("timed out waiting for remote-win build")
+        .unwrap();
+    assert_output_ok(&output, "remote wins over blocked speculative hedge");
+
+    let st = coord.status().await;
+    assert!(
+        st.action_cache_entries >= 1,
+        "expected action_cache_entries >= 1 when remote won, got {}",
+        st.action_cache_entries
+    );
+
+    assert_eq!(
+        fs::read(out_dir.join("libhedge_kill.rlib")).unwrap(),
+        pre_rlib_bytes
+    );
+
+    for entry in fs::read_dir(&out_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".many-rusts-hedge-"),
+            "lingering staging directory {name} in {}",
+            out_dir.display()
+        );
+    }
+
+    let dc = DaemonClient::for_socket(&env.daemon_socket);
+    let p1 = tokio::time::timeout(Duration::from_secs(2), dc.acquire_local_permit())
+        .await
+        .expect("timed out acquiring local permit 1 after hedge cancel")
+        .expect("acquire_local_permit 1 failed");
+    let p2 = tokio::time::timeout(Duration::from_secs(2), dc.acquire_local_permit())
+        .await
+        .expect("timed out acquiring local permit 2 after hedge cancel")
+        .expect("acquire_local_permit 2 failed");
+    p1.release(false).await;
+    p2.release(false).await;
+
+    env.shutdown_daemon().await;
+    w_remote.shutdown().await;
 }
