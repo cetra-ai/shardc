@@ -28,11 +28,12 @@ use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, ClusterStatus, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
-    GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, execute_event,
+    ActionResult, ClusterStatus, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
+    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind,
+    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, RemapOverride,
+    ShardObjectsEvent, execute_event, execute_shards_event,
 };
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
@@ -69,6 +70,17 @@ pub enum DaemonRequest {
         #[serde(default)]
         crate_time_key: Option<String>,
     },
+    ExecuteShards {
+        coordinator_url: String,
+        request: SerializedExecuteRequest,
+        input_blob_paths: HashMap<String, PathBuf>,
+        crate_time_key: Option<String>,
+        exclude_worker_id: Option<String>,
+        max_remote_shards: u32,
+        explicit_codegen_units: Option<u32>,
+        inject_lto_off: bool,
+        remap_overrides: Vec<WireRemapOverride>,
+    },
     RecordCrateTime {
         key: String,
         duration_ms: u64,
@@ -93,6 +105,35 @@ pub struct SerializedExecuteRequest {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedActionResult {
     pub prost_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WireRemapOverride {
+    pub from_canonical: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SerializedShardObjectsEvent {
+    pub prost_bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum ClientShardsEvent {
+    Accepted {
+        shard_total: u32,
+    },
+    ShardObjects {
+        event: ShardObjectsEvent,
+        blobs: HashMap<String, Vec<u8>>,
+    },
+    CompileError {
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    Unavailable(String),
+    Done,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -126,6 +167,18 @@ pub enum DaemonResponse {
     ExecuteRemoteEstimate { estimated_duration_ms: u64 },
     ExecuteRemoteShardedAccepted,
     ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
+    ExecuteShardsAccepted { shard_total: u32 },
+    ExecuteShardsObjects {
+        event: SerializedShardObjectsEvent,
+        blob_count: u32,
+    },
+    ExecuteShardsCompileError {
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    ExecuteShardsUnavailable { reason: String },
+    ExecuteShardsDone,
     CrateTimeRecorded,
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
     MatchingHostWorker { has_worker: bool },
@@ -1211,6 +1264,60 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             }
         }
 
+        DaemonRequest::ExecuteShards {
+            coordinator_url,
+            request,
+            input_blob_paths,
+            crate_time_key,
+            exclude_worker_id,
+            max_remote_shards,
+            explicit_codegen_units,
+            inject_lto_off,
+            remap_overrides,
+        } => {
+            let mut exec_req = match ExecuteRequest::decode(request.prost_bytes.as_slice()) {
+                Ok(r) => r,
+                Err(err) => {
+                    write_json_frame(
+                        &mut write_half,
+                        &DaemonResponse::Error {
+                            message: format!("invalid ExecuteRequest protobuf: {err}"),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let estimated_duration_ms = crate_time_key
+                .as_deref()
+                .and_then(|k| state.crate_times.estimate_ms(k))
+                .unwrap_or(0);
+            exec_req.estimated_duration_ms = estimated_duration_ms;
+            exec_req.local_speed_score = state.local_speed_score;
+
+            tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    tracing::debug!("UDS disconnected during ExecuteShards; gRPC stream cancelled");
+                    return Ok(());
+                }
+                res = run_execute_shards_uds(
+                    &state,
+                    &coordinator_url,
+                    exec_req,
+                    &input_blob_paths,
+                    exclude_worker_id,
+                    max_remote_shards,
+                    explicit_codegen_units,
+                    inject_lto_off,
+                    remap_overrides,
+                    &mut write_half,
+                ) => {
+                    res?;
+                }
+            }
+        }
+
         DaemonRequest::RecordCrateTime { key, duration_ms } => {
             state.crate_times.record(&key, duration_ms);
             write_json_frame(&mut write_half, &DaemonResponse::CrateTimeRecorded).await?;
@@ -1868,11 +1975,11 @@ async fn execute_remote_pipeline(
             }
         }
 
-        if let Some(missing_digests) = retry_missing
+        if let Some(ref missing_digests) = retry_missing
             && attempt == 0
         {
             if let Err(err) =
-                upload_missing_blobs_from_paths(&cas_client, input_blob_paths, &missing_digests)
+                upload_missing_blobs_from_paths(&cas_client, input_blob_paths, missing_digests)
                     .await
             {
                 match err {
@@ -1906,6 +2013,386 @@ async fn execute_remote_pipeline(
     RemotePipelineOutcome::Fallback {
         reason: "Execute failed after retry".to_string(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_execute_shards_uds(
+    state: &DaemonState,
+    coordinator_url: &str,
+    mut exec_req: ExecuteRequest,
+    input_blob_paths: &HashMap<String, PathBuf>,
+    exclude_worker_id: Option<String>,
+    max_remote_shards: u32,
+    explicit_codegen_units: Option<u32>,
+    inject_lto_off: bool,
+    remap_overrides: Vec<WireRemapOverride>,
+    write_half: &mut OwnedWriteHalf,
+) -> anyhow::Result<()> {
+    let mut seen_digests = HashSet::new();
+    let mut unique_entries = Vec::new();
+    for entry in &exec_req.input_manifest {
+        if entry.kind == InputKind::Regular as i32
+            && !entry.digest.is_empty()
+            && seen_digests.insert(entry.digest.clone())
+        {
+            if state.is_remote_digest_known(coordinator_url, &entry.digest) {
+                continue;
+            }
+            let Some(path) = input_blob_paths.get(&entry.digest).cloned() else {
+                write_json_frame(
+                    write_half,
+                    &DaemonResponse::ExecuteShardsUnavailable {
+                        reason: format!("missing local path for input digest {}", entry.digest),
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+            unique_entries.push((entry.digest.clone(), path));
+        }
+    }
+
+    if !unique_entries.is_empty() {
+        let classified =
+            match tokio::task::spawn_blocking(move || classify_inline_inputs_blocking(unique_entries))
+                .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(reason)) => {
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsUnavailable { reason },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsUnavailable {
+                            reason: format!("classify_inline_inputs task failed: {err}"),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+
+        if !classified.small_paths.is_empty() {
+            let small_paths = classified.small_paths;
+            match tokio::task::spawn_blocking(move || read_inline_inputs_blocking(small_paths)).await
+            {
+                Ok(Ok(inline_inputs)) => exec_req.inline_inputs = inline_inputs,
+                Ok(Err(reason)) => {
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsUnavailable { reason },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsUnavailable {
+                            reason: format!("read_inline_inputs task failed: {err}"),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
+        Ok(ch) => ch,
+        Err(err) => {
+            write_json_frame(
+                write_half,
+                &DaemonResponse::ExecuteShardsUnavailable {
+                    reason: format!("coordinator connect failed: {err:#}"),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let mut exec_client = ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let proto_overrides: Vec<RemapOverride> = remap_overrides
+        .into_iter()
+        .map(|r| RemapOverride {
+            from_canonical: r.from_canonical,
+            to: r.to,
+        })
+        .collect();
+
+    for attempt in 0..2 {
+        let shard_req = ExecuteShardsRequest {
+            base_request: Some(exec_req.clone()),
+            exclude_worker_id: exclude_worker_id.clone(),
+            max_remote_shards,
+            explicit_codegen_units,
+            inject_lto_off,
+            remap_overrides: proto_overrides.clone(),
+        };
+
+        let mut stream = match exec_client.execute_shards(shard_req).await {
+            Ok(resp) => resp.into_inner(),
+            Err(status) => {
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url, channel_gen).await;
+                }
+                write_json_frame(
+                    write_half,
+                    &DaemonResponse::ExecuteShardsUnavailable {
+                        reason: format!("ExecuteShards RPC failed: {status}"),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        let mut retry_missing: Option<Vec<String>> = None;
+        let mut inline_inputs_marked = false;
+        loop {
+            let msg = match stream.message().await {
+                Ok(m) => m,
+                Err(status) => {
+                    if is_transport_status(&status) {
+                        state.evict_channel(coordinator_url, channel_gen).await;
+                    }
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsUnavailable {
+                            reason: format!("ExecuteShards stream error: {status}"),
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            let Some(ev) = msg else {
+                break;
+            };
+
+            match ev.event {
+                Some(execute_shards_event::Event::MissingBlobs(missing)) => {
+                    state.forget_remote_digests(coordinator_url, &missing.digests);
+                    retry_missing = Some(missing.digests);
+                    break;
+                }
+                Some(execute_shards_event::Event::ShardsAccepted(acc)) => {
+                    if !inline_inputs_marked && !exec_req.inline_inputs.is_empty() {
+                        state.mark_remote_digests_known(
+                            coordinator_url,
+                            exec_req.inline_inputs.iter().map(|b| b.digest.clone()),
+                        );
+                        inline_inputs_marked = true;
+                    }
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsAccepted {
+                            shard_total: acc.shard_total,
+                        },
+                    )
+                    .await?;
+                }
+                Some(execute_shards_event::Event::ShardObjects(mut obj_ev)) => {
+                    let inline_outputs = std::mem::take(&mut obj_ev.inline_outputs);
+                    let preloaded = match verify_inline_blobs(inline_outputs) {
+                        Ok(map) => map,
+                        Err(err) => {
+                            write_json_frame(
+                                write_half,
+                                &DaemonResponse::ExecuteShardsUnavailable {
+                                    reason: format!(
+                                        "shard inline output verification failed: {err:#}"
+                                    ),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    };
+
+                    let mut outputs: Vec<OutputFile> =
+                        Vec::with_capacity(obj_ev.artifacts.len() * 2);
+                    for art in &obj_ev.artifacts {
+                        let Some(ref obj) = art.object else {
+                            write_json_frame(
+                                write_half,
+                                &DaemonResponse::ExecuteShardsUnavailable {
+                                    reason: format!(
+                                        "shard artifact {} missing object file",
+                                        art.cgu_name
+                                    ),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        };
+                        outputs.push(obj.clone());
+                        if let Some(ref asm) = art.global_asm_object {
+                            outputs.push(asm.clone());
+                        }
+                        if let Some(ref dwo) = art.dwarf_object {
+                            outputs.push(dwo.clone());
+                        }
+                    }
+
+                    let blobs = match download_action_outputs(
+                        &cas_client,
+                        &ActionResult {
+                            exit_code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            outputs,
+                        },
+                        preloaded,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(OutputDownloadError::NotFound(digest)) => {
+                            state.forget_remote_digests(
+                                coordinator_url,
+                                std::slice::from_ref(&digest),
+                            );
+                            write_json_frame(
+                                write_half,
+                                &DaemonResponse::ExecuteShardsUnavailable {
+                                    reason: format!("shard output {digest} missing from CAS"),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Err(OutputDownloadError::Transport(status)) => {
+                            state.evict_channel(coordinator_url, channel_gen).await;
+                            write_json_frame(
+                                write_half,
+                                &DaemonResponse::ExecuteShardsUnavailable {
+                                    reason: format!("shard output download failed: {status}"),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        Err(OutputDownloadError::Other(err)) => {
+                            write_json_frame(
+                                write_half,
+                                &DaemonResponse::ExecuteShardsUnavailable {
+                                    reason: format!("shard output verification failed: {err:#}"),
+                                },
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                    };
+
+                    let blob_count = u32::try_from(blobs.len())
+                        .context("shard output blob count exceeds u32::MAX")?;
+                    let prost_bytes = obj_ev.encode_to_vec();
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsObjects {
+                            event: SerializedShardObjectsEvent { prost_bytes },
+                            blob_count,
+                        },
+                    )
+                    .await?;
+                    if blob_count > 0 {
+                        write_binary_blobs(write_half, &blobs).await?;
+                    }
+                }
+                Some(execute_shards_event::Event::ShardCompileError(ce)) => {
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsCompileError {
+                            exit_code: ce.exit_code,
+                            stdout: ce.stdout,
+                            stderr: ce.stderr,
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Some(execute_shards_event::Event::UnavailableReason(reason)) => {
+                    write_json_frame(
+                        write_half,
+                        &DaemonResponse::ExecuteShardsUnavailable { reason },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                None => {}
+            }
+        }
+
+        if let Some(ref missing_digests) = retry_missing
+            && attempt == 0
+        {
+            if let Err(err) =
+                upload_missing_blobs_from_paths(&cas_client, input_blob_paths, missing_digests)
+                    .await
+            {
+                let reason = match err {
+                    UploadError::Transport(status) => {
+                        state.evict_channel(coordinator_url, channel_gen).await;
+                        format!("ExecuteShards retry UploadBlob failed: {status}")
+                    }
+                    UploadError::Other(msg) => msg,
+                };
+                write_json_frame(
+                    write_half,
+                    &DaemonResponse::ExecuteShardsUnavailable { reason },
+                )
+                .await?;
+                return Ok(());
+            }
+            state.mark_remote_digests_known(coordinator_url, missing_digests.iter().cloned());
+            if !exec_req.inline_inputs.is_empty() {
+                state.mark_remote_digests_known(
+                    coordinator_url,
+                    exec_req.inline_inputs.iter().map(|b| b.digest.clone()),
+                );
+                exec_req.inline_inputs.clear();
+            }
+            continue;
+        }
+
+        if retry_missing.is_some() {
+            write_json_frame(
+                write_half,
+                &DaemonResponse::ExecuteShardsUnavailable {
+                    reason: "ExecuteShards missing blobs after upload retry".to_string(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+
+        write_json_frame(write_half, &DaemonResponse::ExecuteShardsDone).await?;
+        return Ok(());
+    }
+
+    write_json_frame(
+        write_half,
+        &DaemonResponse::ExecuteShardsUnavailable {
+            reason: "ExecuteShards failed after retry".to_string(),
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 async fn upload_missing_blobs_from_paths(
@@ -2183,6 +2670,49 @@ async fn download_verified_blob(
     }
 
     Ok(buf)
+}
+
+#[derive(Debug)]
+pub struct ClientShardsStream {
+    stream: UnixStream,
+}
+
+impl ClientShardsStream {
+    pub async fn next_event(&mut self) -> anyhow::Result<ClientShardsEvent> {
+        match read_json_frame::<_, DaemonResponse>(&mut self.stream).await? {
+            DaemonResponse::ExecuteShardsAccepted { shard_total } => {
+                Ok(ClientShardsEvent::Accepted { shard_total })
+            }
+            DaemonResponse::ExecuteShardsObjects { event, blob_count } => {
+                let decoded = ShardObjectsEvent::decode(event.prost_bytes.as_slice())
+                    .context("failed to decode ShardObjectsEvent from daemon")?;
+                let blobs = if blob_count > 0 {
+                    read_binary_blobs(&mut self.stream, blob_count).await?
+                } else {
+                    HashMap::new()
+                };
+                Ok(ClientShardsEvent::ShardObjects {
+                    event: decoded,
+                    blobs,
+                })
+            }
+            DaemonResponse::ExecuteShardsCompileError {
+                exit_code,
+                stdout,
+                stderr,
+            } => Ok(ClientShardsEvent::CompileError {
+                exit_code,
+                stdout,
+                stderr,
+            }),
+            DaemonResponse::ExecuteShardsUnavailable { reason } => {
+                Ok(ClientShardsEvent::Unavailable(reason))
+            }
+            DaemonResponse::ExecuteShardsDone => Ok(ClientShardsEvent::Done),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response for ExecuteShards: {other:?}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2565,6 +3095,47 @@ impl DaemonClient {
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_execute_shards(
+        &self,
+        coordinator_url: &str,
+        req: &ExecuteRequest,
+        input_blob_paths: &HashMap<String, PathBuf>,
+        crate_time_key: Option<&str>,
+        exclude_worker_id: Option<&str>,
+        max_remote_shards: u32,
+        explicit_codegen_units: Option<u32>,
+        inject_lto_off: bool,
+        remap_overrides: Vec<WireRemapOverride>,
+    ) -> anyhow::Result<ClientShardsStream> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ExecuteShards {
+                coordinator_url: coordinator_url.to_string(),
+                request: SerializedExecuteRequest {
+                    prost_bytes: req.encode_to_vec(),
+                },
+                input_blob_paths: input_blob_paths.clone(),
+                crate_time_key: crate_time_key.map(ToOwned::to_owned),
+                exclude_worker_id: exclude_worker_id.map(ToOwned::to_owned),
+                max_remote_shards,
+                explicit_codegen_units,
+                inject_lto_off,
+                remap_overrides,
+            },
+        )
+        .await?;
+        Ok(ClientShardsStream { stream })
     }
 
     pub async fn record_crate_time(&self, key: &str, duration_ms: u64) -> anyhow::Result<()> {
@@ -4029,6 +4600,350 @@ esac
         assert_eq!(captured[1].secondary_action_key, None);
         assert_eq!(captured[2].secondary_action_key, None);
 
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_execute_shards_streams_accepted_objects_and_cancels_on_uds_drop() {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::execution_service_server::ExecutionServiceServer;
+        use crate::proto::{
+            ShardCguArtifact, ShardCompileError, ShardsAccepted, execute_shards_event,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        enum MockShardsMode {
+            ObjectsAndCancelWait,
+            CompileError,
+        }
+
+        #[derive(Clone)]
+        struct MockShardsCoordExec {
+            mode: Arc<std::sync::Mutex<MockShardsMode>>,
+            cas_obj_bytes: Vec<u8>,
+            cas_obj_digest: String,
+            inline_obj_bytes: Vec<u8>,
+            inline_obj_digest: String,
+            stream_closed_tx: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
+            cancel_gate: Arc<Notify>,
+        }
+
+        #[tonic::async_trait]
+        impl crate::proto::execution_service_server::ExecutionService for MockShardsCoordExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                let (tx, rx) = mpsc::channel(8);
+                let mode = self.mode.lock().unwrap().clone();
+                let cas_obj_bytes = self.cas_obj_bytes.clone();
+                let cas_obj_digest = self.cas_obj_digest.clone();
+                let inline_obj_bytes = self.inline_obj_bytes.clone();
+                let inline_obj_digest = self.inline_obj_digest.clone();
+                let stream_closed_tx = Arc::clone(&self.stream_closed_tx);
+                let cancel_gate = Arc::clone(&self.cancel_gate);
+
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(crate::proto::ExecuteShardsEvent {
+                            event: Some(execute_shards_event::Event::ShardsAccepted(
+                                ShardsAccepted { shard_total: 3 },
+                            )),
+                        }))
+                        .await;
+                    match mode {
+                        MockShardsMode::ObjectsAndCancelWait => {
+                            let _ = tx
+                                .send(Ok(crate::proto::ExecuteShardsEvent {
+                                    event: Some(execute_shards_event::Event::ShardObjects(
+                                        ShardObjectsEvent {
+                                            shard_index: 1,
+                                            all_cgu_names: vec![
+                                                "cgu0".to_string(),
+                                                "cgu1".to_string(),
+                                                "cgu2".to_string(),
+                                            ],
+                                            artifacts: vec![
+                                                ShardCguArtifact {
+                                                    cgu_name: "cgu1".to_string(),
+                                                    object: Some(OutputFile {
+                                                        rel_path: "cgu1.o".to_string(),
+                                                        digest: inline_obj_digest.clone(),
+                                                        size_bytes: inline_obj_bytes.len() as u64,
+                                                        is_executable: false,
+                                                    }),
+                                                    global_asm_object: None,
+                                                    dwarf_object: None,
+                                                },
+                                                ShardCguArtifact {
+                                                    cgu_name: "cgu2".to_string(),
+                                                    object: Some(OutputFile {
+                                                        rel_path: "cgu2.o".to_string(),
+                                                        digest: cas_obj_digest,
+                                                        size_bytes: cas_obj_bytes.len() as u64,
+                                                        is_executable: false,
+                                                    }),
+                                                    global_asm_object: None,
+                                                    dwarf_object: None,
+                                                },
+                                            ],
+                                            inline_outputs: vec![encode_inline_blob(
+                                                inline_obj_digest,
+                                                inline_obj_bytes,
+                                            )],
+                                            env_dep_lines: vec!["# env-dep:FOO=bar".to_string()],
+                                        },
+                                    )),
+                                }))
+                                .await;
+                            tokio::select! {
+                                () = tx.closed() => {
+                                    if let Some(done_tx) = stream_closed_tx.lock().unwrap().take() {
+                                        let _ = done_tx.send(());
+                                    }
+                                }
+                                () = cancel_gate.notified() => {}
+                            }
+                        }
+                        MockShardsMode::CompileError => {
+                            let _ = tx
+                                .send(Ok(crate::proto::ExecuteShardsEvent {
+                                    event: Some(execute_shards_event::Event::ShardCompileError(
+                                        ShardCompileError {
+                                            job_id: "job-1".to_string(),
+                                            shard_index: 1,
+                                            exit_code: 1,
+                                            stdout: Vec::new(),
+                                            stderr: b"error: simulated shard error\n".to_vec(),
+                                        },
+                                    )),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+        }
+
+        #[derive(Clone)]
+        struct MockShardsCoordCas {
+            cas_obj_digest: String,
+            cas_obj_bytes: Vec<u8>,
+        }
+
+        #[tonic::async_trait]
+        impl crate::proto::cas_service_server::CasService for MockShardsCoordCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<crate::proto::FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(
+                    crate::proto::FindMissingBlobsResponse {
+                        missing_digests: Vec::new(),
+                    },
+                ))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BlobChunk, tonic::Status>,
+            >;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let req = request.into_inner();
+                if req.digest != self.cas_obj_digest {
+                    return Err(tonic::Status::not_found("unknown digest"));
+                }
+                let chunks = encode_blob_chunks(&self.cas_obj_digest, &self.cas_obj_bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+
+        let inline_obj_bytes = b"inline-object-bytes".to_vec();
+        let inline_obj_digest = blake3::hash(&inline_obj_bytes).to_hex().to_string();
+        let cas_obj_bytes = b"cas-downloaded-object-bytes".to_vec();
+        let cas_obj_digest = blake3::hash(&cas_obj_bytes).to_hex().to_string();
+
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let mode = Arc::new(std::sync::Mutex::new(MockShardsMode::ObjectsAndCancelWait));
+        let cancel_gate = Arc::new(Notify::new());
+
+        let mock_exec = MockShardsCoordExec {
+            mode: Arc::clone(&mode),
+            cas_obj_bytes: cas_obj_bytes.clone(),
+            cas_obj_digest: cas_obj_digest.clone(),
+            inline_obj_bytes: inline_obj_bytes.clone(),
+            inline_obj_digest: inline_obj_digest.clone(),
+            stream_closed_tx: Arc::new(std::sync::Mutex::new(Some(closed_tx))),
+            cancel_gate: Arc::clone(&cancel_gate),
+        };
+        let mock_cas = MockShardsCoordCas {
+            cas_obj_digest: cas_obj_digest.clone(),
+            cas_obj_bytes: cas_obj_bytes.clone(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_handle = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let sock_path = dir.path().join("daemon.sock");
+        let u_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = u_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+        let req = make_client_test_request("1.101.0-nightly", true);
+
+        // 1. Accepted -> ShardObjects (inline + non-inline CAS download) -> drop UDS cancels gRPC stream.
+        let mut stream1 = client
+            .open_execute_shards(
+                &coord_url,
+                &req,
+                &HashMap::new(),
+                Some("bin_app|bin|3|x86_64-unknown-linux-gnu|build"),
+                Some("worker-local"),
+                7,
+                None,
+                true,
+                vec![WireRemapOverride {
+                    from_canonical: "/__many_rusts__/src".to_string(),
+                    to: "/work/app".to_string(),
+                }],
+            )
+            .await
+            .unwrap();
+
+        match stream1.next_event().await.unwrap() {
+            ClientShardsEvent::Accepted { shard_total } => assert_eq!(shard_total, 3),
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+        match stream1.next_event().await.unwrap() {
+            ClientShardsEvent::ShardObjects { event, blobs } => {
+                assert_eq!(event.shard_index, 1);
+                assert_eq!(event.env_dep_lines, vec!["# env-dep:FOO=bar".to_string()]);
+                assert!(event.inline_outputs.is_empty());
+                assert_eq!(blobs.get(&inline_obj_digest), Some(&inline_obj_bytes));
+                assert_eq!(blobs.get(&cas_obj_digest), Some(&cas_obj_bytes));
+            }
+            other => panic!("expected ShardObjects, got {other:?}"),
+        }
+
+        // Dropping ClientShardsStream must cancel the gRPC stream on the coordinator side.
+        drop(stream1);
+        tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("coordinator stream must close on UDS drop")
+            .unwrap();
+
+        // 2. ShardCompileError propagates cleanly.
+        *mode.lock().unwrap() = MockShardsMode::CompileError;
+        let mut stream2 = client
+            .open_execute_shards(
+                &coord_url,
+                &req,
+                &HashMap::new(),
+                None,
+                None,
+                7,
+                None,
+                false,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        match stream2.next_event().await.unwrap() {
+            ClientShardsEvent::Accepted { shard_total } => assert_eq!(shard_total, 3),
+            other => panic!("expected Accepted, got {other:?}"),
+        }
+        match stream2.next_event().await.unwrap() {
+            ClientShardsEvent::CompileError {
+                exit_code,
+                stderr,
+                ..
+            } => {
+                assert_eq!(exit_code, 1);
+                assert!(String::from_utf8_lossy(&stderr).contains("simulated shard error"));
+            }
+            other => panic!("expected CompileError, got {other:?}"),
+        }
+
+        cancel_gate.notify_waiters();
+        accept_task.abort();
         server_handle.abort();
     }
 }

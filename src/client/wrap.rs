@@ -17,28 +17,37 @@ use tonic::transport::{Channel, Endpoint};
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
-    Classification, ClassifiedRemote, CrateTimeKind, DagLocalContext, classify_rustc_args,
-    crate_time_key, expand_response_files, lexical_normalize,
+    Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
+    classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
 };
 use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
 use crate::client::daemon::{
-    DaemonClient, ExecuteRemoteStreamEvent, PipelinedMetadataDelivery, RemoteDaemonOutcome,
+    ClientShardsEvent, DaemonClient, ExecuteRemoteStreamEvent, LocalPermitHandle,
+    PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
 };
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
 use crate::client::rewrite::{
     EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
     rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
+    verify_env_dep_lines,
 };
 use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
-    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
+    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
     HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, PROTOCOL_VERSION, execute_event,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, execute_event,
 };
+use crate::worker::codegen_plugin::{
+    AssembleIpcBarrier, BarrierDecision, ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL,
+    ENV_CGU_SHARD, ENV_CGU_SHARD_DIR, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
+    ensure_plugin_built_async, format_imported_manifest, is_nightly_release, is_safe_filename,
+    read_plugin_sentinel,
+};
+use crate::worker::executor::is_plugin_loader_error;
 use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
 
 #[derive(Debug)]
@@ -378,6 +387,158 @@ async fn run_wrap_inner(
         &config.client.exclude_crates,
     ) {
         Classification::RemoteEligible(c) => c,
+        Classification::ShardableLocalLink(local_link) => {
+            let fallback_dag_ctx = local_link.dag_ctx.clone();
+            let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
+                && !fallback_dag_ctx.is_proc_macro_crate
+            {
+                tracing::debug!(
+                    "skipping local DAG recording for invocation with untracked externs"
+                );
+                None
+            } else {
+                Some(&fallback_dag_ctx)
+            };
+
+            let Some(dc) = daemon else {
+                return run_local_with_dag(
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    dag_ctx_opt,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+            };
+
+            let (toolchain, daemon_glibc) = match dc.probe_driver(rustc_path, cwd, client_env).await
+            {
+                Ok((Some(tc), glibc)) => (
+                    ProbedToolchain {
+                        release: tc.release,
+                        commit_hash: tc.commit_hash,
+                        commit_date: tc.commit_date,
+                        host_triple: tc.host_triple,
+                        llvm_version: tc.llvm_version,
+                        sysroot_rustc: Some(tc.sysroot_rustc),
+                    },
+                    glibc,
+                ),
+                Ok((None, _)) => {
+                    return run_local_with_dag(
+                        config,
+                        rustc_path,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        stream_stdio,
+                        &dag_store,
+                        dag_ctx_opt,
+                        daemon,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "daemon ProbeDriver failed for ShardableLocalLink; falling back locally"
+                    );
+                    return run_local_with_dag(
+                        config,
+                        rustc_path,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        stream_stdio,
+                        &dag_store,
+                        dag_ctx_opt,
+                        daemon,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            };
+
+            let target_triple = local_link
+                .remote_shard
+                .target_triple
+                .clone()
+                .unwrap_or_else(|| toolchain.host_triple.clone());
+            let crate_time_key = local_link.remote_shard.crate_name.as_deref().map(|n| {
+                crate_time_key(
+                    n,
+                    local_link.crate_time_kind,
+                    &local_link.remote_shard.opt_level,
+                    &target_triple,
+                    false,
+                )
+            });
+
+            if config.client.cgu_sharding
+                && is_nightly_release(&toolchain.release)
+                && let Some(ref sysroot_rustc) = toolchain.sysroot_rustc
+            {
+                match try_client_assembler_sharding(
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    &dag_store,
+                    dag_ctx_opt,
+                    dc,
+                    &toolchain,
+                    sysroot_rustc,
+                    daemon_glibc,
+                    target_triple,
+                    manifest_dir,
+                    out_dir_env,
+                    out_dir_env_norm.clone(),
+                    crate_time_key.as_deref(),
+                    local_link,
+                )
+                .await
+                {
+                    Ok(Some(out)) => return Ok(out),
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "client-assembler sharding failed; falling back to local rustc"
+                        );
+                    }
+                }
+            }
+
+            return run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                dag_ctx_opt,
+                daemon,
+                None,
+                crate_time_key.as_deref(),
+            )
+            .await;
+        }
         Classification::LocalOnly { reason, dag_ctx } => {
             tracing::debug!(reason, "rustc invocation classified as local-only");
             let dag_ctx_opt = if dag_ctx.has_untracked_externs && !dag_ctx.is_proc_macro_crate {
@@ -417,6 +578,7 @@ async fn run_wrap_inner(
                     commit_date: tc.commit_date,
                     host_triple: tc.host_triple,
                     llvm_version: tc.llvm_version,
+                    sysroot_rustc: Some(tc.sysroot_rustc),
                 },
                 Some(glibc),
             ),
@@ -2252,6 +2414,887 @@ struct ProbedToolchain {
     commit_date: String,
     host_triple: String,
     llvm_version: String,
+    sysroot_rustc: Option<PathBuf>,
+}
+
+fn stage_shard_output_file(
+    shard_dir: &Path,
+    filename: &str,
+    out_file: &OutputFile,
+    blobs: &HashMap<String, Vec<u8>>,
+) -> anyhow::Result<()> {
+    let data = blobs
+        .get(&out_file.digest)
+        .ok_or_else(|| anyhow::anyhow!("missing blob {} for {filename}", out_file.digest))?;
+    anyhow::ensure!(
+        data.len() as u64 == out_file.size_bytes,
+        "blob size mismatch for {filename}: expected {}, got {}",
+        out_file.size_bytes,
+        data.len()
+    );
+    let dest = shard_dir.join(filename);
+    fs::write(&dest, data)?;
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn abort_local_shard0(
+    decision_tx: &mut Option<tokio::sync::oneshot::Sender<BarrierDecision>>,
+    shards_stream: Option<crate::client::daemon::ClientShardsStream>,
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+    pg_guard: &mut SpeculativeProcessGuard,
+    stdout_task: tokio::task::JoinHandle<std::io::Result<Vec<u8>>>,
+    stderr_task: tokio::task::JoinHandle<std::io::Result<Vec<u8>>>,
+    barrier_guard: &mut AbortTaskGuard<anyhow::Result<()>>,
+    permit: LocalPermitHandle,
+    shard_dir: tempfile::TempDir,
+    reason: String,
+) {
+    if let Some(tx) = decision_tx.take() {
+        let _ = tx.send(BarrierDecision::Abort(reason));
+    }
+    drop(shards_stream);
+    if let Some(p) = pid
+        && p > 0
+    {
+        unsafe {
+            libc::kill(-(p as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.wait().await;
+    pg_guard.disarm_process();
+    stdout_task.abort();
+    let _ = stdout_task.await;
+    stderr_task.abort();
+    let _ = stderr_task.await;
+    pg_guard.disarm_readers();
+    if let Some(bt) = barrier_guard.0.take() {
+        bt.abort();
+        let _ = bt.await;
+    }
+    permit.release(true).await;
+    drop(shard_dir);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_client_assembler_sharding(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    dag_store: &DagStore,
+    dag_ctx_opt: Option<&DagLocalContext>,
+    dc: &DaemonClient,
+    toolchain: &ProbedToolchain,
+    sysroot_rustc: &Path,
+    daemon_glibc: Option<GlibcVersion>,
+    target_triple: String,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    out_dir_env_norm: Option<PathBuf>,
+    crate_time_key: Option<&str>,
+    local_link: ClassifiedLocalLink,
+) -> anyhow::Result<Option<WrapOutput>> {
+    // 1. Check split-debuginfo compatibility.
+    if !is_split_debuginfo_remote_supported(
+        local_link.remote_shard.split_debuginfo.as_deref(),
+        &target_triple,
+        false,
+    ) {
+        tracing::debug!(
+            split_debuginfo = ?local_link.remote_shard.split_debuginfo,
+            %target_triple,
+            "split-debuginfo mode unsupported for remote client-assembler sharding; falling back locally"
+        );
+        return Ok(None);
+    }
+
+    // 2. Resolve transitive DAG dependencies.
+    let Some(resolved_deps) = dag_store
+        .resolve_transitive_closure_with_daemon(
+            &local_link.remote_shard.direct_externs,
+            &local_link.remote_shard.dep_search_dirs,
+            dc,
+        )
+        .await
+    else {
+        tracing::debug!("transitive DAG closure incomplete for ShardableLocalLink; falling back");
+        return Ok(None);
+    };
+
+    // 3. Host-ABI and glibc checks.
+    let client_glibc = daemon_glibc.or_else(detect_glibc_version);
+    if resolved_deps.has_so_inputs && client_glibc.is_none() {
+        tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
+        return Ok(None);
+    }
+    if resolved_deps.has_host_dylib_inputs()
+        && matches!(
+            dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
+                .await,
+            Ok(false)
+        )
+    {
+        tracing::debug!(
+            host_triple = %toolchain.host_triple,
+            "proc-macro host-dylib input has no matching-host online worker; falling back locally"
+        );
+        return Ok(None);
+    }
+
+    // 4. Collect cargo inputs.
+    let Some(collected) = collect_cargo_inputs_with_daemon(
+        &local_link.remote_shard,
+        &resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        config.client.max_source_bytes,
+        dc,
+    )
+    .await
+    else {
+        tracing::debug!("input collection failed or exceeded budget; falling back locally");
+        return Ok(None);
+    };
+
+    // 5. Pre-flight local client plugin build BEFORE calling ExecuteShards.
+    let Some(plugin_path) = ensure_plugin_built_async(
+        config.client_codegen_plugins_dir(),
+        sysroot_rustc.to_path_buf(),
+        toolchain.release.clone(),
+        toolchain.commit_hash.clone(),
+        toolchain.host_triple.clone(),
+    )
+    .await
+    .ok()
+    .flatten()
+    else {
+        tracing::debug!("client CGU codegen plugin unavailable; falling back without ExecuteShards");
+        return Ok(None);
+    };
+
+    // 6. Build uncached remote normalized_args, remap_overrides, ExecuteRequest, and PathMapping.
+    let cwd_norm = lexical_normalize(cwd);
+    let mut normalized_args = local_link.remote_shard.normalized_args;
+    let mut remap_overrides = Vec::new();
+    if local_link.input_rs_is_relative {
+        if collected.client_src_root == cwd_norm {
+            normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+                local_link.input_rs_raw.clone();
+            remap_overrides.push(WireRemapOverride {
+                from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                to: collected.client_src_root.to_string_lossy().into_owned(),
+            });
+        } else if let Ok(rel_dir) = collected.client_src_root.strip_prefix(&cwd_norm) {
+            normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+                format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+            remap_overrides.push(WireRemapOverride {
+                from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                to: rel_dir.to_string_lossy().into_owned(),
+            });
+        } else {
+            normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+                format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+            remap_overrides.push(WireRemapOverride {
+                from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                to: collected.client_src_root.to_string_lossy().into_owned(),
+            });
+        }
+    } else {
+        normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+            format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+        remap_overrides.push(WireRemapOverride {
+            from_canonical: format!("{CANONICAL_PREFIX}/src"),
+            to: collected.client_src_root.to_string_lossy().into_owned(),
+        });
+    }
+    if let Some(ref od) = out_dir_env_norm {
+        remap_overrides.push(WireRemapOverride {
+            from_canonical: format!("{CANONICAL_PREFIX}/out"),
+            to: od.to_string_lossy().into_owned(),
+        });
+    }
+
+    for ext in &local_link.remote_shard.direct_externs {
+        let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
+            return Ok(None);
+        };
+        normalized_args[ext.arg_idx] = if ext.attached_eq {
+            format!("--extern={}{}", ext.prefix_with_eq, canon_path)
+        } else {
+            format!("{}{}", ext.prefix_with_eq, canon_path)
+        };
+    }
+
+    if !resolved_deps.extra_dep_dirs.is_empty() {
+        let insert_at = normalized_args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(0);
+        let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
+        for dir in &resolved_deps.extra_dep_dirs {
+            extra_args.push("-L".to_string());
+            extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
+        }
+        normalized_args.splice(insert_at..insert_at, extra_args);
+    }
+
+    let normalized_env = collect_normalized_env(
+        client_env,
+        Some(&collected.client_src_root),
+        out_dir_env,
+        &config.client.forward_env,
+    );
+
+    let req = ExecuteRequest {
+        protocol_version: PROTOCOL_VERSION,
+        rustc_release: toolchain.release.clone(),
+        rustc_commit_hash: toolchain.commit_hash.clone(),
+        rustc_commit_date: toolchain.commit_date.clone(),
+        host_triple: toolchain.host_triple.clone(),
+        target_triple,
+        llvm_version: toolchain.llvm_version.clone(),
+        normalized_args,
+        normalized_env,
+        input_manifest: collected.input_manifest,
+        no_cache: true,
+        client_glibc,
+        local_idle_slots: 0,
+        rustup_toolchain_hint: client_env
+            .get("RUSTUP_TOOLCHAIN")
+            .filter(|s| !s.is_empty())
+            .cloned(),
+        local_speed_score: 0.0,
+        inline_inputs: Vec::new(),
+        estimated_duration_ms: 0,
+        allow_cgu_sharding: true,
+    };
+
+    let mut dep_dirs: Vec<(usize, PathBuf)> = local_link
+        .remote_shard
+        .dep_search_dirs
+        .iter()
+        .map(|d| (d.idx, d.path.clone()))
+        .collect();
+    dep_dirs.extend(
+        resolved_deps
+            .extra_dep_dirs
+            .iter()
+            .map(|d| (d.idx, d.path.clone())),
+    );
+    let mapping = PathMapping {
+        src_root: collected.client_src_root,
+        out_dir_root: out_dir_env_norm,
+        emit_root: local_link.remote_shard.client_out_dir,
+        dep_dirs,
+        native_dirs: Vec::new(),
+    };
+
+    // 7. Compute exclude_worker_id when colocated_worker = true.
+    let exclude_worker_id = if config.client.colocated_worker {
+        config
+            .worker
+            .worker_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fs::read_to_string(config.worker_id_file_path())
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    } else {
+        None
+    };
+
+    // 8. Open ExecuteShards stream and await ShardsAccepted.
+    let mut shards_stream = match dc
+        .open_execute_shards(
+            &config.client.coordinator_url,
+            &req,
+            &collected.blob_paths,
+            crate_time_key,
+            exclude_worker_id.as_deref(),
+            7,
+            local_link.explicit_codegen_units,
+            local_link.inject_lto_off,
+            remap_overrides,
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::debug!(error = %err, "open_execute_shards failed; falling back locally");
+            return Ok(None);
+        }
+    };
+
+    let shard_total = match shards_stream.next_event().await {
+        Ok(ClientShardsEvent::Accepted { shard_total }) if shard_total >= 2 => shard_total,
+        Ok(ClientShardsEvent::Unavailable(reason)) => {
+            tracing::debug!(%reason, "ExecuteShards unavailable; falling back locally");
+            return Ok(None);
+        }
+        Ok(ClientShardsEvent::CompileError {
+            exit_code,
+            stdout,
+            stderr,
+        }) => {
+            let stderr = rewrite_stderr(&stderr, &mapping);
+            if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
+                return Ok(None);
+            }
+            return Ok(Some(WrapOutput {
+                exit_code,
+                stdout,
+                stderr,
+            }));
+        }
+        Ok(other) => {
+            tracing::debug!(?other, "unexpected initial ExecuteShards event; falling back locally");
+            return Ok(None);
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "ExecuteShards initial event error; falling back locally");
+            return Ok(None);
+        }
+    };
+
+    let permit = match dc.acquire_local_permit().await {
+        Ok(p) => p,
+        Err(err) => {
+            drop(shards_stream);
+            tracing::debug!(error = %err, "failed acquiring local permit for Local Shard 0; falling back");
+            return Ok(None);
+        }
+    };
+
+    let shard_dir = match tempfile::TempDir::new() {
+        Ok(d) => d,
+        Err(err) => {
+            drop(shards_stream);
+            permit.release(false).await;
+            tracing::warn!(error = %err, "failed creating shard_dir TempDir; falling back");
+            return Ok(None);
+        }
+    };
+    let sentinel_path = shard_dir.path().join("client_plugin.sentinel");
+    let ipc_socket_path = std::env::temp_dir().join(format!(
+        "mr-cli-{}.sock",
+        &uuid::Uuid::new_v4().simple().to_string()[..16]
+    ));
+    let barrier = match AssembleIpcBarrier::bind(ipc_socket_path.clone()) {
+        Ok(b) => b,
+        Err(err) => {
+            drop(shards_stream);
+            permit.release(false).await;
+            drop(shard_dir);
+            tracing::warn!(error = %err, "failed binding AssembleIpcBarrier; falling back");
+            return Ok(None);
+        }
+    };
+
+    let (decision_tx, decision_rx) = tokio::sync::oneshot::channel::<BarrierDecision>();
+    let mut decision_tx = Some(decision_tx);
+    let mut barrier_guard = AbortTaskGuard(Some(tokio::spawn(async move {
+        barrier.wait_and_respond(decision_rx).await
+    })));
+
+    let mut local_args = Vec::with_capacity(args.len() + 4);
+    local_args.push("-Z".to_string());
+    local_args.push(format!("codegen-backend={}", plugin_path.display()));
+    if local_link.inject_lto_off {
+        local_args.push("-C".to_string());
+        local_args.push("lto=off".to_string());
+    }
+    local_args.extend(args.iter().cloned());
+
+    let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&local_args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if !inherit_os_env {
+        cmd.env_clear().envs(client_env);
+    }
+    let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
+    makeflags.push(permit.fifo_path());
+    cmd.env_remove("MAKEFLAGS")
+        .env_remove("CARGO_MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env("CARGO_MAKEFLAGS", makeflags)
+        .env(ENV_CGU_MODE, "assemble")
+        .env(ENV_CGU_SHARD, format!("0/{shard_total}"))
+        .env(ENV_CGU_SHARD_DIR, shard_dir.path())
+        .env(ENV_CGU_IPC_SOCKET, &ipc_socket_path)
+        .env(ENV_CGU_SENTINEL, &sentinel_path);
+
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            drop(shards_stream);
+            if let Some(bt) = barrier_guard.0.take() {
+                bt.abort();
+                let _ = bt.await;
+            }
+            permit.release(false).await;
+            drop(shard_dir);
+            tracing::warn!(
+                error = %err,
+                program = %program.display(),
+                "failed spawning Local Shard 0 rustc; falling back"
+            );
+            return Ok(None);
+        }
+    };
+
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
+    });
+    let mut pg_guard = SpeculativeProcessGuard::new(
+        pid,
+        stdout_task.abort_handle(),
+        stderr_task.abort_handle(),
+    );
+
+    let mut shards_stream = Some(shards_stream);
+    let mut received_shards: HashSet<u32> = HashSet::new();
+    let mut seen_cgu_names: HashSet<String> = HashSet::new();
+    let mut imported_modules: Vec<ShardManifestModule> = Vec::new();
+    let mut stream_done = false;
+
+    loop {
+        tokio::select! {
+            ev = async {
+                match shards_stream.as_mut() {
+                    Some(s) => s.next_event().await,
+                    None => std::future::pending().await,
+                }
+            }, if !stream_done => {
+                match ev {
+                    Ok(ClientShardsEvent::ShardObjects { event, blobs }) => {
+                        if let Err(mismatch) = verify_env_dep_lines(&event.env_dep_lines, &mapping, client_env) {
+                            tracing::warn!(
+                                key = %mismatch.key,
+                                shard = event.shard_index,
+                                "remote shard failed # env-dep verification; aborting Local Shard 0"
+                            );
+                            abort_local_shard0(
+                                &mut decision_tx,
+                                shards_stream.take(),
+                                &mut child,
+                                pid,
+                                &mut pg_guard,
+                                stdout_task,
+                                stderr_task,
+                                &mut barrier_guard,
+                                permit,
+                                shard_dir,
+                                format!("env-dep mismatch for {}", mismatch.key),
+                            )
+                            .await;
+                            return Ok(None);
+                        }
+
+                        if !(1..shard_total).contains(&event.shard_index)
+                            || !received_shards.insert(event.shard_index)
+                        {
+                            abort_local_shard0(
+                                &mut decision_tx,
+                                shards_stream.take(),
+                                &mut child,
+                                pid,
+                                &mut pg_guard,
+                                stdout_task,
+                                stderr_task,
+                                &mut barrier_guard,
+                                permit,
+                                shard_dir,
+                                format!("invalid or duplicate shard_index {}", event.shard_index),
+                            )
+                            .await;
+                            return Ok(None);
+                        }
+
+                        for art in &event.artifacts {
+                            if !is_safe_filename(&art.cgu_name)
+                                || !seen_cgu_names.insert(art.cgu_name.clone())
+                            {
+                                abort_local_shard0(
+                                    &mut decision_tx,
+                                    shards_stream.take(),
+                                    &mut child,
+                                    pid,
+                                    &mut pg_guard,
+                                    stdout_task,
+                                    stderr_task,
+                                    &mut barrier_guard,
+                                    permit,
+                                    shard_dir,
+                                    format!("invalid or duplicate cgu_name {:?}", art.cgu_name),
+                                )
+                                .await;
+                                return Ok(None);
+                            }
+                            let Some(ref obj) = art.object else {
+                                abort_local_shard0(
+                                    &mut decision_tx,
+                                    shards_stream.take(),
+                                    &mut child,
+                                    pid,
+                                    &mut pg_guard,
+                                    stdout_task,
+                                    stderr_task,
+                                    &mut barrier_guard,
+                                    permit,
+                                    shard_dir,
+                                    format!("missing object for cgu {}", art.cgu_name),
+                                )
+                                .await;
+                                return Ok(None);
+                            };
+                            let obj_filename = format!("{}.o", art.cgu_name);
+                            if let Err(err) = stage_shard_output_file(shard_dir.path(), &obj_filename, obj, &blobs) {
+                                abort_local_shard0(
+                                    &mut decision_tx,
+                                    shards_stream.take(),
+                                    &mut child,
+                                    pid,
+                                    &mut pg_guard,
+                                    stdout_task,
+                                    stderr_task,
+                                    &mut barrier_guard,
+                                    permit,
+                                    shard_dir,
+                                    format!("failed staging object {obj_filename}: {err:#}"),
+                                )
+                                .await;
+                                return Ok(None);
+                            }
+
+                            let global_asm_filename = if let Some(ref asm) = art.global_asm_object {
+                                let name = format!("{}.asm.o", art.cgu_name);
+                                if let Err(err) = stage_shard_output_file(shard_dir.path(), &name, asm, &blobs) {
+                                    abort_local_shard0(
+                                        &mut decision_tx,
+                                        shards_stream.take(),
+                                        &mut child,
+                                        pid,
+                                        &mut pg_guard,
+                                        stdout_task,
+                                        stderr_task,
+                                        &mut barrier_guard,
+                                        permit,
+                                        shard_dir,
+                                        format!("failed staging asm object {name}: {err:#}"),
+                                    )
+                                    .await;
+                                    return Ok(None);
+                                }
+                                Some(name)
+                            } else {
+                                None
+                            };
+
+                            let dwarf_filename = if let Some(ref dwo) = art.dwarf_object {
+                                let name = format!("{}.dwo", art.cgu_name);
+                                if let Err(err) = stage_shard_output_file(shard_dir.path(), &name, dwo, &blobs) {
+                                    abort_local_shard0(
+                                        &mut decision_tx,
+                                        shards_stream.take(),
+                                        &mut child,
+                                        pid,
+                                        &mut pg_guard,
+                                        stdout_task,
+                                        stderr_task,
+                                        &mut barrier_guard,
+                                        permit,
+                                        shard_dir,
+                                        format!("failed staging dwo {name}: {err:#}"),
+                                    )
+                                    .await;
+                                    return Ok(None);
+                                }
+                                Some(name)
+                            } else {
+                                None
+                            };
+
+                            imported_modules.push(ShardManifestModule {
+                                cgu_name: art.cgu_name.clone(),
+                                object_filename: obj_filename,
+                                global_asm_filename,
+                                dwarf_filename,
+                            });
+                        }
+
+                        if received_shards.len() == (shard_total - 1) as usize {
+                            imported_modules.sort_by(|a, b| a.cgu_name.cmp(&b.cgu_name));
+                            let manifest_body = format_imported_manifest(&imported_modules);
+                            let tmp_manifest = shard_dir
+                                .path()
+                                .join(format!(".{IMPORTED_MANIFEST_FILENAME}.tmp"));
+                            let final_manifest = shard_dir.path().join(IMPORTED_MANIFEST_FILENAME);
+                            if let Err(err) = fs::write(&tmp_manifest, manifest_body.as_bytes())
+                                .and_then(|()| fs::rename(&tmp_manifest, &final_manifest))
+                            {
+                                abort_local_shard0(
+                                    &mut decision_tx,
+                                    shards_stream.take(),
+                                    &mut child,
+                                    pid,
+                                    &mut pg_guard,
+                                    stdout_task,
+                                    stderr_task,
+                                    &mut barrier_guard,
+                                    permit,
+                                    shard_dir,
+                                    format!("failed writing {IMPORTED_MANIFEST_FILENAME}: {err}"),
+                                )
+                                .await;
+                                return Ok(None);
+                            }
+                            if let Some(tx) = decision_tx.take() {
+                                let _ = tx.send(BarrierDecision::Ready);
+                            }
+                            stream_done = true;
+                        }
+                    }
+                    Ok(ClientShardsEvent::Done) => {
+                        if received_shards.len() == (shard_total - 1) as usize {
+                            stream_done = true;
+                        } else {
+                            abort_local_shard0(
+                                &mut decision_tx,
+                                shards_stream.take(),
+                                &mut child,
+                                pid,
+                                &mut pg_guard,
+                                stdout_task,
+                                stderr_task,
+                                &mut barrier_guard,
+                                permit,
+                                shard_dir,
+                                "ExecuteShards stream ended before all remote shards arrived"
+                                    .to_string(),
+                            )
+                            .await;
+                            return Ok(None);
+                        }
+                    }
+                    Ok(ClientShardsEvent::CompileError {
+                        exit_code,
+                        stdout,
+                        stderr,
+                    }) => {
+                        abort_local_shard0(
+                            &mut decision_tx,
+                            shards_stream.take(),
+                            &mut child,
+                            pid,
+                            &mut pg_guard,
+                            stdout_task,
+                            stderr_task,
+                            &mut barrier_guard,
+                            permit,
+                            shard_dir,
+                            "remote shard compile error".to_string(),
+                        )
+                        .await;
+                        let stderr = rewrite_stderr(&stderr, &mapping);
+                        if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env)
+                        {
+                            return Ok(None);
+                        }
+                        return Ok(Some(WrapOutput {
+                            exit_code,
+                            stdout,
+                            stderr,
+                        }));
+                    }
+                    Ok(ClientShardsEvent::Unavailable(reason)) => {
+                        tracing::debug!(%reason, "ExecuteShards became unavailable; aborting Local Shard 0");
+                        abort_local_shard0(
+                            &mut decision_tx,
+                            shards_stream.take(),
+                            &mut child,
+                            pid,
+                            &mut pg_guard,
+                            stdout_task,
+                            stderr_task,
+                            &mut barrier_guard,
+                            permit,
+                            shard_dir,
+                            reason,
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                    Ok(ClientShardsEvent::Accepted { .. }) => {
+                        abort_local_shard0(
+                            &mut decision_tx,
+                            shards_stream.take(),
+                            &mut child,
+                            pid,
+                            &mut pg_guard,
+                            stdout_task,
+                            stderr_task,
+                            &mut barrier_guard,
+                            permit,
+                            shard_dir,
+                            "unexpected duplicate ShardsAccepted".to_string(),
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "ExecuteShards stream error; aborting Local Shard 0");
+                        abort_local_shard0(
+                            &mut decision_tx,
+                            shards_stream.take(),
+                            &mut child,
+                            pid,
+                            &mut pg_guard,
+                            stdout_task,
+                            stderr_task,
+                            &mut barrier_guard,
+                            permit,
+                            shard_dir,
+                            format!("ExecuteShards stream error: {err:#}"),
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                }
+            }
+            status_res = child.wait() => {
+                pg_guard.disarm_process();
+                drop(shards_stream.take());
+                let status = match status_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        stdout_task.abort();
+                        let _ = stdout_task.await;
+                        stderr_task.abort();
+                        let _ = stderr_task.await;
+                        pg_guard.disarm_readers();
+                        if let Some(bt) = barrier_guard.0.take() {
+                            bt.abort();
+                            let _ = bt.await;
+                        }
+                        permit.release(true).await;
+                        drop(shard_dir);
+                        return Err(err.into());
+                    }
+                };
+                let stdout_res = stdout_task.await;
+                let stderr_res = stderr_task.await;
+                pg_guard.disarm_readers();
+                if let Some(bt) = barrier_guard.0.take() {
+                    bt.abort();
+                    let _ = bt.await;
+                }
+                permit.release(status.signal().is_some()).await;
+
+                let stdout = match stdout_res {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(err)) => {
+                        drop(shard_dir);
+                        return Err(err).context("failed reading Local Shard 0 stdout");
+                    }
+                    Err(err) => {
+                        drop(shard_dir);
+                        return Err(err).context("Local Shard 0 stdout reader failed");
+                    }
+                };
+                let stderr = match stderr_res {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(err)) => {
+                        drop(shard_dir);
+                        return Err(err).context("failed reading Local Shard 0 stderr");
+                    }
+                    Err(err) => {
+                        drop(shard_dir);
+                        return Err(err).context("Local Shard 0 stderr reader failed");
+                    }
+                };
+                let exit_code = exit_code_from_status(status);
+                if exit_code == 0 {
+                    if dag_ctx_opt.is_some() && local_link.dag_ctx.json_artifacts_requested {
+                        for line in stderr.split_inclusive(|&b| b == b'\n') {
+                            maybe_record_local_json_artifact(
+                                line,
+                                cwd,
+                                dag_store,
+                                &resolved_deps.direct_dep_entries,
+                            );
+                        }
+                    }
+                    drop(shard_dir);
+                    return Ok(Some(WrapOutput {
+                        exit_code: 0,
+                        stdout,
+                        stderr,
+                    }));
+                }
+
+                if read_plugin_sentinel(&sentinel_path).is_some() || is_plugin_loader_error(&stderr)
+                {
+                    tracing::debug!(
+                        exit_code,
+                        "Local Shard 0 plugin sentinel or loader error; falling back to local rustc"
+                    );
+                    drop(shard_dir);
+                    return Ok(None);
+                }
+
+                drop(shard_dir);
+                return Ok(Some(WrapOutput {
+                    exit_code,
+                    stdout,
+                    stderr,
+                }));
+            }
+        }
+    }
 }
 
 fn has_path_separator(path: &Path) -> bool {
@@ -2352,6 +3395,7 @@ async fn verify_driver_and_probe(
         commit_date,
         host_triple,
         llvm_version,
+        sysroot_rustc: None,
     })
 }
 
@@ -2998,7 +4042,6 @@ mod tests {
             vec_args(&["--crate-type=rlib", "--extern=foo", "lib.rs"]),
             vec_args(&["--crate-type=rlib", "-Zthreads=2", "lib.rs"]),
             vec_args(&["--crate-type=rlib", "--emit=asm", "lib.rs"]),
-            vec_args(&["--crate-type=bin", "main.rs"]),
         ] {
             assert!(
                 matches!(
@@ -3008,6 +4051,17 @@ mod tests {
                 "expected LocalOnly for {local_args:?}"
             );
         }
+        assert!(matches!(
+            classify_rustc_args(
+                &vec_args(&["--crate-type=bin", "main.rs"]),
+                cwd,
+                None,
+                None,
+                None,
+                &[]
+            ),
+            Classification::ShardableLocalLink(_)
+        ));
     }
 
     #[test]
@@ -4041,5 +5095,86 @@ mod tests {
             false,
             "1.101.0-nightly",
         ));
+    }
+
+    #[tokio::test]
+    async fn wrap_shardable_local_link_stages_objects_and_builds_bin_locally_on_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let shard_dir = tmp.path().join("shard");
+        fs::create_dir_all(&shard_dir).unwrap();
+
+        let obj_bytes = b"fake-object-code".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let mut blobs = HashMap::new();
+        blobs.insert(obj_digest.clone(), obj_bytes.clone());
+
+        let out_file = OutputFile {
+            rel_path: "cgu0.o".to_string(),
+            digest: obj_digest,
+            size_bytes: obj_bytes.len() as u64,
+            is_executable: false,
+        };
+        stage_shard_output_file(&shard_dir, "cgu0.o", &out_file, &blobs).unwrap();
+        let staged = fs::read(shard_dir.join("cgu0.o")).unwrap();
+        assert_eq!(staged, obj_bytes);
+        assert_eq!(
+            fs::metadata(shard_dir.join("cgu0.o"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let bad_size = OutputFile {
+            size_bytes: out_file.size_bytes + 1,
+            ..out_file.clone()
+        };
+        assert!(stage_shard_output_file(&shard_dir, "cgu0_bad.o", &bad_size, &blobs).is_err());
+        assert!(
+            stage_shard_output_file(&shard_dir, "cgu0_missing.o", &out_file, &HashMap::new())
+                .is_err()
+        );
+
+        // Verify ShardableLocalLink invocation without a daemon compiles cleanly locally.
+        let proj = TempDir::new().unwrap();
+        let out_dir = proj.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            proj.path().join("main.rs"),
+            "fn main() { println!(\"hello-m5b\"); }\n",
+        )
+        .unwrap();
+
+        let cfg = Config {
+            data_dir: Some(tmp.path().join("data")),
+            ..Config::default()
+        };
+        let env = base_test_env();
+        let args = vec_args(&[
+            "--crate-name",
+            "hello_bin",
+            "--crate-type",
+            "bin",
+            "--edition",
+            "2021",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "main.rs",
+        ]);
+        let res = run_wrap_with_daemon(&cfg, Path::new("rustc"), &args, proj.path(), &env, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.exit_code,
+            0,
+            "local bin fallback failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let run_out = std::process::Command::new(out_dir.join("hello_bin"))
+            .output()
+            .unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "hello-m5b");
     }
 }
