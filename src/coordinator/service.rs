@@ -11,7 +11,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::cas::{
     CasBlobKey, CasError, CasStore, HotChunkCache, PinGuard, decode_inline_blob, decompress_chunk,
-    encode_blob_chunks, encode_inline_blob,
+    encode_blob_chunks, encode_inline_blob, hot_chunks_from_inline_blob,
+    inline_blob_from_hot_chunks,
 };
 use crate::config::Config;
 use crate::coordinator::state::{AssignDecision, AssignedJob, CoordinatorState, JobEvent};
@@ -109,6 +110,7 @@ fn ingest_inline_blobs_blocking(
 
 fn collect_inline_outputs_blocking(
     cas: Arc<CasStore>,
+    hot_cache: Arc<HotChunkCache>,
     outputs: &[OutputFile],
     mut preloaded: HashMap<String, Vec<u8>>,
     skip_digests: &HashSet<String>,
@@ -126,6 +128,22 @@ fn collect_inline_outputs_blocking(
         if !seen.insert(out.digest.clone()) {
             continue;
         }
+        if running_total.saturating_add(out.size_bytes as usize) > MAX_INLINE_OUTPUT_TOTAL_BYTES {
+            continue;
+        }
+        if cas.touch_if_present(&CasBlobKey::new(&out.digest, false)) {
+            if let Some(chunks) = hot_cache.get(&out.digest)
+                && let Some(inline) =
+                    inline_blob_from_hot_chunks(&out.digest, out.size_bytes, &chunks)
+            {
+                running_total += out.size_bytes as usize;
+                inline_blobs.push(inline);
+                continue;
+            }
+        } else {
+            hot_cache.remove(&out.digest);
+            continue;
+        }
         let data = if let Some(bytes) = preloaded.remove(&out.digest) {
             bytes
         } else {
@@ -137,11 +155,12 @@ fn collect_inline_outputs_blocking(
         if data.len() as u64 != out.size_bytes {
             continue;
         }
-        if running_total.saturating_add(data.len()) > MAX_INLINE_OUTPUT_TOTAL_BYTES {
-            continue;
+        let blob = encode_inline_blob(out.digest.clone(), data);
+        if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
+            hot_cache.insert(out.digest.clone(), chunks);
         }
-        running_total += data.len();
-        inline_blobs.push(encode_inline_blob(out.digest.clone(), data));
+        running_total += out.size_bytes as usize;
+        inline_blobs.push(blob);
     }
     inline_blobs
 }
@@ -444,9 +463,16 @@ impl ExecutionService for ExecutionServiceImpl {
             Ok(_pins) => {
                 self.state.record_cache_hit();
                 let cas = Arc::clone(&self.state.cas);
+                let hot_cache = Arc::clone(&self.state.hot_cache);
                 let outputs = result.outputs.clone();
                 let inline_blobs = tokio::task::spawn_blocking(move || {
-                    collect_inline_outputs_blocking(cas, &outputs, HashMap::new(), &HashSet::new())
+                    collect_inline_outputs_blocking(
+                        cas,
+                        hot_cache,
+                        &outputs,
+                        HashMap::new(),
+                        &HashSet::new(),
+                    )
                 })
                 .await
                 .unwrap_or_default();
@@ -522,10 +548,12 @@ async fn run_execute_task(
                 Ok(_pins) => {
                     state.record_cache_hit();
                     let cas = Arc::clone(&state.cas);
+                    let hot_cache = Arc::clone(&state.hot_cache);
                     let outputs = cached.outputs.clone();
                     let inline_blobs = tokio::task::spawn_blocking(move || {
                         collect_inline_outputs_blocking(
                             cas,
+                            hot_cache,
                             &outputs,
                             HashMap::new(),
                             &HashSet::new(),
@@ -810,7 +838,11 @@ async fn run_execute_task(
                                 }
                                 _pipelined_pins.extend(pins);
                                 if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
-                                    out_inline.push(encode_inline_blob(meta.digest.clone(), data));
+                                    let blob = encode_inline_blob(meta.digest.clone(), data);
+                                    if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
+                                        state.hot_cache.insert(meta.digest.clone(), chunks);
+                                    }
+                                    out_inline.push(blob);
                                 }
                             }
                             Ok(Err(err)) => {
@@ -832,16 +864,39 @@ async fn run_execute_task(
                             }
                         }
                         if meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
-                            let cas = Arc::clone(&state.cas);
-                            let digest = meta.digest.clone();
-                            if let Ok(Ok(data)) = tokio::task::spawn_blocking(move || {
-                                cas.read_bytes(&CasBlobKey::new(digest, false))
-                            })
-                            .await
-                                && data.len() as u64 == meta.size_bytes
-                                && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                            let cached_inline = if state
+                                .cas
+                                .touch_if_present(&CasBlobKey::new(meta.digest.clone(), false))
                             {
-                                out_inline.push(encode_inline_blob(meta.digest.clone(), data));
+                                state.hot_cache.get(&meta.digest).and_then(|chunks| {
+                                    inline_blob_from_hot_chunks(
+                                        &meta.digest,
+                                        meta.size_bytes,
+                                        &chunks,
+                                    )
+                                })
+                            } else {
+                                state.hot_cache.remove(&meta.digest);
+                                None
+                            };
+                            if let Some(blob) = cached_inline {
+                                out_inline.push(blob);
+                            } else {
+                                let cas = Arc::clone(&state.cas);
+                                let digest = meta.digest.clone();
+                                if let Ok(Ok(data)) = tokio::task::spawn_blocking(move || {
+                                    cas.read_bytes(&CasBlobKey::new(digest, false))
+                                })
+                                .await
+                                    && data.len() as u64 == meta.size_bytes
+                                    && data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                                {
+                                    let blob = encode_inline_blob(meta.digest.clone(), data);
+                                    if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
+                                        state.hot_cache.insert(meta.digest.clone(), chunks);
+                                    }
+                                    out_inline.push(blob);
+                                }
                             }
                         }
                     }
@@ -927,10 +982,12 @@ async fn run_execute_task(
                                     tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
                                 }
                                 let cas = Arc::clone(&state.cas);
+                                let hot_cache = Arc::clone(&state.hot_cache);
                                 let outputs = result.outputs.clone();
                                 let out_inline_blobs = tokio::task::spawn_blocking(move || {
                                     collect_inline_outputs_blocking(
                                         cas,
+                                        hot_cache,
                                         &outputs,
                                         verified_inline_map,
                                         &pipelined_inlined_digests,
@@ -3400,5 +3457,78 @@ mod tests {
 
         drop(slow_tx);
         drop(fast_tx);
+    }
+
+    #[tokio::test]
+    async fn coordinator_warm_inline_output_hits_hot_cache_without_disk_read() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.hot_cache_max_bytes = 64 * 1024;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let out_bytes = vec![0x5Au8; 4096];
+        let out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &out_bytes, Duration::from_secs(60))
+            .unwrap();
+
+        let action_key = "warm-inline-hot-cache-test-key".to_string();
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "libwarm.rlib".to_string(),
+                digest: out_digest.clone(),
+                size_bytes: out_bytes.len() as u64,
+                is_executable: false,
+            }],
+        };
+        coord.state.action_cache.put(&action_key, &result).unwrap();
+
+        // 1. Cold GetActionResult misses hot_cache, reads disk, and populates hot_cache.
+        assert_eq!(coord.state.hot_cache.stats().entries, 0);
+        let gar1 = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: action_key.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar1.hit);
+        assert_eq!(gar1.inline_blobs.len(), 1);
+        let (d1, raw1) =
+            decode_inline_blob(gar1.inline_blobs[0].clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                .unwrap();
+        assert_eq!(d1, out_digest);
+        assert_eq!(raw1, out_bytes);
+
+        let stats_after_cold = coord.state.hot_cache.stats();
+        assert_eq!(stats_after_cold.entries, 1);
+        assert_eq!(stats_after_cold.misses, 1);
+        assert_eq!(stats_after_cold.hits, 0);
+
+        // 2. Warm GetActionResult hits hot_cache directly without incrementing misses.
+        let gar2 = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: action_key.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar2.hit);
+        assert_eq!(gar2.inline_blobs.len(), 1);
+        assert_eq!(gar2.inline_blobs[0].data, gar1.inline_blobs[0].data);
+        let (d2, raw2) =
+            decode_inline_blob(gar2.inline_blobs[0].clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                .unwrap();
+        assert_eq!(d2, out_digest);
+        assert_eq!(raw2, out_bytes);
+
+        let stats_after_warm = coord.state.hot_cache.stats();
+        assert_eq!(stats_after_warm.hits, 1);
+        assert_eq!(stats_after_warm.misses, 1);
     }
 }

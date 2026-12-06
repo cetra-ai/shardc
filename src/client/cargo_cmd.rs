@@ -9,6 +9,7 @@ use anyhow::Context;
 use crate::client::classify::lexical_normalize;
 use crate::client::daemon::DaemonClient;
 use crate::config::Config;
+use crate::proto::ClusterStatus;
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -61,6 +62,16 @@ pub fn compute_cargo_build_jobs(
     }
 }
 
+/// Sums `max_concurrent_jobs` across workers whose reported toolchains match `host_triple`,
+/// mirroring `CoordinatorState::cluster_status(Some(host_triple))`.
+pub fn matching_cluster_cores(status: &ClusterStatus, host_triple: &str) -> u32 {
+    status
+        .workers
+        .iter()
+        .filter(|w| w.toolchains.iter().any(|tc| tc.host_triple == host_triple))
+        .fold(0u32, |acc, w| acc.saturating_add(w.max_concurrent_jobs))
+}
+
 /// Launches `cargo <cargo_args...>` with `RUSTC_WRAPPER`, propagated CLI flags,
 /// and cluster-amplified `CARGO_BUILD_JOBS`.
 pub async fn run_cargo(
@@ -107,42 +118,52 @@ pub async fn run_cargo(
         cmd.env("MANY_RUSTS_NO_CACHE", "1");
     }
 
-    if !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        let rustc_bin = std::env::var("RUSTC")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "rustc".to_string());
-        let client_env: HashMap<String, String> = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect();
+    let rustc_bin = std::env::var("RUSTC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rustc".to_string());
+    let client_env: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let should_amplify_jobs =
+        !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none();
 
-        if let Ok(dc) = DaemonClient::connect_or_spawn(config).await
-            && let Ok((Some(tc), _)) = dc
-                .probe_driver(Path::new(&rustc_bin), cwd, &client_env)
-                .await
-            && let Ok(Some(status)) = dc
-                .get_cluster_status(
+    if let Ok(dc) = DaemonClient::connect_or_spawn(config).await {
+        if should_amplify_jobs {
+            let (probe_res, status_res) = tokio::join!(
+                dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
+                dc.get_cluster_status(
                     &config.client.coordinator_url,
-                    Some(tc.host_triple),
+                    None,
                     CLUSTER_STATUS_TIMEOUT,
+                ),
+            );
+            if let Ok((Some(tc), _)) = probe_res
+                && let Ok(Some(status)) = status_res
+            {
+                let cluster_cores = matching_cluster_cores(&status, &tc.host_triple);
+                let local_cores = u32::try_from(
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1),
                 )
-                .await
-        {
-            let local_cores = u32::try_from(
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1),
-            )
-            .unwrap_or(u32::MAX);
+                .unwrap_or(u32::MAX);
 
-            if let Some(jobs) = compute_cargo_build_jobs(
-                status.cluster_cores,
-                local_cores,
-                config.client.max_cargo_jobs,
-                config.client.colocated_worker,
-            ) {
-                cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+                if let Some(jobs) = compute_cargo_build_jobs(
+                    cluster_cores,
+                    local_cores,
+                    config.client.max_cargo_jobs,
+                    config.client.colocated_worker,
+                ) {
+                    cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+                }
             }
+        } else {
+            let _ = tokio::time::timeout(
+                CLUSTER_STATUS_TIMEOUT,
+                dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
+            )
+            .await;
         }
     }
 
@@ -184,5 +205,63 @@ mod tests {
         assert_eq!(compute_cargo_build_jobs(32, 16, 64, true), Some(32));
         assert_eq!(compute_cargo_build_jobs(64, 16, 40, false), Some(40));
         assert_eq!(compute_cargo_build_jobs(64, 16, 40, true), Some(40));
+    }
+
+    #[test]
+    fn matching_cluster_cores_filters_by_host_triple() {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        let tc = |host: &str| ToolchainInfo {
+            rustc_release: "1.85.0".to_string(),
+            commit_hash: "abc".to_string(),
+            commit_date: "2025-02-17".to_string(),
+            host_triple: host.to_string(),
+            llvm_version: "19.1".to_string(),
+            target_triples: vec![host.to_string()],
+        };
+        let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: max_jobs,
+            max_concurrent_jobs: max_jobs,
+            active_jobs: 0,
+            toolchains: hosts.iter().map(|h| tc(h)).collect(),
+            glibc_version: None,
+            speed_score: 1.0,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+        };
+
+        let status = ClusterStatus {
+            workers: vec![
+                worker("w1", 8, &["x86_64-unknown-linux-gnu"]),
+                worker("w2", 16, &["aarch64-unknown-linux-gnu"]),
+                worker(
+                    "w3",
+                    12,
+                    &["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"],
+                ),
+            ],
+            cluster_cores: 36,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+        };
+
+        assert_eq!(
+            matching_cluster_cores(&status, "x86_64-unknown-linux-gnu"),
+            20
+        );
+        assert_eq!(
+            matching_cluster_cores(&status, "aarch64-unknown-linux-gnu"),
+            28
+        );
+        assert_eq!(
+            matching_cluster_cores(&status, "x86_64-apple-darwin"),
+            0
+        );
     }
 }

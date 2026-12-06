@@ -641,11 +641,13 @@ impl CasStore {
     }
 }
 
+const ZSTD_LEVEL: i32 = 3;
+
 pub fn compress_chunk(raw: &[u8]) -> Result<Vec<u8>, CasError> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    zstd::bulk::compress(raw, 3).map_err(|e| CasError::Codec(e.to_string()))
+    zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(|e| CasError::Codec(e.to_string()))
 }
 
 pub fn decompress_chunk(zstd_data: &[u8], raw_len: usize) -> Result<Vec<u8>, CasError> {
@@ -710,7 +712,7 @@ pub const INLINE_ZSTD_THRESHOLD_BYTES: usize = 1024;
 
 pub fn encode_inline_blob(digest: String, raw: Vec<u8>) -> InlineBlob {
     if raw.len() >= INLINE_ZSTD_THRESHOLD_BYTES
-        && let Ok(compressed) = zstd::bulk::compress(&raw, 1)
+        && let Ok(compressed) = zstd::bulk::compress(&raw, ZSTD_LEVEL)
         && compressed.len() < raw.len()
     {
         return InlineBlob {
@@ -726,6 +728,61 @@ pub fn encode_inline_blob(digest: String, raw: Vec<u8>) -> InlineBlob {
         is_zstd: false,
         raw_len: 0,
     }
+}
+
+pub fn inline_blob_from_hot_chunks(
+    digest: &str,
+    expected_size: u64,
+    chunks: &[BlobChunk],
+) -> Option<InlineBlob> {
+    if chunks.len() != 1 {
+        return None;
+    }
+    let c = &chunks[0];
+    if c.digest != digest
+        || c.offset != 0
+        || c.total_size != expected_size
+        || c.raw_len as u64 != expected_size
+    {
+        return None;
+    }
+    if expected_size == 0 {
+        if !c.zstd_data.is_empty() {
+            return None;
+        }
+        return Some(InlineBlob {
+            digest: digest.to_string(),
+            data: Vec::new(),
+            is_zstd: false,
+            raw_len: 0,
+        });
+    }
+    if c.zstd_data.is_empty() {
+        return None;
+    }
+    Some(InlineBlob {
+        digest: digest.to_string(),
+        data: c.zstd_data.clone(),
+        is_zstd: true,
+        raw_len: expected_size,
+    })
+}
+
+pub fn hot_chunks_from_inline_blob(blob: &InlineBlob) -> Option<Arc<Vec<BlobChunk>>> {
+    if !blob.is_zstd
+        || blob.raw_len == 0
+        || blob.raw_len > CHUNK_SIZE_BYTES as u64
+        || blob.data.is_empty()
+    {
+        return None;
+    }
+    Some(Arc::new(vec![BlobChunk {
+        digest: blob.digest.clone(),
+        total_size: blob.raw_len,
+        offset: 0,
+        zstd_data: blob.data.clone(),
+        raw_len: blob.raw_len as u32,
+    }]))
 }
 
 pub fn decode_inline_blob(
@@ -1387,5 +1444,70 @@ mod tests {
         };
         let err_raw = decode_inline_blob(raw_blob, 4096).unwrap_err();
         assert!(matches!(err_raw, CasError::DigestMismatch { .. }));
+    }
+
+    #[test]
+    fn inline_blob_hot_chunk_roundtrip_and_zero_byte() {
+        // 1. Compressible >= threshold roundtrips InlineBlob <-> HotChunkCache BlobChunk.
+        let raw = vec![b'x'; 4096];
+        let digest = blake3::hash(&raw).to_hex().to_string();
+        let inline = encode_inline_blob(digest.clone(), raw.clone());
+        assert!(inline.is_zstd);
+
+        let hot_chunks = hot_chunks_from_inline_blob(&inline).expect("zstd inline should convert");
+        assert_eq!(hot_chunks.len(), 1);
+        let inline_roundtrip = inline_blob_from_hot_chunks(&digest, raw.len() as u64, &hot_chunks)
+            .expect("single hot chunk should convert back to InlineBlob");
+        assert_eq!(inline_roundtrip.data, inline.data);
+        assert!(inline_roundtrip.is_zstd);
+        assert_eq!(inline_roundtrip.raw_len, raw.len() as u64);
+
+        let (dec_digest, dec_raw) = decode_inline_blob(inline_roundtrip, 4096).unwrap();
+        assert_eq!(dec_digest, digest);
+        assert_eq!(dec_raw, raw);
+
+        // Also works from encode_blob_chunks output.
+        let encoded_chunks = encode_blob_chunks(&digest, &raw).unwrap();
+        let from_encoded = inline_blob_from_hot_chunks(&digest, raw.len() as u64, &encoded_chunks)
+            .expect("encode_blob_chunks single chunk should convert");
+        assert_eq!(from_encoded.data, inline.data);
+
+        // 2. Zero-byte chunk converts to uncompressed empty InlineBlob.
+        let empty_chunks = encode_blob_chunks(EMPTY_BLAKE3_HEX, &[]).unwrap();
+        let empty_inline = inline_blob_from_hot_chunks(EMPTY_BLAKE3_HEX, 0, &empty_chunks)
+            .expect("0-byte chunk should convert");
+        assert!(!empty_inline.is_zstd);
+        assert_eq!(empty_inline.raw_len, 0);
+        assert!(empty_inline.data.is_empty());
+        let (empty_dec_digest, empty_dec_raw) = decode_inline_blob(empty_inline, 4096).unwrap();
+        assert_eq!(empty_dec_digest, EMPTY_BLAKE3_HEX);
+        assert!(empty_dec_raw.is_empty());
+
+        // 3. Rejects invalid/uncompressed/multi-chunk/mismatched inputs.
+        let small_raw = b"tiny".to_vec();
+        let small_digest = blake3::hash(&small_raw).to_hex().to_string();
+        let small_inline = encode_inline_blob(small_digest, small_raw);
+        assert!(!small_inline.is_zstd);
+        assert!(hot_chunks_from_inline_blob(&small_inline).is_none());
+
+        let mut oversized = inline.clone();
+        oversized.raw_len = (CHUNK_SIZE_BYTES + 1) as u64;
+        assert!(hot_chunks_from_inline_blob(&oversized).is_none());
+
+        let mut empty_data = inline.clone();
+        empty_data.data.clear();
+        assert!(hot_chunks_from_inline_blob(&empty_data).is_none());
+
+        assert!(inline_blob_from_hot_chunks("wrong-digest", raw.len() as u64, &hot_chunks).is_none());
+        assert!(inline_blob_from_hot_chunks(&digest, raw.len() as u64 + 1, &hot_chunks).is_none());
+        assert!(inline_blob_from_hot_chunks(&digest, raw.len() as u64, &[]).is_none());
+
+        let mut bad_zero = empty_chunks;
+        bad_zero[0].zstd_data = vec![1, 2, 3];
+        assert!(inline_blob_from_hot_chunks(EMPTY_BLAKE3_HEX, 0, &bad_zero).is_none());
+
+        let mut two_chunks = hot_chunks.as_ref().clone();
+        two_chunks.push(two_chunks[0].clone());
+        assert!(inline_blob_from_hot_chunks(&digest, raw.len() as u64, &two_chunks).is_none());
     }
 }
