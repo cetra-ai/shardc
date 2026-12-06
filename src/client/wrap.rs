@@ -254,6 +254,16 @@ pub async fn run_wrap_captured(
     run_wrap_with_env(config, rustc_path, args, cwd, &client_env).await
 }
 
+fn should_allow_cgu_sharding(
+    client_cgu_sharding: bool,
+    is_metadata_only: bool,
+    rustc_release: &str,
+) -> bool {
+    client_cgu_sharding
+        && !is_metadata_only
+        && crate::worker::codegen_plugin::is_nightly_release(rustc_release)
+}
+
 pub async fn run_wrap_with_env(
     config: &Config,
     rustc_path: &Path,
@@ -684,6 +694,12 @@ async fn run_wrap_inner(
         )
     });
 
+    let allow_cgu_sharding = should_allow_cgu_sharding(
+        config.client.cgu_sharding,
+        classified.is_metadata_only,
+        &toolchain.release,
+    );
+
     let req = ExecuteRequest {
         protocol_version: PROTOCOL_VERSION,
         rustc_release: toolchain.release,
@@ -705,7 +721,7 @@ async fn run_wrap_inner(
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
-        allow_cgu_sharding: false,
+        allow_cgu_sharding,
     };
 
     let mut dep_dirs: Vec<(usize, PathBuf)> = classified
@@ -806,6 +822,15 @@ async fn run_wrap_inner(
                             Some(ExecuteRemoteStreamEvent::EstimatedDuration(est_ms)) => {
                                 if let Some(tx) = estimate_tx.take() {
                                     let _ = tx.send(est_ms);
+                                }
+                            }
+                            Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {
+                                if let Some(tx) = hedge_cancel_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                if !hedge_done {
+                                    let _ = (&mut hedge_fut).await;
+                                    hedge_done = true;
                                 }
                             }
                             None => {
@@ -954,6 +979,7 @@ async fn run_wrap_inner(
                                 }
                             }
                             Some(ExecuteRemoteStreamEvent::EstimatedDuration(_)) => {}
+                            Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {}
                             None => {
                                 stream_closed = true;
                             }
@@ -2356,10 +2382,11 @@ async fn try_remote_execute(
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
     if !req.no_cache {
+        let secondary_action_key = crate::action_key::compute_sharded_action_key(req);
         let resp = exec_client
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.to_string(),
-                secondary_action_key: None,
+                secondary_action_key,
             })
             .await?
             .into_inner();
@@ -3979,5 +4006,39 @@ mod tests {
         assert!(rendered.contains("1.101.0-nightly (x86_64-unknown-linux-gnu [+aarch64-apple-darwin], cgu-shard)"));
         assert!(rendered.contains("1.88.0 (x86_64-unknown-linux-gnu)"));
         assert!(!rendered.contains("1.88.0 (x86_64-unknown-linux-gnu, cgu-shard)"));
+    }
+
+    #[test]
+    fn wrap_allow_cgu_sharding_gates_on_config_nightly_and_compiled() {
+        let mut cfg = Config::default();
+        assert!(cfg.client.cgu_sharding);
+
+        assert!(should_allow_cgu_sharding(
+            cfg.client.cgu_sharding,
+            false,
+            "1.101.0-nightly",
+        ));
+        assert!(!should_allow_cgu_sharding(
+            cfg.client.cgu_sharding,
+            true,
+            "1.101.0-nightly",
+        ));
+        assert!(!should_allow_cgu_sharding(
+            cfg.client.cgu_sharding,
+            false,
+            "1.88.0",
+        ));
+        assert!(!should_allow_cgu_sharding(
+            cfg.client.cgu_sharding,
+            false,
+            "1.89.0-beta.1",
+        ));
+
+        cfg.client.cgu_sharding = false;
+        assert!(!should_allow_cgu_sharding(
+            cfg.client.cgu_sharding,
+            false,
+            "1.101.0-nightly",
+        ));
     }
 }

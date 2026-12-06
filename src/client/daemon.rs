@@ -124,6 +124,7 @@ pub enum DaemonResponse {
     },
     ExecuteRemoteSpillover,
     ExecuteRemoteEstimate { estimated_duration_ms: u64 },
+    ExecuteRemoteShardedAccepted,
     ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
     CrateTimeRecorded,
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
@@ -145,6 +146,7 @@ pub enum ExecuteRemoteStreamEvent {
     PipelinedMetadata(PipelinedMetadataDelivery),
     SlowSpillover,
     EstimatedDuration(u64),
+    ShardedAccepted,
 }
 
 #[derive(Debug)]
@@ -1146,6 +1148,17 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                                 return Ok(());
                             }
                         }
+                        Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {
+                            if write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::ExecuteRemoteShardedAccepted,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
                         None => {
                             event_closed = true;
                         }
@@ -1163,8 +1176,10 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     output_blobs,
                     from_action_cache,
                     remote_duration_ms,
+                    was_sharded,
                 }) => {
                     if !from_action_cache
+                        && !was_sharded
                         && result.exit_code == 0
                         && remote_duration_ms >= CRATE_TIME_MIN_SAMPLE_MS
                         && let Some(ref key) = crate_time_key
@@ -1318,6 +1333,7 @@ enum RemotePipelineOutcome {
         output_blobs: HashMap<String, Vec<u8>>,
         from_action_cache: bool,
         remote_duration_ms: u64,
+        was_sharded: bool,
     },
     Fallback {
         reason: String,
@@ -1501,10 +1517,11 @@ async fn execute_remote_pipeline(
     } else {
         // Step 2: Action cache lookup when `!req.no_cache`.
         if !req.no_cache {
+            let secondary_action_key = crate::action_key::compute_sharded_action_key(&req);
             match exec_client
                 .get_action_result(GetActionResultRequest {
                     action_key: action_key.to_string(),
-                    secondary_action_key: None,
+                    secondary_action_key,
                 })
                 .await
             {
@@ -1536,6 +1553,7 @@ async fn execute_remote_pipeline(
                                     output_blobs,
                                     from_action_cache: true,
                                     remote_duration_ms: 0,
+                                    was_sharded: false,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -1688,10 +1706,13 @@ async fn execute_remote_pipeline(
             match ev.event {
                 Some(execute_event::Event::AcceptedJobId(_)) => {
                     local_claim.take();
-                    if ev.slow_spillover
-                        && let Some(ref tx) = event_tx
-                    {
-                        let _ = tx.send(ExecuteRemoteStreamEvent::SlowSpillover).await;
+                    if let Some(ref tx) = event_tx {
+                        if ev.is_sharded {
+                            let _ = tx.send(ExecuteRemoteStreamEvent::ShardedAccepted).await;
+                        }
+                        if ev.slow_spillover {
+                            let _ = tx.send(ExecuteRemoteStreamEvent::SlowSpillover).await;
+                        }
                     }
                 }
                 Some(execute_event::Event::PipelinedMetadata(pm)) => {
@@ -1794,6 +1815,7 @@ async fn execute_remote_pipeline(
                                     output_blobs,
                                     from_action_cache: false,
                                     remote_duration_ms: ev.remote_duration_ms,
+                                    was_sharded: ev.was_sharded,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -1825,6 +1847,7 @@ async fn execute_remote_pipeline(
                             output_blobs: HashMap::new(),
                             from_action_cache: false,
                             remote_duration_ms: ev.remote_duration_ms,
+                            was_sharded: ev.was_sharded,
                         };
                     }
                 }
@@ -2508,6 +2531,11 @@ impl DaemonClient {
                                 estimated_duration_ms,
                             ))
                             .await;
+                    }
+                }
+                DaemonResponse::ExecuteRemoteShardedAccepted => {
+                    if let Some(ref tx) = on_event {
+                        let _ = tx.send(ExecuteRemoteStreamEvent::ShardedAccepted).await;
                     }
                 }
                 DaemonResponse::ExecuteRemoteResult { outcome } => match outcome {
@@ -3656,5 +3684,340 @@ esac
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
+    }
+
+    #[derive(Clone)]
+    struct MockCoordExec {
+        is_sharded: Arc<std::sync::atomic::AtomicBool>,
+        was_sharded: Arc<std::sync::atomic::AtomicBool>,
+        remote_duration_ms: u64,
+        recorded_get_action_results: Arc<std::sync::Mutex<Vec<GetActionResultRequest>>>,
+        complete_gate: Option<Arc<Notify>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::execution_service_server::ExecutionService for MockCoordExec {
+        async fn get_cluster_status(
+            &self,
+            _request: tonic::Request<GetClusterStatusRequest>,
+        ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+            Ok(tonic::Response::new(ClusterStatus::default()))
+        }
+
+        async fn get_action_result(
+            &self,
+            request: tonic::Request<GetActionResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetActionResultResponse>, tonic::Status> {
+            self.recorded_get_action_results
+                .lock()
+                .unwrap()
+                .push(request.into_inner());
+            Ok(tonic::Response::new(crate::proto::GetActionResultResponse {
+                hit: false,
+                result: None,
+                inline_blobs: Vec::new(),
+            }))
+        }
+
+        type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::ExecuteEvent, tonic::Status>,
+        >;
+
+        async fn execute(
+            &self,
+            _request: tonic::Request<ExecuteRequest>,
+        ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+            let (tx, rx) = mpsc::channel(4);
+            let is_sharded = self.is_sharded.load(Ordering::Acquire);
+            let was_sharded = self.was_sharded.load(Ordering::Acquire);
+            let remote_duration_ms = self.remote_duration_ms;
+            let complete_gate = self.complete_gate.clone();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(crate::proto::ExecuteEvent {
+                        event: Some(execute_event::Event::AcceptedJobId("job-1".to_string())),
+                        inline_blobs: Vec::new(),
+                        slow_spillover: false,
+                        remote_duration_ms: 0,
+                        is_sharded,
+                        was_sharded: false,
+                    }))
+                    .await;
+                if let Some(gate) = complete_gate
+                    && is_sharded
+                {
+                    gate.notified().await;
+                }
+                let _ = tx
+                    .send(Ok(crate::proto::ExecuteEvent {
+                        event: Some(execute_event::Event::Completed(ActionResult {
+                            exit_code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            outputs: Vec::new(),
+                        })),
+                        inline_blobs: Vec::new(),
+                        slow_spillover: false,
+                        remote_duration_ms,
+                        is_sharded,
+                        was_sharded,
+                    }))
+                    .await;
+            });
+            Ok(tonic::Response::new(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            ))
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockCoordCas;
+
+    #[tonic::async_trait]
+    impl crate::proto::cas_service_server::CasService for MockCoordCas {
+        async fn find_missing_blobs(
+            &self,
+            _request: tonic::Request<FindMissingBlobsRequest>,
+        ) -> Result<tonic::Response<crate::proto::FindMissingBlobsResponse>, tonic::Status> {
+            Ok(tonic::Response::new(
+                crate::proto::FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                },
+            ))
+        }
+
+        async fn upload_blob(
+            &self,
+            _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::UploadBlobResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("upload_blob not needed in mock"))
+        }
+
+        type DownloadBlobStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::BlobChunk, tonic::Status>,
+        >;
+
+        async fn download_blob(
+            &self,
+            _request: tonic::Request<DownloadBlobRequest>,
+        ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+            Err(tonic::Status::not_found("download_blob not needed in mock"))
+        }
+    }
+
+    async fn spawn_mock_coordinator(
+        mock_exec: MockCoordExec,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::execution_service_server::ExecutionServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let handle = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .add_service(CasServiceServer::new(MockCoordCas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn make_daemon_state_for_test(dir: &Path) -> Arc<DaemonState> {
+        let jobserver = EpochJobserver::new(dir.to_path_buf(), 2).unwrap();
+        let (rpc_shutdown_tx, _rx) = watch::channel(false);
+        Arc::new(DaemonState {
+            jobserver,
+            hash_cache: Arc::new(FileHashCache::new(16)),
+            probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            channels: Mutex::new(HashMap::new()),
+            next_channel_gen: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            rpc_shutdown_tx,
+            local_speed_score: 4.0,
+            pending_local_claims: Arc::new(AtomicUsize::new(0)),
+            handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+            speculative_notify: Arc::new(Notify::new()),
+            known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+            crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
+        })
+    }
+
+    fn make_client_test_request(rustc_release: &str, allow_cgu_sharding: bool) -> ExecuteRequest {
+        use crate::proto::{InputFile, PROTOCOL_VERSION};
+
+        ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: rustc_release.to_string(),
+            rustc_commit_hash: "1c3a6506".to_string(),
+            rustc_commit_date: "2026-11-02".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "heavy_lib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "-C".to_string(),
+                "opt-level=3".to_string(),
+                "/__many_rusts__/src/lib.rs".to_string(),
+            ],
+            normalized_env: Vec::new(),
+            input_manifest: Vec::<InputFile>::new(),
+            no_cache: false,
+            client_glibc: None,
+            local_idle_slots: 0,
+            rustup_toolchain_hint: None,
+            local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
+            allow_cgu_sharding,
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_sharded_completion_does_not_overwrite_crate_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let key = "heavy_lib|3|x86_64-unknown-linux-gnu|build";
+        state.crate_times.record(key, 4500);
+        assert_eq!(state.crate_times.estimate_ms(key), Some(4500));
+
+        let is_sharded = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let was_sharded = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let complete_gate = Arc::new(Notify::new());
+        let (coord_url, server_handle) = spawn_mock_coordinator(MockCoordExec {
+            is_sharded: Arc::clone(&is_sharded),
+            was_sharded: Arc::clone(&was_sharded),
+            remote_duration_ms: 1200,
+            recorded_get_action_results: Arc::new(std::sync::Mutex::new(Vec::new())),
+            complete_gate: Some(Arc::clone(&complete_gate)),
+        })
+        .await;
+
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+        let req = make_client_test_request("1.101.0-nightly", true);
+
+        // 1. Sharded run emits ShardedAccepted and completes with was_sharded = true:
+        //    CrateTimeStore baseline (4500ms) MUST NOT be overwritten.
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let gate_for_ev = Arc::clone(&complete_gate);
+        let ev_task = tokio::spawn(async move {
+            let mut saw_sharded_accepted = false;
+            while let Some(ev) = ev_rx.recv().await {
+                if matches!(ev, ExecuteRemoteStreamEvent::ShardedAccepted) {
+                    saw_sharded_accepted = true;
+                    gate_for_ev.notify_one();
+                }
+            }
+            saw_sharded_accepted
+        });
+        let outcome = client
+            .execute_remote_streaming(&coord_url, &req, &HashMap::new(), false, Some(key), Some(ev_tx))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, RemoteDaemonOutcome::Completed { .. }));
+        assert!(ev_task.await.unwrap());
+        assert_eq!(state.crate_times.estimate_ms(key), Some(4500));
+
+        // 2. Unsharded run completes with was_sharded = false:
+        //    CrateTimeStore updates normally (EWMA of 4500 and 1200 with alpha=0.35 -> 3345).
+        is_sharded.store(false, Ordering::Release);
+        was_sharded.store(false, Ordering::Release);
+        let outcome2 = client
+            .execute_remote_streaming(&coord_url, &req, &HashMap::new(), false, Some(key), None)
+            .await
+            .unwrap();
+        assert!(matches!(outcome2, RemoteDaemonOutcome::Completed { .. }));
+        assert_eq!(state.crate_times.estimate_ms(key), Some(3345));
+
+        accept_task.abort();
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_dual_get_action_result_sends_secondary_key_for_nightly_opt_only() {
+        use crate::action_key::compute_sharded_action_key;
+        use crate::proto::{InputFile, MAX_INLINE_INPUT_FILE_BYTES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (coord_url, server_handle) = spawn_mock_coordinator(MockCoordExec {
+            is_sharded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            was_sharded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            remote_duration_ms: 500,
+            recorded_get_action_results: Arc::clone(&recorded),
+            complete_gate: None,
+        })
+        .await;
+
+        // Include distinct >MAX_INLINE_INPUT_FILE_BYTES inputs so each execute_remote_pipeline
+        // call takes the GetActionResult lookup path rather than the inline-only 1-RTT fast path.
+        let mut blob_paths = HashMap::new();
+        let mut make_with_distinct_input = |idx: u8, rustc_release: &str, allow_cgu_sharding: bool| {
+            let bytes = vec![b'a' + idx; MAX_INLINE_INPUT_FILE_BYTES + 128];
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let path = dir.path().join(format!("lib_{idx}.rs"));
+            std::fs::write(&path, &bytes).unwrap();
+            blob_paths.insert(digest.clone(), path);
+            let mut req = make_client_test_request(rustc_release, allow_cgu_sharding);
+            req.input_manifest.push(InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest,
+                symlink_target: String::new(),
+            });
+            req
+        };
+
+        let req_nightly_opt = make_with_distinct_input(0, "1.101.0-nightly", true);
+        let expected_secondary = compute_sharded_action_key(&req_nightly_opt);
+        assert!(expected_secondary.is_some());
+
+        let req_stable = make_with_distinct_input(1, "1.88.0", true);
+        assert_eq!(compute_sharded_action_key(&req_stable), None);
+
+        let req_nightly_disabled = make_with_distinct_input(2, "1.101.0-nightly", false);
+        assert_eq!(compute_sharded_action_key(&req_nightly_disabled), None);
+
+        for req in [req_nightly_opt, req_stable, req_nightly_disabled] {
+            let key = compute_action_key(&req);
+            let out = execute_remote_pipeline(&state, &coord_url, req, &key, &blob_paths, None, None)
+                .await;
+            assert!(matches!(out, RemotePipelineOutcome::Completed { .. }));
+        }
+
+        let captured = recorded.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert_eq!(captured[0].secondary_action_key, expected_secondary);
+        assert_eq!(captured[1].secondary_action_key, None);
+        assert_eq!(captured[2].secondary_action_key, None);
+
+        server_handle.abort();
     }
 }
