@@ -18,8 +18,8 @@ use crate::cas::{
 };
 use crate::config::Config;
 use crate::coordinator::state::{
-    AssignDecision, AssignedJob, AssignedShard, CoordinatorState, JobEvent, QueueWaiterGuard,
-    ShardedAssignment,
+    AssignDecision, AssignedJob, AssignedShard, ClientShardsAssignment, CoordinatorState, JobEvent,
+    QueueWaiterGuard, ShardedAssignment,
 };
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
@@ -31,9 +31,10 @@ use crate::proto::{
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputKind, InstallToolchain,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, ShardRole, ShardSpec,
-    UploadBlobResponse, WorkerRegistered, WorkerToCoordinator, coordinator_to_worker,
-    execute_event, worker_to_coordinator,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, ShardCguArtifact,
+    ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, UploadBlobResponse, WorkerRegistered,
+    WorkerToCoordinator, coordinator_to_worker, execute_event, execute_shards_event,
+    worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::is_safe_filename;
 
@@ -284,6 +285,45 @@ async fn send_execute_event(
     event: execute_event::Event,
 ) -> bool {
     send_execute_event_with_blobs(tx, event, Vec::new()).await
+}
+
+async fn send_execute_shards_event(
+    tx: &mpsc::Sender<Result<ExecuteShardsEvent, Status>>,
+    event: execute_shards_event::Event,
+) -> bool {
+    tx.send(Ok(ExecuteShardsEvent { event: Some(event) }))
+        .await
+        .is_ok()
+}
+
+fn collect_shard_output_files(
+    shard_idx: u32,
+    worker_id: &str,
+    artifacts: &[ShardCguArtifact],
+) -> Result<Vec<OutputFile>, String> {
+    let mut shard_files = Vec::with_capacity(artifacts.len());
+    for art in artifacts {
+        if !is_safe_filename(&art.cgu_name) {
+            return Err(format!(
+                "shard {shard_idx} worker {worker_id} emitted unsafe CGU name {:?}",
+                art.cgu_name
+            ));
+        }
+        let Some(obj) = art.object.as_ref() else {
+            return Err(format!(
+                "shard {shard_idx} worker {worker_id} emitted artifact {:?} without object",
+                art.cgu_name
+            ));
+        };
+        shard_files.push(obj.clone());
+        if let Some(asm) = art.global_asm_object.as_ref() {
+            shard_files.push(asm.clone());
+        }
+        if let Some(dwo) = art.dwarf_object.as_ref() {
+            shard_files.push(dwo.clone());
+        }
+    }
+    Ok(shard_files)
 }
 
 #[tonic::async_trait]
@@ -597,9 +637,453 @@ impl ExecutionService for ExecutionServiceImpl {
 
     async fn execute_shards(
         &self,
-        _request: Request<ExecuteShardsRequest>,
+        request: Request<ExecuteShardsRequest>,
     ) -> Result<Response<Self::ExecuteShardsStream>, Status> {
-        Err(Status::unimplemented("execute_shards not yet wired"))
+        let req = request.into_inner();
+        let Some(base_req) = req.base_request.clone() else {
+            return Err(Status::invalid_argument("missing base_request"));
+        };
+        if base_req.protocol_version != PROTOCOL_VERSION {
+            return Err(Status::invalid_argument(format!(
+                "unsupported protocol_version {}, expected {}",
+                base_req.protocol_version, PROTOCOL_VERSION
+            )));
+        }
+        for entry in &base_req.input_manifest {
+            let kind = InputKind::try_from(entry.kind).map_err(|_| {
+                Status::invalid_argument(format!(
+                    "unknown input kind {} for {}",
+                    entry.kind, entry.canonical_path
+                ))
+            })?;
+            if kind == InputKind::Regular {
+                CasStore::validate_digest(&entry.digest).map_err(|e| {
+                    Status::invalid_argument(format!(
+                        "invalid digest for {}: {e}",
+                        entry.canonical_path
+                    ))
+                })?;
+            }
+        }
+
+        let (tx, rx) = mpsc::channel(16);
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            run_execute_shards_task(state, req, base_req, tx).await;
+        });
+
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+async fn run_execute_shards_task(
+    state: Arc<CoordinatorState>,
+    req: ExecuteShardsRequest,
+    base_req: ExecuteRequest,
+    tx: mpsc::Sender<Result<ExecuteShardsEvent, Status>>,
+) {
+    // 1. Pre-upload eligibility guards (before MissingBlobs so cold targets never waste CAS uploads).
+    if req.max_remote_shards == 0 {
+        let _ = send_execute_shards_event(
+            &tx,
+            execute_shards_event::Event::UnavailableReason(
+                "max_remote_shards must be greater than 0".to_string(),
+            ),
+        )
+        .await;
+        return;
+    }
+    if base_req.rustc_commit_hash == "unknown" || base_req.rustc_commit_hash.is_empty() {
+        let _ = send_execute_shards_event(
+            &tx,
+            execute_shards_event::Event::UnavailableReason(
+                "rustc_commit_hash is unknown or empty".to_string(),
+            ),
+        )
+        .await;
+        return;
+    }
+    if state.config.cgu_shard_min_duration_ms > 0
+        && base_req.estimated_duration_ms < state.config.cgu_shard_min_duration_ms
+    {
+        let _ = send_execute_shards_event(
+            &tx,
+            execute_shards_event::Event::UnavailableReason(
+                "estimated duration below cgu_shard_min_duration_ms".to_string(),
+            ),
+        )
+        .await;
+        return;
+    }
+
+    // 2. Ingest inline inputs; hold _inline_input_pins until input_pins are acquired.
+    let _inline_input_pins = if !base_req.inline_inputs.is_empty() {
+        let cas = Arc::clone(&state.cas);
+        let inline_inputs = base_req.inline_inputs.clone();
+        match tokio::task::spawn_blocking(move || ingest_inline_blobs_blocking(cas, inline_inputs))
+            .await
+        {
+            Ok(Ok((pins, _))) => pins,
+            Ok(Err(err)) => {
+                let _ = send_execute_shards_event(
+                    &tx,
+                    execute_shards_event::Event::UnavailableReason(format!(
+                        "invalid inline input blob: {err}"
+                    )),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                let _ = send_execute_shards_event(
+                    &tx,
+                    execute_shards_event::Event::UnavailableReason(format!(
+                        "inline input ingest task failed: {err}"
+                    )),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    // 3. Pin all unique Regular input_manifest digests; emit MissingBlobs if any absent.
+    let mut seen_digests = HashSet::new();
+    let mut input_pins = Vec::new();
+    let mut missing_digests = Vec::new();
+
+    for entry in &base_req.input_manifest {
+        let Ok(InputKind::Regular) = InputKind::try_from(entry.kind) else {
+            continue;
+        };
+        if !seen_digests.insert(entry.digest.clone()) {
+            continue;
+        }
+        let key = CasBlobKey::new(entry.digest.clone(), false);
+        match state.cas.pin(&key, CAS_PIN_GRACE) {
+            Ok(pin) => input_pins.push(pin),
+            Err(_) => missing_digests.push(entry.digest.clone()),
+        }
+    }
+
+    if !missing_digests.is_empty() {
+        let _ = send_execute_shards_event(
+            &tx,
+            execute_shards_event::Event::MissingBlobs(MissingBlobsEvent {
+                digests: missing_digests,
+            }),
+        )
+        .await;
+        return;
+    }
+
+    let _input_pins = input_pins;
+    drop(_inline_input_pins);
+
+    // 4. Atomically reserve M = K - 1 remote shard workers.
+    let Some(ClientShardsAssignment {
+        parent_job_id,
+        shard_total,
+        shards,
+    }) = state.try_assign_client_shards(
+        &base_req,
+        req.exclude_worker_id.as_deref(),
+        req.max_remote_shards,
+        req.explicit_codegen_units,
+    )
+    else {
+        let _ = send_execute_shards_event(
+            &tx,
+            execute_shards_event::Event::UnavailableReason(
+                "no eligible remote shard workers".to_string(),
+            ),
+        )
+        .await;
+        return;
+    };
+
+    // 5. Dispatch AssignJob to all M remote workers.
+    for shard in &shards {
+        let msg = CoordinatorToWorker {
+            msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
+                job_id: shard.job_id.clone(),
+                request: Some(base_req.clone()),
+                disable_pipelining: true,
+                shard_spec: Some(ShardSpec {
+                    shard_index: shard.shard_index,
+                    shard_total,
+                    role: ShardRole::Shard as i32,
+                    inject_lto_off: req.inject_lto_off,
+                    parent_job_id: parent_job_id.clone(),
+                    remap_overrides: req.remap_overrides.clone(),
+                    collect_env_deps: true,
+                }),
+            })),
+        };
+        let send_res = tokio::select! {
+            () = tx.closed() => {
+                for s in &shards {
+                    state.cancel_job(&s.job_id, "client disconnected").await;
+                }
+                return;
+            }
+            res = shard.worker_tx.send(Ok(msg)) => res,
+        };
+        if let Err(err) = send_res {
+            let reason = format!(
+                "worker {} channel closed during sharded dispatch: {err}",
+                shard.worker_id
+            );
+            for s in &shards {
+                state.cancel_job(&s.job_id, &reason).await;
+            }
+            let _ = send_execute_shards_event(
+                &tx,
+                execute_shards_event::Event::UnavailableReason(reason),
+            )
+            .await;
+            return;
+        }
+    }
+
+    // 6. Notify client that M remote shards are reserved and dispatched.
+    if !send_execute_shards_event(
+        &tx,
+        execute_shards_event::Event::ShardsAccepted(ShardsAccepted { shard_total }),
+    )
+    .await
+    {
+        for s in &shards {
+            state.cancel_job(&s.job_id, "client disconnected").await;
+        }
+        return;
+    }
+
+    // 7. Await remote shard events; hold shard_blob_pins for the full RPC lifetime.
+    let mut shard_blob_pins: Vec<PinGuard> = Vec::new();
+    let mut pending_remote_shards: HashMap<u32, (String, String)> = HashMap::new();
+    let mut remote_events: JoinSet<(u32, Option<JobEvent>)> = JoinSet::new();
+
+    for shard in shards {
+        let shard_index = shard.shard_index;
+        pending_remote_shards.insert(shard_index, (shard.job_id, shard.worker_id));
+        let mut event_rx = shard.event_rx;
+        remote_events.spawn(async move {
+            let ev = event_rx.recv().await;
+            (shard_index, ev)
+        });
+    }
+
+    // 8. Stream ShardObjects / fast-fail on ShardCompileError / cancel on error or disconnect.
+    while !pending_remote_shards.is_empty() {
+        tokio::select! {
+            () = tx.closed() => {
+                cancel_remaining_shards(&state, None, &mut pending_remote_shards, "client disconnected").await;
+                return;
+            }
+            Some(joined) = remote_events.join_next() => {
+                match joined {
+                    Err(join_err) => {
+                        let reason = format!("remote shard waiter task failed: {join_err}");
+                        cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                        let _ = send_execute_shards_event(
+                            &tx,
+                            execute_shards_event::Event::UnavailableReason(reason),
+                        )
+                        .await;
+                        return;
+                    }
+                    Ok((shard_idx, remote_ev)) => {
+                        let Some((remote_job_id, remote_worker_id)) = pending_remote_shards.remove(&shard_idx) else {
+                            let reason = format!("unknown remote shard index {shard_idx}");
+                            cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                            let _ = send_execute_shards_event(
+                                &tx,
+                                execute_shards_event::Event::UnavailableReason(reason),
+                            )
+                            .await;
+                            return;
+                        };
+                        match remote_ev {
+                            Some(JobEvent::ShardCompleted(sc)) => {
+                                if sc.shard_index != shard_idx {
+                                    let reason = format!(
+                                        "shard {shard_idx} worker {remote_worker_id} reported mismatched shard_index {}",
+                                        sc.shard_index
+                                    );
+                                    cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                    let _ = send_execute_shards_event(
+                                        &tx,
+                                        execute_shards_event::Event::UnavailableReason(reason),
+                                    )
+                                    .await;
+                                    return;
+                                }
+
+                                let shard_files = match collect_shard_output_files(
+                                    shard_idx,
+                                    &remote_worker_id,
+                                    &sc.artifacts,
+                                ) {
+                                    Ok(files) => files,
+                                    Err(reason) => {
+                                        cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                        let _ = send_execute_shards_event(
+                                            &tx,
+                                            execute_shards_event::Event::UnavailableReason(reason),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                };
+
+                                let verified_bytes = if !sc.inline_outputs.is_empty() {
+                                    let cas = Arc::clone(&state.cas);
+                                    let inline_outputs = sc.inline_outputs;
+                                    match tokio::task::spawn_blocking(move || {
+                                        ingest_inline_blobs_blocking(cas, inline_outputs)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok((pins, bytes))) => {
+                                            shard_blob_pins.extend(pins);
+                                            bytes
+                                        }
+                                        Ok(Err(err)) => {
+                                            let reason = format!(
+                                                "shard {shard_idx} worker {remote_worker_id} inline output ingest failed: {err}"
+                                            );
+                                            cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                            let _ = send_execute_shards_event(
+                                                &tx,
+                                                execute_shards_event::Event::UnavailableReason(reason),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            let reason = format!(
+                                                "shard {shard_idx} worker {remote_worker_id} inline output ingest task failed: {err}"
+                                            );
+                                            cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                            let _ = send_execute_shards_event(
+                                                &tx,
+                                                execute_shards_event::Event::UnavailableReason(reason),
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    HashMap::new()
+                                };
+
+                                match verify_and_pin_outputs(&state.cas, &shard_files) {
+                                    Ok(pins) => shard_blob_pins.extend(pins),
+                                    Err(err) => {
+                                        let reason = format!(
+                                            "shard {shard_idx} worker {remote_worker_id} outputs missing from CAS: {err}"
+                                        );
+                                        cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                        let _ = send_execute_shards_event(
+                                            &tx,
+                                            execute_shards_event::Event::UnavailableReason(reason),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                }
+
+                                let cas = Arc::clone(&state.cas);
+                                let hot_cache = Arc::clone(&state.hot_cache);
+                                let shard_files_for_inline = shard_files;
+                                let verified_inlines = tokio::task::spawn_blocking(move || {
+                                    collect_inline_outputs_blocking(
+                                        cas,
+                                        hot_cache,
+                                        &shard_files_for_inline,
+                                        verified_bytes,
+                                        &HashSet::new(),
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default();
+
+                                if !send_execute_shards_event(
+                                    &tx,
+                                    execute_shards_event::Event::ShardObjects(ShardObjectsEvent {
+                                        shard_index: sc.shard_index,
+                                        all_cgu_names: sc.all_cgu_names,
+                                        artifacts: sc.artifacts,
+                                        inline_outputs: verified_inlines,
+                                        env_dep_lines: sc.env_dep_lines,
+                                    }),
+                                )
+                                .await
+                                {
+                                    cancel_remaining_shards(&state, None, &mut pending_remote_shards, "client disconnected").await;
+                                    return;
+                                }
+                            }
+                            Some(JobEvent::ShardCompileError(mut ce)) => {
+                                if ce.exit_code == 0 {
+                                    ce.exit_code = 1;
+                                }
+                                cancel_remaining_shards(
+                                    &state,
+                                    None,
+                                    &mut pending_remote_shards,
+                                    "peer shard compile error",
+                                )
+                                .await;
+                                let _ = send_execute_shards_event(
+                                    &tx,
+                                    execute_shards_event::Event::ShardCompileError(ce),
+                                )
+                                .await;
+                                return;
+                            }
+                            Some(JobEvent::Failed(reason)) => {
+                                cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                let _ = send_execute_shards_event(
+                                    &tx,
+                                    execute_shards_event::Event::UnavailableReason(reason),
+                                )
+                                .await;
+                                return;
+                            }
+                            None => {
+                                let reason = format!(
+                                    "shard {shard_idx} worker {remote_worker_id} job channel dropped"
+                                );
+                                cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                let _ = send_execute_shards_event(
+                                    &tx,
+                                    execute_shards_event::Event::UnavailableReason(reason),
+                                )
+                                .await;
+                                return;
+                            }
+                            Some(other) => {
+                                let reason = format!(
+                                    "unexpected event from shard {shard_idx} worker {remote_worker_id}: {other:?}"
+                                );
+                                state.cancel_job(&remote_job_id, &reason).await;
+                                cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                let _ = send_execute_shards_event(
+                                    &tx,
+                                    execute_shards_event::Event::UnavailableReason(reason),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -923,39 +1407,17 @@ async fn run_sharded_attempt(
                                     };
                                 }
 
-                                let mut shard_files: Vec<OutputFile> = Vec::with_capacity(sc.artifacts.len());
-                                let mut validation_err: Option<String> = None;
-                                for art in &sc.artifacts {
-                                    if !is_safe_filename(&art.cgu_name) {
-                                        validation_err = Some(format!(
-                                            "shard {shard_idx} worker {remote_worker_id} emitted unsafe CGU name {:?}",
-                                            art.cgu_name
-                                        ));
-                                        break;
+        let shard_files = match collect_shard_output_files(shard_idx, &remote_worker_id, &sc.artifacts) {
+                                    Ok(files) => files,
+                                    Err(reason) => {
+                                        send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
+                                        cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                        return ShardedAttemptOutcome::FallbackUnsharded {
+                                            reason,
+                                            failed_worker_id: Some(remote_worker_id),
+                                        };
                                     }
-                                    let Some(obj) = art.object.as_ref() else {
-                                        validation_err = Some(format!(
-                                            "shard {shard_idx} worker {remote_worker_id} emitted artifact {:?} without object",
-                                            art.cgu_name
-                                        ));
-                                        break;
-                                    };
-                                    shard_files.push(obj.clone());
-                                    if let Some(asm) = art.global_asm_object.as_ref() {
-                                        shard_files.push(asm.clone());
-                                    }
-                                    if let Some(dwo) = art.dwarf_object.as_ref() {
-                                        shard_files.push(dwo.clone());
-                                    }
-                                }
-                                if let Some(reason) = validation_err {
-                                    send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
-                                    cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
-                                    return ShardedAttemptOutcome::FallbackUnsharded {
-                                        reason,
-                                        failed_worker_id: Some(remote_worker_id),
-                                    };
-                                }
+                                };
 
                                 let verified_bytes = if !sc.inline_outputs.is_empty() {
                                     let cas = Arc::clone(&state.cas);
@@ -4896,5 +5358,363 @@ mod tests {
         assert_eq!(pri_hit.inline_blobs[0].digest, normal_digest);
         assert_eq!(coord.state.cache_hits(), 2);
         assert_eq!(coord.state.cache_misses(), 1);
+    }
+
+    #[tokio::test]
+    async fn coordinator_execute_shards_streams_missing_blobs_accepted_objects_compile_error_and_cancel()
+     {
+        use crate::proto::{RemapOverride, ShardCompileError, ShardCompleted};
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.cgu_shard_min_duration_ms = 500;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let src_bytes = b"fn main() {}\n";
+        let src_digest = blake3::hash(src_bytes).to_hex().to_string();
+        let mut base_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "/__many_rusts__/src/main.rs".to_string(),
+                digest: src_digest.clone(),
+                is_executable: false,
+                kind: InputKind::Regular as i32,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        base_req.local_speed_score = 10.0;
+        base_req.estimated_duration_ms = 200;
+
+        // 1. Pre-upload eligibility guard: estimated_duration_ms < cgu_shard_min_duration_ms
+        // emits UnavailableReason BEFORE MissingBlobs even though src_digest is absent.
+        let mut guard_stream = client
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(base_req.clone()),
+                exclude_worker_id: Some("w-local".to_string()),
+                max_remote_shards: 4,
+                explicit_codegen_units: None,
+                inject_lto_off: true,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let guard_ev = guard_stream.message().await.unwrap().unwrap();
+        match guard_ev.event {
+            Some(execute_shards_event::Event::UnavailableReason(reason)) => {
+                assert!(
+                    reason.contains("cgu_shard_min_duration_ms"),
+                    "unexpected guard reason: {reason}"
+                );
+            }
+            other => panic!("expected UnavailableReason, got {other:?}"),
+        }
+        assert!(guard_stream.message().await.unwrap().is_none());
+
+        // 2. MissingBlobsEvent when input blob is absent and guards pass.
+        base_req.estimated_duration_ms = 5000;
+        let mut missing_stream = client
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(base_req.clone()),
+                exclude_worker_id: Some("w-local".to_string()),
+                max_remote_shards: 4,
+                explicit_codegen_units: None,
+                inject_lto_off: true,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let missing_ev = missing_stream.message().await.unwrap().unwrap();
+        match missing_ev.event {
+            Some(execute_shards_event::Event::MissingBlobs(mb)) => {
+                assert_eq!(mb.digests, vec![src_digest.clone()]);
+            }
+            other => panic!("expected MissingBlobs, got {other:?}"),
+        }
+        assert!(missing_stream.message().await.unwrap().is_none());
+
+        // Upload the input blob and connect 1 excluded co-located worker + 2 eligible remote workers.
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&src_digest), false, src_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let mut sharding_tc = sample_toolchain();
+        sharding_tc.cgu_sharding_supported = true;
+
+        let (_wlocal_tx, mut wlocal_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-local",
+            4,
+            20.0,
+            false,
+            vec![sharding_tc.clone()],
+            None,
+        )
+        .await;
+        let (w1_tx, mut w1_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w1",
+            4,
+            12.0,
+            false,
+            vec![sharding_tc.clone()],
+            None,
+        )
+        .await;
+        let (w2_tx, mut w2_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w2",
+            4,
+            12.0,
+            false,
+            vec![sharding_tc],
+            None,
+        )
+        .await;
+
+        let remap_overrides = vec![RemapOverride {
+            from_canonical: "/__many_rusts__/src".to_string(),
+            to: "/client/src".to_string(),
+        }];
+
+        // 3. Happy path: ShardsAccepted + ShardObjectsEvent forwarding env_dep_lines and inline outputs.
+        let mut ok_stream = client
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(base_req.clone()),
+                exclude_worker_id: Some("w-local".to_string()),
+                max_remote_shards: 4,
+                explicit_codegen_units: None,
+                inject_lto_off: true,
+                remap_overrides: remap_overrides.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+
+        let accepted = ok_stream.message().await.unwrap().unwrap();
+        match accepted.event {
+            Some(execute_shards_event::Event::ShardsAccepted(sa)) => {
+                assert_eq!(sa.shard_total, 3);
+            }
+            other => panic!("expected ShardsAccepted, got {other:?}"),
+        }
+
+        // Verify w-local was excluded and w1/w2 got AssignJob with ShardRole::Shard + collect_env_deps=true.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wlocal_rx.message())
+                .await
+                .is_err(),
+            "excluded worker w-local must not receive AssignJob"
+        );
+        let assign_1 = match w1_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for w1, got {other:?}"),
+        };
+        let assign_2 = match w2_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for w2, got {other:?}"),
+        };
+        for aj in [&assign_1, &assign_2] {
+            assert!(aj.disable_pipelining);
+            let spec = aj.shard_spec.as_ref().unwrap();
+            assert_eq!(spec.role, ShardRole::Shard as i32);
+            assert_eq!(spec.shard_total, 3);
+            assert!(spec.inject_lto_off);
+            assert!(spec.collect_env_deps);
+            assert_eq!(spec.remap_overrides, remap_overrides);
+        }
+
+        let obj1_bytes = b"elf-object-shard-1".to_vec();
+        let obj1_digest = blake3::hash(&obj1_bytes).to_hex().to_string();
+        let obj2_bytes = b"elf-object-shard-2".to_vec();
+        let obj2_digest = blake3::hash(&obj2_bytes).to_hex().to_string();
+
+        let spec_1 = assign_1.shard_spec.unwrap();
+        let spec_2 = assign_2.shard_spec.unwrap();
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ShardCompleted(ShardCompleted {
+                    job_id: assign_1.job_id.clone(),
+                    shard_index: spec_1.shard_index,
+                    all_cgu_names: vec!["cgu.0".to_string(), "cgu.1".to_string()],
+                    artifacts: vec![ShardCguArtifact {
+                        cgu_name: "cgu.1.rcgu.o".to_string(),
+                        object: Some(OutputFile {
+                            rel_path: "cgu.1.rcgu.o".to_string(),
+                            digest: obj1_digest.clone(),
+                            size_bytes: obj1_bytes.len() as u64,
+                            is_executable: false,
+                        }),
+                        global_asm_object: None,
+                        dwarf_object: None,
+                    }],
+                    inline_outputs: vec![encode_inline_blob(obj1_digest.clone(), obj1_bytes.clone())],
+                    duration_ms: 150,
+                    env_dep_lines: vec!["# env-dep:FOO=bar".to_string()],
+                })),
+            })
+            .await
+            .unwrap();
+        w2_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ShardCompleted(ShardCompleted {
+                    job_id: assign_2.job_id.clone(),
+                    shard_index: spec_2.shard_index,
+                    all_cgu_names: vec!["cgu.0".to_string(), "cgu.1".to_string()],
+                    artifacts: vec![ShardCguArtifact {
+                        cgu_name: "cgu.2.rcgu.o".to_string(),
+                        object: Some(OutputFile {
+                            rel_path: "cgu.2.rcgu.o".to_string(),
+                            digest: obj2_digest.clone(),
+                            size_bytes: obj2_bytes.len() as u64,
+                            is_executable: false,
+                        }),
+                        global_asm_object: None,
+                        dwarf_object: None,
+                    }],
+                    inline_outputs: vec![encode_inline_blob(obj2_digest.clone(), obj2_bytes.clone())],
+                    duration_ms: 160,
+                    env_dep_lines: vec!["# env-dep:BAR=baz".to_string()],
+                })),
+            })
+            .await
+            .unwrap();
+
+        let mut received_shards = HashMap::new();
+        for _ in 0..2 {
+            let ev = ok_stream.message().await.unwrap().unwrap();
+            match ev.event {
+                Some(execute_shards_event::Event::ShardObjects(so)) => {
+                    assert_eq!(so.inline_outputs.len(), 1);
+                    let (decoded_digest, decoded_bytes) =
+                        decode_inline_blob(so.inline_outputs[0].clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
+                            .unwrap();
+                    received_shards.insert(so.shard_index, (so.env_dep_lines, decoded_digest, decoded_bytes));
+                }
+                other => panic!("expected ShardObjects, got {other:?}"),
+            }
+        }
+        assert!(ok_stream.message().await.unwrap().is_none());
+        assert_eq!(
+            received_shards.get(&spec_1.shard_index),
+            Some(&(vec!["# env-dep:FOO=bar".to_string()], obj1_digest, obj1_bytes))
+        );
+        assert_eq!(
+            received_shards.get(&spec_2.shard_index),
+            Some(&(vec!["# env-dep:BAR=baz".to_string()], obj2_digest, obj2_bytes))
+        );
+
+        // 4. ShardCompileError cancels sibling shard and terminates stream (exit_code 0 -> 1).
+        let mut err_stream = client
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(base_req.clone()),
+                exclude_worker_id: Some("w-local".to_string()),
+                max_remote_shards: 4,
+                explicit_codegen_units: None,
+                inject_lto_off: true,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        match err_stream.message().await.unwrap().unwrap().event {
+            Some(execute_shards_event::Event::ShardsAccepted(_)) => {}
+            other => panic!("expected ShardsAccepted, got {other:?}"),
+        }
+        let err_assign_1 = match w1_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for w1, got {other:?}"),
+        };
+        let err_assign_2 = match w2_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for w2, got {other:?}"),
+        };
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ShardCompileError(
+                    ShardCompileError {
+                        job_id: err_assign_1.job_id.clone(),
+                        shard_index: err_assign_1.shard_spec.unwrap().shard_index,
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: b"error[E0308]: mismatched types".to_vec(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        match err_stream.message().await.unwrap().unwrap().event {
+            Some(execute_shards_event::Event::ShardCompileError(ce)) => {
+                assert_eq!(ce.exit_code, 1);
+                assert_eq!(ce.stderr, b"error[E0308]: mismatched types");
+            }
+            other => panic!("expected ShardCompileError, got {other:?}"),
+        }
+        assert!(err_stream.message().await.unwrap().is_none());
+        let w2_cancel = tokio::time::timeout(Duration::from_secs(2), w2_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match w2_cancel.msg {
+            Some(coordinator_to_worker::Msg::CancelJob(cj)) => {
+                assert_eq!(cj.job_id, err_assign_2.job_id);
+            }
+            other => panic!("expected CancelJob on sibling w2, got {other:?}"),
+        }
+
+        // 5. Client stream drop cancels all in-flight remote shards cleanly.
+        let mut drop_stream = client
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(base_req),
+                exclude_worker_id: Some("w-local".to_string()),
+                max_remote_shards: 4,
+                explicit_codegen_units: None,
+                inject_lto_off: true,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        match drop_stream.message().await.unwrap().unwrap().event {
+            Some(execute_shards_event::Event::ShardsAccepted(_)) => {}
+            other => panic!("expected ShardsAccepted, got {other:?}"),
+        }
+        let drop_assign_1 = match w1_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for w1, got {other:?}"),
+        };
+        let drop_assign_2 = match w2_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for w2, got {other:?}"),
+        };
+        drop(drop_stream);
+
+        let cancel_1 = tokio::time::timeout(Duration::from_secs(2), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match cancel_1.msg {
+            Some(coordinator_to_worker::Msg::CancelJob(cj)) => {
+                assert_eq!(cj.job_id, drop_assign_1.job_id);
+            }
+            other => panic!("expected CancelJob on w1 after drop, got {other:?}"),
+        }
+        let cancel_2 = tokio::time::timeout(Duration::from_secs(2), w2_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match cancel_2.msg {
+            Some(coordinator_to_worker::Msg::CancelJob(cj)) => {
+                assert_eq!(cj.job_id, drop_assign_2.job_id);
+            }
+            other => panic!("expected CancelJob on w2 after drop, got {other:?}"),
+        }
     }
 }

@@ -60,6 +60,13 @@ pub struct ShardedAssignment {
     pub shards: Vec<AssignedShard>, // index 0 = W_0 (Assemble), 1..K-1 = Shards
 }
 
+#[derive(Debug)]
+pub struct ClientShardsAssignment {
+    pub parent_job_id: String,
+    pub shard_total: u32,          // K = shards.len() + 1
+    pub shards: Vec<AssignedShard>, // shard_index = 1..=M
+}
+
 pub fn effective_shard_speedup(k: usize) -> f64 {
     const FRONTEND_FRACTION: f64 = 0.20;
     1.0 / (FRONTEND_FRACTION + (1.0 - FRONTEND_FRACTION) / (k as f64))
@@ -817,6 +824,136 @@ impl CoordinatorState {
         })
     }
 
+    pub fn try_assign_client_shards(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        max_remote_shards: u32,
+        explicit_codegen_units: Option<u32>,
+    ) -> Option<ClientShardsAssignment> {
+        if req.rustc_commit_hash == "unknown"
+            || req.rustc_commit_hash.is_empty()
+            || max_remote_shards == 0
+        {
+            return None;
+        }
+        let needs_glibc = request_needs_glibc(req);
+        let requires_host_abi = request_requires_host_abi(req);
+
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if !inner.wait_queue.is_empty() {
+            return None;
+        }
+
+        let mut candidates: Vec<&WorkerSessionEntry> = inner
+            .workers
+            .values()
+            .filter(|w| {
+                exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
+                    && matches_requirements(w, req, needs_glibc, requires_host_abi, true)
+                    && w.cpu_cores > 0
+                    && w.max_concurrent_jobs > 0
+                    && w.active_jobs.len() < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+            })
+            .collect();
+
+        let local_speed = if req.local_speed_score.is_finite() && req.local_speed_score > 0.0 {
+            req.local_speed_score
+        } else {
+            1.0
+        };
+        let candidate_speed = |w: &WorkerSessionEntry| -> f64 {
+            if w.has_calibrated_speed {
+                worker_effective_speed(w)
+            } else {
+                local_speed
+            }
+        };
+
+        candidates.sort_by(|a, b| {
+            let sa = candidate_speed(a);
+            let sb = candidate_speed(b);
+            let fa = (a.max_concurrent_jobs.min(a.cpu_cores) as usize)
+                .saturating_sub(a.active_jobs.len());
+            let fb = (b.max_concurrent_jobs.min(b.cpu_cores) as usize)
+                .saturating_sub(b.active_jobs.len());
+            sb.total_cmp(&sa)
+                .then_with(|| fb.cmp(&fa))
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+        });
+
+        let cgu_cap = self.config.cgu_max_shards.clamp(2, 8).saturating_sub(1) as usize;
+        let mut max_m = candidates
+            .len()
+            .min(max_remote_shards as usize)
+            .min(cgu_cap);
+        if let Some(cgu) = explicit_codegen_units {
+            max_m = max_m.min(cgu.saturating_sub(1) as usize);
+        }
+        if max_m == 0 {
+            return None;
+        }
+
+        let mut best: Option<(usize, f64)> = None;
+        for m in 1..=max_m {
+            let k = m + 1;
+            let cmp_speed = candidate_speed(candidates[m - 1]);
+            if !cmp_speed.is_finite() || cmp_speed <= 0.0 {
+                continue;
+            }
+            if effective_shard_speedup(k) * cmp_speed > local_speed {
+                let bottleneck = cmp_speed.min(local_speed);
+                let agg = effective_shard_speedup(k) * bottleneck;
+                match best {
+                    Some((_, best_agg)) if agg <= best_agg => {}
+                    _ => best = Some((m, agg)),
+                }
+            }
+        }
+        let (best_m, _) = best?;
+
+        let chosen_ids: Vec<String> = candidates[..best_m]
+            .iter()
+            .map(|w| w.worker_id.clone())
+            .collect();
+
+        let parent_job_id = Uuid::new_v4().to_string();
+        let mut shards = Vec::with_capacity(best_m);
+        for (idx, wid) in chosen_ids.into_iter().enumerate() {
+            let shard_index = (idx + 1) as u32;
+            let job_id = Uuid::new_v4().to_string();
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let worker = inner.workers.get_mut(&wid).expect("chosen worker exists");
+            worker.active_jobs.insert(job_id.clone());
+            let worker_id = worker.worker_id.clone();
+            let session_id = worker.session_id;
+            let worker_tx = worker.tx.clone();
+            inner.in_flight_jobs.insert(
+                job_id.clone(),
+                InFlightJob {
+                    worker_id: worker_id.clone(),
+                    session_id,
+                    event_tx,
+                    pipelined_sent: 0,
+                    is_sharded: true,
+                },
+            );
+            shards.push(AssignedShard {
+                shard_index,
+                job_id,
+                worker_id,
+                worker_tx,
+                event_rx,
+            });
+        }
+
+        Some(ClientShardsAssignment {
+            parent_job_id,
+            shard_total: (best_m + 1) as u32,
+            shards,
+        })
+    }
+
     pub fn emit_pipelined_metadata(&self, session_id: u64, pm: JobPipelinedMetadata) {
         let event_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
@@ -1398,5 +1535,165 @@ mod tests {
             .try_assign_sharded_job(&local_faster_req, None)
             .expect("should pass local-first when agg_speed >= 0.75 * local_speed_score");
         assert_eq!(ok.shard_total, 2);
+    }
+
+    #[test]
+    fn coordinator_client_shards_respects_exclude_worker_local_speed_anchor_and_caps() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.cgu_max_shards = 4; // remote cap = cgu_max_shards - 1 = 3
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let mut req = sharding_request();
+        req.local_speed_score = 10.0;
+
+        // 1. exclude_worker_id skips co-located worker cleanly.
+        let (s_local, _rx_local) = register_test_worker(&state, "w-local", 4, 4, 20.0, true);
+        assert!(
+            state
+                .try_assign_client_shards(&req, Some("w-local"), 4, None)
+                .is_none()
+        );
+
+        // 2. Straggler floor anchored on local_speed_score = 10.0:
+        // W_1 = 5.0 -> 1.6667 * 5.0 = 8.33 < 10.0 -> None.
+        let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 5.0, true);
+        assert!(
+            state
+                .try_assign_client_shards(&req, Some("w-local"), 4, None)
+                .is_none()
+        );
+
+        // Update W_1 = 7.0 -> 1.6667 * 7.0 = 11.67 > 10.0 -> Some(shard_total = 2, shard_index = 1).
+        state.unregister_worker_session("w1", s1);
+        let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 7.0, true);
+        let assigned = state
+            .try_assign_client_shards(&req, Some("w-local"), 4, None)
+            .expect("w1=7.0 should exceed local_speed=10.0 floor at K=2");
+        assert_eq!(assigned.shard_total, 2);
+        assert_eq!(assigned.shards.len(), 1);
+        assert_eq!(assigned.shards[0].shard_index, 1);
+        assert_eq!(assigned.shards[0].worker_id, "w1");
+        state.finish_job(
+            s1,
+            &assigned.shards[0].job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        // 3. Wait queue non-empty blocks client sharding.
+        {
+            let waiter = state.register_queue_waiter(&req, None);
+            assert!(
+                state
+                    .try_assign_client_shards(&req, Some("w-local"), 4, None)
+                    .is_none()
+            );
+            drop(waiter);
+        }
+
+        // 4. Add more workers to verify max_remote_shards, cgu_max_shards - 1, and explicit_codegen_units - 1.
+        let (s2, _rx2) = register_test_worker(&state, "w2", 4, 4, 15.0, true);
+        let (s3, _rx3) = register_test_worker(&state, "w3", 4, 4, 15.0, true);
+        let (s4, _rx4) = register_test_worker(&state, "w4", 4, 4, 15.0, true);
+
+        // 4 eligible remote workers (w1..w4), max_remote_shards = 10 -> capped by cgu_max_shards - 1 = 3.
+        let cap_cgu_max = state
+            .try_assign_client_shards(&req, Some("w-local"), 10, None)
+            .expect("should assign up to cgu_max_shards - 1 = 3 remote shards");
+        assert_eq!(cap_cgu_max.shard_total, 4);
+        assert_eq!(cap_cgu_max.shards.len(), 3);
+        assert_eq!(cap_cgu_max.shards[0].shard_index, 1);
+        assert_eq!(cap_cgu_max.shards[1].shard_index, 2);
+        assert_eq!(cap_cgu_max.shards[2].shard_index, 3);
+        for shard in &cap_cgu_max.shards {
+            let sid = match shard.worker_id.as_str() {
+                "w1" => s1,
+                "w2" => s2,
+                "w3" => s3,
+                "w4" => s4,
+                other => panic!("unexpected worker {other}"),
+            };
+            state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+
+        // max_remote_shards = 2 caps M = 2 (shard_total = 3).
+        let cap_remote = state
+            .try_assign_client_shards(&req, Some("w-local"), 2, None)
+            .expect("should cap by max_remote_shards = 2");
+        assert_eq!(cap_remote.shard_total, 3);
+        assert_eq!(cap_remote.shards.len(), 2);
+        for shard in &cap_remote.shards {
+            let sid = match shard.worker_id.as_str() {
+                "w1" => s1,
+                "w2" => s2,
+                "w3" => s3,
+                "w4" => s4,
+                other => panic!("unexpected worker {other}"),
+            };
+            state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+
+        // explicit_codegen_units = Some(2) caps M = 1 (shard_total = 2); Some(1) -> None.
+        assert!(
+            state
+                .try_assign_client_shards(&req, Some("w-local"), 4, Some(1))
+                .is_none()
+        );
+        let cap_explicit = state
+            .try_assign_client_shards(&req, Some("w-local"), 4, Some(2))
+            .expect("explicit_codegen_units = 2 should cap to 1 remote shard");
+        assert_eq!(cap_explicit.shard_total, 2);
+        assert_eq!(cap_explicit.shards.len(), 1);
+        for shard in &cap_explicit.shards {
+            let sid = match shard.worker_id.as_str() {
+                "w1" => s1,
+                "w2" => s2,
+                "w3" => s3,
+                "w4" => s4,
+                other => panic!("unexpected worker {other}"),
+            };
+            state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+
+        // 5. Budget cap: active_jobs < min(max_concurrent_jobs, cpu_cores).
+        state.unregister_worker_session("w1", s1);
+        state.unregister_worker_session("w2", s2);
+        state.unregister_worker_session("w3", s3);
+        state.unregister_worker_session("w4", s4);
+        state.unregister_worker_session("w-local", s_local);
+
+        let (s_cap, _rx_cap) = register_test_worker(&state, "w-capped", 2, 4, 12.0, true);
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let w = inner.workers.get_mut("w-capped").unwrap();
+            w.active_jobs.insert("j1".to_string());
+            w.active_jobs.insert("j2".to_string());
+        }
+        assert!(
+            state
+                .try_assign_client_shards(&req, None, 2, None)
+                .is_none()
+        );
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner
+                .workers
+                .get_mut("w-capped")
+                .unwrap()
+                .active_jobs
+                .remove("j2");
+        }
+        let budget_ok = state
+            .try_assign_client_shards(&req, None, 2, None)
+            .expect("freeing slot under min(max_concurrent_jobs, cpu_cores) makes worker eligible");
+        assert_eq!(budget_ok.shard_total, 2);
+        state.finish_job(
+            s_cap,
+            &budget_ok.shards[0].job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
     }
 }
