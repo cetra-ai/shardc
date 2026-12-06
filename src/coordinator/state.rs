@@ -393,6 +393,15 @@ impl CoordinatorState {
         }
     }
 
+    pub fn touch_worker_liveness(&self, worker_id: &str, session_id: u64) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if let Some(worker) = inner.workers.get_mut(worker_id)
+            && worker.session_id == session_id
+        {
+            worker.last_heartbeat = Instant::now();
+        }
+    }
+
     pub fn update_toolchains(
         &self,
         worker_id: &str,
@@ -1695,5 +1704,50 @@ mod tests {
             &budget_ok.shards[0].job_id,
             JobEvent::Failed("cleanup".to_string()),
         );
+    }
+
+    #[test]
+    fn coordinator_touch_worker_liveness_prevents_eviction() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.lease_ttl_secs = 2;
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let (s_live, _rx_live) = register_test_worker(&state, "w-live", 4, 4, 10.0, true);
+        let (_s_stale, _rx_stale) = register_test_worker(&state, "w-stale", 4, 4, 10.0, true);
+
+        let (initial_live_hb, stale_hb) = {
+            let inner = state.inner.lock().unwrap();
+            (
+                inner.workers["w-live"].last_heartbeat,
+                inner.workers["w-stale"].last_heartbeat,
+            )
+        };
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Stale session_id or unknown worker_id must be ignored.
+        state.touch_worker_liveness("w-live", s_live + 999);
+        state.touch_worker_liveness("w-unknown", s_live);
+        assert_eq!(
+            state.inner.lock().unwrap().workers["w-live"].last_heartbeat,
+            initial_live_hb
+        );
+
+        // Matching session_id refreshes last_heartbeat.
+        state.touch_worker_liveness("w-live", s_live);
+        let refreshed_live_hb = state.inner.lock().unwrap().workers["w-live"].last_heartbeat;
+        assert!(refreshed_live_hb > initial_live_hb);
+
+        // At stale_hb + lease_ttl + 5ms, w-stale has expired while w-live survives.
+        let check_now = stale_hb + Duration::from_secs(cfg.coordinator.lease_ttl_secs) + Duration::from_millis(5);
+        let evicted = state.expire_stale_workers(check_now);
+        assert_eq!(evicted, vec!["w-stale".to_string()]);
+        let inner = state.inner.lock().unwrap();
+        assert!(inner.workers.contains_key("w-live"));
+        assert!(!inner.workers.contains_key("w-stale"));
     }
 }

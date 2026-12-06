@@ -74,7 +74,7 @@ impl Default for CoordinatorConfig {
             action_cache_max_entries: 100_000,
             action_cache_max_bytes: 1024 * 1024 * 1024,
             heartbeat_interval_secs: 3,
-            lease_ttl_secs: 10,
+            lease_ttl_secs: 20,
             queue_wait_ms: 2000,
             cgu_shard_min_duration_ms: 2000,
             cgu_max_shards: 4,

@@ -2285,6 +2285,7 @@ impl WorkerService for WorkerServiceImpl {
                                     }
                                 }
                                 Some(worker_to_coordinator::Msg::JobCompleted(done)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
                                     let event = match done.result {
                                         Some(res) => JobEvent::Completed {
                                             result: res,
@@ -2298,9 +2299,11 @@ impl WorkerService for WorkerServiceImpl {
                                     state.finish_job(session_id, &done.job_id, event);
                                 }
                                 Some(worker_to_coordinator::Msg::JobPipelinedMetadata(pm)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
                                     state.emit_pipelined_metadata(session_id, pm);
                                 }
                                 Some(worker_to_coordinator::Msg::JobError(err)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
                                     state.finish_job(
                                         session_id,
                                         &err.job_id,
@@ -2308,6 +2311,7 @@ impl WorkerService for WorkerServiceImpl {
                                     );
                                 }
                                 Some(worker_to_coordinator::Msg::UpdateToolchains(upd)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
                                     state.update_toolchains(&worker_id, session_id, upd.toolchains);
                                 }
                                 Some(worker_to_coordinator::Msg::Register(_)) => {
@@ -2318,6 +2322,7 @@ impl WorkerService for WorkerServiceImpl {
                                     );
                                 }
                                 Some(worker_to_coordinator::Msg::ShardCompleted(sc)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
                                     let job_id = sc.job_id.clone();
                                     state.finish_job(
                                         session_id,
@@ -2326,6 +2331,7 @@ impl WorkerService for WorkerServiceImpl {
                                     );
                                 }
                                 Some(worker_to_coordinator::Msg::ShardCompileError(ce)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
                                     let job_id = ce.job_id.clone();
                                     state.finish_job(
                                         session_id,

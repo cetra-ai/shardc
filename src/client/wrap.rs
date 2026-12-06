@@ -926,7 +926,7 @@ async fn run_wrap_inner(
             let mut hedge_cancel_tx = Some(hedge_cancel_tx);
             let (spillover_tx, spillover_rx) = tokio::sync::oneshot::channel::<()>();
             let mut spillover_tx = Some(spillover_tx);
-            let (estimate_tx, estimate_rx) = tokio::sync::oneshot::channel::<u64>();
+            let (estimate_tx, estimate_rx) = tokio::sync::oneshot::channel::<(u64, u64)>();
             let mut estimate_tx = Some(estimate_tx);
             let mut hedge_done = false;
             let mut remote_fut = Box::pin(dc.execute_remote_streaming(
@@ -982,9 +982,12 @@ async fn run_wrap_inner(
                                     }
                                 }
                             }
-                            Some(ExecuteRemoteStreamEvent::EstimatedDuration(est_ms)) => {
+                            Some(ExecuteRemoteStreamEvent::EstimatedDuration {
+                                estimated_duration_ms,
+                                min_worker_rtt_ms,
+                            }) => {
                                 if let Some(tx) = estimate_tx.take() {
-                                    let _ = tx.send(est_ms);
+                                    let _ = tx.send((estimated_duration_ms, min_worker_rtt_ms));
                                 }
                             }
                             Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {
@@ -1141,7 +1144,7 @@ async fn run_wrap_inner(
                                     pipelined_emitted = Some(emitted);
                                 }
                             }
-                            Some(ExecuteRemoteStreamEvent::EstimatedDuration(_)) => {}
+                            Some(ExecuteRemoteStreamEvent::EstimatedDuration { .. }) => {}
                             Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {}
                             None => {
                                 stream_closed = true;
@@ -1714,14 +1717,27 @@ fn promote_speculative_result(
 const SPILLOVER_HEDGE_FLOOR: Duration = Duration::from_millis(200);
 const ADAPTIVE_HEDGE_MIN_MS: u64 = 400;
 const ADAPTIVE_HEDGE_MAX_MS: u64 = 5_000;
+const WAN_HEDGE_RTT_THRESHOLD_MS: u64 = 25;
+const WAN_HEDGE_RTT_MULTIPLIER: u64 = 20;
 
-fn compute_adaptive_hedge_delay(base_delay_ms: u64, estimated_duration_ms: u64) -> Duration {
+fn compute_adaptive_hedge_delay(
+    base_delay_ms: u64,
+    estimated_duration_ms: u64,
+    min_worker_rtt_ms: u64,
+) -> Duration {
+    let rtt_floor_ms = if min_worker_rtt_ms >= WAN_HEDGE_RTT_THRESHOLD_MS {
+        min_worker_rtt_ms
+            .saturating_mul(WAN_HEDGE_RTT_MULTIPLIER)
+            .min(ADAPTIVE_HEDGE_MAX_MS)
+    } else {
+        0
+    };
     if estimated_duration_ms == 0 {
-        return Duration::from_millis(base_delay_ms);
+        return Duration::from_millis(base_delay_ms.max(rtt_floor_ms));
     }
     let scaled = ((estimated_duration_ms as f64) * 1.25).round() as u64;
-    let low = ADAPTIVE_HEDGE_MIN_MS.min(base_delay_ms);
-    let high = ADAPTIVE_HEDGE_MAX_MS.max(base_delay_ms);
+    let low = ADAPTIVE_HEDGE_MIN_MS.min(base_delay_ms).max(rtt_floor_ms);
+    let high = ADAPTIVE_HEDGE_MAX_MS.max(base_delay_ms).max(low);
     Duration::from_millis(scaled.clamp(low, high))
 }
 
@@ -1731,10 +1747,12 @@ async fn recv_signal(rx: tokio::sync::oneshot::Receiver<()>) {
     }
 }
 
-async fn recv_u64_signal(rx: tokio::sync::oneshot::Receiver<u64>) -> u64 {
+async fn recv_estimate_signal(
+    rx: tokio::sync::oneshot::Receiver<(u64, u64)>,
+) -> (u64, u64) {
     match rx.await {
         Ok(val) => val,
-        Err(_) => std::future::pending::<u64>().await,
+        Err(_) => std::future::pending::<(u64, u64)>().await,
     }
 }
 
@@ -1750,14 +1768,14 @@ async fn run_speculative_local(
     hedge_delay: Duration,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
     spillover_rx: tokio::sync::oneshot::Receiver<()>,
-    estimate_rx: tokio::sync::oneshot::Receiver<u64>,
+    estimate_rx: tokio::sync::oneshot::Receiver<(u64, u64)>,
     hedge_started: Arc<AtomicBool>,
 ) -> anyhow::Result<SpeculativeCompileResult> {
     let cancel_fut = recv_signal(cancel_rx);
     tokio::pin!(cancel_fut);
     let spillover_fut = recv_signal(spillover_rx);
     tokio::pin!(spillover_fut);
-    let estimate_fut = recv_u64_signal(estimate_rx);
+    let estimate_fut = recv_estimate_signal(estimate_rx);
     tokio::pin!(estimate_fut);
 
     let started_at = tokio::time::Instant::now();
@@ -1771,9 +1789,9 @@ async fn run_speculative_local(
                 anyhow::bail!("hedge cancelled before delay");
             }
             _ = &mut delay_sleep => break,
-            est_ms = &mut estimate_fut, if !estimate_applied => {
+            (est_ms, min_worker_rtt_ms) = &mut estimate_fut, if !estimate_applied => {
                 estimate_applied = true;
-                let adapted = compute_adaptive_hedge_delay(base_delay_ms, est_ms);
+                let adapted = compute_adaptive_hedge_delay(base_delay_ms, est_ms, min_worker_rtt_ms);
                 delay_sleep.as_mut().reset(started_at + adapted);
             }
             _ = &mut spillover_fut => {
@@ -4828,29 +4846,71 @@ mod tests {
 
     #[test]
     fn wrap_compute_adaptive_hedge_delay_scales_and_clamps() {
+        // LAN (min_worker_rtt_ms = 0 and 10 < 25): unchanged behavior.
+        for rtt in [0, 10] {
+            assert_eq!(
+                compute_adaptive_hedge_delay(1_500, 0, rtt),
+                Duration::from_millis(1_500)
+            );
+            assert_eq!(
+                compute_adaptive_hedge_delay(1_500, 100, rtt),
+                Duration::from_millis(400)
+            );
+            assert_eq!(
+                compute_adaptive_hedge_delay(1_500, 1_000, rtt),
+                Duration::from_millis(1_250)
+            );
+            assert_eq!(
+                compute_adaptive_hedge_delay(1_500, 10_000, rtt),
+                Duration::from_millis(5_000)
+            );
+            // Explicit user override outside [400, 5000] widens the clamp range.
+            assert_eq!(
+                compute_adaptive_hedge_delay(100, 50, rtt),
+                Duration::from_millis(100)
+            );
+            assert_eq!(
+                compute_adaptive_hedge_delay(8_000, 10_000, rtt),
+                Duration::from_millis(8_000)
+            );
+        }
+
+        // WAN (min_worker_rtt_ms >= 25): floor = min(rtt * 20, 5000).
+        // rtt = 90ms -> floor = 1800ms.
         assert_eq!(
-            compute_adaptive_hedge_delay(1_500, 0),
-            Duration::from_millis(1_500)
+            compute_adaptive_hedge_delay(1_500, 0, 90),
+            Duration::from_millis(1_800)
         );
         assert_eq!(
-            compute_adaptive_hedge_delay(1_500, 100),
-            Duration::from_millis(400)
+            compute_adaptive_hedge_delay(1_500, 100, 90),
+            Duration::from_millis(1_800)
         );
         assert_eq!(
-            compute_adaptive_hedge_delay(1_500, 1_000),
-            Duration::from_millis(1_250)
+            compute_adaptive_hedge_delay(1_500, 2_000, 90),
+            Duration::from_millis(2_500)
+        );
+
+        // rtt = 150ms -> floor = 3000ms.
+        assert_eq!(
+            compute_adaptive_hedge_delay(1_500, 0, 150),
+            Duration::from_millis(3_000)
         );
         assert_eq!(
-            compute_adaptive_hedge_delay(1_500, 10_000),
+            compute_adaptive_hedge_delay(1_500, 1_000, 150),
+            Duration::from_millis(3_000)
+        );
+
+        // rtt = 400ms -> floor capped at ADAPTIVE_HEDGE_MAX_MS (5000ms).
+        assert_eq!(
+            compute_adaptive_hedge_delay(1_500, 0, 400),
             Duration::from_millis(5_000)
         );
-        // Explicit user override outside [400, 5000] widens the clamp range.
         assert_eq!(
-            compute_adaptive_hedge_delay(100, 50),
-            Duration::from_millis(100)
+            compute_adaptive_hedge_delay(1_500, 1_000, 400),
+            Duration::from_millis(5_000)
         );
         assert_eq!(
-            compute_adaptive_hedge_delay(8_000, 10_000),
+            compute_adaptive_hedge_delay(8_000, 0, 400),
             Duration::from_millis(8_000)
         );
     }

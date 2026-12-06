@@ -191,14 +191,110 @@ impl Drop for InFlightInstallGuard {
     }
 }
 
-fn measure_single_thread_cpu_speed_score(buf: &[u8], iterations: usize) -> f64 {
-    std::hint::black_box(blake3::hash(std::hint::black_box(buf)));
+fn build_scalar_probe_table() -> Vec<u32> {
+    const LEN: usize = 65_536;
+    let mut table: Vec<u32> = (0..LEN as u32).collect();
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    for i in (1..LEN).rev() {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % i;
+        table.swap(i, j);
+    }
+    table
+}
+
+#[inline(never)]
+fn run_scalar_compiler_probe(table: &[u32]) -> u64 {
+    const STEPS: usize = 200_000;
+    let table: &[u32; 65_536] = table.try_into().expect("probe table must be 65536 entries");
+
+    let mut regs: [u64; 16] = [
+        0x9E37_79B9_7F4A_7C15,
+        0xBF58_476D_1CE4_E5B9,
+        0x94D0_49BB_1331_11EB,
+        0x243F_6A88_85A3_08D3,
+        0x1319_8A2E_0370_7344,
+        0xA409_3822_299F_31D0,
+        0x082E_FA98_EC4E_6C89,
+        0x4528_21E6_38D0_1377,
+        0xBE54_66CF_34E9_0C6C,
+        0xC0AC_29B7_C97C_50DD,
+        0x3F84_D5B5_B547_0917,
+        0x9216_D5D9_8979_FB1B,
+        0xD131_0BA6_98DF_B5AC,
+        0x2FFD_72DB_D01A_DFB7,
+        0xB8E1_AFED_6A26_7E96,
+        0xBA7C_9045_F12C_7F99,
+    ];
+    let mut state: u64 = 0x517C_C1B7_2722_0A95;
+    let mut idx: u32 = 0;
+
+    for _ in 0..STEPS {
+        idx = table[(idx as usize) & 0xFFFF];
+        let x = u64::from(idx);
+        let r_dst = (idx & 15) as usize;
+        let r_src = ((state >> 4) & 15) as usize;
+        let src = regs[r_src];
+        let mut dst = regs[r_dst];
+        match (state ^ x) & 7 {
+            0 => {
+                state = state.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(src);
+                dst = dst.wrapping_add(state);
+            }
+            1 => {
+                state = state.rotate_left(((x & 31) as u32) | 1) ^ src;
+                dst ^= state.rotate_right(7);
+            }
+            2 => {
+                if (state & 1) == 0 {
+                    state = state.wrapping_add(x ^ src);
+                } else {
+                    state = state.wrapping_sub(x.wrapping_add(dst));
+                }
+            }
+            3 => {
+                let tmp = dst;
+                dst = src.wrapping_mul(x | 1);
+                state ^= tmp;
+            }
+            4 => {
+                dst = dst.wrapping_add(x ^ src).rotate_left(13);
+                state = state.wrapping_add(dst);
+            }
+            5 => {
+                if ((src ^ x) & 0x3F) > 24 {
+                    state = state.wrapping_mul(3).wrapping_add(src);
+                } else {
+                    state = (state >> 1) ^ dst;
+                }
+            }
+            6 => {
+                dst = (dst ^ src).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                state ^= dst >> 17;
+            }
+            _ => {
+                dst = src.rotate_left(19).wrapping_sub(x);
+                state = state.wrapping_add(dst);
+            }
+        }
+        regs[r_dst] = dst;
+    }
+
+    state ^ regs[(idx & 15) as usize] ^ u64::from(idx)
+}
+
+fn measure_single_thread_cpu_speed_score(table: &[u32], iterations: usize) -> f64 {
+    std::hint::black_box(run_scalar_compiler_probe(std::hint::black_box(table)));
 
     let mut min_elapsed = Duration::MAX;
     for _ in 0..iterations.max(1) {
         let start = Instant::now();
-        let digest = blake3::hash(std::hint::black_box(buf));
-        std::hint::black_box(digest);
+        let out = run_scalar_compiler_probe(std::hint::black_box(table));
+        std::hint::black_box(out);
         let elapsed = start.elapsed();
         if elapsed < min_elapsed {
             min_elapsed = elapsed;
@@ -209,7 +305,7 @@ fn measure_single_thread_cpu_speed_score(buf: &[u8], iterations: usize) -> f64 {
     if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
         return 1.0;
     }
-    let score = (4.0 / elapsed_secs) / 1000.0;
+    let score = 0.010 / elapsed_secs;
     if !score.is_finite() {
         return 1.0;
     }
@@ -237,17 +333,23 @@ pub fn measure_cpu_speed_score() -> f64 {
     const MAX_CPU_PROBES: usize = 10;
     const PROBE_ITERATIONS: usize = 3;
 
-    let buf = Arc::new(vec![0x5Au8; 4 * 1024 * 1024]);
+    let table = Arc::new(build_scalar_probe_table());
 
     #[cfg(target_os = "linux")]
     {
+        static PROBE_CPU_OFFSET: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         let cpus = allowed_cpus();
         if cpus.len() > 1 {
             let probe_count = cpus.len().min(MAX_CPU_PROBES);
+            let start_offset = PROBE_CPU_OFFSET
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(std::process::id() as usize);
             let mut best: Option<f64> = None;
-            for i in 0..probe_count {
+            for step in 0..probe_count {
+                let i = (step + start_offset) % probe_count;
                 let cpu = cpus[i * cpus.len() / probe_count];
-                let buf_c = Arc::clone(&buf);
+                let table_c = Arc::clone(&table);
                 if let Ok(handle) = std::thread::Builder::new()
                     .name("cpu-speed-probe".to_string())
                     .spawn(move || {
@@ -261,7 +363,7 @@ pub fn measure_cpu_speed_score() -> f64 {
                                 &set,
                             );
                         }
-                        measure_single_thread_cpu_speed_score(&buf_c, PROBE_ITERATIONS)
+                        measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS)
                     })
                     && let Ok(score) = handle.join()
                     && score.is_finite()
@@ -284,10 +386,10 @@ pub fn measure_cpu_speed_score() -> f64 {
             let probe_count = ncpus.min(4);
             let mut best: Option<f64> = None;
             for _ in 0..probe_count {
-                let buf_c = Arc::clone(&buf);
+                let table_c = Arc::clone(&table);
                 if let Ok(handle) = std::thread::Builder::new()
                     .name("cpu-speed-probe".to_string())
-                    .spawn(move || measure_single_thread_cpu_speed_score(&buf_c, PROBE_ITERATIONS))
+                    .spawn(move || measure_single_thread_cpu_speed_score(&table_c, PROBE_ITERATIONS))
                     && let Ok(score) = handle.join()
                     && score.is_finite()
                 {
@@ -300,7 +402,7 @@ pub fn measure_cpu_speed_score() -> f64 {
         }
     }
 
-    measure_single_thread_cpu_speed_score(&buf, 5)
+    measure_single_thread_cpu_speed_score(&table, 5)
 }
 
 fn load_speed_score(score: &AtomicU64) -> f64 {
@@ -651,18 +753,18 @@ pub async fn run_worker_with_shutdown(
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
 
-        let channel = tokio::select! {
+        let control_channel = tokio::select! {
             res = endpoint.connect() => res,
             _ = &mut shutdown => return Ok(()),
         };
 
-        let channel = match channel {
+        let control_channel = match control_channel {
             Ok(ch) => ch,
             Err(err) => {
                 tracing::warn!(
                     error = %err,
                     url = %config.worker.coordinator_url,
-                    "failed to connect to coordinator; retrying"
+                    "failed to connect control channel to coordinator; retrying"
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
@@ -673,10 +775,32 @@ pub async fn run_worker_with_shutdown(
             }
         };
 
-        let mut worker_client = WorkerServiceClient::new(channel.clone())
+        let cas_channel = tokio::select! {
+            res = endpoint.connect() => res,
+            _ = &mut shutdown => return Ok(()),
+        };
+
+        let cas_channel = match cas_channel {
+            Ok(ch) => ch,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    url = %config.worker.coordinator_url,
+                    "failed to connect CAS channel to coordinator; retrying"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = &mut shutdown => return Ok(()),
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            }
+        };
+
+        let mut worker_client = WorkerServiceClient::new(control_channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        let cas_client = CasServiceClient::new(channel)
+        let cas_client = CasServiceClient::new(cas_channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
@@ -688,7 +812,7 @@ pub async fn run_worker_with_shutdown(
         };
         let toolchain_count = toolchain_infos.len();
 
-        let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(128);
+        let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(256);
         let reg_msg = WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
                 worker_id: worker_id.clone(),
@@ -2505,6 +2629,24 @@ mod tests {
 
     #[test]
     fn worker_measure_cpu_speed_score_is_bounded_and_finite() {
+        let table = build_scalar_probe_table();
+        assert_eq!(table.len(), 65_536);
+        // Verify single-cycle Sattolo permutation visits all 65,536 entries.
+        let mut idx = 0u32;
+        let mut visited = 0usize;
+        loop {
+            idx = table[idx as usize];
+            visited += 1;
+            if idx == 0 || visited > table.len() {
+                break;
+            }
+        }
+        assert_eq!(visited, table.len(), "table must be a single cycle");
+        assert_eq!(
+            run_scalar_compiler_probe(&table),
+            run_scalar_compiler_probe(&table)
+        );
+
         let score = measure_cpu_speed_score();
         assert!(score.is_finite(), "score must be finite: {score}");
         assert!(

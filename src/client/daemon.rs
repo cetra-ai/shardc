@@ -164,7 +164,11 @@ pub enum DaemonResponse {
         json_artifact_line: Vec<u8>,
     },
     ExecuteRemoteSpillover,
-    ExecuteRemoteEstimate { estimated_duration_ms: u64 },
+    ExecuteRemoteEstimate {
+        estimated_duration_ms: u64,
+        #[serde(default)]
+        min_worker_rtt_ms: u64,
+    },
     ExecuteRemoteShardedAccepted,
     ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
     ExecuteShardsAccepted { shard_total: u32 },
@@ -198,7 +202,10 @@ pub struct PipelinedMetadataDelivery {
 pub enum ExecuteRemoteStreamEvent {
     PipelinedMetadata(PipelinedMetadataDelivery),
     SlowSpillover,
-    EstimatedDuration(u64),
+    EstimatedDuration {
+        estimated_duration_ms: u64,
+        min_worker_rtt_ms: u64,
+    },
     ShardedAccepted,
 }
 
@@ -441,12 +448,14 @@ struct ClusterHostSnapshot {
     fetched_at: Instant,
     host_triples: HashSet<String>,
     has_unprobed_auto_install: bool,
+    min_worker_rtt_ms: u64,
 }
 
 impl ClusterHostSnapshot {
     fn from_status(status: &ClusterStatus) -> Self {
         let mut host_triples = HashSet::new();
         let mut has_unprobed_auto_install = false;
+        let mut min_rtt: Option<f64> = None;
         for w in &status.workers {
             if w.toolchains.is_empty() && w.auto_install_toolchains {
                 has_unprobed_auto_install = true;
@@ -456,11 +465,15 @@ impl ClusterHostSnapshot {
                     host_triples.insert(tc.host_triple.clone());
                 }
             }
+            if w.rtt_ms.is_finite() && w.rtt_ms > 0.0 {
+                min_rtt = Some(min_rtt.map_or(w.rtt_ms, |prev| prev.min(w.rtt_ms)));
+            }
         }
         Self {
             fetched_at: Instant::now(),
             host_triples,
             has_unprobed_auto_install,
+            min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
         }
     }
 
@@ -628,6 +641,14 @@ impl DaemonState {
                 .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
                 .map(|snap| snap.matches(host_triple))
         })
+    }
+
+    fn cached_min_worker_rtt_ms(&self, coordinator_url: &str) -> u64 {
+        self.cluster_host_snapshots
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(coordinator_url).map(|snap| snap.min_worker_rtt_ms))
+            .unwrap_or(0)
     }
 
     fn is_remote_digest_known(&self, coordinator_url: &str, digest: &str) -> bool {
@@ -1112,12 +1133,14 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 .as_deref()
                 .and_then(|k| state.crate_times.estimate_ms(k))
                 .unwrap_or(0);
+            let min_worker_rtt_ms = state.cached_min_worker_rtt_ms(&coordinator_url);
             exec_req.estimated_duration_ms = estimated_duration_ms;
-            if estimated_duration_ms > 0
+            if (estimated_duration_ms > 0 || min_worker_rtt_ms > 0)
                 && write_json_frame(
                     &mut write_half,
                     &DaemonResponse::ExecuteRemoteEstimate {
                         estimated_duration_ms,
+                        min_worker_rtt_ms,
                     },
                 )
                 .await
@@ -1188,11 +1211,15 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                                 return Ok(());
                             }
                         }
-                        Some(ExecuteRemoteStreamEvent::EstimatedDuration(estimated_duration_ms)) => {
+                        Some(ExecuteRemoteStreamEvent::EstimatedDuration {
+                            estimated_duration_ms,
+                            min_worker_rtt_ms,
+                        }) => {
                             if write_json_frame(
                                 &mut write_half,
                                 &DaemonResponse::ExecuteRemoteEstimate {
                                     estimated_duration_ms,
+                                    min_worker_rtt_ms,
                                 },
                             )
                             .await
@@ -3054,12 +3081,14 @@ impl DaemonClient {
                 }
                 DaemonResponse::ExecuteRemoteEstimate {
                     estimated_duration_ms,
+                    min_worker_rtt_ms,
                 } => {
                     if let Some(ref tx) = on_event {
                         let _ = tx
-                            .send(ExecuteRemoteStreamEvent::EstimatedDuration(
+                            .send(ExecuteRemoteStreamEvent::EstimatedDuration {
                                 estimated_duration_ms,
-                            ))
+                                min_worker_rtt_ms,
+                            })
                             .await;
                     }
                 }
@@ -4238,6 +4267,7 @@ esac
         let snap = ClusterHostSnapshot::from_status(&linux_only);
         assert!(snap.matches("x86_64-unknown-linux-gnu"));
         assert!(!snap.matches("aarch64-apple-darwin"));
+        assert_eq!(snap.min_worker_rtt_ms, 1);
 
         // A worker with empty toolchains and auto_install_toolchains=true is treated as a potential match.
         let mut with_unprobed = linux_only;
@@ -4255,6 +4285,23 @@ esac
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
+
+        // min_worker_rtt_ms ignores zero/negative/non-finite RTTs and rounds the minimum positive RTT.
+        let mut rtt_status = with_unprobed;
+        rtt_status.workers[0].rtt_ms = 0.0;
+        rtt_status.workers[1].rtt_ms = f64::NAN;
+        assert_eq!(ClusterHostSnapshot::from_status(&rtt_status).min_worker_rtt_ms, 0);
+
+        rtt_status.workers[0].rtt_ms = -5.0;
+        rtt_status.workers[1].rtt_ms = f64::INFINITY;
+        assert_eq!(ClusterHostSnapshot::from_status(&rtt_status).min_worker_rtt_ms, 0);
+
+        rtt_status.workers[0].rtt_ms = 148.6;
+        rtt_status.workers[1].rtt_ms = 210.2;
+        assert_eq!(
+            ClusterHostSnapshot::from_status(&rtt_status).min_worker_rtt_ms,
+            149
+        );
     }
 
     #[derive(Clone)]
