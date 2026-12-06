@@ -281,6 +281,16 @@ impl Drop for SocketFileGuard {
     }
 }
 
+struct LocalSlotClaim {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for LocalSlotClaim {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
@@ -290,9 +300,27 @@ struct DaemonState {
     active_conns: AtomicUsize,
     last_activity: std::sync::Mutex<Instant>,
     rpc_shutdown_tx: watch::Sender<bool>,
+    local_speed_score: f64,
+    pending_local_claims: Arc<AtomicUsize>,
 }
 
 impl DaemonState {
+    fn try_claim_local_slot(&self) -> Option<(LocalSlotClaim, u32)> {
+        let free = self.jobserver.free_slots_estimate() as usize;
+        let prev = self
+            .pending_local_claims
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < free).then_some(current + 1)
+            })
+            .ok()?;
+        Some((
+            LocalSlotClaim {
+                counter: Arc::clone(&self.pending_local_claims),
+            },
+            (free - prev) as u32,
+        ))
+    }
+
     async fn get_or_connect_channel(
         &self,
         coordinator_url: &str,
@@ -468,6 +496,11 @@ pub async fn run_daemon_with_shutdown(
         }
     });
 
+    let local_speed_score =
+        tokio::task::spawn_blocking(crate::worker::runner::measure_cpu_speed_score)
+            .await
+            .unwrap_or(1.0);
+
     let (rpc_shutdown_tx, mut rpc_shutdown_rx) = watch::channel(false);
     let state = Arc::new(DaemonState {
         jobserver,
@@ -478,6 +511,8 @@ pub async fn run_daemon_with_shutdown(
         active_conns: AtomicUsize::new(0),
         last_activity: std::sync::Mutex::new(Instant::now()),
         rpc_shutdown_tx,
+        local_speed_score,
+        pending_local_claims: Arc::new(AtomicUsize::new(0)),
     });
 
     let tick_interval = idle_timeout
@@ -673,10 +708,18 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     return Ok(());
                 }
             };
-            exec_req.local_idle_slots = if colocated_worker {
-                0
+            let local_claim = if colocated_worker {
+                exec_req.local_idle_slots = 0;
+                exec_req.local_speed_score = 0.0;
+                None
+            } else if let Some((claim, slots)) = state.try_claim_local_slot() {
+                exec_req.local_idle_slots = slots;
+                exec_req.local_speed_score = state.local_speed_score;
+                Some(claim)
             } else {
-                state.jobserver.free_slots_estimate()
+                exec_req.local_idle_slots = 0;
+                exec_req.local_speed_score = 0.0;
+                None
             };
             let action_key = compute_action_key(&exec_req);
 
@@ -694,6 +737,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     &exec_req,
                     &action_key,
                     &input_blob_paths,
+                    local_claim,
                 ) => SelectOutcome::Finished(res),
             };
 
@@ -835,6 +879,7 @@ async fn execute_remote_pipeline(
     req: &ExecuteRequest,
     action_key: &str,
     input_blob_paths: &HashMap<String, PathBuf>,
+    mut local_claim: Option<LocalSlotClaim>,
 ) -> RemotePipelineOutcome {
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
@@ -868,6 +913,7 @@ async fn execute_remote_pipeline(
                 {
                     match download_action_outputs(&cas_client, &result).await {
                         Ok(output_blobs) => {
+                            local_claim.take();
                             return RemotePipelineOutcome::Completed {
                                 result,
                                 output_blobs,
@@ -986,12 +1032,15 @@ async fn execute_remote_pipeline(
             };
 
             match ev.event {
-                Some(execute_event::Event::AcceptedJobId(_)) => {}
+                Some(execute_event::Event::AcceptedJobId(_)) => {
+                    local_claim.take();
+                }
                 Some(execute_event::Event::MissingBlobs(missing)) => {
                     retry_missing = Some(missing.digests);
                     break;
                 }
                 Some(execute_event::Event::Completed(result)) => {
+                    local_claim.take();
                     if result.exit_code == 0 {
                         match download_action_outputs(&cas_client, &result).await {
                             Ok(output_blobs) => {
@@ -1029,6 +1078,12 @@ async fn execute_remote_pipeline(
                     }
                 }
                 Some(execute_event::Event::TryLocalReason(reason)) => {
+                    if let Some(claim) = local_claim.take() {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            drop(claim);
+                        });
+                    }
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator advised TryLocal: {reason}"),
                     };
@@ -2152,5 +2207,39 @@ esac
         assert!(matches!(not_found_res, Err(OutputDownloadError::NotFound(d)) if d == missing_digest));
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_try_claim_local_slot_prevents_overcommit_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let (rpc_shutdown_tx, _rx) = watch::channel(false);
+        let state = DaemonState {
+            jobserver,
+            hash_cache: Arc::new(FileHashCache::new(16)),
+            probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            channels: Mutex::new(HashMap::new()),
+            next_channel_gen: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            rpc_shutdown_tx,
+            local_speed_score: 4.0,
+            pending_local_claims: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
+        assert_eq!(slots1, 2);
+        let (c2, slots2) = state.try_claim_local_slot().expect("second claim");
+        assert_eq!(slots2, 1);
+        assert!(state.try_claim_local_slot().is_none());
+
+        drop(c1);
+        let (c3, slots3) = state.try_claim_local_slot().expect("reclaimed slot");
+        assert_eq!(slots3, 1);
+        assert!(state.try_claim_local_slot().is_none());
+
+        drop(c2);
+        drop(c3);
+        assert_eq!(state.pending_local_claims.load(Ordering::Relaxed), 0);
     }
 }

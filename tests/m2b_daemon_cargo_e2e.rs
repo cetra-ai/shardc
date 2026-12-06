@@ -322,6 +322,7 @@ impl MockWorkerHandle {
                     glibc_version,
                     auto_install_toolchains: false,
                     speed_score: 0.0,
+                    rtt_ms: 0.0,
                 })),
             })
             .await
@@ -357,6 +358,7 @@ impl MockWorkerHandle {
                                 msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                                     active_jobs: 0,
                                     speed_score: 1.0,
+                                    rtt_ms: 0.0,
                                 })),
                             })
                             .await

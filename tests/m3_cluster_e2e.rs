@@ -335,6 +335,7 @@ impl MockWorkerHandle {
                     glibc_version,
                     auto_install_toolchains: opts.auto_install_toolchains,
                     speed_score: opts.speed_score,
+                    rtt_ms: 0.0,
                 })),
             })
             .await
@@ -383,6 +384,7 @@ impl MockWorkerHandle {
                                 msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                                     active_jobs: 0,
                                     speed_score,
+                                    rtt_ms: 0.0,
                                 })),
                             })
                             .await
@@ -506,6 +508,7 @@ fn make_rs_request(
         client_glibc: None,
         local_idle_slots,
         rustup_toolchain_hint: rustup_toolchain_hint.map(ToString::to_string),
+        local_speed_score: 0.0,
     }
 }
 

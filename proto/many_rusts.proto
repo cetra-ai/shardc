@@ -98,6 +98,7 @@ message WorkerSummary {
   double speed_score = 7;
   bool auto_install_toolchains = 8;
   uint64 last_heartbeat_ms_ago = 9;
+  double rtt_ms = 10;
 }
 
 message ClusterStatus {
@@ -135,6 +136,7 @@ message ExecuteRequest {
   uint32 local_idle_slots = 12;
   optional string rustup_toolchain_hint = 13;
   string rustc_commit_date = 14;
+  double local_speed_score = 15;
 }
 
 message MissingBlobsEvent {
@@ -167,11 +169,13 @@ message WorkerRegister {
   optional GlibcVersion glibc_version = 5;
   bool auto_install_toolchains = 6;
   double speed_score = 7;
+  double rtt_ms = 8;
 }
 
 message WorkerHeartbeat {
   uint32 active_jobs = 1;
   double speed_score = 2;
+  double rtt_ms = 3;
 }
 
 message JobCompleted {

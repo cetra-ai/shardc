@@ -388,6 +388,11 @@ async fn run_execute_task(
 
             match state.try_assign_job(&req, exclude_worker_id.as_deref()) {
                 AssignDecision::Assigned(job) => break job,
+                AssignDecision::PreferLocal(reason) => {
+                    let _ = send_execute_event(&tx, execute_event::Event::TryLocalReason(reason))
+                        .await;
+                    return;
+                }
                 AssignDecision::Busy => {
                     if req.local_idle_slots > 0 {
                         let _ = send_execute_event(
@@ -856,6 +861,7 @@ mod tests {
             client_glibc,
             local_idle_slots: 0,
             rustup_toolchain_hint: None,
+            local_speed_score: 0.0,
         }
     }
 
@@ -882,6 +888,7 @@ mod tests {
                 glibc_version,
                 auto_install_toolchains,
                 speed_score,
+                rtt_ms: 0.0,
             })),
         })
         .await
@@ -1802,6 +1809,7 @@ mod tests {
                         msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                             active_jobs: 0,
                             speed_score: 1.0,
+                            rtt_ms: 0.0,
                         })),
                     })
                     .await
@@ -1970,6 +1978,152 @@ mod tests {
             other => panic!("expected AssignJob after UpdateToolchains, got {other:?}"),
         };
         send_success_completion(&coord, &auto_tx, job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s3).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+    }
+
+    #[tokio::test]
+    async fn coordinator_prefers_local_when_remote_slower_by_rtt_and_spills_when_local_full() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // 1. High-RTT worker: speed=3.2, rtt_ms=120.0 -> effective = 3.2 / 2.2 ~= 1.45.
+        let (wan_tx, mut wan_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-wan",
+            1,
+            3.2,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        wan_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                    active_jobs: 0,
+                    speed_score: 3.2,
+                    rtt_ms: 120.0,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let mut wan_rtt_visible = false;
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "w-wan" && (w.rtt_ms - 120.0).abs() < f64::EPSILON)
+            {
+                wan_rtt_visible = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(wan_rtt_visible, "w-wan rtt_ms did not appear in cluster status");
+
+        // Fast local (4.4, 4 idle slots) prefers local over high-RTT worker.
+        let mut req_prefer_local = make_rs_request(&coord, b"pub fn local_rtt() {}", true);
+        req_prefer_local.local_idle_slots = 4;
+        req_prefer_local.local_speed_score = 4.4;
+        let mut s1 = exec.execute(req_prefer_local).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s1).await,
+            execute_event::Event::TryLocalReason(_)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wan_rx.message())
+                .await
+                .is_err(),
+            "w-wan should not be assigned when local cores are idle and faster"
+        );
+
+        // 2. Same worker with local_idle_slots = 0 spills to remote and completes.
+        let mut req_spill = make_rs_request(&coord, b"pub fn spill_rtt() {}", true);
+        req_spill.local_idle_slots = 0;
+        req_spill.local_speed_score = 4.4;
+        let mut s2 = exec.execute(req_spill).await.unwrap().into_inner();
+        let j_wan = match tokio::time::timeout(Duration::from_secs(2), wan_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on w-wan when local full, got {other:?}"),
+        };
+        send_success_completion(&coord, &wan_tx, j_wan).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // 3. Fast low-RTT LAN worker (speed=4.4, rtt=0.5ms -> effective ~= 4.38 >= 4.4 * 0.75 = 3.30)
+        // dispatches remotely even when local cores are idle.
+        let (lan_tx, mut lan_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-lan",
+            1,
+            4.4,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        lan_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                    active_jobs: 0,
+                    speed_score: 4.4,
+                    rtt_ms: 0.5,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let mut lan_rtt_visible = false;
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "w-lan" && (w.rtt_ms - 0.5).abs() < f64::EPSILON)
+            {
+                lan_rtt_visible = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(lan_rtt_visible, "w-lan rtt_ms did not appear in cluster status");
+
+        let mut req_lan = make_rs_request(&coord, b"pub fn lan_remote() {}", true);
+        req_lan.local_idle_slots = 4;
+        req_lan.local_speed_score = 4.4;
+        let mut s3 = exec.execute(req_lan).await.unwrap().into_inner();
+        let j_lan = match tokio::time::timeout(Duration::from_secs(2), lan_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on w-lan within 15% margin, got {other:?}"),
+        };
+        send_success_completion(&coord, &lan_tx, j_lan).await;
         assert!(matches!(
             recv_terminal_event(&mut s3).await,
             execute_event::Event::Completed(r) if r.exit_code == 0

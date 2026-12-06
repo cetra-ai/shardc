@@ -35,6 +35,7 @@ pub struct AssignedJob {
 #[derive(Debug)]
 pub enum AssignDecision {
     Assigned(AssignedJob),
+    PreferLocal(String),
     Busy,
     NoEligibleWorker {
         auto_install_targets: Vec<mpsc::Sender<Result<CoordinatorToWorker, Status>>>,
@@ -51,6 +52,8 @@ struct WorkerSessionEntry {
     glibc_version: Option<GlibcVersion>,
     active_jobs: HashSet<String>,
     last_speed_score: f64,
+    last_rtt_ms: f64,
+    has_calibrated_speed: bool,
     auto_install_toolchains: bool,
     last_heartbeat: Instant,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
@@ -151,6 +154,13 @@ impl CoordinatorState {
         } else {
             1.0
         };
+        let has_calibrated_speed = (reg.speed_score.is_finite() && reg.speed_score > 0.0)
+            || (reg.rtt_ms.is_finite() && reg.rtt_ms > 0.0);
+        let last_rtt_ms = if reg.rtt_ms.is_finite() && reg.rtt_ms > 0.0 {
+            reg.rtt_ms
+        } else {
+            0.0
+        };
         let (orphaned_senders, old_shutdown_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             inner
@@ -165,6 +175,8 @@ impl CoordinatorState {
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
                 last_speed_score: initial_speed,
+                last_rtt_ms,
+                has_calibrated_speed,
                 auto_install_toolchains: reg.auto_install_toolchains,
                 last_heartbeat: Instant::now(),
                 tx,
@@ -236,6 +248,10 @@ impl CoordinatorState {
             worker.last_heartbeat = Instant::now();
             if hb.speed_score.is_finite() && hb.speed_score > 0.0 {
                 worker.last_speed_score = hb.speed_score;
+            }
+            if hb.rtt_ms.is_finite() && hb.rtt_ms > 0.0 {
+                worker.last_rtt_ms = hb.rtt_ms;
+                worker.has_calibrated_speed = true;
             }
         }
     }
@@ -349,6 +365,25 @@ impl CoordinatorState {
             .map(|w| w.worker_id.clone());
 
         if let Some(chosen_id) = chosen_id {
+            const LOCAL_FIRST_RATIO: f64 = 0.75;
+            {
+                let chosen = inner.workers.get(&chosen_id).expect("chosen worker exists");
+                if req.local_idle_slots > 0
+                    && req.local_speed_score.is_finite()
+                    && req.local_speed_score > 0.0
+                    && chosen.has_calibrated_speed
+                    && worker_effective_speed(chosen) < req.local_speed_score * LOCAL_FIRST_RATIO
+                {
+                    return AssignDecision::PreferLocal(format!(
+                        "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
+                        req.local_speed_score,
+                        chosen.worker_id,
+                        worker_effective_speed(chosen),
+                        chosen.last_rtt_ms,
+                    ));
+                }
+            }
+
             let job_id = Uuid::new_v4().to_string();
             let (outcome_tx, outcome_rx) = oneshot::channel();
             let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
@@ -500,6 +535,7 @@ impl CoordinatorState {
                     auto_install_toolchains: w.auto_install_toolchains,
                     last_heartbeat_ms_ago: u64::try_from(w.last_heartbeat.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
+                    rtt_ms: w.last_rtt_ms,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -529,16 +565,25 @@ fn glibc_at_least(worker: Option<&GlibcVersion>, client: Option<&GlibcVersion>) 
     }
 }
 
-fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {
-    let max_jobs = w.max_concurrent_jobs.max(1) as usize;
-    let free = max_jobs.saturating_sub(w.active_jobs.len());
-    let ratio = (free as f64) / (max_jobs as f64);
+fn worker_effective_speed(w: &WorkerSessionEntry) -> f64 {
     let speed = if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
         w.last_speed_score
     } else {
         1.0
     };
-    (speed * (0.5 + 0.5 * ratio), free)
+    let rtt_ms = if w.last_rtt_ms.is_finite() && w.last_rtt_ms > 0.0 {
+        w.last_rtt_ms
+    } else {
+        0.0
+    };
+    speed / (1.0 + rtt_ms / 100.0)
+}
+
+fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {
+    let max_jobs = w.max_concurrent_jobs.max(1) as usize;
+    let free = max_jobs.saturating_sub(w.active_jobs.len());
+    let ratio = (free as f64) / (max_jobs as f64);
+    (worker_effective_speed(w) * (0.5 + 0.5 * ratio), free)
 }
 
 fn matches_requirements(

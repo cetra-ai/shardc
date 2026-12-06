@@ -144,10 +144,20 @@ impl Drop for InFlightInstallGuard {
 
 pub fn measure_cpu_speed_score() -> f64 {
     let buf = vec![0x5Au8; 4 * 1024 * 1024];
-    let start = Instant::now();
-    let digest = blake3::hash(&buf);
-    std::hint::black_box(digest);
-    let elapsed_secs = start.elapsed().as_secs_f64();
+    std::hint::black_box(blake3::hash(std::hint::black_box(&buf)));
+
+    let mut min_elapsed = Duration::MAX;
+    for _ in 0..5 {
+        let start = Instant::now();
+        let digest = blake3::hash(std::hint::black_box(&buf));
+        std::hint::black_box(digest);
+        let elapsed = start.elapsed();
+        if elapsed < min_elapsed {
+            min_elapsed = elapsed;
+        }
+    }
+
+    let elapsed_secs = min_elapsed.as_secs_f64();
     if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
         return 1.0;
     }
@@ -356,6 +366,7 @@ pub async fn run_worker_with_shutdown(
                 glibc_version,
                 auto_install_toolchains: config.worker.auto_install_toolchains,
                 speed_score: load_speed_score(&speed_score),
+                rtt_ms: 0.0,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -367,6 +378,7 @@ pub async fn run_worker_with_shutdown(
             continue;
         }
 
+        let reg_started = Instant::now();
         let session_res = tokio::select! {
             res = worker_client.worker_session(ReceiverStream::new(out_rx)) => res,
             _ = &mut shutdown => return Ok(()),
@@ -420,9 +432,29 @@ pub async fn run_worker_with_shutdown(
                 continue;
             }
         };
+        let measured_rtt_ms = (reg_started.elapsed().as_secs_f64() * 1000.0).max(0.0);
 
         backoff = Duration::from_millis(500);
         *active_out_tx.lock().expect("active_out_tx mutex poisoned") = Some(out_tx.clone());
+        if out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                    active_jobs: active_jobs.load(Ordering::Relaxed),
+                    speed_score: load_speed_score(&speed_score),
+                    rtt_ms: measured_rtt_ms,
+                })),
+            })
+            .await
+            .is_err()
+        {
+            *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = &mut shutdown => return Ok(()),
+            }
+            backoff = (backoff * 2).min(max_backoff);
+            continue;
+        }
         if toolchain_gen.load(Ordering::SeqCst) != reg_gen {
             let infos = snapshot_toolchain_infos(&toolchains);
             if out_tx
@@ -450,6 +482,7 @@ pub async fn run_worker_with_shutdown(
             max_concurrent_jobs,
             jobserver_budget,
             speed_score = load_speed_score(&speed_score),
+            rtt_ms = measured_rtt_ms,
             auto_install_toolchains = config.worker.auto_install_toolchains,
             "worker registered with coordinator"
         );
@@ -477,6 +510,7 @@ pub async fn run_worker_with_shutdown(
                         msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                             active_jobs: active_jobs.load(Ordering::Relaxed),
                             speed_score: load_speed_score(&speed_score),
+                            rtt_ms: measured_rtt_ms,
                         })),
                     };
                     if out_tx.send(hb).await.is_err() {

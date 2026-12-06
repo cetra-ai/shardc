@@ -598,6 +598,7 @@ async fn run_wrap_inner(
             .get("RUSTUP_TOOLCHAIN")
             .filter(|s| !s.is_empty())
             .cloned(),
+        local_speed_score: 0.0,
     };
 
     let mut dep_dirs: Vec<(usize, PathBuf)> = classified
@@ -835,14 +836,20 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let rtt = if w.rtt_ms > 0.0 {
+                format!(", rtt={:.1}ms", w.rtt_ms)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "  - {}: {}/{} jobs, {} cores, speed={:.2}, glibc={}, auto-install={}, hb={}, toolchains=[{}]",
+                "  - {}: {}/{} jobs, {} cores, speed={:.2}{}, glibc={}, auto-install={}, hb={}, toolchains=[{}]",
                 w.worker_id,
                 w.active_jobs,
                 w.max_concurrent_jobs,
                 w.cpu_cores,
                 w.speed_score,
+                rtt,
                 glibc,
                 auto_install,
                 hb,
@@ -2473,6 +2480,7 @@ mod tests {
                     speed_score: 4.25,
                     auto_install_toolchains: true,
                     last_heartbeat_ms_ago: 250,
+                    rtt_ms: 0.0,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -2484,6 +2492,7 @@ mod tests {
                     speed_score: 0.75,
                     auto_install_toolchains: false,
                     last_heartbeat_ms_ago: 1500,
+                    rtt_ms: 0.0,
                 },
             ],
             cluster_cores: 12,
@@ -2505,5 +2514,29 @@ mod tests {
         assert!(text.contains("w-fast: 2/8 jobs, 8 cores, speed=4.25, glibc=2.39, auto-install=on, hb=250ms"));
         assert!(text.contains("1.88.0 (x86_64-unknown-linux-gnu)"));
         assert!(text.contains("w-slow: 1/4 jobs, 4 cores, speed=0.75, glibc=n/a, auto-install=off, hb=1.5s"));
+
+        let rtt_status = ClusterStatus {
+            workers: vec![WorkerSummary {
+                worker_id: "w-wan".to_string(),
+                cpu_cores: 16,
+                max_concurrent_jobs: 16,
+                active_jobs: 0,
+                toolchains: Vec::new(),
+                glibc_version: None,
+                speed_score: 3.62,
+                auto_install_toolchains: false,
+                last_heartbeat_ms_ago: 120,
+                rtt_ms: 191.0,
+            }],
+            cluster_cores: 16,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+        };
+        let rtt_text = format_cluster_status("http://10.0.0.1:9876", &rtt_status);
+        assert!(rtt_text.contains("w-wan: 0/16 jobs, 16 cores, speed=3.62, rtt=191.0ms, glibc=n/a"));
     }
 }
