@@ -1,3 +1,4 @@
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -22,6 +23,7 @@ pub struct ClientConfig {
     pub max_cargo_jobs: u32,
     pub max_local_jobs: Option<u32>,
     pub daemon_idle_timeout_secs: u64,
+    pub daemon_socket: Option<PathBuf>,
     pub exclude_crates: Vec<String>,
     pub forward_env: Vec<String>,
 }
@@ -37,6 +39,7 @@ impl Default for ClientConfig {
             max_cargo_jobs: 64,
             max_local_jobs: None,
             daemon_idle_timeout_secs: 600,
+            daemon_socket: None,
             exclude_crates: Vec::new(),
             forward_env: Vec::new(),
         }
@@ -163,6 +166,9 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_MAX_CARGO_JOBS") {
             config.client.max_cargo_jobs = parse_env_int("MANY_RUSTS_MAX_CARGO_JOBS", &val)?;
         }
+        if let Some(sock) = env("MANY_RUSTS_DAEMON_SOCKET").filter(|s| !s.is_empty()) {
+            config.client.daemon_socket = Some(PathBuf::from(sock));
+        }
 
         Ok(config)
     }
@@ -198,6 +204,82 @@ impl Config {
 
     pub fn client_dag_dir(&self) -> PathBuf {
         self.resolved_data_dir().join("client").join("dag")
+    }
+
+    pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf> {
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        self.resolved_daemon_socket_with_env(xdg_runtime_dir.as_deref(), Path::new("/tmp"))
+    }
+
+    pub fn resolved_daemon_socket_with_env(
+        &self,
+        xdg_runtime_dir: Option<&Path>,
+        tmp_base: &Path,
+    ) -> anyhow::Result<PathBuf> {
+        if let Some(p) = &self.client.daemon_socket {
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create parent directory {} for daemon socket",
+                        parent.display()
+                    )
+                })?;
+            }
+            return Ok(p.clone());
+        }
+
+        if let Some(dir) = xdg_runtime_dir
+            && !dir.as_os_str().is_empty()
+            && dir.is_dir()
+        {
+            let sub = dir.join("many-rusts");
+            create_dir_0700(&sub)?;
+            return Ok(sub.join("daemon.sock"));
+        }
+
+        let uid = unsafe { libc::geteuid() };
+        let dir = tmp_base.join(format!("many-rusts-{uid}"));
+        create_dir_0700(&dir)?;
+        let meta = std::fs::symlink_metadata(&dir).with_context(|| {
+            format!(
+                "failed to inspect daemon socket directory {}",
+                dir.display()
+            )
+        })?;
+        anyhow::ensure!(
+            meta.file_type().is_dir(),
+            "daemon socket directory {} is not a real directory",
+            dir.display()
+        );
+        anyhow::ensure!(
+            meta.uid() == uid,
+            "daemon socket directory {} is owned by uid {}, expected {}",
+            dir.display(),
+            meta.uid(),
+            uid
+        );
+        anyhow::ensure!(
+            (meta.mode() & 0o777) == 0o700,
+            "daemon socket directory {} has insecure permissions {:04o}, expected 0700",
+            dir.display(),
+            meta.mode() & 0o777
+        );
+        Ok(dir.join("daemon.sock"))
+    }
+}
+
+fn create_dir_0700(dir: &Path) -> anyhow::Result<()> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to create daemon socket directory {}",
+                dir.display()
+            )
+        }),
     }
 }
 
@@ -344,5 +426,86 @@ cas_max_bytes = 1000
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn config_resolved_daemon_socket_verifies_tmp_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Creates 0o700 directory under tmp_base when XDG_RUNTIME_DIR is absent.
+        let tmp1 = tempfile::tempdir().unwrap();
+        let cfg = Config::default();
+        let sock = cfg
+            .resolved_daemon_socket_with_env(None, tmp1.path())
+            .unwrap();
+        let expected_dir = tmp1.path().join(format!("many-rusts-{uid}"));
+        assert_eq!(sock, expected_dir.join("daemon.sock"));
+        let meta = std::fs::symlink_metadata(&expected_dir).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        // 2. Rejects tampered 0o755 directory.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let bad_dir = tmp2.path().join(format!("many-rusts-{uid}"));
+        std::fs::create_dir(&bad_dir).unwrap();
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = cfg
+            .resolved_daemon_socket_with_env(None, tmp2.path())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("0700") || err.to_string().contains("permissions"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Rejects symlinked directory.
+        let tmp3 = tempfile::tempdir().unwrap();
+        let target_dir = tmp3.path().join("real-target");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&target_dir)
+            .unwrap();
+        let link_dir = tmp3.path().join(format!("many-rusts-{uid}"));
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        let err = cfg
+            .resolved_daemon_socket_with_env(None, tmp3.path())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not a real directory"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4. XDG_RUNTIME_DIR takes precedence over tmp_base when present and is a directory.
+        let xdg_dir = tempfile::tempdir().unwrap();
+        let xdg_sock = cfg
+            .resolved_daemon_socket_with_env(Some(xdg_dir.path()), tmp3.path())
+            .unwrap();
+        assert_eq!(
+            xdg_sock,
+            xdg_dir.path().join("many-rusts").join("daemon.sock")
+        );
+
+        // 5. Explicit MANY_RUSTS_DAEMON_SOCKET override takes highest precedence and creates parent.
+        let override_base = tempfile::tempdir().unwrap();
+        let explicit_sock = override_base.path().join("nested").join("custom.sock");
+        let explicit_str = explicit_sock.to_string_lossy().to_string();
+        let override_cfg = Config::load_with_env(None, &|k| {
+            if k == "MANY_RUSTS_DAEMON_SOCKET" {
+                Some(explicit_str.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            override_cfg.client.daemon_socket.as_deref(),
+            Some(explicit_sock.as_path())
+        );
+        let resolved_override = override_cfg
+            .resolved_daemon_socket_with_env(Some(xdg_dir.path()), tmp2.path())
+            .unwrap();
+        assert_eq!(resolved_override, explicit_sock);
+        assert!(explicit_sock.parent().unwrap().is_dir());
     }
 }

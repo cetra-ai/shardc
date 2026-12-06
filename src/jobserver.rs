@@ -1,0 +1,586 @@
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::Context;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::watch;
+
+const MAX_BUDGET: usize = 4096;
+const TOKEN_BUF: [u8; MAX_BUDGET] = [b'+'; MAX_BUDGET];
+
+struct Epoch {
+    id: u64,
+    fifo_path: PathBuf,
+    async_fd: Arc<AsyncFd<OwnedFd>>,
+    active_children: usize,
+}
+
+struct JobserverState {
+    current_epoch: Epoch,
+    draining_epochs: HashMap<u64, Epoch>,
+    total_draining_children: usize,
+    next_epoch_id: u64,
+}
+
+struct EpochJobserverInner {
+    runtime_dir: PathBuf,
+    instance_prefix: String,
+    budget: usize,
+    runtime: tokio::runtime::Handle,
+    watch_tx: watch::Sender<u64>,
+    state: Mutex<JobserverState>,
+}
+
+impl Drop for EpochJobserverInner {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.state.lock() {
+            let _ = std::fs::remove_file(&state.current_epoch.fifo_path);
+            for (_, epoch) in state.draining_epochs.drain() {
+                let _ = std::fs::remove_file(&epoch.fifo_path);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct EpochJobserver {
+    inner: Arc<EpochJobserverInner>,
+}
+
+pub struct JobserverLease {
+    inner: Arc<EpochJobserverInner>,
+    epoch_id: u64,
+    fifo_path: PathBuf,
+    released: bool,
+}
+
+impl JobserverLease {
+    pub fn fifo_path(&self) -> &Path {
+        &self.fifo_path
+    }
+
+    pub fn epoch_id(&self) -> u64 {
+        self.epoch_id
+    }
+
+    pub fn release_normal(mut self) {
+        self.released = true;
+        self.inner.release_internal(self.epoch_id, false);
+    }
+
+    pub fn release_abnormal(mut self) {
+        self.released = true;
+        self.inner.release_internal(self.epoch_id, true);
+    }
+}
+
+impl Drop for JobserverLease {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.inner.release_internal(self.epoch_id, true);
+        }
+    }
+}
+
+impl EpochJobserver {
+    pub fn new(runtime_dir: PathBuf, budget: usize) -> anyhow::Result<Self> {
+        let budget = budget.clamp(1, MAX_BUDGET);
+        let runtime = tokio::runtime::Handle::current();
+        std::fs::create_dir_all(&runtime_dir).with_context(|| {
+            format!(
+                "failed to create jobserver runtime directory {}",
+                runtime_dir.display()
+            )
+        })?;
+
+        let instance_prefix = format!("jobserver-{}-{}", std::process::id(), uuid::Uuid::new_v4());
+        let initial_epoch = create_epoch(&runtime_dir, &instance_prefix, &runtime, 0, budget)?;
+        let (watch_tx, _watch_rx) = watch::channel(0u64);
+
+        let inner = Arc::new(EpochJobserverInner {
+            runtime_dir,
+            instance_prefix,
+            budget,
+            runtime,
+            watch_tx,
+            state: Mutex::new(JobserverState {
+                current_epoch: initial_epoch,
+                draining_epochs: HashMap::new(),
+                total_draining_children: 0,
+                next_epoch_id: 1,
+            }),
+        });
+
+        Ok(Self { inner })
+    }
+
+    pub async fn acquire(&self) -> anyhow::Result<JobserverLease> {
+        let mut gen_rx = self.inner.watch_tx.subscribe();
+
+        loop {
+            let (epoch_id, fifo_path, async_fd, blocked_by_draining) = {
+                let state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("jobserver state mutex poisoned");
+                gen_rx.borrow_and_update();
+                let blocked = state.total_draining_children >= self.inner.budget;
+                (
+                    state.current_epoch.id,
+                    state.current_epoch.fifo_path.clone(),
+                    state.current_epoch.async_fd.clone(),
+                    blocked,
+                )
+            };
+
+            if blocked_by_draining {
+                let _ = gen_rx.changed().await;
+                continue;
+            }
+
+            tokio::select! {
+                _ = gen_rx.changed() => {
+                    continue;
+                }
+                guard_res = async_fd.readable() => {
+                    let mut guard = guard_res?;
+                    let mut state = self
+                        .inner
+                        .state
+                        .lock()
+                        .expect("jobserver state mutex poisoned");
+                    if state.current_epoch.id != epoch_id
+                        || state.total_draining_children >= self.inner.budget
+                    {
+                        drop(state);
+                        drop(guard);
+                        continue;
+                    }
+                    match guard.try_io(|inner_fd| read_one_token_nonblocking(inner_fd.as_raw_fd())) {
+                        Ok(Ok(())) => {
+                            state.current_epoch.active_children += 1;
+                            return Ok(JobserverLease {
+                                inner: self.inner.clone(),
+                                epoch_id,
+                                fifo_path,
+                                released: false,
+                            });
+                        }
+                        Ok(Err(e)) => return Err(e.into()),
+                        Err(_would_block) => {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn budget(&self) -> usize {
+        self.inner.budget
+    }
+
+    pub fn free_slots_estimate(&self) -> u32 {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("jobserver state mutex poisoned");
+        let used = state
+            .current_epoch
+            .active_children
+            .saturating_add(state.total_draining_children);
+        self.inner.budget.saturating_sub(used) as u32
+    }
+
+    pub fn current_epoch_id(&self) -> u64 {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("jobserver state mutex poisoned");
+        state.current_epoch.id
+    }
+}
+
+impl EpochJobserverInner {
+    fn release_internal(&self, epoch_id: u64, abnormal: bool) {
+        let mut state = self.state.lock().expect("jobserver state mutex poisoned");
+
+        if epoch_id == state.current_epoch.id {
+            state.current_epoch.active_children =
+                state.current_epoch.active_children.saturating_sub(1);
+            if !abnormal {
+                if let Err(err) = write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1) {
+                    tracing::warn!(error = %err, epoch_id, "failed to return jobserver token");
+                }
+                self.watch_tx.send_modify(|g| *g = g.wrapping_add(1));
+            } else {
+                let remaining = state.current_epoch.active_children;
+                let next_total_draining = state.total_draining_children + remaining;
+                let seed = self.budget.saturating_sub(next_total_draining);
+                let new_id = state.next_epoch_id;
+
+                match create_epoch(
+                    &self.runtime_dir,
+                    &self.instance_prefix,
+                    &self.runtime,
+                    new_id,
+                    seed,
+                ) {
+                    Ok(fresh) => {
+                        state.next_epoch_id = new_id + 1;
+                        state.total_draining_children = next_total_draining;
+                        let old = std::mem::replace(&mut state.current_epoch, fresh);
+                        if remaining > 0 {
+                            state.draining_epochs.insert(old.id, old);
+                        } else {
+                            let old_path = old.fifo_path.clone();
+                            drop(old);
+                            let _ = std::fs::remove_file(old_path);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            error = %err,
+                            epoch_id,
+                            "failed to rotate jobserver epoch; falling back to +1 token in current epoch"
+                        );
+                        if let Err(werr) = write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1)
+                        {
+                            tracing::warn!(error = %werr, epoch_id, "fallback token write failed");
+                        }
+                    }
+                }
+                self.watch_tx.send_modify(|g| *g = g.wrapping_add(1));
+            }
+            return;
+        }
+
+        let done = if let Some(draining) = state.draining_epochs.get_mut(&epoch_id) {
+            draining.active_children = draining.active_children.saturating_sub(1);
+            draining.active_children == 0
+        } else {
+            return;
+        };
+        state.total_draining_children = state.total_draining_children.saturating_sub(1);
+        if done && let Some(old) = state.draining_epochs.remove(&epoch_id) {
+            let old_path = old.fifo_path.clone();
+            drop(old);
+            let _ = std::fs::remove_file(old_path);
+        }
+        if let Err(err) = write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1) {
+            tracing::warn!(
+                error = %err,
+                draining_epoch_id = epoch_id,
+                "failed to inject draining child exit token into current jobserver epoch"
+            );
+        }
+        self.watch_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+}
+
+fn create_epoch(
+    runtime_dir: &Path,
+    instance_prefix: &str,
+    runtime: &tokio::runtime::Handle,
+    id: u64,
+    initial_tokens: usize,
+) -> anyhow::Result<Epoch> {
+    let _g = runtime.enter();
+    let fifo_path = runtime_dir.join(format!("{instance_prefix}-epoch-{id}.fifo"));
+    let c_path = CString::new(fifo_path.as_os_str().as_bytes())
+        .with_context(|| format!("invalid jobserver FIFO path {}", fifo_path.display()))?;
+
+    let mkfifo_rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    if mkfifo_rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("mkfifo failed at {}", fifo_path.display()));
+    }
+
+    let open_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if open_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(&fifo_path);
+        return Err(err)
+            .with_context(|| format!("open jobserver FIFO failed at {}", fifo_path.display()));
+    }
+
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(open_fd) };
+    // SAFETY: `owned_fd` is a valid open file descriptor owned exclusively by `AsyncFd`
+    // for its entire lifetime, and `OwnedFd::as_raw_fd` always returns that same fd.
+    let async_fd = match unsafe { AsyncFd::register_with_interest(owned_fd, Interest::READABLE) } {
+        Ok(afd) => Arc::new(afd),
+        Err(err) => {
+            let _ = std::fs::remove_file(&fifo_path);
+            return Err(anyhow::anyhow!(
+                "AsyncFd registration failed for {}: {err}",
+                fifo_path.display(),
+            ));
+        }
+    };
+
+    if let Err(err) = write_tokens(async_fd.as_raw_fd(), initial_tokens) {
+        drop(async_fd);
+        let _ = std::fs::remove_file(&fifo_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to seed {initial_tokens} tokens into {}",
+                fifo_path.display()
+            )
+        });
+    }
+
+    Ok(Epoch {
+        id,
+        fifo_path,
+        async_fd,
+        active_children: 0,
+    })
+}
+
+fn write_tokens(fd: RawFd, count: usize) -> std::io::Result<()> {
+    let mut remaining = count;
+    while remaining > 0 {
+        let chunk = remaining.min(TOKEN_BUF.len());
+        let mut offset = 0;
+        while offset < chunk {
+            let rc = unsafe {
+                libc::write(
+                    fd,
+                    TOKEN_BUF[offset..chunk].as_ptr().cast::<libc::c_void>(),
+                    chunk - offset,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write to jobserver FIFO returned 0",
+                ));
+            }
+            offset += rc as usize;
+        }
+        remaining -= chunk;
+    }
+    Ok(())
+}
+
+fn read_one_token_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    let mut byte = 0u8;
+    loop {
+        let rc = unsafe { libc::read(fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
+        if rc == 1 {
+            return Ok(());
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF reading jobserver FIFO",
+            ));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn jobserver_steady_state_enforces_budget_and_normal_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        assert_eq!(js.budget(), 2);
+        assert_eq!(js.free_slots_estimate(), 2);
+
+        let l1 = js.acquire().await.unwrap();
+        assert_eq!(js.free_slots_estimate(), 1);
+        assert!(l1.fifo_path().exists());
+
+        let l2 = js.acquire().await.unwrap();
+        assert_eq!(js.free_slots_estimate(), 0);
+        assert_eq!(l1.epoch_id(), l2.epoch_id());
+
+        // 3rd acquire must block while budget is full.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), js.acquire())
+                .await
+                .is_err()
+        );
+
+        let js_waiter = js.clone();
+        let waiter = tokio::spawn(async move { js_waiter.acquire().await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        l1.release_normal();
+        let l3 = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(l3.epoch_id(), l2.epoch_id());
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        l2.release_normal();
+        l3.release_normal();
+        assert_eq!(js.free_slots_estimate(), 2);
+
+        let fifo_path = js.acquire().await.unwrap().fifo_path().to_path_buf();
+        drop(js);
+        assert!(!fifo_path.exists());
+    }
+
+    #[tokio::test]
+    async fn jobserver_abnormal_drop_rotates_epoch_without_stalling_or_leaking() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let e0 = js.current_epoch_id();
+
+        let l1 = js.acquire().await.unwrap();
+        let l2 = js.acquire().await.unwrap();
+        let old_fifo = l1.fifo_path().to_path_buf();
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        // Drop lease 1 abnormally (simulating killed child, even from a spawn_blocking thread).
+        tokio::task::spawn_blocking(move || {
+            drop(l1);
+        })
+        .await
+        .unwrap();
+
+        let e1 = js.current_epoch_id();
+        assert_ne!(e1, e0);
+        assert_eq!(js.free_slots_estimate(), 1);
+        assert!(old_fifo.exists(), "draining FIFO remains while l2 active");
+
+        // New epoch immediately has 1 available slot while l2 is still draining.
+        let l3 = tokio::time::timeout(Duration::from_secs(1), js.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(l3.epoch_id(), e1);
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        // Next acquire blocks until either l2 or l3 exits.
+        let js_waiter = js.clone();
+        let waiter = tokio::spawn(async move { js_waiter.acquire().await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        // Once l2 finishes draining, old FIFO is unlinked and token is injected into e1.
+        l2.release_normal();
+        assert!(!old_fifo.exists());
+
+        let l4 = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(l4.epoch_id(), e1);
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        l3.release_normal();
+        l4.release_normal();
+        assert_eq!(js.free_slots_estimate(), 2);
+
+        // Full budget of 2 is restored in the new epoch.
+        let a = js.acquire().await.unwrap();
+        let b = js.acquire().await.unwrap();
+        assert_eq!(a.epoch_id(), e1);
+        assert_eq!(b.epoch_id(), e1);
+        a.release_normal();
+        b.release_normal();
+        assert_eq!(js.free_slots_estimate(), 2);
+    }
+
+    #[tokio::test]
+    async fn jobserver_chained_rotations_preserve_total_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = EpochJobserver::new(dir.path().to_path_buf(), 3).unwrap();
+
+        let l1 = js.acquire().await.unwrap();
+        let l2 = js.acquire().await.unwrap();
+        let l3 = js.acquire().await.unwrap();
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        // First abnormal release: e0 -> e1, 2 draining (l2, l3), 1 slot seeded in e1.
+        l1.release_abnormal();
+        let e1 = js.current_epoch_id();
+        assert_eq!(js.free_slots_estimate(), 1);
+
+        let l4 = js.acquire().await.unwrap();
+        assert_eq!(l4.epoch_id(), e1);
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        // Second abnormal release while e0 is still draining: e1 -> e2, e1 has 0 remaining so unlinked immediately.
+        let e1_fifo = l4.fifo_path().to_path_buf();
+        l4.release_abnormal();
+        let e2 = js.current_epoch_id();
+        assert_ne!(e2, e1);
+        assert!(!e1_fifo.exists());
+        assert_eq!(js.free_slots_estimate(), 1);
+
+        // Acquire in e2, and also drop draining l2 abnormally (must NOT rotate again!).
+        let l5 = js.acquire().await.unwrap();
+        assert_eq!(l5.epoch_id(), e2);
+        drop(l2);
+        assert_eq!(js.current_epoch_id(), e2);
+        assert_eq!(js.free_slots_estimate(), 1);
+
+        // Release remaining draining l3 normally and l5 normally.
+        l3.release_normal();
+        l5.release_normal();
+        assert_eq!(js.free_slots_estimate(), 3);
+
+        // Verify all 3 slots are genuinely acquirable and 4th blocks.
+        let x1 = js.acquire().await.unwrap();
+        let x2 = js.acquire().await.unwrap();
+        let x3 = js.acquire().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), js.acquire())
+                .await
+                .is_err()
+        );
+        x1.release_normal();
+        x2.release_normal();
+        x3.release_normal();
+        assert_eq!(js.free_slots_estimate(), 3);
+
+        // Only the active epoch FIFO should exist in runtime_dir.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        drop(js);
+        let after_drop: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(after_drop.len(), 0);
+    }
+}

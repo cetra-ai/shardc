@@ -5,5 +5,6 @@ pub mod cli;
 pub mod client;
 pub mod config;
 pub mod coordinator;
+pub mod jobserver;
 pub mod proto;
 pub mod worker;

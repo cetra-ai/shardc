@@ -101,7 +101,7 @@ fn run() -> anyhow::Result<i32> {
                     rt.block_on(run_status(&config))?;
                     Ok(0)
                 }
-                Command::Cargo { .. } | Command::Daemon => {
+                Command::Cargo { .. } | Command::Daemon { .. } => {
                     eprintln!("many-rusts: cargo/daemon subcommands will be implemented in Milestone 2b");
                     Ok(2)
                 }

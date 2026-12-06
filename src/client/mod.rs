@@ -1,6 +1,9 @@
+pub mod cache;
+pub mod cargo_cmd;
 pub mod classify;
 pub mod collect;
 pub mod dag;
+pub mod daemon;
 pub mod env;
 pub mod rewrite;
 pub mod wrap;

@@ -57,7 +57,12 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    Daemon,
+    Daemon {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        idle_timeout: Option<u64>,
+    },
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
@@ -239,6 +244,35 @@ mod tests {
                 assert!(args.is_empty());
             }
             Invocation::Command(_) => panic!("expected wrapper invocation"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_daemon_flags() {
+        let inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "daemon",
+                "--socket",
+                "/tmp/custom.sock",
+                "--idle-timeout",
+                "120",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Daemon {
+                    socket,
+                    idle_timeout,
+                } => {
+                    assert_eq!(socket, Some(PathBuf::from("/tmp/custom.sock")));
+                    assert_eq!(idle_timeout, Some(120));
+                }
+                other => panic!("expected Daemon, got {other:?}"),
+            },
+            Invocation::Wrapper { .. } => panic!("expected Command"),
         }
     }
 }

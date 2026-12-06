@@ -1,0 +1,678 @@
+use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::Context;
+
+use crate::client::classify::lexical_normalize;
+use crate::client::dag::DagStore;
+use crate::proto::GlibcVersion;
+use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
+
+const PROBE_CACHE_MAX_ENTRIES: usize = 512;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedToolchainProbe {
+    pub release: String,
+    pub commit_hash: String,
+    pub commit_date: String,
+    pub host_triple: String,
+    pub llvm_version: String,
+    pub sysroot_rustc: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileStatStamp {
+    dev: u64,
+    ino: u64,
+    full_ctime_nsec: i128,
+    full_mtime_nsec: i128,
+    size: u64,
+}
+
+impl FileStatStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            full_ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
+                + i128::from(meta.ctime_nsec()),
+            full_mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
+                + i128::from(meta.mtime_nsec()),
+            size: meta.size(),
+        }
+    }
+
+    fn from_regular_file(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self::from_metadata(&meta))
+    }
+}
+
+struct LruMap<K, V> {
+    map: HashMap<K, (V, u64)>,
+    order: BTreeMap<u64, K>,
+    next_seq: u64,
+}
+
+impl<K, V> LruMap<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let (val, seq) = self.map.get_mut(key)?;
+        self.order.remove(seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        *seq = self.next_seq;
+        self.order.insert(self.next_seq, key.clone());
+        Some(val)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let (val, seq) = self.map.remove(key)?;
+        self.order.remove(&seq);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V, max_entries: usize) {
+        if max_entries == 0 {
+            return;
+        }
+        if let Some((old_val, old_seq)) = self.map.get_mut(&key) {
+            self.order.remove(old_seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+            *old_val = val;
+            *old_seq = self.next_seq;
+            self.order.insert(self.next_seq, key);
+            return;
+        }
+        while self.map.len() >= max_entries {
+            let Some((&oldest_seq, _)) = self.order.iter().next() else {
+                break;
+            };
+            if let Some(oldest_key) = self.order.remove(&oldest_seq) {
+                self.map.remove(&oldest_key);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.order.insert(self.next_seq, key.clone());
+        self.map.insert(key, (val, self.next_seq));
+    }
+}
+
+struct FileHashCacheInner {
+    entries: LruMap<FileStatStamp, String>,
+    #[cfg(test)]
+    hits: u64,
+}
+
+pub struct FileHashCache {
+    inner: Mutex<FileHashCacheInner>,
+    max_entries: usize,
+}
+
+impl FileHashCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(FileHashCacheInner {
+                entries: LruMap::new(),
+                #[cfg(test)]
+                hits: 0,
+            }),
+            max_entries,
+        }
+    }
+
+    pub fn hash_file(&self, path: &Path) -> anyhow::Result<String> {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("failed to stat {}", path.display()))?;
+        let key = FileStatStamp::from_metadata(&meta);
+        let racy = is_racy_mtime(&meta);
+
+        if !racy {
+            let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
+            if let Some(digest) = inner.entries.get_mut(&key) {
+                let digest = digest.clone();
+                #[cfg(test)]
+                {
+                    inner.hits += 1;
+                }
+                return Ok(digest);
+            }
+        }
+
+        let digest = DagStore::hash_file(path)
+            .with_context(|| format!("failed to hash {}", path.display()))?;
+
+        let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
+        inner.entries.insert(key, digest.clone(), self.max_entries);
+        Ok(digest)
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("file hash cache mutex poisoned")
+            .entries
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("file hash cache mutex poisoned")
+            .entries
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn hits(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("file hash cache mutex poisoned")
+            .hits
+    }
+}
+
+fn is_racy_mtime(meta: &std::fs::Metadata) -> bool {
+    let Ok(mtime) = meta.modified() else {
+        return true;
+    };
+    match SystemTime::now().duration_since(mtime) {
+        Ok(elapsed) => elapsed < Duration::from_secs(1),
+        Err(_) => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    driver_path: PathBuf,
+    dev: u64,
+    ino: u64,
+    full_mtime_nsec: i128,
+    size: u64,
+    rustup_toolchain: Option<String>,
+    rustup_home: Option<String>,
+    home: Option<String>,
+    cwd: PathBuf,
+}
+
+struct ProbeCacheEntry {
+    result: Option<CachedToolchainProbe>,
+    sysroot_rustc_stat: Option<FileStatStamp>,
+    settings_toml_path: Option<PathBuf>,
+    settings_toml_stat: Option<FileStatStamp>,
+    toolchain_file: Option<(PathBuf, FileStatStamp)>,
+    probed_at: Instant,
+}
+
+pub struct ProbeCache {
+    inner: Mutex<LruMap<ProbeCacheKey, ProbeCacheEntry>>,
+    ttl: Duration,
+    max_entries: usize,
+    glibc: OnceLock<Option<GlibcVersion>>,
+}
+
+impl ProbeCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(LruMap::new()),
+            ttl,
+            max_entries: PROBE_CACHE_MAX_ENTRIES,
+            glibc: OnceLock::new(),
+        }
+    }
+
+    pub async fn probe_driver(
+        &self,
+        rustc_path: &Path,
+        cwd: &Path,
+        client_env: &HashMap<String, String>,
+    ) -> Option<CachedToolchainProbe> {
+        if rustc_path.file_name().and_then(|n| n.to_str()) != Some("rustc") {
+            return None;
+        }
+
+        let driver_path = resolve_driver_path(rustc_path, cwd, client_env)?;
+        if driver_path.file_name().and_then(|n| n.to_str()) != Some("rustc") {
+            return None;
+        }
+
+        let canonical_path = std::fs::canonicalize(&driver_path).ok()?;
+        let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
+        if canonical_name != "rustc"
+            && canonical_name != "rustup"
+            && !canonical_name.starts_with("rustc-")
+            && !canonical_name.starts_with("rustup")
+        {
+            return None;
+        }
+
+        let driver_stat = FileStatStamp::from_regular_file(&driver_path)?;
+
+        let key = ProbeCacheKey {
+            driver_path: driver_path.clone(),
+            dev: driver_stat.dev,
+            ino: driver_stat.ino,
+            full_mtime_nsec: driver_stat.full_mtime_nsec,
+            size: driver_stat.size,
+            rustup_toolchain: client_env.get("RUSTUP_TOOLCHAIN").cloned(),
+            rustup_home: client_env.get("RUSTUP_HOME").cloned(),
+            home: client_env.get("HOME").cloned(),
+            cwd: cwd.to_path_buf(),
+        };
+
+        {
+            let mut cache = self.inner.lock().expect("probe cache mutex poisoned");
+            if let Some(entry) = cache.get_mut(&key) {
+                let ttl_ok = entry.probed_at.elapsed() < self.ttl;
+                let sysroot_ok = match &entry.result {
+                    Some(probe) => {
+                        FileStatStamp::from_regular_file(&probe.sysroot_rustc)
+                            == entry.sysroot_rustc_stat
+                    }
+                    None => entry.sysroot_rustc_stat.is_none(),
+                };
+                let settings_ok = entry
+                    .settings_toml_path
+                    .as_deref()
+                    .and_then(FileStatStamp::from_regular_file)
+                    == entry.settings_toml_stat;
+                let toolchain_ok = find_nearest_toolchain_file(cwd) == entry.toolchain_file;
+
+                if ttl_ok && sysroot_ok && settings_ok && toolchain_ok {
+                    return entry.result.clone();
+                }
+                cache.remove(&key);
+            }
+        }
+
+        let settings_toml_path = resolve_settings_toml_path(client_env);
+        let settings_toml_stat = settings_toml_path
+            .as_deref()
+            .and_then(FileStatStamp::from_regular_file);
+        let toolchain_file = find_nearest_toolchain_file(cwd);
+        let probed_at = Instant::now();
+
+        let (result, sysroot_rustc_stat) =
+            match execute_driver_probe(&driver_path, cwd, client_env).await {
+                Some((probe, stat)) => (Some(probe), Some(stat)),
+                None => (None, None),
+            };
+
+        let mut cache = self.inner.lock().expect("probe cache mutex poisoned");
+        cache.insert(
+            key,
+            ProbeCacheEntry {
+                result: result.clone(),
+                sysroot_rustc_stat,
+                settings_toml_path,
+                settings_toml_stat,
+                toolchain_file,
+                probed_at,
+            },
+            self.max_entries,
+        );
+
+        result
+    }
+
+    pub fn cached_glibc(&self) -> Option<GlibcVersion> {
+        *self.glibc.get_or_init(detect_glibc_version)
+    }
+}
+
+fn has_path_separator(path: &Path) -> bool {
+    let mut comps = path.components();
+    !(comps.next().is_some_and(|c| matches!(c, Component::Normal(_))) && comps.next().is_none())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn resolve_driver_path(
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    if !has_path_separator(rustc_path) {
+        let path_var = client_env.get("PATH")?;
+        for dir in std::env::split_paths(path_var) {
+            let base = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(&dir)
+            } else {
+                dir
+            };
+            let candidate = lexical_normalize(&base.join(rustc_path));
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    } else if rustc_path.is_relative() {
+        let candidate = lexical_normalize(&cwd.join(rustc_path));
+        is_executable_file(&candidate).then_some(candidate)
+    } else {
+        let candidate = lexical_normalize(rustc_path);
+        is_executable_file(&candidate).then_some(candidate)
+    }
+}
+
+fn resolve_settings_toml_path(client_env: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(rh) = client_env.get("RUSTUP_HOME").filter(|s| !s.is_empty()) {
+        Some(PathBuf::from(rh).join("settings.toml"))
+    } else {
+        client_env
+            .get("HOME")
+            .filter(|s| !s.is_empty())
+            .map(|h| PathBuf::from(h).join(".rustup").join("settings.toml"))
+    }
+}
+
+fn find_nearest_toolchain_file(cwd: &Path) -> Option<(PathBuf, FileStatStamp)> {
+    for dir in cwd.ancestors() {
+        for name in ["rust-toolchain.toml", "rust-toolchain"] {
+            let candidate = dir.join(name);
+            if let Some(stamp) = FileStatStamp::from_regular_file(&candidate) {
+                return Some((candidate, stamp));
+            }
+        }
+    }
+    None
+}
+
+async fn execute_driver_probe(
+    driver_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> Option<(CachedToolchainProbe, FileStatStamp)> {
+    let v_out = tokio::process::Command::new(driver_path)
+        .arg("-V")
+        .env_clear()
+        .envs(client_env)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !v_out.status.success() {
+        return None;
+    }
+    let v_str = String::from_utf8_lossy(&v_out.stdout);
+    if !v_str.starts_with("rustc ") {
+        return None;
+    }
+
+    let vv_out = tokio::process::Command::new(driver_path)
+        .arg("-vV")
+        .env_clear()
+        .envs(client_env)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !vv_out.status.success() {
+        return None;
+    }
+    let vv_str = String::from_utf8_lossy(&vv_out.stdout);
+    let (release, commit_hash, commit_date, host_triple, llvm_version) =
+        parse_rustc_vv(&vv_str)?;
+
+    let sysroot_out = tokio::process::Command::new(driver_path)
+        .args(["--print", "sysroot"])
+        .env_clear()
+        .envs(client_env)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !sysroot_out.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8_lossy(&sysroot_out.stdout)
+        .trim()
+        .to_string();
+    if sysroot.is_empty() {
+        return None;
+    }
+
+    let sysroot_rustc = PathBuf::from(sysroot).join("bin").join("rustc");
+    let sysroot_rustc_stat = FileStatStamp::from_regular_file(&sysroot_rustc)?;
+
+    Some((
+        CachedToolchainProbe {
+            release,
+            commit_hash,
+            commit_date,
+            host_triple,
+            llvm_version,
+            sysroot_rustc,
+        },
+        sysroot_rustc_stat,
+    ))
+}
+
+pub fn prune_expired_dag_files(dag_dir: &Path, max_age: Duration) -> usize {
+    let now = SystemTime::now();
+    let mut deleted = 0usize;
+
+    for entry in walkdir::WalkDir::new(dag_dir)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        if let Ok(age) = now.duration_since(mtime)
+            && age > max_age
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            deleted += 1;
+        }
+    }
+
+    deleted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+
+    #[test]
+    fn file_hash_cache_racy_mtime_guard_and_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.rs");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let cache = FileHashCache::new(50_000);
+        assert!(cache.is_empty());
+
+        let h1 = cache.hash_file(&file_path).unwrap();
+        assert_eq!(h1, blake3::hash(b"hello").to_hex().to_string());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.hits(), 0);
+
+        // Fresh file (<1s mtime) must re-hash even if size matches and mtime is within same second.
+        std::fs::write(&file_path, b"world").unwrap();
+        let h2 = cache.hash_file(&file_path).unwrap();
+        assert_eq!(h2, blake3::hash(b"world").to_hex().to_string());
+        assert_ne!(h1, h2);
+        assert_eq!(cache.hits(), 0);
+
+        // Backdate mtime to 5s ago: first call populates/misses (because mtime changed), second hits.
+        let past = SystemTime::now() - Duration::from_secs(5);
+        OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let h3 = cache.hash_file(&file_path).unwrap();
+        assert_eq!(h3, h2);
+        assert_eq!(cache.hits(), 0);
+
+        let h4 = cache.hash_file(&file_path).unwrap();
+        assert_eq!(h4, h2);
+        assert_eq!(cache.hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn probe_cache_invalidates_on_rust_toolchain_toml_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let sysroot_bin_dir = dir.path().join("sysroot").join("bin");
+        let project_dir = dir.path().join("project");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&sysroot_bin_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let sysroot_rustc = sysroot_bin_dir.join("rustc");
+        std::fs::write(&sysroot_rustc, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&sysroot_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe_count_file = dir.path().join("probe_count.txt");
+        let fake_rustc = bin_dir.join("rustc");
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  "-V")
+    echo "rustc 1.88.0 (6b00bc388 2025-06-23)"
+    ;;
+  "-vV")
+    echo "1" >> "{count_file}"
+    echo "rustc 1.88.0 (6b00bc388 2025-06-23)"
+    echo "binary: rustc"
+    echo "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc"
+    echo "commit-date: 2025-06-23"
+    echo "host: x86_64-unknown-linux-gnu"
+    echo "release: 1.88.0"
+    echo "LLVM version: 20.1.5"
+    ;;
+  "--print sysroot")
+    echo "{sysroot}"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            count_file = probe_count_file.display(),
+            sysroot = dir.path().join("sysroot").display(),
+        );
+        std::fs::write(&fake_rustc, script).unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let toolchain_toml = project_dir.join("rust-toolchain.toml");
+        std::fs::write(&toolchain_toml, "[toolchain]\nchannel = \"1.88.0\"\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), bin_dir.to_string_lossy().into_owned());
+        env.insert("HOME".to_string(), home_dir.to_string_lossy().into_owned());
+
+        let cache = ProbeCache::new(Duration::from_secs(3));
+
+        // 1. Cold miss -> executes probe (count = 1).
+        let p1 = cache
+            .probe_driver(Path::new("rustc"), &project_dir, &env)
+            .await
+            .expect("first probe should succeed");
+        assert_eq!(p1.release, "1.88.0");
+        assert_eq!(p1.sysroot_rustc, sysroot_rustc);
+        let count1 = std::fs::read_to_string(&probe_count_file).unwrap();
+        assert_eq!(count1.lines().count(), 1);
+
+        // 2. Warm hit -> does NOT re-execute probe (count stays 1).
+        let p2 = cache
+            .probe_driver(Path::new("rustc"), &project_dir, &env)
+            .await
+            .expect("cached probe should succeed");
+        assert_eq!(p2, p1);
+        let count2 = std::fs::read_to_string(&probe_count_file).unwrap();
+        assert_eq!(count2.lines().count(), 1);
+
+        // 3. Edit rust-toolchain.toml to a different byte length -> invalidated immediately (count = 2).
+        std::fs::write(
+            &toolchain_toml,
+            "[toolchain]\nchannel = \"nightly-2026-01-01\"\n",
+        )
+        .unwrap();
+        let p3 = cache
+            .probe_driver(Path::new("rustc"), &project_dir, &env)
+            .await
+            .expect("re-probe after toolchain edit should succeed");
+        assert_eq!(p3, p1);
+        let count3 = std::fs::read_to_string(&probe_count_file).unwrap();
+        assert_eq!(count3.lines().count(), 2);
+    }
+
+    #[test]
+    fn prune_expired_dag_files_removes_old_keeps_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let dag_store = DagStore::new(dir.path().to_path_buf());
+
+        let digest_old = blake3::hash(b"old-artifact").to_hex().to_string();
+        let digest_new = blake3::hash(b"new-artifact").to_hex().to_string();
+
+        dag_store.record(&digest_old, &[]).unwrap();
+        dag_store.record(&digest_new, &[]).unwrap();
+
+        let old_path = dir
+            .path()
+            .join(&digest_old[0..2])
+            .join(&digest_old[2..4])
+            .join(format!("{digest_old}.json"));
+        let mut f = File::options().write(true).open(&old_path).unwrap();
+        f.flush().unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+
+        let deleted = prune_expired_dag_files(dir.path(), Duration::from_secs(60));
+        assert_eq!(deleted, 1);
+        assert!(dag_store.load(&digest_old).unwrap().is_none());
+        assert!(dag_store.load(&digest_new).unwrap().is_some());
+    }
+}
