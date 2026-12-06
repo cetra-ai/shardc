@@ -1,25 +1,36 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::Context;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
-use walkdir::WalkDir;
 
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decompress_chunk, encode_blob_chunks};
+use crate::client::classify::{
+    Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, lexical_normalize,
+};
+use crate::client::collect::collect_cargo_inputs;
+use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
+use crate::client::env::collect_normalized_env;
+use crate::client::rewrite::{
+    EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_stderr,
+    should_fallback_on_compile_error,
+};
 use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
-    GetActionResultRequest, GetClusterStatusRequest, InputFile, InputKind, MAX_GRPC_MESSAGE_BYTES,
-    PROTOCOL_VERSION, execute_event,
+    GetActionResultRequest, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION,
+    execute_event,
 };
 use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
 
@@ -32,6 +43,7 @@ pub struct WrapOutput {
 
 enum MaterializeError {
     NotFound(String),
+    EnvDepMismatch(EnvDepMismatch),
     Other(anyhow::Error),
 }
 
@@ -47,15 +59,15 @@ pub async fn run_wrap(
     args: &[String],
     cwd: &Path,
 ) -> anyhow::Result<i32> {
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
-    let out = run_wrap_captured(config, rustc_path, args, cwd, manifest_dir.as_deref()).await?;
+    let client_env: HashMap<String, String> = std::env::vars().collect();
+    let out = run_wrap_inner(config, rustc_path, args, cwd, &client_env, true, true).await?;
 
-    {
+    if !out.stdout.is_empty() {
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(&out.stdout)?;
         stdout.flush()?;
     }
-    {
+    if !out.stderr.is_empty() {
         let mut stderr = std::io::stderr().lock();
         stderr.write_all(&out.stderr)?;
         stderr.flush()?;
@@ -71,34 +83,247 @@ pub async fn run_wrap_captured(
     cwd: &Path,
     manifest_dir: Option<&Path>,
 ) -> anyhow::Result<WrapOutput> {
-    if config.client.disable {
-        return run_local_rustc(rustc_path, args, cwd).await;
+    let mut client_env = HashMap::new();
+    for key in [
+        "HOME",
+        "PATH",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            client_env.insert(key.to_string(), val);
+        }
+    }
+    if let Some(mdir) = manifest_dir {
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            mdir.to_string_lossy().into_owned(),
+        );
     }
 
-    let Some(toolchain) = verify_driver_and_probe(rustc_path, cwd).await else {
-        return run_local_rustc(rustc_path, args, cwd).await;
-    };
+    run_wrap_with_env(config, rustc_path, args, cwd, &client_env).await
+}
 
-    let Some(mut parsed) = parse_standalone_args(args) else {
-        return run_local_rustc(rustc_path, args, cwd).await;
-    };
+pub async fn run_wrap_with_env(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> anyhow::Result<WrapOutput> {
+    run_wrap_inner(config, rustc_path, args, cwd, client_env, false, false).await
+}
 
-    let collected = match collect_inputs(
-        &parsed.input_rs,
-        parsed.out_dir.as_deref(),
+fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext {
+    DagLocalContext {
+        is_proc_macro_crate: classified.is_proc_macro_crate,
+        json_artifacts_requested: classified.json_artifacts_requested,
+        direct_extern_paths: classified
+            .direct_externs
+            .iter()
+            .map(|e| e.path.clone())
+            .collect(),
+        out_dir: classified.client_out_dir.clone(),
+    }
+}
+
+async fn run_wrap_inner(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+) -> anyhow::Result<WrapOutput> {
+    let dag_store = DagStore::new(config.client_dag_dir());
+
+    if config.client.disable {
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            None,
+        )
+        .await;
+    }
+
+    let manifest_dir_norm = client_env
+        .get("CARGO_MANIFEST_DIR")
+        .filter(|s| !s.is_empty())
+        .map(|p| lexical_normalize(&cwd.join(p)));
+    let out_dir_env_norm = client_env
+        .get("OUT_DIR")
+        .filter(|s| !s.is_empty())
+        .map(|p| lexical_normalize(&cwd.join(p)));
+    let cargo_target_dir_norm = client_env
+        .get("CARGO_TARGET_DIR")
+        .filter(|s| !s.is_empty())
+        .map(|p| lexical_normalize(&cwd.join(p)));
+
+    let manifest_dir = manifest_dir_norm.as_deref();
+    let out_dir_env = out_dir_env_norm.as_deref();
+    let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
+
+    let classified = match classify_rustc_args(
+        args,
         cwd,
         manifest_dir,
-        config.client.max_source_bytes,
+        out_dir_env,
+        cargo_target_dir_env,
+        &config.client.exclude_crates,
     ) {
-        Some(c) => c,
-        None => return run_local_rustc(rustc_path, args, cwd).await,
+        Classification::RemoteEligible(c) => c,
+        Classification::LocalOnly { reason, dag_ctx } => {
+            tracing::debug!(reason, "rustc invocation classified as local-only");
+            return run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                Some(&dag_ctx),
+            )
+            .await;
+        }
     };
 
-    parsed.rewritten_args[parsed.input_rs_arg_idx] =
-        format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+    let fallback_dag_ctx = dag_context_from_classified(&classified);
 
-    let target_triple = parsed
+    let Some(toolchain) =
+        verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
+    else {
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+        )
+        .await;
+    };
+
+    let Some(resolved_deps) = dag_store
+        .resolve_transitive_closure(&classified.direct_externs, &classified.dep_search_dirs)
+    else {
+        tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+        )
+        .await;
+    };
+
+    let client_glibc = detect_glibc_version();
+    if resolved_deps.has_so_inputs && client_glibc.is_none() {
+        tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+        )
+        .await;
+    }
+
+    let Some(collected) = collect_cargo_inputs(
+        &classified,
+        &resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        config.client.max_source_bytes,
+    ) else {
+        tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+        )
+        .await;
+    };
+
+    let mut normalized_args = classified.normalized_args;
+    // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
+    normalized_args[classified.input_rs_arg_idx] =
+        format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+    for ext in &classified.direct_externs {
+        let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
+            return run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                Some(&fallback_dag_ctx),
+            )
+            .await;
+        };
+        normalized_args[ext.arg_idx] = if ext.attached_eq {
+            format!("--extern={}{}", ext.prefix_with_eq, canon_path)
+        } else {
+            format!("{}{}", ext.prefix_with_eq, canon_path)
+        };
+    }
+
+    if !resolved_deps.extra_dep_dirs.is_empty() {
+        let insert_at = normalized_args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(0);
+        let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
+        for dir in &resolved_deps.extra_dep_dirs {
+            extra_args.push("-L".to_string());
+            extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
+        }
+        normalized_args.splice(insert_at..insert_at, extra_args);
+    }
+
+    let normalized_env = collect_normalized_env(
+        client_env,
+        manifest_dir,
+        out_dir_env,
+        &config.client.forward_env,
+    );
+
+    let target_triple = classified
         .target_triple
+        .clone()
         .unwrap_or_else(|| toolchain.host_triple.clone());
 
     let req = ExecuteRequest {
@@ -108,15 +333,41 @@ pub async fn run_wrap_captured(
         host_triple: toolchain.host_triple,
         target_triple,
         llvm_version: toolchain.llvm_version,
-        normalized_args: parsed.rewritten_args,
-        normalized_env: Vec::new(),
+        normalized_args,
+        normalized_env,
         input_manifest: collected.input_manifest,
         no_cache: config.client.no_cache,
-        client_glibc: detect_glibc_version(),
+        client_glibc,
         local_idle_slots: 0,
-        rustup_toolchain_hint: std::env::var("RUSTUP_TOOLCHAIN")
-            .ok()
-            .filter(|s| !s.is_empty()),
+        rustup_toolchain_hint: client_env
+            .get("RUSTUP_TOOLCHAIN")
+            .filter(|s| !s.is_empty())
+            .cloned(),
+    };
+
+    let mut dep_dirs: Vec<(usize, PathBuf)> = classified
+        .dep_search_dirs
+        .iter()
+        .map(|d| (d.idx, d.path.clone()))
+        .collect();
+    dep_dirs.extend(
+        resolved_deps
+            .extra_dep_dirs
+            .iter()
+            .map(|d| (d.idx, d.path.clone())),
+    );
+    let native_dirs: Vec<(usize, PathBuf)> = classified
+        .native_search_dirs
+        .iter()
+        .map(|d| (d.idx, d.path.clone()))
+        .collect();
+
+    let mapping = PathMapping {
+        src_root: collected.client_src_root,
+        out_dir_root: out_dir_env_norm,
+        emit_root: classified.client_out_dir,
+        dep_dirs,
+        native_dirs,
     };
 
     let action_key = compute_action_key(&req);
@@ -125,17 +376,45 @@ pub async fn run_wrap_captured(
         config,
         &req,
         &action_key,
-        &collected.blobs,
-        &collected.client_src_root,
-        &collected.client_out_dir,
+        &collected.blob_bytes,
+        &mapping,
+        manifest_dir,
+        cwd,
+        client_env,
+        &dag_store,
+        &resolved_deps.direct_dep_entries,
     )
     .await
     {
         Ok(Some(out)) => Ok(out),
-        Ok(None) => run_local_rustc(rustc_path, args, cwd).await,
+        Ok(None) => {
+            run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                Some(&fallback_dag_ctx),
+            )
+            .await
+        }
         Err(err) => {
             tracing::warn!(error = %err, "remote execution failed; falling back to local rustc");
-            run_local_rustc(rustc_path, args, cwd).await
+            run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                Some(&fallback_dag_ctx),
+            )
+            .await
         }
     }
 }
@@ -186,33 +465,221 @@ pub async fn run_status(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run_local_rustc(
+fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
+    if dag_ctx.is_proc_macro_crate {
+        return Some(Vec::new());
+    }
+
+    let mut entries = Vec::with_capacity(dag_ctx.direct_extern_paths.len());
+    let mut seen = HashSet::new();
+    for path in &dag_ctx.direct_extern_paths {
+        let filename = path.file_name()?.to_str()?.to_string();
+        if filename.is_empty() || filename.contains('\0') {
+            return None;
+        }
+        let digest = match DagStore::hash_file(path) {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "failed to pre-hash direct extern; skipping local DAG recording"
+                );
+                return None;
+            }
+        };
+        if seen.insert((filename.clone(), digest.clone())) {
+            entries.push(DepEntry {
+                filename,
+                digest,
+                artifact_kind: ArtifactKind::from_path(path),
+            });
+        }
+    }
+    Some(entries)
+}
+
+fn maybe_record_local_json_artifact(
+    line: &[u8],
+    cwd: &Path,
+    dag_store: &DagStore,
+    entries: &[DepEntry],
+) {
+    let trimmed = line.trim_ascii();
+    if !trimmed.starts_with(b"{") {
+        return;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
+        return;
+    };
+    if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact") {
+        return;
+    }
+    let Some(artifact_str) = val.get("artifact").and_then(|v| v.as_str()) else {
+        return;
+    };
+    if artifact_str.is_empty() {
+        return;
+    }
+
+    let artifact_path = lexical_normalize(&cwd.join(artifact_str));
+    let kind = ArtifactKind::from_path(&artifact_path);
+    if !matches!(
+        kind,
+        ArtifactKind::Rmeta | ArtifactKind::Rlib | ArtifactKind::So
+    ) {
+        return;
+    }
+
+    let digest = match DagStore::hash_file(&artifact_path) {
+        Ok(d) => d,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %artifact_path.display(),
+                "failed to hash local emitted artifact for DAG"
+            );
+            return;
+        }
+    };
+    if let Err(err) = dag_store.record(&digest, entries) {
+        tracing::warn!(
+            error = %err,
+            path = %artifact_path.display(),
+            %digest,
+            "failed to record local DAG entry"
+        );
+    }
+}
+
+fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_local_with_dag(
+    config: &Config,
     rustc_path: &Path,
     args: &[String],
     cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    dag_store: &DagStore,
+    dag_ctx: Option<&DagLocalContext>,
 ) -> anyhow::Result<WrapOutput> {
-    let program = if has_path_separator(rustc_path) && rustc_path.is_relative() {
+    let program = if !inherit_os_env {
+        resolve_driver_path(rustc_path, cwd, client_env, false).unwrap_or_else(|| {
+            if has_path_separator(rustc_path) && rustc_path.is_relative() {
+                cwd.join(rustc_path)
+            } else {
+                rustc_path.to_path_buf()
+            }
+        })
+    } else if has_path_separator(rustc_path) && rustc_path.is_relative() {
         cwd.join(rustc_path)
     } else {
         rustc_path.to_path_buf()
     };
 
-    let output = tokio::process::Command::new(&program)
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .await
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(args).current_dir(cwd);
+    if !inherit_os_env {
+        cmd.env_clear().envs(client_env);
+    }
+
+    let intercept_json =
+        !config.client.disable && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested);
+
+    if !intercept_json {
+        if stream_stdio {
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            let status = cmd
+                .status()
+                .await
+                .with_context(|| format!("failed to execute local rustc {}", program.display()))?;
+            return Ok(WrapOutput {
+                exit_code: exit_code_from_status(status),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            });
+        }
+
+        cmd.stdin(Stdio::null());
+        let output = cmd
+            .output()
+            .await
+            .with_context(|| format!("failed to execute local rustc {}", program.display()))?;
+        return Ok(WrapOutput {
+            exit_code: exit_code_from_status(output.status),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        });
+    }
+
+    let dep_entries = dag_ctx.and_then(pre_hash_direct_externs);
+
+    if stream_stdio {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to execute local rustc {}", program.display()))?;
 
-    let exit_code = output
-        .status
-        .code()
-        .unwrap_or_else(|| output.status.signal().map(|s| 128 + s).unwrap_or(1));
+    let stdout_task = if !stream_stdio {
+        let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+        Some(tokio::spawn(async move {
+            let mut buf = Vec::new();
+            stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
+        }))
+    } else {
+        None
+    };
+
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let mut reader = BufReader::new(stderr_pipe);
+    let mut line_buf = Vec::new();
+    let mut captured_stderr = Vec::new();
+
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(ref entries) = dep_entries {
+            maybe_record_local_json_artifact(&line_buf, cwd, dag_store, entries);
+        }
+        if stream_stdio {
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(&line_buf)?;
+            stderr.flush()?;
+        } else {
+            captured_stderr.extend_from_slice(&line_buf);
+        }
+    }
+
+    let status = child.wait().await?;
+    let captured_stdout = match stdout_task {
+        Some(task) => task.await??,
+        None => Vec::new(),
+    };
 
     Ok(WrapOutput {
-        exit_code,
-        stdout: output.stdout,
-        stderr: output.stderr,
+        exit_code: exit_code_from_status(status),
+        stdout: captured_stdout,
+        stderr: captured_stderr,
     })
 }
 
@@ -234,9 +701,18 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_driver_path(rustc_path: &Path, cwd: &Path) -> Option<PathBuf> {
+fn resolve_driver_path(
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+) -> Option<PathBuf> {
     if !has_path_separator(rustc_path) {
-        let path_var = std::env::var_os("PATH")?;
+        let path_var = if inherit_os_env {
+            std::env::var_os("PATH")?
+        } else {
+            client_env.get("PATH").map(std::ffi::OsString::from)?
+        };
         for dir in std::env::split_paths(&path_var) {
             let base = if dir.as_os_str().is_empty() {
                 cwd.to_path_buf()
@@ -258,12 +734,17 @@ fn resolve_driver_path(rustc_path: &Path, cwd: &Path) -> Option<PathBuf> {
     }
 }
 
-async fn verify_driver_and_probe(rustc_path: &Path, cwd: &Path) -> Option<ProbedToolchain> {
+async fn verify_driver_and_probe(
+    rustc_path: &Path,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+) -> Option<ProbedToolchain> {
     if rustc_path.file_name().and_then(|n| n.to_str()) != Some("rustc") {
         return None;
     }
 
-    let driver_path = resolve_driver_path(rustc_path, cwd)?;
+    let driver_path = resolve_driver_path(rustc_path, cwd, client_env, inherit_os_env)?;
     let canonical_path = fs::canonicalize(&driver_path).ok()?;
     let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
     if canonical_name != "rustc"
@@ -275,12 +756,12 @@ async fn verify_driver_and_probe(rustc_path: &Path, cwd: &Path) -> Option<Probed
     }
 
     // Run `driver_path` (NOT `canonical_path`!) so rustup proxy resolution respects `cwd`.
-    let v_out = tokio::process::Command::new(&driver_path)
-        .arg("-V")
-        .current_dir(cwd)
-        .output()
-        .await
-        .ok()?;
+    let mut v_cmd = tokio::process::Command::new(&driver_path);
+    v_cmd.arg("-V").current_dir(cwd);
+    if !inherit_os_env {
+        v_cmd.env_clear().envs(client_env);
+    }
+    let v_out = v_cmd.output().await.ok()?;
     if !v_out.status.success() {
         return None;
     }
@@ -289,12 +770,12 @@ async fn verify_driver_and_probe(rustc_path: &Path, cwd: &Path) -> Option<Probed
         return None;
     }
 
-    let vv_out = tokio::process::Command::new(&driver_path)
-        .arg("-vV")
-        .current_dir(cwd)
-        .output()
-        .await
-        .ok()?;
+    let mut vv_cmd = tokio::process::Command::new(&driver_path);
+    vv_cmd.arg("-vV").current_dir(cwd);
+    if !inherit_os_env {
+        vv_cmd.env_clear().envs(client_env);
+    }
+    let vv_out = vv_cmd.output().await.ok()?;
     if !vv_out.status.success() {
         return None;
     }
@@ -310,672 +791,18 @@ async fn verify_driver_and_probe(rustc_path: &Path, cwd: &Path) -> Option<Probed
     })
 }
 
-#[derive(Debug)]
-struct ParsedWrapArgs {
-    rewritten_args: Vec<String>,
-    input_rs: String,
-    input_rs_arg_idx: usize,
-    out_dir: Option<String>,
-    target_triple: Option<String>,
-}
-
-fn check_codegen_value(val: &str) -> bool {
-    let (key, opt_rhs) = val
-        .split_once('=')
-        .map(|(k, v)| (k, Some(v)))
-        .unwrap_or((val, None));
-    let norm_key = key.replace('_', "-");
-    match norm_key.as_str() {
-        "help" | "incremental" | "save-temps" | "profile-use" | "profile-sample-use" => false,
-        "target-cpu" if opt_rhs == Some("native") => false,
-        "split-debuginfo" if opt_rhs != Some("off") => false,
-        _ => true,
-    }
-}
-
-fn parse_standalone_args(args: &[String]) -> Option<ParsedWrapArgs> {
-    let mut rewritten_args = Vec::with_capacity(args.len() + 2);
-    let mut crate_types: Vec<String> = Vec::new();
-    let mut out_dir: Option<String> = None;
-    let mut target_triple: Option<String> = None;
-    let mut input_rs: Option<String> = None;
-    let mut input_rs_arg_idx: Option<usize> = None;
-    let mut after_double_dash = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-
-        if after_double_dash {
-            if arg == "-" || arg.starts_with('@') || !arg.ends_with(".rs") || input_rs.is_some() {
-                return None;
-            }
-            input_rs_arg_idx = Some(rewritten_args.len());
-            input_rs = Some(arg.clone());
-            rewritten_args.push(String::new());
-            i += 1;
-            continue;
-        }
-
-        if arg == "--" {
-            after_double_dash = true;
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        if matches!(
-            arg.as_str(),
-            "-vV" | "-Vv" | "-V" | "--version" | "-h" | "--help" | "--test" | "-"
-        ) || arg.starts_with('@')
-        {
-            return None;
-        }
-
-        // Rejected flags (both space-separated and attached/equals forms)
-        if matches!(
-            arg.as_str(),
-            "--print" | "--explain" | "--sysroot" | "--extern" | "--remap-path-prefix"
-        ) || arg.starts_with("--print=")
-            || arg.starts_with("--explain=")
-            || arg.starts_with("--sysroot=")
-            || arg.starts_with("--extern=")
-            || arg.starts_with("--remap-path-prefix=")
-            || arg == "-Z"
-            || arg.starts_with("-Z")
-            || arg == "-o"
-            || arg.starts_with("-o")
-            || arg == "-L"
-            || arg.starts_with("-L")
-        {
-            return None;
-        }
-
-        // --remap-path-scope (only `all` is supported remotely in M1)
-        if arg == "--remap-path-scope" || arg.starts_with("--remap-path-scope=") {
-            let (val, consumed_two) = if arg == "--remap-path-scope" {
-                (args.get(i + 1)?.as_str(), true)
-            } else {
-                (&arg["--remap-path-scope=".len()..], false)
-            };
-            if val != "all" {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            if consumed_two {
-                rewritten_args.push(val.to_string());
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // -C / --codegen
-        if arg == "-C" || arg == "--codegen" {
-            let val = args.get(i + 1)?;
-            if !check_codegen_value(val) {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            rewritten_args.push(val.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("-C") {
-            if val.is_empty() || !check_codegen_value(val) {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--codegen=") {
-            if val.is_empty() || !check_codegen_value(val) {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        // -W / -A / -D / -F
-        if matches!(arg.as_str(), "-W" | "-A" | "-D" | "-F") {
-            let val = args.get(i + 1)?;
-            if arg == "-W" && val == "help" {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            rewritten_args.push(val.clone());
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("-W")
-            || arg.starts_with("-A")
-            || arg.starts_with("-D")
-            || arg.starts_with("-F")
-        {
-            let rest = &arg[2..];
-            if arg.starts_with("-W") && (rest == "help" || rest == "=help") {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        // --allow / --warn / --deny / --forbid / --force-warn
-        if matches!(
-            arg.as_str(),
-            "--allow" | "--warn" | "--deny" | "--forbid" | "--force-warn"
-        ) {
-            let val = args.get(i + 1)?;
-            if arg == "--warn" && val == "help" {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            rewritten_args.push(val.clone());
-            i += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--warn=") {
-            if val == "help" {
-                return None;
-            }
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("--allow=")
-            || arg.starts_with("--deny=")
-            || arg.starts_with("--forbid=")
-            || arg.starts_with("--force-warn=")
-        {
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        // --emit
-        if arg == "--emit" || arg.starts_with("--emit=") {
-            let (val, consumed_two) = if arg == "--emit" {
-                (args.get(i + 1)?.as_str(), true)
-            } else {
-                (&arg["--emit=".len()..], false)
-            };
-            if val.is_empty() {
-                return None;
-            }
-            for kind in val.split(',') {
-                if kind.contains('=') || !matches!(kind, "dep-info" | "metadata" | "link") {
-                    return None;
-                }
-            }
-            rewritten_args.push(arg.clone());
-            if consumed_two {
-                rewritten_args.push(val.to_string());
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // --crate-type
-        if arg == "--crate-type" || arg.starts_with("--crate-type=") {
-            let (val, consumed_two) = if arg == "--crate-type" {
-                (args.get(i + 1)?.as_str(), true)
-            } else {
-                (&arg["--crate-type=".len()..], false)
-            };
-            if val.is_empty() {
-                return None;
-            }
-            for ct in val.split(',') {
-                if ct.is_empty() {
-                    return None;
-                }
-                crate_types.push(ct.to_string());
-            }
-            rewritten_args.push(arg.clone());
-            if consumed_two {
-                rewritten_args.push(val.to_string());
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // --out-dir
-        if arg == "--out-dir" || arg.starts_with("--out-dir=") {
-            let (val, consumed_two) = if arg == "--out-dir" {
-                (args.get(i + 1)?.as_str(), true)
-            } else {
-                (&arg["--out-dir=".len()..], false)
-            };
-            if val.is_empty() {
-                return None;
-            }
-            out_dir = Some(val.to_string());
-            rewritten_args.push("--out-dir".to_string());
-            rewritten_args.push(format!("{CANONICAL_PREFIX}/emit"));
-            i += if consumed_two { 2 } else { 1 };
-            continue;
-        }
-
-        // --target
-        if arg == "--target" || arg.starts_with("--target=") {
-            let (val, consumed_two) = if arg == "--target" {
-                (args.get(i + 1)?.as_str(), true)
-            } else {
-                (&arg["--target=".len()..], false)
-            };
-            if val.is_empty() || val.ends_with(".json") {
-                return None;
-            }
-            target_triple = Some(val.to_string());
-            rewritten_args.push(arg.clone());
-            if consumed_two {
-                rewritten_args.push(val.to_string());
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // -l
-        if arg == "-l" {
-            let val = args.get(i + 1)?;
-            rewritten_args.push(arg.clone());
-            rewritten_args.push(val.clone());
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("-l") {
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        // Other space-separated or `=`-attached flags whose values must not look positional
-        if matches!(
-            arg.as_str(),
-            "--crate-name"
-                | "--edition"
-                | "--cfg"
-                | "--check-cfg"
-                | "--error-format"
-                | "--json"
-                | "--color"
-                | "--cap-lints"
-        ) {
-            let val = args.get(i + 1)?;
-            rewritten_args.push(arg.clone());
-            rewritten_args.push(val.clone());
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--crate-name=")
-            || arg.starts_with("--edition=")
-            || arg.starts_with("--cfg=")
-            || arg.starts_with("--check-cfg=")
-            || arg.starts_with("--error-format=")
-            || arg.starts_with("--json=")
-            || arg.starts_with("--color=")
-            || arg.starts_with("--cap-lints=")
-        {
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        if arg.starts_with('-') {
-            rewritten_args.push(arg.clone());
-            i += 1;
-            continue;
-        }
-
-        // Positional argument
-        if input_rs.is_some() || !arg.ends_with(".rs") {
-            return None;
-        }
-        input_rs_arg_idx = Some(rewritten_args.len());
-        input_rs = Some(arg.clone());
-        rewritten_args.push(String::new());
-        i += 1;
-    }
-
-    if crate_types.is_empty() || !crate_types.iter().all(|ct| ct == "lib" || ct == "rlib") {
-        return None;
-    }
-
-    let input_rs = input_rs?;
-    let mut input_rs_arg_idx = input_rs_arg_idx?;
-
-    if out_dir.is_none() {
-        rewritten_args.splice(
-            0..0,
-            ["--out-dir".to_string(), format!("{CANONICAL_PREFIX}/emit")],
-        );
-        input_rs_arg_idx += 2;
-    }
-
-    Some(ParsedWrapArgs {
-        rewritten_args,
-        input_rs,
-        input_rs_arg_idx,
-        out_dir,
-        target_triple,
-    })
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
-                None | Some(Component::ParentDir) => {
-                    out.push("..");
-                }
-                Some(Component::CurDir) => unreachable!(),
-            },
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn all_normal_components(path: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(s) => {
-                let s_str = s.to_str()?;
-                if s_str.contains('\0') {
-                    return None;
-                }
-                parts.push(s_str);
-            }
-            _ => return None,
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
-fn relative_path_from_to(base_rel: &Path, target_rel: &Path) -> String {
-    let base_comps: Vec<_> = base_rel
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-    let target_comps: Vec<_> = target_rel
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s),
-            _ => None,
-        })
-        .collect();
-
-    let mut common = 0;
-    while common < base_comps.len()
-        && common < target_comps.len()
-        && base_comps[common] == target_comps[common]
-    {
-        common += 1;
-    }
-
-    let mut out = PathBuf::new();
-    for _ in 0..(base_comps.len() - common) {
-        out.push("..");
-    }
-    for comp in &target_comps[common..] {
-        out.push(comp);
-    }
-    if out.as_os_str().is_empty() {
-        ".".to_string()
-    } else {
-        out.to_string_lossy().into_owned()
-    }
-}
-
-struct CollectedInputs {
-    input_manifest: Vec<InputFile>,
-    blobs: HashMap<String, Vec<u8>>,
-    client_src_root: PathBuf,
-    client_out_dir: PathBuf,
-    rel_rs_canonical: String,
-}
-
-fn collect_inputs(
-    input_rs: &str,
-    out_dir: Option<&str>,
-    cwd: &Path,
-    manifest_dir: Option<&Path>,
-    max_source_bytes: u64,
-) -> Option<CollectedInputs> {
-    let input_rs_abs = lexical_normalize(&cwd.join(input_rs));
-    let client_out_dir = lexical_normalize(&cwd.join(out_dir.unwrap_or(".")));
-
-    let mut input_manifest = Vec::new();
-    let mut blobs = HashMap::new();
-    let mut total_bytes = 0u64;
-
-    if let Some(mdir) = manifest_dir {
-        let mdir_norm = lexical_normalize(&cwd.join(mdir));
-        let rel_rs = input_rs_abs.strip_prefix(&mdir_norm).ok()?;
-        let rel_rs_canonical = all_normal_components(rel_rs)?;
-        let mut saw_input_rs = false;
-
-        let walker = WalkDir::new(&mdir_norm)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(|e| {
-                if e.depth() > 0 && e.file_type().is_dir() {
-                    let name = e.file_name();
-                    return name != ".git" && !(e.depth() == 1 && name == "target");
-                }
-                true
-            });
-
-        for entry_res in walker {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed walking manifest_dir; falling back");
-                    return None;
-                }
-            };
-            let ft = entry.file_type();
-            if ft.is_dir() {
-                continue;
-            }
-            let rel_path = entry.path().strip_prefix(&mdir_norm).ok()?;
-            let Some(rel_str) = all_normal_components(rel_path) else {
-                continue;
-            };
-            let canonical_path = format!("src/{rel_str}");
-
-            if ft.is_file() {
-                let meta = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(_) => return None,
-                };
-                if total_bytes.checked_add(meta.len())? > max_source_bytes {
-                    return None;
-                }
-                let data = match fs::read(entry.path()) {
-                    Ok(d) => d,
-                    Err(_) => return None,
-                };
-                total_bytes = total_bytes.checked_add(data.len() as u64)?;
-                if total_bytes > max_source_bytes {
-                    return None;
-                }
-                let digest = blake3::hash(&data).to_hex().to_string();
-                let is_executable = (meta.permissions().mode() & 0o111) != 0;
-                blobs.entry(digest.clone()).or_insert(data);
-                input_manifest.push(InputFile {
-                    canonical_path,
-                    kind: InputKind::Regular as i32,
-                    is_executable,
-                    digest,
-                    symlink_target: String::new(),
-                });
-                if rel_str == rel_rs_canonical {
-                    saw_input_rs = true;
-                }
-            } else if ft.is_symlink() {
-                let Ok(raw_target) = fs::read_link(entry.path()) else {
-                    continue;
-                };
-                let base_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
-                let resolved_rel: PathBuf = if raw_target.is_absolute() {
-                    let resolved = lexical_normalize(&raw_target);
-                    let Ok(stripped) = resolved.strip_prefix(&mdir_norm) else {
-                        continue;
-                    };
-                    if all_normal_components(stripped).is_none() {
-                        continue;
-                    }
-                    stripped.to_path_buf()
-                } else {
-                    let mut stack: Vec<std::ffi::OsString> = base_rel
-                        .components()
-                        .filter_map(|c| match c {
-                            Component::Normal(s) => Some(s.to_os_string()),
-                            _ => None,
-                        })
-                        .collect();
-                    let mut escaped = false;
-                    for comp in raw_target.components() {
-                        match comp {
-                            Component::CurDir => {}
-                            Component::ParentDir => {
-                                if stack.pop().is_none() {
-                                    escaped = true;
-                                    break;
-                                }
-                            }
-                            Component::Normal(s) => {
-                                if s.to_str().is_none_or(|st| st.contains('\0')) {
-                                    escaped = true;
-                                    break;
-                                }
-                                stack.push(s.to_os_string());
-                            }
-                            Component::RootDir | Component::Prefix(_) => {
-                                escaped = true;
-                                break;
-                            }
-                        }
-                    }
-                    if escaped || stack.is_empty() {
-                        continue;
-                    }
-                    let mut p = PathBuf::new();
-                    for s in stack {
-                        p.push(s);
-                    }
-                    p
-                };
-
-                let target_str = relative_path_from_to(base_rel, &resolved_rel);
-                if target_str.is_empty() || target_str == "." || target_str.contains('\0') {
-                    continue;
-                }
-                input_manifest.push(InputFile {
-                    canonical_path,
-                    kind: InputKind::Symlink as i32,
-                    is_executable: false,
-                    digest: String::new(),
-                    symlink_target: target_str,
-                });
-                if rel_str == rel_rs_canonical {
-                    saw_input_rs = true;
-                }
-            }
-        }
-
-        if !saw_input_rs {
-            return None;
-        }
-
-        input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
-
-        Some(CollectedInputs {
-            input_manifest,
-            blobs,
-            client_src_root: mdir_norm,
-            client_out_dir,
-            rel_rs_canonical,
-        })
-    } else {
-        let meta = fs::metadata(&input_rs_abs).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        if meta.len() > max_source_bytes {
-            return None;
-        }
-        let data = fs::read(&input_rs_abs).ok()?;
-        if (data.len() as u64) > max_source_bytes {
-            return None;
-        }
-        let filename = input_rs_abs.file_name()?.to_str()?;
-        if filename.contains('\0') {
-            return None;
-        }
-        let client_src_root = input_rs_abs
-            .parent()
-            .unwrap_or_else(|| Path::new("/"))
-            .to_path_buf();
-        let digest = blake3::hash(&data).to_hex().to_string();
-        let is_executable = (meta.permissions().mode() & 0o111) != 0;
-        blobs.insert(digest.clone(), data);
-        input_manifest.push(InputFile {
-            canonical_path: format!("src/{filename}"),
-            kind: InputKind::Regular as i32,
-            is_executable,
-            digest,
-            symlink_target: String::new(),
-        });
-
-        Some(CollectedInputs {
-            input_manifest,
-            blobs,
-            client_src_root,
-            client_out_dir,
-            rel_rs_canonical: filename.to_string(),
-        })
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn try_remote_execute(
     config: &Config,
     req: &ExecuteRequest,
     action_key: &str,
     blobs: &HashMap<String, Vec<u8>>,
-    client_src_root: &Path,
-    client_out_dir: &Path,
+    mapping: &PathMapping,
+    manifest_dir: Option<&Path>,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
 ) -> anyhow::Result<Option<WrapOutput>> {
     let endpoint = Endpoint::from_shared(config.client.coordinator_url.clone())?
         .connect_timeout(Duration::from_secs(2));
@@ -999,8 +826,15 @@ async fn try_remote_execute(
             && let Some(result) = resp.result
             && result.exit_code == 0
         {
-            match materialize_and_rewrite(&cas_client, &result, client_src_root, client_out_dir)
-                .await
+            match finalize_remote_success(
+                &cas_client,
+                &result,
+                mapping,
+                client_env,
+                dag_store,
+                direct_dep_entries,
+            )
+            .await
             {
                 Ok(out) => return Ok(Some(out)),
                 Err(MaterializeError::NotFound(digest)) => {
@@ -1008,6 +842,13 @@ async fn try_remote_execute(
                         %digest,
                         "action cache output missing from CAS; falling through to Execute"
                     );
+                }
+                Err(MaterializeError::EnvDepMismatch(mismatch)) => {
+                    tracing::warn!(
+                        key = %mismatch.key,
+                        "cached remote output failed # env-dep verification; falling back locally"
+                    );
+                    return Ok(None);
                 }
                 Err(MaterializeError::Other(err)) => return Err(err),
             }
@@ -1039,11 +880,13 @@ async fn try_remote_execute(
                 }
                 Some(execute_event::Event::Completed(result)) => {
                     if result.exit_code == 0 {
-                        match materialize_and_rewrite(
+                        match finalize_remote_success(
                             &cas_client,
                             &result,
-                            client_src_root,
-                            client_out_dir,
+                            mapping,
+                            client_env,
+                            dag_store,
+                            direct_dep_entries,
                         )
                         .await
                         {
@@ -1055,11 +898,25 @@ async fn try_remote_execute(
                                 );
                                 return Ok(None);
                             }
+                            Err(MaterializeError::EnvDepMismatch(mismatch)) => {
+                                tracing::warn!(
+                                    key = %mismatch.key,
+                                    "remote output failed # env-dep verification; falling back locally"
+                                );
+                                return Ok(None);
+                            }
                             Err(MaterializeError::Other(err)) => return Err(err),
                         }
                     } else {
-                        let stderr =
-                            rewrite_stderr_paths(&result.stderr, client_src_root, client_out_dir);
+                        let stderr = rewrite_stderr(&result.stderr, mapping);
+                        if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env)
+                        {
+                            tracing::debug!(
+                                exit_code = result.exit_code,
+                                "remote compile error matched local fallback heuristic; falling back"
+                            );
+                            return Ok(None);
+                        }
                         return Ok(Some(WrapOutput {
                             exit_code: result.exit_code,
                             stdout: result.stdout,
@@ -1255,25 +1112,38 @@ fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-async fn materialize_and_rewrite(
+async fn finalize_remote_success(
     cas_client: &CasServiceClient<Channel>,
     result: &ActionResult,
-    client_src_root: &Path,
-    client_out_dir: &Path,
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
 ) -> Result<WrapOutput, MaterializeError> {
-    let mut staged: Vec<(PathBuf, Vec<u8>, bool)> = Vec::with_capacity(result.outputs.len());
+    let mut staged: Vec<(PathBuf, Vec<u8>, bool, String, ArtifactKind)> =
+        Vec::with_capacity(result.outputs.len());
 
+    // Download all outputs and verify every `.d` `# env-dep:` BEFORE persisting any file.
     for output in &result.outputs {
         let rel_path = validate_output_rel_path(&output.rel_path)?;
-        let mut data = download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
+        let mut data =
+            download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
         if output.rel_path.ends_with(".d") {
-            data = rewrite_dep_info_paths(&data, client_src_root, client_out_dir);
+            data = rewrite_dep_info_and_verify_env(&data, mapping, client_env)
+                .map_err(MaterializeError::EnvDepMismatch)?;
         }
-        staged.push((rel_path, data, output.is_executable));
+        let kind = ArtifactKind::from_path(&rel_path);
+        staged.push((
+            rel_path,
+            data,
+            output.is_executable,
+            output.digest.clone(),
+            kind,
+        ));
     }
 
-    for (rel_path, data, is_executable) in staged {
-        let dest = client_out_dir.join(&rel_path);
+    for (rel_path, data, is_executable, _, _) in &staged {
+        let dest = mapping.emit_root.join(rel_path);
         let dest_parent = dest
             .parent()
             .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
@@ -1281,12 +1151,12 @@ async fn materialize_and_rewrite(
 
         let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
             .map_err(|e| MaterializeError::Other(e.into()))?;
-        tmp.write_all(&data)
+        tmp.write_all(data)
             .map_err(|e| MaterializeError::Other(e.into()))?;
         tmp.as_file()
             .flush()
             .map_err(|e| MaterializeError::Other(e.into()))?;
-        let mode = if is_executable { 0o755 } else { 0o644 };
+        let mode = if *is_executable { 0o755 } else { 0o644 };
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| MaterializeError::Other(e.into()))?;
@@ -1294,7 +1164,21 @@ async fn materialize_and_rewrite(
             .map_err(|e| MaterializeError::Other(e.error.into()))?;
     }
 
-    let stderr = rewrite_stderr_paths(&result.stderr, client_src_root, client_out_dir);
+    // Best-effort DAG recording before returning stdout/stderr to Cargo.
+    for (rel_path, _, _, digest, kind) in &staged {
+        if matches!(kind, ArtifactKind::Rmeta | ArtifactKind::Rlib)
+            && let Err(err) = dag_store.record(digest, direct_dep_entries)
+        {
+            tracing::warn!(
+                error = %err,
+                output = %rel_path.display(),
+                %digest,
+                "failed to record remote DAG entry"
+            );
+        }
+    }
+
+    let stderr = rewrite_stderr(&result.stderr, mapping);
     Ok(WrapOutput {
         exit_code: result.exit_code,
         stdout: result.stdout.clone(),
@@ -1302,306 +1186,190 @@ async fn materialize_and_rewrite(
     })
 }
 
-fn is_path_segment_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-}
-
-fn ends_with_ansi_csi(bytes: &[u8]) -> bool {
-    let Some((&final_byte, rest)) = bytes.split_last() else {
-        return false;
-    };
-    if !(0x40..=0x7e).contains(&final_byte) {
-        return false;
-    }
-    let mut idx = rest.len();
-    while idx > 0 && (0x20..=0x2f).contains(&rest[idx - 1]) {
-        idx -= 1;
-    }
-    while idx > 0 && (0x30..=0x3f).contains(&rest[idx - 1]) {
-        idx -= 1;
-    }
-    idx >= 2 && rest[idx - 2] == 0x1b && rest[idx - 1] == b'['
-}
-
-fn rewrite_prefixes_boundary_safe(input: &[u8], rules: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut sorted: Vec<(&[u8], &[u8])> = rules.to_vec();
-    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        let before_ok =
-            i == 0 || !is_path_segment_char(input[i - 1]) || ends_with_ansi_csi(&input[..i]);
-        let mut matched = None;
-        if before_ok {
-            for &(prefix, replacement) in &sorted {
-                if prefix.is_empty() || !input[i..].starts_with(prefix) {
-                    continue;
-                }
-                let after = i + prefix.len();
-                let after_ok = after == input.len() || !is_path_segment_char(input[after]);
-                if after_ok {
-                    matched = Some((prefix.len(), replacement, after));
-                    break;
-                }
-            }
-        }
-        if let Some((plen, replacement, after)) = matched {
-            if !(replacement == b"/" && input.get(after) == Some(&b'/')) {
-                out.extend_from_slice(replacement);
-            }
-            i += plen;
-        } else {
-            out.push(input[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn escape_makefile_spaces(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        if b == b' ' {
-            out.extend_from_slice(b"\\ ");
-        } else {
-            out.push(b);
-        }
-    }
-    out
-}
-
-pub(crate) fn rewrite_stderr_paths(
-    stderr: &[u8],
-    client_src_root: &Path,
-    client_out_dir: &Path,
-) -> Vec<u8> {
-    let src_prefix = format!("{CANONICAL_PREFIX}/src");
-    let emit_prefix = format!("{CANONICAL_PREFIX}/emit");
-    let rules = [
-        (
-            emit_prefix.as_bytes(),
-            client_out_dir.as_os_str().as_encoded_bytes(),
-        ),
-        (
-            src_prefix.as_bytes(),
-            client_src_root.as_os_str().as_encoded_bytes(),
-        ),
-    ];
-    rewrite_prefixes_boundary_safe(stderr, &rules)
-}
-
-pub(crate) fn rewrite_dep_info_paths(
-    data: &[u8],
-    client_src_root: &Path,
-    client_out_dir: &Path,
-) -> Vec<u8> {
-    let src_prefix = format!("{CANONICAL_PREFIX}/src");
-    let emit_prefix = format!("{CANONICAL_PREFIX}/emit");
-
-    let raw_src = client_src_root.as_os_str().as_encoded_bytes();
-    let raw_emit = client_out_dir.as_os_str().as_encoded_bytes();
-    let esc_src = escape_makefile_spaces(raw_src);
-    let esc_emit = escape_makefile_spaces(raw_emit);
-
-    let unescaped_rules = [
-        (emit_prefix.as_bytes(), raw_emit),
-        (src_prefix.as_bytes(), raw_src),
-    ];
-    let escaped_rules = [
-        (emit_prefix.as_bytes(), esc_emit.as_slice()),
-        (src_prefix.as_bytes(), esc_src.as_slice()),
-    ];
-
-    let mut out = Vec::with_capacity(data.len());
-    for line in data.split_inclusive(|&b| b == b'\n') {
-        let rules = if line.starts_with(b"#") {
-            &unescaped_rules
-        } else {
-            &escaped_rules
-        };
-        let rewritten = rewrite_prefixes_boundary_safe(line, rules);
-        out.extend_from_slice(&rewritten);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use crate::client::dag::ResolvedDeps;
+    use crate::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+    use crate::proto::{InputKind, OutputFile};
+    use crate::worker::run_worker_with_shutdown;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     fn vec_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
+    fn base_test_env() -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        for key in [
+            "HOME",
+            "PATH",
+            "RUSTUP_TOOLCHAIN",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+            "TMPDIR",
+            "LD_LIBRARY_PATH",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                env.insert(key.to_string(), val);
+            }
+        }
+        env
+    }
+
     #[test]
     fn wrap_eligibility_accepts_rlib_forms_and_rejects_local_flags() {
-        let ok1 = parse_standalone_args(&vec_args(&[
-            "--crate-name",
-            "foo",
-            "--crate-type=rlib",
-            "--out-dir=/tmp/x",
-            "src/lib.rs",
-        ]))
-        .expect("crate-type=rlib and out-dir=/tmp/x must be accepted");
-        assert_eq!(ok1.out_dir.as_deref(), Some("/tmp/x"));
-        assert_eq!(ok1.input_rs, "src/lib.rs");
+        let cwd = Path::new("/tmp/wrap_test");
+
+        let Classification::RemoteEligible(ok1) = classify_rustc_args(
+            &vec_args(&[
+                "--crate-name",
+                "foo",
+                "--crate-type=rlib",
+                "--out-dir=/tmp/x",
+                "src/lib.rs",
+            ]),
+            cwd,
+            None,
+            None,
+            None,
+            &[],
+        ) else {
+            panic!("crate-type=rlib and out-dir=/tmp/x must be accepted");
+        };
+        assert_eq!(ok1.client_out_dir, PathBuf::from("/tmp/x"));
+        assert_eq!(ok1.input_rs_abs, cwd.join("src/lib.rs"));
         assert!(
-            ok1.rewritten_args
+            ok1.normalized_args
                 .windows(2)
                 .any(|w| w == ["--out-dir", "/__many_rusts__/emit"])
         );
 
-        let ok2 = parse_standalone_args(&vec_args(&[
-            "--crate-type",
-            "lib",
-            "--emit=dep-info,link",
-            "-C",
-            "split_debuginfo=off",
-            "lib.rs",
-        ]))
-        .expect("crate-type lib must be accepted");
-        assert!(ok2.out_dir.is_none());
+        let Classification::RemoteEligible(ok2) = classify_rustc_args(
+            &vec_args(&[
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,link",
+                "-C",
+                "split_debuginfo=off",
+                "lib.rs",
+            ]),
+            cwd,
+            None,
+            None,
+            None,
+            &[],
+        ) else {
+            panic!("crate-type lib must be accepted");
+        };
+        assert_eq!(ok2.client_out_dir, cwd);
         assert!(
-            ok2.rewritten_args
+            ok2.normalized_args
                 .starts_with(&["--out-dir".to_string(), "/__many_rusts__/emit".to_string()])
         );
-        assert_eq!(ok2.rewritten_args[ok2.input_rs_arg_idx], "");
+        assert_eq!(ok2.normalized_args[ok2.input_rs_arg_idx], "lib.rs");
 
         // `--` with omitted `--out-dir` must place `--out-dir` before `--` and shift input_rs_arg_idx.
-        let ok_dd = parse_standalone_args(&vec_args(&["--crate-type", "rlib", "--", "lib.rs"]))
-            .expect("-- with lib.rs must be accepted");
+        let Classification::RemoteEligible(ok_dd) = classify_rustc_args(
+            &vec_args(&["--crate-type", "rlib", "--", "lib.rs"]),
+            cwd,
+            None,
+            None,
+            None,
+            &[],
+        ) else {
+            panic!("-- with lib.rs must be accepted");
+        };
         assert!(
             ok_dd
-                .rewritten_args
+                .normalized_args
                 .starts_with(&["--out-dir".to_string(), "/__many_rusts__/emit".to_string()])
         );
         let dd_pos = ok_dd
-            .rewritten_args
+            .normalized_args
             .iter()
             .position(|a| a == "--")
             .expect("-- present");
         assert!(dd_pos > 1);
         assert_eq!(ok_dd.input_rs_arg_idx, dd_pos + 1);
 
-        // --remap-path-prefix, --remap-path-scope != all, -C profile-use, -C profile-sample-use -> None
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "--remap-path-prefix=/a=/b",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "--remap-path-scope=macro",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "--remap-path-scope",
-                "all",
-                "lib.rs"
-            ]))
-            .is_some()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "-C",
-                "profile-use=prof.data",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "-Cprofile_sample_use=sample.data",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "-Cincremental=/tmp/inc",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "-o/tmp/a",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&["--crate-type=rlib", "--test", "lib.rs"]))
-                .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "--extern=foo",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "-Zthreads=2",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=rlib",
-                "--emit=asm",
-                "lib.rs"
-            ]))
-            .is_none()
-        );
-        assert!(
-            parse_standalone_args(&vec_args(&[
-                "--crate-type=bin",
-                "main.rs"
-            ]))
-            .is_none()
-        );
+        // --remap-path-scope != all, -C profile-use, -C profile-sample-use -> LocalOnly
+        assert!(matches!(
+            classify_rustc_args(
+                &vec_args(&["--crate-type=rlib", "--remap-path-scope=macro", "lib.rs"]),
+                cwd,
+                None,
+                None,
+                None,
+                &[],
+            ),
+            Classification::LocalOnly { .. }
+        ));
+        assert!(matches!(
+            classify_rustc_args(
+                &vec_args(&["--crate-type=rlib", "--remap-path-scope", "all", "lib.rs"]),
+                cwd,
+                None,
+                None,
+                None,
+                &[],
+            ),
+            Classification::RemoteEligible(_)
+        ));
+        for local_args in [
+            vec_args(&["--crate-type=rlib", "-C", "profile-use=prof.data", "lib.rs"]),
+            vec_args(&["--crate-type=rlib", "-Cprofile_sample_use=sample.data", "lib.rs"]),
+            vec_args(&["--crate-type=rlib", "-Cincremental=/tmp/inc", "lib.rs"]),
+            vec_args(&["--crate-type=rlib", "-o/tmp/a", "lib.rs"]),
+            vec_args(&["--crate-type=rlib", "--test", "lib.rs"]),
+            vec_args(&["--crate-type=rlib", "--extern=foo", "lib.rs"]),
+            vec_args(&["--crate-type=rlib", "-Zthreads=2", "lib.rs"]),
+            vec_args(&["--crate-type=rlib", "--emit=asm", "lib.rs"]),
+            vec_args(&["--crate-type=bin", "main.rs"]),
+        ] {
+            assert!(
+                matches!(
+                    classify_rustc_args(&local_args, cwd, None, None, None, &[]),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly for {local_args:?}"
+            );
+        }
     }
 
     #[test]
     fn wrap_rewrites_canonical_paths_in_stderr_and_dep_info() {
-        let src_root = Path::new("/tmp/my proj/src");
-        let out_dir = Path::new("/tmp/my out");
+        let mapping = PathMapping {
+            src_root: PathBuf::from("/tmp/my proj/src"),
+            out_dir_root: None,
+            emit_root: PathBuf::from("/tmp/my out"),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+        };
 
         let stderr_in = b"error: mismatch\n --> /__many_rusts__/src/lib.rs:2:5\n  note: /__many_rusts__/src2/other.rs /__many_rusts__/emit/libfoo.rlib\n";
-        let stderr_out = rewrite_stderr_paths(stderr_in, src_root, out_dir);
+        let stderr_out = rewrite_stderr(stderr_in, &mapping);
         let stderr_str = String::from_utf8(stderr_out).unwrap();
         assert!(stderr_str.contains("/tmp/my proj/src/lib.rs:2:5"));
         assert!(stderr_str.contains("/tmp/my out/libfoo.rlib"));
         assert!(stderr_str.contains("/__many_rusts__/src2/other.rs"));
 
+        let mut env = HashMap::new();
+        env.insert("SRC".to_string(), "/tmp/my proj/src".to_string());
         let dep_in = b"/__many_rusts__/emit/libfoo.rlib: /__many_rusts__/src/lib.rs /__many_rusts__/src2/keep.rs\n\n/__many_rusts__/src/lib.rs:\n# env-dep:SRC=/__many_rusts__/src\n";
-        let dep_out = rewrite_dep_info_paths(dep_in, src_root, out_dir);
+        let dep_out = rewrite_dep_info_and_verify_env(dep_in, &mapping, &env).unwrap();
         let dep_str = String::from_utf8(dep_out).unwrap();
         assert!(dep_str.contains("/tmp/my\\ out/libfoo.rlib: /tmp/my\\ proj/src/lib.rs"));
         assert!(dep_str.contains("/__many_rusts__/src2/keep.rs"));
         assert!(dep_str.contains("# env-dep:SRC=/tmp/my proj/src\n"));
 
         let ansi_stderr = b"\x1b[0m/__many_rusts__/src/lib.rs:3:1\n";
-        let ansi_out = rewrite_stderr_paths(ansi_stderr, src_root, out_dir);
+        let ansi_out = rewrite_stderr(ansi_stderr, &mapping);
         assert_eq!(
             String::from_utf8(ansi_out).unwrap(),
             "\x1b[0m/tmp/my proj/src/lib.rs:3:1\n"
@@ -1637,14 +1405,27 @@ mod tests {
         // Escaping symlink -> must be skipped
         std::os::unix::fs::symlink(&outside, mdir.join("src/escape.rs")).unwrap();
 
-        let collected = collect_inputs(
-            "src/../src/lib.rs",
-            None,
+        let empty_deps = ResolvedDeps {
+            files: Vec::new(),
+            direct_dep_entries: Vec::new(),
+            direct_extern_canonical: HashMap::new(),
+            extra_dep_dirs: Vec::new(),
+            has_so_inputs: false,
+        };
+
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &vec_args(&["--crate-type", "rlib", "src/../src/lib.rs"]),
             &mdir,
             Some(&mdir),
-            1024 * 1024,
-        )
-        .expect("collect_inputs should succeed");
+            None,
+            None,
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        let collected = collect_cargo_inputs(&classified, &empty_deps, Some(&mdir), None, 1024 * 1024)
+            .expect("collect_cargo_inputs should succeed");
 
         assert_eq!(collected.rel_rs_canonical, "src/lib.rs");
         assert_eq!(collected.client_src_root, mdir);
@@ -1669,9 +1450,320 @@ mod tests {
         assert_eq!(abs_sym.kind, InputKind::Symlink as i32);
         assert_eq!(abs_sym.symlink_target, "../mod.rs");
 
-        // Input outside manifest_dir -> None
-        assert!(collect_inputs("../outside.rs", None, &mdir, Some(&mdir), 1024 * 1024).is_none());
+        // Input outside manifest_dir -> LocalOnly
+        assert!(matches!(
+            classify_rustc_args(
+                &vec_args(&["--crate-type", "rlib", "../outside.rs"]),
+                &mdir,
+                Some(&mdir),
+                None,
+                None,
+                &[],
+            ),
+            Classification::LocalOnly { .. }
+        ));
         // Exceeding max_source_bytes -> None
-        assert!(collect_inputs("src/lib.rs", None, &mdir, Some(&mdir), 4).is_none());
+        assert!(collect_cargo_inputs(&classified, &empty_deps, Some(&mdir), None, 4).is_none());
+    }
+
+    #[tokio::test]
+    async fn wrap_local_json_artifact_interception_records_dag_entry() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let out_dir = tmp.path().join("out");
+        let deps_dir = tmp.path().join("deps");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let dep_rs = tmp.path().join("dep.rs");
+        let dep_rlib = deps_dir.join("libdep_crate.rlib");
+        fs::write(&dep_rs, "pub fn answer() -> i32 { 42 }\n").unwrap();
+        let dep_status = std::process::Command::new("rustc")
+            .args([
+                "--crate-name",
+                "dep_crate",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--out-dir",
+            ])
+            .arg(&deps_dir)
+            .arg(&dep_rs)
+            .status()
+            .unwrap();
+        assert!(dep_status.success());
+        let dep_digest = DagStore::hash_file(&dep_rlib).unwrap();
+
+        let lib_rs = tmp.path().join("lib.rs");
+        fs::write(&lib_rs, "pub fn val() -> i32 { dep_crate::answer() }\n").unwrap();
+
+        let cfg = Config {
+            data_dir: Some(data_dir),
+            ..Config::default()
+        };
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+        let client_env = base_test_env();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "mycrate".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            "--extern".to_string(),
+            format!("dep_crate={}", dep_rlib.display()),
+            "lib.rs".to_string(),
+        ];
+
+        let Classification::RemoteEligible(classified) =
+            classify_rustc_args(&args, tmp.path(), None, None, None, &[])
+        else {
+            panic!("expected RemoteEligible classification");
+        };
+        let dag_ctx = dag_context_from_classified(&classified);
+        assert!(dag_ctx.json_artifacts_requested);
+
+        let out = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            tmp.path(),
+            &client_env,
+            false,
+            false,
+            &dag_store,
+            Some(&dag_ctx),
+        )
+        .await
+        .expect("run_local_with_dag should succeed");
+        assert_eq!(
+            out.exit_code,
+            0,
+            "local rustc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let rmeta_path = out_dir.join("libmycrate.rmeta");
+        let rlib_path = out_dir.join("libmycrate.rlib");
+        assert!(rmeta_path.is_file());
+        assert!(rlib_path.is_file());
+
+        let rmeta_digest = DagStore::hash_file(&rmeta_path).unwrap();
+        let rlib_digest = DagStore::hash_file(&rlib_path).unwrap();
+        let expected_deps = vec![DepEntry {
+            filename: "libdep_crate.rlib".to_string(),
+            digest: dep_digest,
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+
+        assert_eq!(
+            dag_store.load(&rmeta_digest).unwrap().as_deref(),
+            Some(expected_deps.as_slice())
+        );
+        assert_eq!(
+            dag_store.load(&rlib_digest).unwrap().as_deref(),
+            Some(expected_deps.as_slice())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wrap_remote_option_env_mismatch_falls_back_locally() {
+        let coord_dir = TempDir::new().unwrap();
+        let worker_dir = TempDir::new().unwrap();
+        let client_data_dir = TempDir::new().unwrap();
+
+        let coord_cfg = Config {
+            data_dir: Some(coord_dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let coord_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, Arc::clone(&state)).await;
+        });
+
+        let mut worker_cfg = Config {
+            data_dir: Some(worker_dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        worker_cfg.worker.coordinator_url = coord_url.clone();
+        worker_cfg.worker.allow_root = true;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let worker_task =
+            tokio::spawn(async move { run_worker_with_shutdown(&worker_cfg, shutdown_rx).await });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .unwrap();
+        let mut exec_client = ExecutionServiceClient::new(channel.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let mut cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = exec_client
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if !st.workers.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for worker");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let proj_dir = TempDir::new().unwrap();
+        fs::write(
+            proj_dir.path().join("lib.rs"),
+            "pub fn flag_value() -> &'static str { option_env!(\"UNFORWARDED_UNIT_TEST_FLAG\").unwrap_or(\"unset\") }\n",
+        )
+        .unwrap();
+
+        let mut cfg = Config {
+            data_dir: Some(client_data_dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.client.coordinator_url = coord_url;
+
+        let mut env = base_test_env();
+        env.insert(
+            "UNFORWARDED_UNIT_TEST_FLAG".to_string(),
+            "secret_local".to_string(),
+        );
+
+        // 1. Remote Execute produces `# env-dep:UNFORWARDED_UNIT_TEST_FLAG` (unset) ->
+        //    client detects EnvDepMismatch and falls back locally.
+        let out1 = proj_dir.path().join("out1");
+        fs::create_dir_all(&out1).unwrap();
+        let args1 = vec![
+            "--crate-name".to_string(),
+            "flaglib".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,link".to_string(),
+            "--out-dir".to_string(),
+            out1.to_string_lossy().into_owned(),
+            "lib.rs".to_string(),
+        ];
+        let res1 = run_wrap_with_env(&cfg, Path::new("rustc"), &args1, proj_dir.path(), &env)
+            .await
+            .unwrap();
+        assert_eq!(res1.exit_code, 0);
+
+        let st1 = exec_client
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(st1.action_cache_entries, 1);
+
+        let dep1 = fs::read_to_string(out1.join("flaglib.d")).unwrap();
+        assert!(dep1.contains("# env-dep:UNFORWARDED_UNIT_TEST_FLAG=secret_local"));
+
+        // Link a binary against out1/libflaglib.rlib and prove it did not receive stale "unset".
+        let bin_rs = proj_dir.path().join("main.rs");
+        let bin_exe = proj_dir.path().join("app");
+        fs::write(
+            &bin_rs,
+            "fn main() { println!(\"{}\", flaglib::flag_value()); }\n",
+        )
+        .unwrap();
+        let link_status = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--extern"])
+            .arg(format!("flaglib={}", out1.join("libflaglib.rlib").display()))
+            .arg("-o")
+            .arg(&bin_exe)
+            .arg(&bin_rs)
+            .status()
+            .unwrap();
+        assert!(link_status.success());
+        let run_out = std::process::Command::new(&bin_exe).output().unwrap();
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "secret_local");
+
+        // 2. Direct check of finalize_remote_success atomicity: `.rlib` appears BEFORE `.d` in
+        //    ActionResult.outputs; `# env-dep:` mismatch must abort BEFORE writing `stale.rlib`!
+        let rlib_bytes = b"stale remote rlib";
+        let rlib_digest = blake3::hash(rlib_bytes).to_hex().to_string();
+        let d_bytes = b"/__many_rusts__/emit/libstale.rlib: /__many_rusts__/src/lib.rs\n# env-dep:UNFORWARDED_UNIT_TEST_FLAG\n";
+        let d_digest = blake3::hash(d_bytes).to_hex().to_string();
+
+        let mut upload_map = HashMap::new();
+        upload_map.insert(rlib_digest.clone(), rlib_bytes.to_vec());
+        upload_map.insert(d_digest.clone(), d_bytes.to_vec());
+        upload_missing_blobs(
+            &mut cas_client,
+            &upload_map,
+            &[rlib_digest.clone(), d_digest.clone()],
+        )
+        .await
+        .unwrap();
+
+        let out_atomic = proj_dir.path().join("out_atomic");
+        fs::create_dir_all(&out_atomic).unwrap();
+        let synthetic_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "libstale.rlib".to_string(),
+                    digest: rlib_digest,
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "libstale.d".to_string(),
+                    digest: d_digest,
+                    size_bytes: d_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+        };
+        let mapping = PathMapping {
+            src_root: proj_dir.path().to_path_buf(),
+            out_dir_root: None,
+            emit_root: out_atomic.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+        };
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+        let fin_res = finalize_remote_success(
+            &cas_client,
+            &synthetic_result,
+            &mapping,
+            &env,
+            &dag_store,
+            &[],
+        )
+        .await;
+        assert!(matches!(fin_res, Err(MaterializeError::EnvDepMismatch(_))));
+        assert!(
+            !out_atomic.join("libstale.rlib").exists(),
+            "stale .rlib must not be written when .d fails # env-dep verification"
+        );
+        assert!(!out_atomic.join("libstale.d").exists());
+
+        let _ = shutdown_tx.send(());
+        let _ = worker_task.await;
+        coord_task.abort();
     }
 }
