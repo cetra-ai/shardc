@@ -51,6 +51,8 @@ pub struct ShardExecutionConfig {
     pub shard_total: u32,
     pub inject_lto_off: bool,
     pub sentinel_path: PathBuf,
+    pub remap_overrides: Vec<(String, String)>,
+    pub collect_env_deps: bool,
     pub role: ShardExecutionRole,
 }
 
@@ -64,6 +66,7 @@ pub enum ExecutionOutcome {
         all_cgu_names: Vec<String>,
         artifacts: Vec<ShardCguArtifact>,
         inline_outputs: Vec<InlineBlob>,
+        env_dep_lines: Vec<String>,
     },
     ExecutionError(String),
 }
@@ -827,6 +830,7 @@ impl Executor for LocalProcessExecutor {
                 all_cgu_names: manifest.all_cgu_names,
                 artifacts,
                 inline_outputs,
+                env_dep_lines: Vec::new(),
             };
         }
 
@@ -1858,6 +1862,8 @@ mod tests {
                         shard_total: 2,
                         inject_lto_off: true,
                         sentinel_path: sentinel_1,
+                        remap_overrides: Vec::new(),
+                        collect_env_deps: false,
                         role: ShardExecutionRole::Shard {
                             shard_dir: shard_dir_1.path().to_path_buf(),
                         },
@@ -1901,6 +1907,8 @@ mod tests {
                         shard_total: 2,
                         inject_lto_off: false,
                         sentinel_path: sentinel_2,
+                        remap_overrides: Vec::new(),
+                        collect_env_deps: false,
                         role: ShardExecutionRole::Shard {
                             shard_dir: shard_dir_2.path().to_path_buf(),
                         },
@@ -1945,6 +1953,8 @@ mod tests {
                         shard_total: 2,
                         inject_lto_off: false,
                         sentinel_path: sentinel_3,
+                        remap_overrides: Vec::new(),
+                        collect_env_deps: false,
                         role: ShardExecutionRole::Shard {
                             shard_dir: shard_dir_3.path().to_path_buf(),
                         },
@@ -1999,6 +2009,8 @@ mod tests {
                         shard_total: 2,
                         inject_lto_off: true,
                         sentinel_path: sentinel_4,
+                        remap_overrides: Vec::new(),
+                        collect_env_deps: false,
                         role: ShardExecutionRole::Shard {
                             shard_dir: shard_dir_4.path().to_path_buf(),
                         },
@@ -2013,7 +2025,9 @@ mod tests {
                 all_cgu_names,
                 artifacts,
                 inline_outputs,
+                env_dep_lines,
             } => {
+                assert!(env_dep_lines.is_empty());
                 assert_eq!(all_cgu_names, vec!["cgu_0", "cgu_a", "cgu_b"]);
                 assert_eq!(artifacts.len(), 2);
                 assert_eq!(artifacts[0].cgu_name, "cgu_a");

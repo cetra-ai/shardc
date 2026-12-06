@@ -450,6 +450,24 @@ pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
     run_worker_with_shutdown(config, rx).await
 }
 
+fn persist_worker_id_file(path: &Path, worker_id: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(worker_id.as_bytes())?;
+    tmp.as_file().flush()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 pub async fn run_worker_with_shutdown(
     config: &Config,
     mut shutdown: oneshot::Receiver<()>,
@@ -460,6 +478,14 @@ pub async fn run_worker_with_shutdown(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let worker_id_path = config.worker_id_file_path();
+    if let Err(err) = persist_worker_id_file(&worker_id_path, &worker_id) {
+        tracing::warn!(
+            worker_id = %worker_id,
+            path = %worker_id_path.display(),
+            "failed persisting worker_id file: {err}"
+        );
+    }
     let plugins_dir = config.worker_codegen_plugins_dir();
     let enable_cgu_sharding = config.worker.enable_cgu_sharding;
 
@@ -1810,6 +1836,8 @@ async fn run_assigned_job(
                     shard_total: spec.shard_total,
                     inject_lto_off: spec.inject_lto_off,
                     sentinel_path,
+                    remap_overrides: Vec::new(),
+                    collect_env_deps: false,
                     role: ShardExecutionRole::Shard {
                         shard_dir: shard_dir_path,
                     },
@@ -1882,6 +1910,8 @@ async fn run_assigned_job(
                         shard_total: spec.shard_total,
                         inject_lto_off: spec.inject_lto_off,
                         sentinel_path,
+                        remap_overrides: Vec::new(),
+                        collect_env_deps: false,
                         role: ShardExecutionRole::Assemble {
                             shard_dir: shard_dir_path,
                             ipc_socket_path,
@@ -1946,6 +1976,7 @@ async fn run_assigned_job(
                 all_cgu_names,
                 artifacts,
                 inline_outputs,
+                env_dep_lines,
             } => {
                 let _ = out_tx
                     .send(WorkerToCoordinator {
@@ -1956,6 +1987,7 @@ async fn run_assigned_job(
                             artifacts,
                             inline_outputs,
                             duration_ms,
+                            env_dep_lines,
                         })),
                     })
                     .await;

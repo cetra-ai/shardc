@@ -3768,6 +3768,17 @@ esac
                 tokio_stream::wrappers::ReceiverStream::new(rx),
             ))
         }
+
+        type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+        >;
+
+        async fn execute_shards(
+            &self,
+            _request: tonic::Request<crate::proto::ExecuteShardsRequest>,
+        ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("mock"))
+        }
     }
 
     #[derive(Clone)]

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use many_rusts::cas::encode_inline_blob;
 use many_rusts::client::cache::{CRATE_TIME_MIN_SAMPLE_MS, CrateTimeEntry};
+use many_rusts::client::classify::{CrateTimeKind, crate_time_key};
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::config::Config;
 use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
@@ -736,7 +737,13 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
 
     let mut daemon1_guard = spawn_daemon_and_wait(&env, proj.path(), 2).await;
 
-    let recorded_key = format!("recorded_probe_crate|0|{host_triple}|build");
+    let recorded_key = crate_time_key(
+        "recorded_probe_crate",
+        CrateTimeKind::Lib,
+        "0",
+        &host_triple,
+        false,
+    );
     DaemonClient::for_socket(&daemon1_sock)
         .record_crate_time(&recorded_key, CRATE_TIME_MIN_SAMPLE_MS + 40)
         .await
@@ -772,7 +779,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
     // Seed short_crate (< 2 * 250ms) and heavy_crate (>= 2 * 250ms) into crate_times.json.
     let now_secs = now_unix_secs();
     persisted.insert(
-        format!("short_crate|0|{host_triple}|build"),
+        crate_time_key("short_crate", CrateTimeKind::Lib, "0", &host_triple, false),
         CrateTimeEntry {
             ewma_ms: 120.0,
             samples: 1,
@@ -780,7 +787,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
         },
     );
     persisted.insert(
-        format!("heavy_crate|0|{host_triple}|build"),
+        crate_time_key("heavy_crate", CrateTimeKind::Lib, "0", &host_triple, false),
         CrateTimeEntry {
             ewma_ms: 2000.0,
             samples: 1,
@@ -993,7 +1000,13 @@ async fn e2e_m4a2_adaptive_hedge_delay_rescues_fast_crate_before_base_delay() {
     fs::create_dir_all(crate_times_path.parent().unwrap()).unwrap();
     let mut seed = BTreeMap::new();
     seed.insert(
-        format!("fast_hedge_crate|0|{host_triple}|build"),
+        crate_time_key(
+            "fast_hedge_crate",
+            CrateTimeKind::Lib,
+            "0",
+            &host_triple,
+            false,
+        ),
         CrateTimeEntry {
             ewma_ms: 300.0,
             samples: 1,

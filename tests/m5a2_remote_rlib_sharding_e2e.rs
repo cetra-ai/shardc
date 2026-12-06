@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use many_rusts::action_key::{compute_action_key, compute_sharded_action_key};
 use many_rusts::cas::{decode_inline_blob, decompress_chunk};
 use many_rusts::client::cache::CrateTimeEntry;
-use many_rusts::client::classify::crate_time_key;
+use many_rusts::client::classify::{CrateTimeKind, crate_time_key};
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::config::Config;
 use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
@@ -1490,7 +1490,13 @@ async fn e2e_m5a2_cargo_nightly_release_workspace_sharded_build_and_crate_times(
     // Pre-seed crate_times.json with heavy_lib = 4500ms (>= 2000ms threshold).
     let crate_times_path = env.client_data_dir.join("client").join("crate_times.json");
     fs::create_dir_all(crate_times_path.parent().unwrap()).unwrap();
-    let heavy_key = crate_time_key("heavy_lib", "3", &tc.info.host_triple, false);
+    let heavy_key = crate_time_key(
+        "heavy_lib",
+        CrateTimeKind::Lib,
+        "3",
+        &tc.info.host_triple,
+        false,
+    );
     let mut seed = BTreeMap::new();
     seed.insert(
         heavy_key.clone(),

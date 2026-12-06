@@ -264,6 +264,61 @@ fn escape_env_dep(val: &str) -> String {
     out
 }
 
+fn verify_and_rewrite_env_dep_rest(
+    rest: &[u8],
+    unescaped_rules: &[(&[u8], &[u8])],
+    client_env: &HashMap<String, String>,
+) -> Result<(String, Option<String>), EnvDepMismatch> {
+    let rest_str = String::from_utf8_lossy(rest);
+    let (key, remote_val) = match rest_str.split_once('=') {
+        Some((k, raw_val)) => (k, Some(unescape_env_dep(raw_val))),
+        None => (rest_str.as_ref(), None),
+    };
+    let rewritten_remote_val = remote_val.map(|v| {
+        let rewritten = rewrite_prefixes_boundary_safe(v.as_bytes(), unescaped_rules);
+        String::from_utf8_lossy(&rewritten).into_owned()
+    });
+
+    let expected_local = client_env.get(key);
+    if expected_local.map(String::as_str) != rewritten_remote_val.as_deref() {
+        return Err(EnvDepMismatch {
+            key: key.to_string(),
+            expected_local: expected_local.cloned(),
+            observed_remote: rewritten_remote_val,
+        });
+    }
+
+    Ok((key.to_string(), rewritten_remote_val))
+}
+
+/// Verifies normalized `# env-dep:...` lines (already stripped of trailing `\r`/`\n`)
+/// returned by a remote shard against `client_env`, rewriting canonical path
+/// prefixes via `mapping`.
+pub fn verify_env_dep_lines(
+    lines: &[String],
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+) -> Result<(), EnvDepMismatch> {
+    let unescaped_pairs = mapping.replacement_pairs();
+    let unescaped_rules: Vec<(&[u8], &[u8])> = unescaped_pairs
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+
+    for line in lines {
+        let Some(rest) = line.as_bytes().strip_prefix(b"# env-dep:") else {
+            return Err(EnvDepMismatch {
+                key: "<malformed>".into(),
+                expected_local: None,
+                observed_remote: Some(line.clone()),
+            });
+        };
+        verify_and_rewrite_env_dep_rest(rest, &unescaped_rules, client_env)?;
+    }
+
+    Ok(())
+}
+
 /// Rewrites `.d` dep-info files line-by-line (applying Makefile `\ ` escaping
 /// on non-comment lines and unescaped replacements on `#` comments) and guards
 /// against silent `option_env!` miscompiles by verifying every `# env-dep:` line
@@ -293,24 +348,8 @@ pub fn rewrite_dep_info_and_verify_env(
         let (body, ending) = split_line_and_ending(line);
 
         if let Some(rest) = body.strip_prefix(b"# env-dep:") {
-            let rest_str = String::from_utf8_lossy(rest);
-            let (key, remote_val) = match rest_str.split_once('=') {
-                Some((k, raw_val)) => (k, Some(unescape_env_dep(raw_val))),
-                None => (rest_str.as_ref(), None),
-            };
-            let rewritten_remote_val = remote_val.map(|v| {
-                let rewritten = rewrite_prefixes_boundary_safe(v.as_bytes(), &unescaped_rules);
-                String::from_utf8_lossy(&rewritten).into_owned()
-            });
-
-            let expected_local = client_env.get(key);
-            if expected_local.map(String::as_str) != rewritten_remote_val.as_deref() {
-                return Err(EnvDepMismatch {
-                    key: key.to_string(),
-                    expected_local: expected_local.cloned(),
-                    observed_remote: rewritten_remote_val,
-                });
-            }
+            let (key, rewritten_remote_val) =
+                verify_and_rewrite_env_dep_rest(rest, &unescaped_rules, client_env)?;
 
             out.extend_from_slice(b"# env-dep:");
             out.extend_from_slice(key.as_bytes());
@@ -766,6 +805,79 @@ mod tests {
         env_nl.insert("K".to_string(), "a\nb".to_string());
         let dep_escaped_bs = b"# env-dep:K=a\\\\nb\n";
         assert!(rewrite_dep_info_and_verify_env(dep_escaped_bs, &mapping, &env_nl).is_err());
+    }
+
+    #[test]
+    fn rewrite_verify_env_dep_lines_matches_and_detects_mismatch_and_canonical_paths() {
+        let mapping = sample_mapping();
+        let mut env = HashMap::new();
+        env.insert(
+            "OUT_DIR".to_string(),
+            "/client/my proj/target/debug/build/foo-1/out".to_string(),
+        );
+        env.insert(
+            "GENERATED_ASSET".to_string(),
+            "/client/my proj/target/debug/build/foo-1/out/assets/table.bin".to_string(),
+        );
+        env.insert("COMPLEX".to_string(), "a\\nb\nc\rd".to_string());
+
+        let ok_lines = vec![
+            "# env-dep:OUT_DIR=/__many_rusts__/out".to_string(),
+            "# env-dep:GENERATED_ASSET=/__many_rusts__/out/assets/table.bin".to_string(),
+            "# env-dep:COMPLEX=a\\\\nb\\nc\\rd".to_string(),
+            "# env-dep:ABSENT_VAR".to_string(),
+        ];
+        verify_env_dep_lines(&ok_lines, &mapping, &env)
+            .expect("matching present/absent env-deps and canonical /__many_rusts__/out paths must pass");
+
+        // Mismatch: present locally, absent remotely.
+        env.insert("LOCAL_ONLY".to_string(), "yes".to_string());
+        let err_local_only = verify_env_dep_lines(
+            &["# env-dep:LOCAL_ONLY".to_string()],
+            &mapping,
+            &env,
+        )
+        .expect_err("unset remote env-dep when set locally must fail");
+        assert_eq!(
+            err_local_only,
+            EnvDepMismatch {
+                key: "LOCAL_ONLY".to_string(),
+                expected_local: Some("yes".to_string()),
+                observed_remote: None,
+            }
+        );
+
+        // Mismatch: absent locally, present remotely.
+        let err_remote_only = verify_env_dep_lines(
+            &["# env-dep:REMOTE_ONLY=1".to_string()],
+            &mapping,
+            &env,
+        )
+        .expect_err("set remote env-dep when unset locally must fail");
+        assert_eq!(
+            err_remote_only,
+            EnvDepMismatch {
+                key: "REMOTE_ONLY".to_string(),
+                expected_local: None,
+                observed_remote: Some("1".to_string()),
+            }
+        );
+
+        // Malformed non-`# env-dep:` line rejected.
+        let err_malformed = verify_env_dep_lines(
+            &["# not-an-env-dep:FOO=1".to_string()],
+            &mapping,
+            &env,
+        )
+        .expect_err("malformed line must be rejected");
+        assert_eq!(
+            err_malformed,
+            EnvDepMismatch {
+                key: "<malformed>".to_string(),
+                expected_local: None,
+                observed_remote: Some("# not-an-env-dep:FOO=1".to_string()),
+            }
+        );
     }
 
     #[test]

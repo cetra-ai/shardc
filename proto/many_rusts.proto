@@ -177,10 +177,47 @@ message ExecuteEvent {
   bool was_sharded = 11;
 }
 
+message RemapOverride {
+  string from_canonical = 1;
+  string to = 2;
+}
+
+message ExecuteShardsRequest {
+  ExecuteRequest base_request = 1;
+  optional string exclude_worker_id = 2;
+  uint32 max_remote_shards = 3;
+  optional uint32 explicit_codegen_units = 4;
+  bool inject_lto_off = 5;
+  repeated RemapOverride remap_overrides = 6;
+}
+
+message ShardsAccepted {
+  uint32 shard_total = 1;
+}
+
+message ShardObjectsEvent {
+  uint32 shard_index = 1;
+  repeated string all_cgu_names = 2;
+  repeated ShardCguArtifact artifacts = 3;
+  repeated InlineBlob inline_outputs = 4;
+  repeated string env_dep_lines = 5;
+}
+
+message ExecuteShardsEvent {
+  oneof event {
+    MissingBlobsEvent missing_blobs = 1;
+    ShardsAccepted shards_accepted = 2;
+    ShardObjectsEvent shard_objects = 3;
+    ShardCompileError shard_compile_error = 4;
+    string unavailable_reason = 5;
+  }
+}
+
 service ExecutionService {
   rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
   rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
   rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
+  rpc ExecuteShards(ExecuteShardsRequest) returns (stream ExecuteShardsEvent);
 }
 
 // --- Worker Service (Worker -> Coordinator outbound bidi stream) ---
@@ -248,6 +285,8 @@ message ShardSpec {
   ShardRole role = 3;
   bool inject_lto_off = 4;
   string parent_job_id = 5;
+  repeated RemapOverride remap_overrides = 6;
+  bool collect_env_deps = 7;
 }
 
 message ShardCguArtifact {
@@ -264,6 +303,7 @@ message ShardCompleted {
   repeated ShardCguArtifact artifacts = 4;
   repeated InlineBlob inline_outputs = 5;
   uint64 duration_ms = 6;
+  repeated string env_dep_lines = 7;
 }
 
 message ShardCompileError {

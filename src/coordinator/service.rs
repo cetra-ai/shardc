@@ -26,14 +26,14 @@ use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceS
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
-    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse,
-    GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck,
-    InlineBlob, InputKind, InstallToolchain, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, PipelinedMetadataEvent, ShardRole, ShardSpec, UploadBlobResponse,
-    WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
-    worker_to_coordinator,
+    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
+    GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputKind, InstallToolchain,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, ShardRole, ShardSpec,
+    UploadBlobResponse, WorkerRegistered, WorkerToCoordinator, coordinator_to_worker,
+    execute_event, worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::is_safe_filename;
 
@@ -592,6 +592,15 @@ impl ExecutionService for ExecutionServiceImpl {
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+
+    type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, Status>>;
+
+    async fn execute_shards(
+        &self,
+        _request: Request<ExecuteShardsRequest>,
+    ) -> Result<Response<Self::ExecuteShardsStream>, Status> {
+        Err(Status::unimplemented("execute_shards not yet wired"))
+    }
 }
 
 enum ShardedAttemptOutcome {
@@ -805,6 +814,8 @@ async fn run_sharded_attempt(
                     role,
                     inject_lto_off,
                     parent_job_id: assignment.parent_job_id.clone(),
+                    remap_overrides: Vec::new(),
+                    collect_env_deps: false,
                 }),
             })),
         };

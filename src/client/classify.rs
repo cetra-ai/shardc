@@ -286,14 +286,32 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrateTimeKind {
+    Lib,
+    Bin,
+    Test,
+}
+
+impl CrateTimeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lib => "lib",
+            Self::Bin => "bin",
+            Self::Test => "test",
+        }
+    }
+}
+
 pub fn crate_time_key(
     crate_name: &str,
+    kind: CrateTimeKind,
     opt_level: &str,
     target_triple: &str,
     is_metadata_only: bool,
 ) -> String {
     let mode = if is_metadata_only { "check" } else { "build" };
-    format!("{crate_name}|{opt_level}|{target_triple}|{mode}")
+    format!("{crate_name}|{}|{opt_level}|{target_triple}|{mode}", kind.as_str())
 }
 
 fn maybe_update_opt_level(val: &str, opt_level: &mut String) {
@@ -1559,13 +1577,38 @@ mod tests {
         }
 
         assert_eq!(
-            crate_time_key("serde", "3", "x86_64-unknown-linux-gnu", false),
-            "serde|3|x86_64-unknown-linux-gnu|build"
+            crate_time_key(
+                "serde",
+                CrateTimeKind::Lib,
+                "3",
+                "x86_64-unknown-linux-gnu",
+                false
+            ),
+            "serde|lib|3|x86_64-unknown-linux-gnu|build"
         );
         assert_eq!(
-            crate_time_key("serde", "0", "x86_64-unknown-linux-gnu", true),
-            "serde|0|x86_64-unknown-linux-gnu|check"
+            crate_time_key(
+                "serde",
+                CrateTimeKind::Lib,
+                "0",
+                "x86_64-unknown-linux-gnu",
+                true
+            ),
+            "serde|lib|0|x86_64-unknown-linux-gnu|check"
         );
+    }
+
+    #[test]
+    fn classify_crate_time_key_separates_lib_bin_and_test() {
+        let lib_key = crate_time_key("app", CrateTimeKind::Lib, "3", "x86_64-unknown-linux-gnu", false);
+        let bin_key = crate_time_key("app", CrateTimeKind::Bin, "3", "x86_64-unknown-linux-gnu", false);
+        let test_key = crate_time_key("app", CrateTimeKind::Test, "3", "x86_64-unknown-linux-gnu", false);
+        assert_eq!(lib_key, "app|lib|3|x86_64-unknown-linux-gnu|build");
+        assert_eq!(bin_key, "app|bin|3|x86_64-unknown-linux-gnu|build");
+        assert_eq!(test_key, "app|test|3|x86_64-unknown-linux-gnu|build");
+        assert_ne!(lib_key, bin_key);
+        assert_ne!(lib_key, test_key);
+        assert_ne!(bin_key, test_key);
     }
 
     #[test]

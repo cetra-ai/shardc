@@ -17,8 +17,8 @@ use tonic::transport::{Channel, Endpoint};
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
-    Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, crate_time_key,
-    expand_response_files, lexical_normalize,
+    Classification, ClassifiedRemote, CrateTimeKind, DagLocalContext, classify_rustc_args,
+    crate_time_key, expand_response_files, lexical_normalize,
 };
 use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
 use crate::client::daemon::{
@@ -688,6 +688,7 @@ async fn run_wrap_inner(
     let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
         crate_time_key(
             name,
+            CrateTimeKind::Lib,
             &classified.opt_level,
             &target_triple,
             classified.is_metadata_only,

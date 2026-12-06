@@ -307,6 +307,10 @@ impl Config {
             .join("codegen-plugins")
     }
 
+    pub fn worker_id_file_path(&self) -> PathBuf {
+        self.resolved_data_dir().join("worker").join("worker_id")
+    }
+
     pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf> {
         let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         self.resolved_daemon_socket_with_env(xdg_runtime_dir.as_deref(), Path::new("/tmp"))
@@ -820,5 +824,17 @@ max_cargo_jobs = 24
         let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
         assert_eq!(toml_cfg.coordinator.cgu_shard_min_duration_ms, 500);
         assert_eq!(toml_cfg.coordinator.cgu_max_shards, 6);
+    }
+
+    #[test]
+    fn config_worker_id_file_path_under_worker_role_dir() {
+        let cfg = Config {
+            data_dir: Some(PathBuf::from("/var/lib/many-rusts")),
+            ..Config::default()
+        };
+        assert_eq!(
+            cfg.worker_id_file_path(),
+            PathBuf::from("/var/lib/many-rusts/worker/worker_id")
+        );
     }
 }

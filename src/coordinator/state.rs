@@ -1333,6 +1333,7 @@ mod tests {
                 artifacts: Vec::new(),
                 inline_outputs: Vec::new(),
                 duration_ms: 900,
+                env_dep_lines: Vec::new(),
             }),
         );
         {
