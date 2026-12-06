@@ -5,10 +5,12 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::action_key::{analyze_cgu_sharding, compute_sharded_action_key};
 use crate::cas::{
     CasBlobKey, CasError, CasStore, HotChunkCache, PinGuard, decode_inline_blob, decompress_chunk,
     encode_blob_chunks, encode_inline_blob, hot_chunks_from_inline_blob,
@@ -16,22 +18,24 @@ use crate::cas::{
 };
 use crate::config::Config;
 use crate::coordinator::state::{
-    AssignDecision, AssignedJob, CoordinatorState, JobEvent, QueueWaiterGuard,
+    AssignDecision, AssignedJob, AssignedShard, CoordinatorState, JobEvent, QueueWaiterGuard,
+    ShardedAssignment,
 };
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
-    ActionResult, AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest,
-    ExecuteEvent,
-    ExecuteRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputKind, InstallToolchain,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, UploadBlobResponse,
+    ActionResult, AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
+    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, FindMissingBlobsRequest,
+    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse,
+    GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck,
+    InlineBlob, InputKind, InstallToolchain, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
+    PROTOCOL_VERSION, PipelinedMetadataEvent, ShardRole, ShardSpec, UploadBlobResponse,
     WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
     worker_to_coordinator,
 };
+use crate::worker::codegen_plugin::is_safe_filename;
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
 
@@ -190,6 +194,7 @@ async fn send_completed_event(
     result: ActionResult,
     inline_blobs: Vec<InlineBlob>,
     remote_duration_ms: u64,
+    was_sharded: bool,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -197,7 +202,7 @@ async fn send_completed_event(
         slow_spillover: false,
         remote_duration_ms,
         is_sharded: false,
-        was_sharded: false,
+        was_sharded,
     }))
     .await
     .is_ok()
@@ -207,17 +212,71 @@ async fn send_accepted_event(
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     job_id: String,
     slow_spillover: bool,
+    is_sharded: bool,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::AcceptedJobId(job_id)),
         inline_blobs: Vec::new(),
         slow_spillover,
         remote_duration_ms: 0,
-        is_sharded: false,
+        is_sharded,
         was_sharded: false,
     }))
     .await
     .is_ok()
+}
+
+async fn try_lookup_single_key(
+    state: &CoordinatorState,
+    key: &str,
+) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
+    let Some(result) = state.action_cache.get(key)? else {
+        return Ok(None);
+    };
+    match verify_and_pin_outputs(&state.cas, &result.outputs) {
+        Ok(_pins) => {
+            let cas = Arc::clone(&state.cas);
+            let hot_cache = Arc::clone(&state.hot_cache);
+            let outputs = result.outputs.clone();
+            let inline_blobs = tokio::task::spawn_blocking(move || {
+                collect_inline_outputs_blocking(
+                    cas,
+                    hot_cache,
+                    &outputs,
+                    HashMap::new(),
+                    &HashSet::new(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+            Ok(Some((result, inline_blobs)))
+        }
+        Err(_) => {
+            let _ = state.action_cache.delete(key);
+            Ok(None)
+        }
+    }
+}
+
+async fn lookup_action_cache_entry(
+    state: &CoordinatorState,
+    primary_key: &str,
+    secondary_key: Option<&str>,
+) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
+    if let Some(hit) = try_lookup_single_key(state, primary_key).await? {
+        state.record_cache_hit();
+        return Ok(Some(hit));
+    }
+    if let Some(sec) = secondary_key
+        && !sec.is_empty()
+        && sec != primary_key
+        && let Some(hit) = try_lookup_single_key(state, sec).await?
+    {
+        state.record_cache_hit();
+        return Ok(Some(hit));
+    }
+    state.record_cache_miss();
+    Ok(None)
 }
 
 async fn send_execute_event(
@@ -470,54 +529,26 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<GetActionResultRequest>,
     ) -> Result<Response<GetActionResultResponse>, Status> {
-        let action_key = request.into_inner().action_key;
-        let maybe = self
-            .state
-            .action_cache
-            .get(&action_key)
-            .map_err(|e| Status::internal(e.to_string()))?;
+        let req = request.into_inner();
+        let hit = lookup_action_cache_entry(
+            &self.state,
+            &req.action_key,
+            req.secondary_action_key.as_deref(),
+        )
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
 
-        let Some(result) = maybe else {
-            self.state.record_cache_miss();
-            return Ok(Response::new(GetActionResultResponse {
+        match hit {
+            Some((result, inline_blobs)) => Ok(Response::new(GetActionResultResponse {
+                hit: true,
+                result: Some(result),
+                inline_blobs,
+            })),
+            None => Ok(Response::new(GetActionResultResponse {
                 hit: false,
                 result: None,
                 inline_blobs: Vec::new(),
-            }));
-        };
-
-        match verify_and_pin_outputs(&self.state.cas, &result.outputs) {
-            Ok(_pins) => {
-                self.state.record_cache_hit();
-                let cas = Arc::clone(&self.state.cas);
-                let hot_cache = Arc::clone(&self.state.hot_cache);
-                let outputs = result.outputs.clone();
-                let inline_blobs = tokio::task::spawn_blocking(move || {
-                    collect_inline_outputs_blocking(
-                        cas,
-                        hot_cache,
-                        &outputs,
-                        HashMap::new(),
-                        &HashSet::new(),
-                    )
-                })
-                .await
-                .unwrap_or_default();
-                Ok(Response::new(GetActionResultResponse {
-                    hit: true,
-                    result: Some(result),
-                    inline_blobs,
-                }))
-            }
-            Err(_) => {
-                let _ = self.state.action_cache.delete(&action_key);
-                self.state.record_cache_miss();
-                Ok(Response::new(GetActionResultResponse {
-                    hit: false,
-                    result: None,
-                    inline_blobs: Vec::new(),
-                }))
-            }
+            })),
         }
     }
 
@@ -563,42 +594,562 @@ impl ExecutionService for ExecutionServiceImpl {
     }
 }
 
+enum ShardedAttemptOutcome {
+    Done,
+    FallbackUnsharded {
+        reason: String,
+        failed_worker_id: Option<String>,
+    },
+    ClientDisconnected,
+}
+
+fn make_deliver_abort_msg(
+    parent_job_id: &str,
+    shard_index: u32,
+    reason: &str,
+) -> CoordinatorToWorker {
+    CoordinatorToWorker {
+        msg: Some(coordinator_to_worker::Msg::DeliverShardObjects(
+            DeliverShardObjects {
+                parent_job_id: parent_job_id.to_string(),
+                shard_index,
+                all_cgu_names: Vec::new(),
+                artifacts: Vec::new(),
+                inline_outputs: Vec::new(),
+                abort: true,
+                abort_reason: reason.to_string(),
+            },
+        )),
+    }
+}
+
+async fn cancel_remaining_shards(
+    state: &CoordinatorState,
+    w0_job_id: Option<&str>,
+    pending_remote_shards: &mut HashMap<u32, (String, String)>,
+    reason: &str,
+) {
+    if let Some(id) = w0_job_id {
+        state.cancel_job(id, reason).await;
+    }
+    for (_, (job_id, _)) in pending_remote_shards.drain() {
+        state.cancel_job(&job_id, reason).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_w0_terminal_event(
+    state: &CoordinatorState,
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    no_cache: bool,
+    action_key: &str,
+    secondary_key: Option<&str>,
+    inject_lto_off: bool,
+    w0_job_id: &str,
+    w0_worker_id: &str,
+    pending_remote_shards: &mut HashMap<u32, (String, String)>,
+    w0_ev: Option<JobEvent>,
+) -> ShardedAttemptOutcome {
+    match w0_ev {
+        Some(JobEvent::Completed {
+            result,
+            inline_outputs,
+            duration_ms,
+        }) => {
+            cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
+                .await;
+            if result.exit_code != 0 {
+                let _ = send_completed_event(tx, result, Vec::new(), duration_ms, true).await;
+                return ShardedAttemptOutcome::Done;
+            }
+
+            let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
+                let cas = Arc::clone(&state.cas);
+                match tokio::task::spawn_blocking(move || {
+                    ingest_inline_blobs_blocking(cas, inline_outputs)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => {
+                        let reason =
+                            format!("assembler inline output verification failed: {err}");
+                        tracing::warn!(%action_key, worker_id = %w0_worker_id, error = %err, "assembler inline output verification failed");
+                        return ShardedAttemptOutcome::FallbackUnsharded {
+                            reason,
+                            failed_worker_id: Some(w0_worker_id.to_string()),
+                        };
+                    }
+                    Err(err) => {
+                        let reason =
+                            format!("assembler inline output ingest task failed: {err}");
+                        tracing::warn!(%action_key, worker_id = %w0_worker_id, error = %err, "assembler inline output ingest task failed");
+                        return ShardedAttemptOutcome::FallbackUnsharded {
+                            reason,
+                            failed_worker_id: Some(w0_worker_id.to_string()),
+                        };
+                    }
+                }
+            } else {
+                (Vec::new(), HashMap::new())
+            };
+
+            let _output_pins = match verify_and_pin_outputs(&state.cas, &result.outputs) {
+                Ok(pins) => pins,
+                Err(err) => {
+                    tracing::warn!(%action_key, worker_id = %w0_worker_id, error = %err, "assembler job outputs missing from CAS");
+                    return ShardedAttemptOutcome::FallbackUnsharded {
+                        reason: "assembler job outputs missing from CAS".to_string(),
+                        failed_worker_id: Some(w0_worker_id.to_string()),
+                    };
+                }
+            };
+
+            if !no_cache {
+                let cache_write_key = if inject_lto_off {
+                    secondary_key.unwrap_or(action_key)
+                } else {
+                    action_key
+                };
+                if let Err(e) = state.action_cache.put(cache_write_key, &result) {
+                    tracing::warn!(cache_key = %cache_write_key, error = %e, "failed to store sharded action cache entry");
+                }
+            }
+
+            let cas = Arc::clone(&state.cas);
+            let hot_cache = Arc::clone(&state.hot_cache);
+            let outputs = result.outputs.clone();
+            let out_inlines = tokio::task::spawn_blocking(move || {
+                collect_inline_outputs_blocking(
+                    cas,
+                    hot_cache,
+                    &outputs,
+                    verified_inline_map,
+                    &HashSet::new(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+
+            let _ = send_completed_event(tx, result, out_inlines, duration_ms, true).await;
+            ShardedAttemptOutcome::Done
+        }
+        Some(JobEvent::Failed(reason)) => {
+            cancel_remaining_shards(state, Some(w0_job_id), pending_remote_shards, &reason).await;
+            ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id: Some(w0_worker_id.to_string()),
+            }
+        }
+        None => {
+            let reason = format!("assembler worker {w0_worker_id} job channel dropped");
+            cancel_remaining_shards(state, Some(w0_job_id), pending_remote_shards, &reason).await;
+            ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id: Some(w0_worker_id.to_string()),
+            }
+        }
+        Some(other) => {
+            let reason =
+                format!("unexpected event from assembler worker {w0_worker_id}: {other:?}");
+            cancel_remaining_shards(state, Some(w0_job_id), pending_remote_shards, &reason).await;
+            ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id: Some(w0_worker_id.to_string()),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sharded_attempt(
+    state: &CoordinatorState,
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    req: &ExecuteRequest,
+    action_key: &str,
+    secondary_key: Option<&str>,
+    inject_lto_off: bool,
+    assignment: ShardedAssignment,
+) -> ShardedAttemptOutcome {
+    if !send_accepted_event(tx, assignment.parent_job_id.clone(), false, true).await {
+        for shard in &assignment.shards {
+            state.cancel_job(&shard.job_id, "client disconnected").await;
+        }
+        return ShardedAttemptOutcome::ClientDisconnected;
+    }
+
+    for shard in &assignment.shards {
+        let role = if shard.shard_index == 0 {
+            ShardRole::Assemble as i32
+        } else {
+            ShardRole::Shard as i32
+        };
+        let msg = CoordinatorToWorker {
+            msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
+                job_id: shard.job_id.clone(),
+                request: Some(req.clone()),
+                disable_pipelining: true,
+                shard_spec: Some(ShardSpec {
+                    shard_index: shard.shard_index,
+                    shard_total: assignment.shard_total,
+                    role,
+                    inject_lto_off,
+                    parent_job_id: assignment.parent_job_id.clone(),
+                }),
+            })),
+        };
+        let send_res = tokio::select! {
+            () = tx.closed() => {
+                for s in &assignment.shards {
+                    state.cancel_job(&s.job_id, "client disconnected").await;
+                }
+                return ShardedAttemptOutcome::ClientDisconnected;
+            }
+            res = shard.worker_tx.send(Ok(msg)) => res,
+        };
+        if let Err(err) = send_res {
+            let reason = format!(
+                "worker {} channel closed during sharded dispatch: {err}",
+                shard.worker_id
+            );
+            let failed_wid = shard.worker_id.clone();
+            for s in &assignment.shards {
+                state.cancel_job(&s.job_id, &reason).await;
+            }
+            return ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id: Some(failed_wid),
+            };
+        }
+    }
+
+    let parent_job_id = assignment.parent_job_id;
+    let mut shard_blob_pins: Vec<PinGuard> = Vec::new();
+    let mut pending_remote_shards: HashMap<u32, (String, String)> = HashMap::new();
+    let mut remote_events: JoinSet<(u32, Option<JobEvent>)> = JoinSet::new();
+    let mut w0: Option<AssignedShard> = None;
+
+    for shard in assignment.shards {
+        if shard.shard_index == 0 {
+            w0 = Some(shard);
+        } else {
+            let shard_index = shard.shard_index;
+            pending_remote_shards.insert(shard_index, (shard.job_id, shard.worker_id));
+            let mut event_rx = shard.event_rx;
+            remote_events.spawn(async move {
+                let ev = event_rx.recv().await;
+                (shard_index, ev)
+            });
+        }
+    }
+
+    let Some(w0) = w0 else {
+        let reason = "sharded assignment missing assembler shard 0".to_string();
+        cancel_remaining_shards(state, None, &mut pending_remote_shards, &reason).await;
+        return ShardedAttemptOutcome::FallbackUnsharded {
+            reason,
+            failed_worker_id: None,
+        };
+    };
+
+    let AssignedShard {
+        shard_index: _,
+        job_id: w0_job_id,
+        worker_id: w0_worker_id,
+        worker_tx: w0_tx,
+        event_rx: mut w0_rx,
+    } = w0;
+
+    loop {
+        tokio::select! {
+            () = tx.closed() => {
+                cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, "client disconnected").await;
+                return ShardedAttemptOutcome::ClientDisconnected;
+            }
+            Some(joined) = remote_events.join_next(), if !pending_remote_shards.is_empty() => {
+                match joined {
+                    Err(join_err) => {
+                        let reason = format!("remote shard waiter task failed: {join_err}");
+                        let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, 0, &reason)));
+                        cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                        return ShardedAttemptOutcome::FallbackUnsharded {
+                            reason,
+                            failed_worker_id: None,
+                        };
+                    }
+                    Ok((shard_idx, remote_ev)) => {
+                        let Some((_remote_job_id, remote_worker_id)) = pending_remote_shards.remove(&shard_idx) else {
+                            let reason = format!("unknown remote shard index {shard_idx}");
+                            let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                            cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                            return ShardedAttemptOutcome::FallbackUnsharded {
+                                reason,
+                                failed_worker_id: None,
+                            };
+                        };
+                        match remote_ev {
+                            Some(JobEvent::ShardCompleted(sc)) => {
+                                if sc.shard_index != shard_idx {
+                                    let reason = format!(
+                                        "shard {shard_idx} worker {remote_worker_id} reported mismatched shard_index {}",
+                                        sc.shard_index
+                                    );
+                                    let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                    cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                    return ShardedAttemptOutcome::FallbackUnsharded {
+                                        reason,
+                                        failed_worker_id: Some(remote_worker_id),
+                                    };
+                                }
+
+                                let mut shard_files: Vec<OutputFile> = Vec::with_capacity(sc.artifacts.len());
+                                let mut validation_err: Option<String> = None;
+                                for art in &sc.artifacts {
+                                    if !is_safe_filename(&art.cgu_name) {
+                                        validation_err = Some(format!(
+                                            "shard {shard_idx} worker {remote_worker_id} emitted unsafe CGU name {:?}",
+                                            art.cgu_name
+                                        ));
+                                        break;
+                                    }
+                                    let Some(obj) = art.object.as_ref() else {
+                                        validation_err = Some(format!(
+                                            "shard {shard_idx} worker {remote_worker_id} emitted artifact {:?} without object",
+                                            art.cgu_name
+                                        ));
+                                        break;
+                                    };
+                                    shard_files.push(obj.clone());
+                                    if let Some(asm) = art.global_asm_object.as_ref() {
+                                        shard_files.push(asm.clone());
+                                    }
+                                    if let Some(dwo) = art.dwarf_object.as_ref() {
+                                        shard_files.push(dwo.clone());
+                                    }
+                                }
+                                if let Some(reason) = validation_err {
+                                    let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                    cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                    return ShardedAttemptOutcome::FallbackUnsharded {
+                                        reason,
+                                        failed_worker_id: Some(remote_worker_id),
+                                    };
+                                }
+
+                                let verified_bytes = if !sc.inline_outputs.is_empty() {
+                                    let cas = Arc::clone(&state.cas);
+                                    let inline_outputs = sc.inline_outputs;
+                                    match tokio::task::spawn_blocking(move || {
+                                        ingest_inline_blobs_blocking(cas, inline_outputs)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok((pins, bytes))) => {
+                                            shard_blob_pins.extend(pins);
+                                            bytes
+                                        }
+                                        Ok(Err(err)) => {
+                                            let reason = format!(
+                                                "shard {shard_idx} worker {remote_worker_id} inline output ingest failed: {err}"
+                                            );
+                                            let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                            cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                            return ShardedAttemptOutcome::FallbackUnsharded {
+                                                reason,
+                                                failed_worker_id: Some(remote_worker_id),
+                                            };
+                                        }
+                                        Err(err) => {
+                                            let reason = format!(
+                                                "shard {shard_idx} worker {remote_worker_id} inline output ingest task failed: {err}"
+                                            );
+                                            let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                            cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                            return ShardedAttemptOutcome::FallbackUnsharded {
+                                                reason,
+                                                failed_worker_id: Some(remote_worker_id),
+                                            };
+                                        }
+                                    }
+                                } else {
+                                    HashMap::new()
+                                };
+
+                                match verify_and_pin_outputs(&state.cas, &shard_files) {
+                                    Ok(pins) => shard_blob_pins.extend(pins),
+                                    Err(err) => {
+                                        let reason = format!(
+                                            "shard {shard_idx} worker {remote_worker_id} outputs missing from CAS: {err}"
+                                        );
+                                        let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                        cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                        return ShardedAttemptOutcome::FallbackUnsharded {
+                                            reason,
+                                            failed_worker_id: Some(remote_worker_id),
+                                        };
+                                    }
+                                }
+
+                                let cas = Arc::clone(&state.cas);
+                                let hot_cache = Arc::clone(&state.hot_cache);
+                                let shard_files_for_inline = shard_files;
+                                let verified_inlines = tokio::task::spawn_blocking(move || {
+                                    collect_inline_outputs_blocking(
+                                        cas,
+                                        hot_cache,
+                                        &shard_files_for_inline,
+                                        verified_bytes,
+                                        &HashSet::new(),
+                                    )
+                                })
+                                .await
+                                .unwrap_or_default();
+
+                                let deliver_msg = CoordinatorToWorker {
+                                    msg: Some(coordinator_to_worker::Msg::DeliverShardObjects(
+                                        DeliverShardObjects {
+                                            parent_job_id: parent_job_id.clone(),
+                                            shard_index: sc.shard_index,
+                                            all_cgu_names: sc.all_cgu_names,
+                                            artifacts: sc.artifacts,
+                                            inline_outputs: verified_inlines,
+                                            abort: false,
+                                            abort_reason: String::new(),
+                                        },
+                                    )),
+                                };
+
+                                let send_outcome = tokio::select! {
+                                    () = tx.closed() => {
+                                        cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, "client disconnected").await;
+                                        return ShardedAttemptOutcome::ClientDisconnected;
+                                    }
+                                    w0_ev = w0_rx.recv() => {
+                                        return handle_w0_terminal_event(
+                                            state,
+                                            tx,
+                                            req.no_cache,
+                                            action_key,
+                                            secondary_key,
+                                            inject_lto_off,
+                                            &w0_job_id,
+                                            &w0_worker_id,
+                                            &mut pending_remote_shards,
+                                            w0_ev,
+                                        )
+                                        .await;
+                                    }
+                                    res = w0_tx.send(Ok(deliver_msg)) => res,
+                                };
+                                if let Err(err) = send_outcome {
+                                    let reason = format!(
+                                        "assembler worker {w0_worker_id} channel closed delivering shard {shard_idx}: {err}"
+                                    );
+                                    cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                    return ShardedAttemptOutcome::FallbackUnsharded {
+                                        reason,
+                                        failed_worker_id: Some(w0_worker_id),
+                                    };
+                                }
+                            }
+                            Some(JobEvent::ShardCompileError(ce)) => {
+                                let exit_code = if ce.exit_code == 0 { 1 } else { ce.exit_code };
+                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(
+                                    &parent_job_id,
+                                    shard_idx,
+                                    "peer shard compile error",
+                                )));
+                                cancel_remaining_shards(
+                                    state,
+                                    Some(&w0_job_id),
+                                    &mut pending_remote_shards,
+                                    "peer shard compile error",
+                                )
+                                .await;
+                                let _ = send_completed_event(
+                                    tx,
+                                    ActionResult {
+                                        exit_code,
+                                        stdout: ce.stdout,
+                                        stderr: ce.stderr,
+                                        outputs: Vec::new(),
+                                    },
+                                    Vec::new(),
+                                    0,
+                                    true,
+                                )
+                                .await;
+                                return ShardedAttemptOutcome::Done;
+                            }
+                            Some(JobEvent::Failed(reason)) => {
+                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                return ShardedAttemptOutcome::FallbackUnsharded {
+                                    reason,
+                                    failed_worker_id: Some(remote_worker_id),
+                                };
+                            }
+                            None => {
+                                let reason = format!(
+                                    "shard {shard_idx} worker {remote_worker_id} job channel dropped"
+                                );
+                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                return ShardedAttemptOutcome::FallbackUnsharded {
+                                    reason,
+                                    failed_worker_id: Some(remote_worker_id),
+                                };
+                            }
+                            Some(other) => {
+                                let reason = format!(
+                                    "unexpected event from shard {shard_idx} worker {remote_worker_id}: {other:?}"
+                                );
+                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                return ShardedAttemptOutcome::FallbackUnsharded {
+                                    reason,
+                                    failed_worker_id: Some(remote_worker_id),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            w0_ev = w0_rx.recv() => {
+                return handle_w0_terminal_event(
+                    state,
+                    tx,
+                    req.no_cache,
+                    action_key,
+                    secondary_key,
+                    inject_lto_off,
+                    &w0_job_id,
+                    &w0_worker_id,
+                    &mut pending_remote_shards,
+                    w0_ev,
+                )
+                .await;
+            }
+        }
+    }
+}
+
 async fn run_execute_task(
     state: Arc<CoordinatorState>,
     req: ExecuteRequest,
     action_key: String,
     tx: mpsc::Sender<Result<ExecuteEvent, Status>>,
 ) {
+    let sharding = analyze_cgu_sharding(&req);
+    let secondary_key = compute_sharded_action_key(&req);
+
     if !req.no_cache {
-        match state.action_cache.get(&action_key) {
-            Ok(Some(cached)) => match verify_and_pin_outputs(&state.cas, &cached.outputs) {
-                Ok(_pins) => {
-                    state.record_cache_hit();
-                    let cas = Arc::clone(&state.cas);
-                    let hot_cache = Arc::clone(&state.hot_cache);
-                    let outputs = cached.outputs.clone();
-                    let inline_blobs = tokio::task::spawn_blocking(move || {
-                        collect_inline_outputs_blocking(
-                            cas,
-                            hot_cache,
-                            &outputs,
-                            HashMap::new(),
-                            &HashSet::new(),
-                        )
-                    })
-                    .await
-                    .unwrap_or_default();
-                    let _ = send_completed_event(&tx, cached, inline_blobs, 0).await;
-                    return;
-                }
-                Err(_) => {
-                    let _ = state.action_cache.delete(&action_key);
-                    state.record_cache_miss();
-                }
-            },
-            Ok(None) => {
-                state.record_cache_miss();
+        match lookup_action_cache_entry(&state, &action_key, secondary_key.as_deref()).await {
+            Ok(Some((cached, inline_blobs))) => {
+                let _ = send_completed_event(&tx, cached, inline_blobs, 0, false).await;
+                return;
             }
+            Ok(None) => {}
             Err(e) => {
                 tracing::warn!(%action_key, error = %e, "action cache lookup failed");
             }
@@ -671,9 +1222,47 @@ async fn run_execute_task(
 
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
-    let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
+    let mut attempted_sharded = false;
 
-    'attempt: for attempt in 0..2 {
+    if sharding.eligible
+        && (state.config.cgu_shard_min_duration_ms == 0
+            || req.estimated_duration_ms >= state.config.cgu_shard_min_duration_ms)
+        && let Some(assignment) =
+            state.try_assign_sharded_job(&req, sharding.explicit_codegen_units)
+    {
+        match run_sharded_attempt(
+            &state,
+            &tx,
+            &req,
+            &action_key,
+            secondary_key.as_deref(),
+            sharding.inject_lto_off,
+            assignment,
+        )
+        .await
+        {
+            ShardedAttemptOutcome::Done | ShardedAttemptOutcome::ClientDisconnected => return,
+            ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id,
+            } => {
+                tracing::warn!(
+                    %action_key,
+                    ?failed_worker_id,
+                    %reason,
+                    "sharded attempt failed; falling back to single unsharded attempt"
+                );
+                last_failure_reason = Some(reason);
+                exclude_worker_id = failed_worker_id;
+                attempted_sharded = true;
+            }
+        }
+    }
+
+    let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
+    let start_attempt = if attempted_sharded { 1 } else { 0 };
+
+    'attempt: for attempt in start_attempt..2 {
         let queue_deadline =
             tokio::time::Instant::now() + Duration::from_millis(state.config.queue_wait_ms);
 
@@ -790,7 +1379,9 @@ async fn run_execute_task(
             }
         };
 
-        if !send_accepted_event(&tx, assigned.job_id.clone(), assigned.is_slow_spillover).await {
+        if !send_accepted_event(&tx, assigned.job_id.clone(), assigned.is_slow_spillover, false)
+            .await
+        {
             state
                 .cancel_job(&assigned.job_id, "client disconnected")
                 .await;
@@ -1050,6 +1641,7 @@ async fn run_execute_task(
                                     result,
                                     out_inline_blobs,
                                     duration_ms,
+                                    false,
                                 )
                                 .await;
                                 return;
@@ -1073,9 +1665,28 @@ async fn run_execute_task(
                             }
                         }
                     } else {
-                        let _ = send_completed_event(&tx, result, Vec::new(), duration_ms).await;
+                        let _ =
+                            send_completed_event(&tx, result, Vec::new(), duration_ms, false).await;
                         return;
                     }
+                }
+                Some(JobEvent::ShardCompleted(_) | JobEvent::ShardCompileError(_)) => {
+                    let reason = "worker sent sharded event for unsharded job".to_string();
+                    if attempt == 0 && !pipelined_emitted {
+                        tracing::warn!(
+                            %action_key,
+                            %worker_id,
+                            %reason,
+                            "worker protocol failure on unsharded job; retrying on another worker"
+                        );
+                        exclude_worker_id = Some(worker_id);
+                        last_failure_reason = Some(reason);
+                        continue 'attempt;
+                    }
+                    let _ =
+                        send_execute_event(&tx, execute_event::Event::UnavailableReason(reason))
+                            .await;
+                    return;
                 }
                 Some(JobEvent::Failed(reason)) => {
                     if attempt == 0 && !pipelined_emitted {
@@ -1220,9 +1831,23 @@ impl WorkerService for WorkerServiceImpl {
                                         "ignoring duplicate WorkerRegister on active session"
                                     );
                                 }
-                                Some(worker_to_coordinator::Msg::ShardCompleted(_))
-                                | Some(worker_to_coordinator::Msg::ShardCompileError(_))
-                                | None => {}
+                                Some(worker_to_coordinator::Msg::ShardCompleted(sc)) => {
+                                    let job_id = sc.job_id.clone();
+                                    state.finish_job(
+                                        session_id,
+                                        &job_id,
+                                        JobEvent::ShardCompleted(sc),
+                                    );
+                                }
+                                Some(worker_to_coordinator::Msg::ShardCompileError(ce)) => {
+                                    let job_id = ce.job_id.clone();
+                                    state.finish_job(
+                                        session_id,
+                                        &job_id,
+                                        JobEvent::ShardCompileError(ce),
+                                    );
+                                }
+                                None => {}
                             },
                             Ok(None) | Err(_) => break,
                         }
@@ -4143,5 +4768,109 @@ mod tests {
             }
             other => panic!("expected InstallToolchain, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn coordinator_dual_action_cache_lookup_prefers_k_normal_then_k_sharded() {
+        let coord = spawn_test_coordinator().await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let normal_bytes = b"normal-rlib-bytes";
+        let sharded_bytes = b"sharded-lto-off-rlib-bytes";
+        let normal_digest = blake3::hash(normal_bytes).to_hex().to_string();
+        let sharded_digest = blake3::hash(sharded_bytes).to_hex().to_string();
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&normal_digest), false, normal_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&sharded_digest), false, sharded_bytes, CAS_PIN_GRACE)
+            .unwrap();
+
+        let k_normal = "1".repeat(64);
+        let k_sharded = "2".repeat(64);
+        let k_missing = "3".repeat(64);
+
+        let sharded_result = ActionResult {
+            exit_code: 0,
+            stdout: b"sharded-out".to_vec(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "libfoo.rlib".to_string(),
+                digest: sharded_digest.clone(),
+                size_bytes: sharded_bytes.len() as u64,
+                is_executable: false,
+            }],
+        };
+        let normal_result = ActionResult {
+            exit_code: 0,
+            stdout: b"normal-out".to_vec(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "libfoo.rlib".to_string(),
+                digest: normal_digest.clone(),
+                size_bytes: normal_bytes.len() as u64,
+                is_executable: false,
+            }],
+        };
+
+        // 1. Both missing -> miss recorded once.
+        let miss_resp = client
+            .get_action_result(GetActionResultRequest {
+                action_key: k_missing.clone(),
+                secondary_action_key: Some(k_sharded.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!miss_resp.hit);
+        assert!(miss_resp.result.is_none());
+        assert_eq!(coord.state.cache_hits(), 0);
+        assert_eq!(coord.state.cache_misses(), 1);
+
+        // 2. Only K_sharded populated -> dual lookup hits K_sharded, records 1 hit.
+        coord
+            .state
+            .action_cache
+            .put(&k_sharded, &sharded_result)
+            .unwrap();
+        let sec_hit = client
+            .get_action_result(GetActionResultRequest {
+                action_key: k_normal.clone(),
+                secondary_action_key: Some(k_sharded.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(sec_hit.hit);
+        assert_eq!(sec_hit.result.unwrap().stdout, b"sharded-out");
+        assert_eq!(sec_hit.inline_blobs.len(), 1);
+        assert_eq!(sec_hit.inline_blobs[0].digest, sharded_digest);
+        assert_eq!(coord.state.cache_hits(), 1);
+        assert_eq!(coord.state.cache_misses(), 1);
+
+        // 3. Both K_normal and K_sharded populated -> prefers K_normal, records 1 hit.
+        coord
+            .state
+            .action_cache
+            .put(&k_normal, &normal_result)
+            .unwrap();
+        let pri_hit = client
+            .get_action_result(GetActionResultRequest {
+                action_key: k_normal.clone(),
+                secondary_action_key: Some(k_sharded.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(pri_hit.hit);
+        assert_eq!(pri_hit.result.unwrap().stdout, b"normal-out");
+        assert_eq!(pri_hit.inline_blobs.len(), 1);
+        assert_eq!(pri_hit.inline_blobs[0].digest, normal_digest);
+        assert_eq!(coord.state.cache_hits(), 2);
+        assert_eq!(coord.state.cache_misses(), 1);
     }
 }

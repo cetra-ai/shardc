@@ -14,12 +14,13 @@ use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::proto::{
     ActionResult, CancelJob, ClusterStatus, CoordinatorToWorker, ExecuteRequest, GlibcVersion,
-    InlineBlob, JobPipelinedMetadata, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
-    WorkerSummary, coordinator_to_worker,
+    InlineBlob, JobPipelinedMetadata, ShardCompileError, ShardCompleted, ToolchainInfo,
+    WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
+const LOCAL_FIRST_RATIO: f64 = 0.75;
 
 #[derive(Debug)]
 pub enum JobEvent {
@@ -29,6 +30,8 @@ pub enum JobEvent {
         inline_outputs: Vec<InlineBlob>,
         duration_ms: u64,
     },
+    ShardCompleted(ShardCompleted),
+    ShardCompileError(ShardCompileError),
     Failed(String),
 }
 
@@ -39,6 +42,27 @@ pub struct AssignedJob {
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
     pub is_slow_spillover: bool,
+}
+
+#[derive(Debug)]
+pub struct AssignedShard {
+    pub shard_index: u32,
+    pub job_id: String,
+    pub worker_id: String,
+    pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
+}
+
+#[derive(Debug)]
+pub struct ShardedAssignment {
+    pub parent_job_id: String,
+    pub shard_total: u32,
+    pub shards: Vec<AssignedShard>, // index 0 = W_0 (Assemble), 1..K-1 = Shards
+}
+
+pub fn effective_shard_speedup(k: usize) -> f64 {
+    const FRONTEND_FRACTION: f64 = 0.20;
+    1.0 / (FRONTEND_FRACTION + (1.0 - FRONTEND_FRACTION) / (k as f64))
 }
 
 #[derive(Debug)]
@@ -77,6 +101,7 @@ struct InFlightJob {
     session_id: u64,
     event_tx: mpsc::UnboundedSender<JobEvent>,
     pipelined_sent: u8,
+    is_sharded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -455,7 +480,7 @@ impl CoordinatorState {
             .values()
             .filter(|w| {
                 exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
-                    && matches_requirements(w, req, needs_glibc, requires_host_abi)
+                    && matches_requirements(w, req, needs_glibc, requires_host_abi, false)
             })
             .filter(|w| {
                 has_busy_match = true;
@@ -516,7 +541,6 @@ impl CoordinatorState {
                 .map(|w| w.worker_id.clone())
         };
 
-        const LOCAL_FIRST_RATIO: f64 = 0.75;
         if !free_candidates.is_empty() {
             enum CandidateOutcome {
                 Assign(String),
@@ -598,6 +622,7 @@ impl CoordinatorState {
                     session_id,
                     event_tx,
                     pipelined_sent: 0,
+                    is_sharded: false,
                 },
             );
             remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
@@ -665,6 +690,133 @@ impl CoordinatorState {
         }
     }
 
+    pub fn try_assign_sharded_job(
+        &self,
+        req: &ExecuteRequest,
+        explicit_codegen_units: Option<u32>,
+    ) -> Option<ShardedAssignment> {
+        if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
+            return None;
+        }
+        let needs_glibc = request_needs_glibc(req);
+        let requires_host_abi = request_requires_host_abi(req);
+
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if !inner.wait_queue.is_empty() {
+            return None;
+        }
+
+        let mut candidates: Vec<&WorkerSessionEntry> = inner
+            .workers
+            .values()
+            .filter(|w| {
+                matches_requirements(w, req, needs_glibc, requires_host_abi, true)
+                    && w.cpu_cores > 0
+                    && w.max_concurrent_jobs > 0
+                    && w.active_jobs.len() < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+            })
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            let sa = worker_effective_speed(a);
+            let sb = worker_effective_speed(b);
+            let fa = (a.max_concurrent_jobs.min(a.cpu_cores) as usize)
+                .saturating_sub(a.active_jobs.len());
+            let fb = (b.max_concurrent_jobs.min(b.cpu_cores) as usize)
+                .saturating_sub(b.active_jobs.len());
+            sb.total_cmp(&sa)
+                .then_with(|| fb.cmp(&fa))
+                .then_with(|| a.worker_id.cmp(&b.worker_id))
+        });
+
+        let mut max_k = candidates
+            .len()
+            .min(self.config.cgu_max_shards.clamp(2, 8) as usize);
+        if let Some(cgu) = explicit_codegen_units {
+            max_k = max_k.min(cgu as usize);
+        }
+        if max_k < 2 {
+            return None;
+        }
+
+        let speed_w0 = worker_effective_speed(candidates[0]);
+        if !speed_w0.is_finite() || speed_w0 <= 0.0 {
+            return None;
+        }
+
+        let mut best: Option<(usize, f64)> = None;
+        for k in 2..=max_k {
+            let speed_k = worker_effective_speed(candidates[k - 1]);
+            if !speed_k.is_finite() || speed_k <= 0.0 {
+                continue;
+            }
+            let agg_speed = effective_shard_speedup(k) * speed_k;
+            if agg_speed > speed_w0 {
+                match best {
+                    Some((_, best_agg)) if agg_speed <= best_agg => {}
+                    _ => best = Some((k, agg_speed)),
+                }
+            }
+        }
+        let (best_k, best_agg_speed) = best?;
+
+        if req.local_idle_slots > 0
+            && req.local_speed_score.is_finite()
+            && req.local_speed_score > 0.0
+        {
+            let threshold = req.local_speed_score * LOCAL_FIRST_RATIO;
+            if candidates[..best_k].iter().any(|w| w.has_calibrated_speed)
+                && best_agg_speed < threshold
+            {
+                return None;
+            }
+        }
+
+        let chosen_ids: Vec<String> = candidates[..best_k]
+            .iter()
+            .map(|w| w.worker_id.clone())
+            .collect();
+
+        let parent_job_id = Uuid::new_v4().to_string();
+        let mut shards = Vec::with_capacity(best_k);
+        for (idx, wid) in chosen_ids.into_iter().enumerate() {
+            let job_id = if idx == 0 {
+                parent_job_id.clone()
+            } else {
+                Uuid::new_v4().to_string()
+            };
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let worker = inner.workers.get_mut(&wid).expect("chosen worker exists");
+            worker.active_jobs.insert(job_id.clone());
+            let worker_id = worker.worker_id.clone();
+            let session_id = worker.session_id;
+            let worker_tx = worker.tx.clone();
+            inner.in_flight_jobs.insert(
+                job_id.clone(),
+                InFlightJob {
+                    worker_id: worker_id.clone(),
+                    session_id,
+                    event_tx,
+                    pipelined_sent: 0,
+                    is_sharded: true,
+                },
+            );
+            shards.push(AssignedShard {
+                shard_index: idx as u32,
+                job_id,
+                worker_id,
+                worker_tx,
+                event_rx,
+            });
+        }
+
+        Some(ShardedAssignment {
+            parent_job_id,
+            shard_total: best_k as u32,
+            shards,
+        })
+    }
+
     pub fn emit_pipelined_metadata(&self, session_id: u64, pm: JobPipelinedMetadata) {
         let event_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
@@ -703,13 +855,17 @@ impl CoordinatorState {
                 return;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
-            let throughput_sample = match &event {
-                JobEvent::Completed {
-                    result,
-                    duration_ms,
-                    ..
-                } if result.exit_code == 0 && *duration_ms >= 50 => Some(*duration_ms as f64),
-                _ => None,
+            let throughput_sample = if job.is_sharded {
+                None
+            } else {
+                match &event {
+                    JobEvent::Completed {
+                        result,
+                        duration_ms,
+                        ..
+                    } if result.exit_code == 0 && *duration_ms >= 50 => Some(*duration_ms as f64),
+                    _ => None,
+                }
             };
             let mut updated_worker = false;
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
@@ -903,6 +1059,7 @@ fn worker_matches_spec(
     client_glibc: Option<&GlibcVersion>,
     needs_glibc: bool,
     requires_host_abi: bool,
+    require_cgu_sharding: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -920,6 +1077,7 @@ fn worker_matches_spec(
             && (!requires_host_abi || tc.host_triple == host_triple)
             && tc.llvm_version == llvm_version
             && tc.target_triples.iter().any(|t| t == target_triple)
+            && (!require_cgu_sharding || tc.cgu_sharding_supported)
     })
 }
 
@@ -928,6 +1086,7 @@ fn matches_requirements(
     req: &ExecuteRequest,
     needs_glibc: bool,
     requires_host_abi: bool,
+    require_cgu_sharding: bool,
 ) -> bool {
     worker_matches_spec(
         worker,
@@ -939,6 +1098,7 @@ fn matches_requirements(
         req.client_glibc.as_ref(),
         needs_glibc,
         requires_host_abi,
+        require_cgu_sharding,
     )
 }
 
@@ -957,6 +1117,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             waiter.client_glibc.as_ref(),
             waiter.needs_glibc,
             waiter.requires_host_abi,
+            false,
         )
 }
 
@@ -1026,5 +1187,215 @@ fn remove_waiter_and_maybe_wake(
         && !inner.wait_queue.is_empty()
     {
         wake_eligible_waiters_locked(inner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::PROTOCOL_VERSION;
+    use tempfile::TempDir;
+
+    fn test_state() -> (TempDir, Arc<CoordinatorState>) {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        (dir, state)
+    }
+
+    fn sharding_toolchain(supported: bool) -> ToolchainInfo {
+        ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["aarch64-apple-darwin".to_string()],
+            cgu_sharding_supported: supported,
+        }
+    }
+
+    fn sharding_request() -> ExecuteRequest {
+        ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: "21.1".to_string(),
+            normalized_args: vec![
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "/__many_rusts__/src/lib.rs".to_string(),
+            ],
+            normalized_env: Vec::new(),
+            input_manifest: Vec::new(),
+            no_cache: false,
+            client_glibc: None,
+            local_idle_slots: 0,
+            rustup_toolchain_hint: None,
+            local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
+            estimated_duration_ms: 5000,
+            allow_cgu_sharding: true,
+        }
+    }
+
+    fn register_test_worker(
+        state: &CoordinatorState,
+        worker_id: &str,
+        cpu_cores: u32,
+        max_concurrent_jobs: u32,
+        speed_score: f64,
+        cgu_sharding_supported: bool,
+    ) -> (u64, mpsc::Receiver<Result<CoordinatorToWorker, Status>>) {
+        let session_id = state.alloc_session_id();
+        let (tx, rx) = mpsc::channel(32);
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        state.register_worker(
+            session_id,
+            WorkerRegister {
+                worker_id: worker_id.to_string(),
+                cpu_cores,
+                max_concurrent_jobs,
+                toolchains: vec![sharding_toolchain(cgu_sharding_supported)],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score,
+                rtt_ms: 0.0,
+            },
+            tx,
+            shutdown_tx,
+        );
+        (session_id, rx)
+    }
+
+    #[test]
+    fn coordinator_sharded_assignment_respects_queue_budget_speed_floor_and_cgu_cap() {
+        let (_dir, state) = test_state();
+        let req = sharding_request();
+
+        // 1. Heterogeneous speed floor:
+        // W_0 = 10.0, W_1 = 5.0 -> 1.6667 * 5.0 = 8.33 < 10.0 -> None
+        let (s0, _rx0) = register_test_worker(&state, "w0", 4, 4, 10.0, true);
+        let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 5.0, true);
+        assert!(state.try_assign_sharded_job(&req, None).is_none());
+
+        // Update W_1 to 7.0 -> 1.6667 * 7.0 = 11.67 > 10.0 -> Some(K = 2)
+        state.unregister_worker_session("w1", s1);
+        let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 7.0, true);
+
+        // 2. Non-empty wait_queue blocks sharding (None).
+        {
+            let waiter = state.register_queue_waiter(&req, None);
+            assert!(state.try_assign_sharded_job(&req, None).is_none());
+            drop(waiter);
+        }
+
+        // 3. cgu_sharding_supported = false workers are excluded.
+        let (s_no_cgu, _rx_no_cgu) = register_test_worker(&state, "w-nocgu", 8, 8, 20.0, false);
+        let assigned = state
+            .try_assign_sharded_job(&req, None)
+            .expect("should shard across w0 and w1, ignoring w-nocgu");
+        assert_eq!(assigned.shard_total, 2);
+        assert_eq!(assigned.shards.len(), 2);
+        assert_eq!(assigned.shards[0].worker_id, "w0");
+        assert_eq!(assigned.shards[1].worker_id, "w1");
+        assert_eq!(assigned.shards[0].job_id, assigned.parent_job_id);
+        assert_ne!(assigned.shards[1].job_id, assigned.parent_job_id);
+
+        // 4. Sharded finish_job does NOT update worker.job_ms_ewma or cluster_job_ms_ewma.
+        state.finish_job(
+            s0,
+            &assigned.shards[0].job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: Vec::new(),
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 1200,
+            },
+        );
+        state.finish_job(
+            s1,
+            &assigned.shards[1].job_id,
+            JobEvent::ShardCompleted(ShardCompleted {
+                job_id: assigned.shards[1].job_id.clone(),
+                shard_index: 1,
+                all_cgu_names: vec!["cgu0".to_string()],
+                artifacts: Vec::new(),
+                inline_outputs: Vec::new(),
+                duration_ms: 900,
+            }),
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(inner.cluster_job_ms_ewma.is_none());
+            assert!(inner.workers["w0"].job_ms_ewma.is_none());
+            assert!(inner.workers["w1"].job_ms_ewma.is_none());
+        }
+        state.unregister_worker_session("w-nocgu", s_no_cgu);
+
+        // 5. explicit_codegen_units = Some(2) caps 4 idle workers to K = 2.
+        let (s2, _rx2) = register_test_worker(&state, "w2", 4, 4, 8.0, true);
+        let (s3, _rx3) = register_test_worker(&state, "w3", 4, 4, 9.0, true);
+        let capped = state
+            .try_assign_sharded_job(&req, Some(2))
+            .expect("4 workers with cgu=2 should assign K=2");
+        assert_eq!(capped.shard_total, 2);
+        assert_eq!(capped.shards[0].worker_id, "w0");
+        assert_eq!(capped.shards[1].worker_id, "w3");
+        for shard in &capped.shards {
+            let sid = if shard.worker_id == "w0" { s0 } else { s3 };
+            state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+
+        // 6. Worker budget cap (max_concurrent_jobs = 4, cpu_cores = 2, active_jobs.len() == 2)
+        // excludes worker from sharding.
+        state.unregister_worker_session("w1", s1);
+        state.unregister_worker_session("w2", s2);
+        state.unregister_worker_session("w3", s3);
+        let (_s_cap, _rx_cap) = register_test_worker(&state, "w-capped", 2, 4, 10.0, true);
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let w = inner.workers.get_mut("w-capped").unwrap();
+            w.active_jobs.insert("j1".to_string());
+            w.active_jobs.insert("j2".to_string());
+        }
+        // Only w0 has budget (w-capped is at 2/min(4,2)), so < 2 eligible workers -> None.
+        assert!(state.try_assign_sharded_job(&req, None).is_none());
+
+        // Free one slot on w-capped (1/2) -> now 2 eligible workers -> Some(K=2).
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner
+                .workers
+                .get_mut("w-capped")
+                .unwrap()
+                .active_jobs
+                .remove("j2");
+        }
+
+        // 7. Local-First check returns None when aggregate sharded speed < local_speed_score * 0.75.
+        // Here w0=10.0, w-capped=10.0 -> effective_shard_speedup(2)*10.0 = 16.6667.
+        // With local_speed_score = 30.0 (threshold = 22.5), 16.67 < 22.5 -> None.
+        let mut local_faster_req = sharding_request();
+        local_faster_req.local_idle_slots = 2;
+        local_faster_req.local_speed_score = 30.0;
+        assert!(state.try_assign_sharded_job(&local_faster_req, None).is_none());
+
+        // With local_speed_score = 20.0 (threshold = 15.0), 16.67 >= 15.0 -> Some(K=2).
+        local_faster_req.local_speed_score = 20.0;
+        let ok = state
+            .try_assign_sharded_job(&local_faster_req, None)
+            .expect("should pass local-first when agg_speed >= 0.75 * local_speed_score");
+        assert_eq!(ok.shard_total, 2);
     }
 }
