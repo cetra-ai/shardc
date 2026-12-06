@@ -5,7 +5,8 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::cas::{CasBlobKey, CasError, CasStore, PinGuard, decompress_chunk, encode_blob_chunks};
@@ -730,11 +731,10 @@ pub async fn serve_coordinator_on_listener(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
-    let incoming = TcpListenerStream::new(listener);
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     tonic::transport::Server::builder()
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
         .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
-        .tcp_nodelay(true)
         .add_service(cas_svc)
         .add_service(exec_svc)
         .add_service(worker_svc)

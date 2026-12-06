@@ -87,7 +87,7 @@ impl OutputUploader for GrpcOutputUploader {
             .into_inner();
 
         let mut seen_missing = HashSet::new();
-        let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
+        let mut to_upload = Vec::with_capacity(missing_resp.missing_digests.len());
         for digest in missing_resp.missing_digests {
             if !seen_missing.insert(digest.clone()) {
                 continue;
@@ -95,6 +95,12 @@ impl OutputUploader for GrpcOutputUploader {
             let Some(data) = blob_map.remove(&digest) else {
                 anyhow::bail!("coordinator reported unknown missing digest {digest}");
             };
+            to_upload.push((digest, data));
+        }
+        drop(blob_map);
+
+        let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
+        for (digest, data) in to_upload {
             while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                 join_set
                     .join_next()
@@ -107,8 +113,11 @@ impl OutputUploader for GrpcOutputUploader {
                 let d = digest.clone();
                 let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
                     .await
-                    .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed: {e}"))??;
-                task_client.upload_blob(tokio_stream::iter(chunks)).await?;
+                    .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
+                task_client
+                    .upload_blob(tokio_stream::iter(chunks))
+                    .await
+                    .map_err(|status| anyhow::anyhow!("UploadBlob failed for {digest}: {status}"))?;
                 Ok(())
             });
         }

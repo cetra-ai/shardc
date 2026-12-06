@@ -1080,20 +1080,20 @@ async fn upload_missing_blobs_from_paths(
     missing_digests: &[String],
 ) -> Result<(), UploadError> {
     let mut seen = HashSet::with_capacity(missing_digests.len());
-    let mut unique_digests = Vec::with_capacity(missing_digests.len());
+    let mut upload_items = Vec::with_capacity(missing_digests.len());
     for digest in missing_digests {
         if seen.insert(digest.clone()) {
-            unique_digests.push(digest.clone());
+            let Some(path) = input_blob_paths.get(digest).cloned() else {
+                return Err(UploadError::Other(format!(
+                    "missing local path for input digest {digest}"
+                )));
+            };
+            upload_items.push((digest.clone(), path));
         }
     }
 
     let mut join_set: JoinSet<Result<(), UploadError>> = JoinSet::new();
-    for digest in unique_digests {
-        let Some(path) = input_blob_paths.get(&digest).cloned() else {
-            return Err(UploadError::Other(format!(
-                "missing local path for input digest {digest}"
-            )));
-        };
+    for (digest, path) in upload_items {
 
         while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
             join_set
