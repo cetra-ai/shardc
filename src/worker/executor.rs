@@ -263,6 +263,59 @@ pub(crate) fn normalize_worker_stderr(stderr_raw: &[u8], sandbox_root_str: &str)
     out
 }
 
+fn collect_shard_env_dep_lines(
+    emit_dir: &Path,
+    sandbox_root_str: &str,
+) -> Result<Vec<String>, String> {
+    let mut d_files: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(emit_dir).follow_links(false) {
+        let entry = entry.map_err(|e| format!("failed walking emit_dir: {e}"))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if entry.path().to_string_lossy().ends_with(".d") {
+            d_files.push(entry.path().to_path_buf());
+        }
+    }
+    d_files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    if d_files.is_empty() {
+        return Err(
+            "shard missing expected .d dep-info file for env-dep verification".to_string(),
+        );
+    }
+
+    let escaped_sandbox = sandbox_root_str.replace(' ', "\\ ");
+    let mut seen = HashSet::new();
+    let mut lines = Vec::new();
+    for path in d_files {
+        let data = std::fs::read(&path)
+            .map_err(|e| format!("failed reading shard dep-info {}: {e}", path.display()))?;
+        for raw_line in data.split(|&b| b == b'\n') {
+            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if !line.starts_with(b"# env-dep:") {
+                continue;
+            }
+            let mut normalized = replace_bytes(
+                line,
+                escaped_sandbox.as_bytes(),
+                CANONICAL_PREFIX.as_bytes(),
+            );
+            normalized = replace_bytes(
+                &normalized,
+                sandbox_root_str.as_bytes(),
+                CANONICAL_PREFIX.as_bytes(),
+            );
+            let line_str = String::from_utf8(normalized).map_err(|e| {
+                format!("non-UTF-8 # env-dep: line in {}: {e}", path.display())
+            })?;
+            if seen.insert(line_str.clone()) {
+                lines.push(line_str);
+            }
+        }
+    }
+    Ok(lines)
+}
+
 async fn collect_shard_blob(
     shard_dir: &Path,
     filename: &str,
@@ -370,10 +423,19 @@ impl Executor for LocalProcessExecutor {
             .map(|arg| arg.replace(CANONICAL_PREFIX, sandbox_root_str))
             .collect();
 
-        let mut final_args = Vec::with_capacity(expanded_args.len() + 6);
+        let override_args = ctx
+            .shard_execution
+            .as_ref()
+            .map_or(0, |s| s.remap_overrides.len() * 2);
+        let mut final_args = Vec::with_capacity(expanded_args.len() + 6 + override_args);
         final_args.push("--remap-path-prefix".to_string());
         final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
         if let Some(ref shard_cfg) = ctx.shard_execution {
+            for (from_canonical, to) in &shard_cfg.remap_overrides {
+                let expanded_from = from_canonical.replace(CANONICAL_PREFIX, sandbox_root_str);
+                final_args.push("--remap-path-prefix".to_string());
+                final_args.push(format!("{expanded_from}={to}"));
+            }
             final_args.push("-Z".to_string());
             final_args.push(format!("codegen-backend={}", shard_cfg.plugin_path.display()));
             if shard_cfg.inject_lto_off {
@@ -709,6 +771,7 @@ impl Executor for LocalProcessExecutor {
         if let Some(ShardExecutionConfig {
             shard_index,
             shard_total,
+            collect_env_deps,
             role: ShardExecutionRole::Shard { ref shard_dir },
             ..
         }) = ctx.shard_execution
@@ -826,11 +889,20 @@ impl Executor for LocalProcessExecutor {
                 }
             }
 
+            let env_dep_lines = if collect_env_deps {
+                match collect_shard_env_dep_lines(&ctx.sandbox.emit_dir, sandbox_root_str) {
+                    Ok(lines) => lines,
+                    Err(err) => return ExecutionOutcome::ExecutionError(err),
+                }
+            } else {
+                Vec::new()
+            };
+
             return ExecutionOutcome::ShardCompleted {
                 all_cgu_names: manifest.all_cgu_names,
                 artifacts,
                 inline_outputs,
-                env_dep_lines: Vec::new(),
+                env_dep_lines,
             };
         }
 
@@ -2040,5 +2112,228 @@ mod tests {
             }
             other => panic!("expected ShardCompleted, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn executor_shard_collect_env_dep_lines_normalizes_paths_and_requires_d_file() {
+        let dir = TempDir::new().unwrap();
+        let emit_dir = dir.path().join("emit");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        let sandbox_root = "/tmp/my sandbox/job_1";
+
+        // 1. Missing .d file -> Err
+        let err = collect_shard_env_dep_lines(&emit_dir, sandbox_root).unwrap_err();
+        assert!(
+            err.contains("missing expected .d dep-info file"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Multiple .d files (sorted), space-escaped + raw sandbox paths, CRLF, and dedup
+        std::fs::write(
+            emit_dir.join("a.d"),
+            concat!(
+                "/tmp/my\\ sandbox/job_1/emit/foo.d: /tmp/my\\ sandbox/job_1/src/main.rs\n",
+                "# env-dep:FOO=/tmp/my\\ sandbox/job_1/out/gen\r\n",
+                "# env-dep:ABSENT\n",
+                "# env-dep:RAW=/tmp/my sandbox/job_1/src/asset.txt\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            emit_dir.join("b.d"),
+            concat!(
+                "# env-dep:ABSENT\n",
+                "# env-dep:SECOND=val\n",
+            ),
+        )
+        .unwrap();
+        // Non-.d files are ignored.
+        std::fs::write(emit_dir.join("other.txt"), "# env-dep:IGNORED=1\n").unwrap();
+
+        let lines = collect_shard_env_dep_lines(&emit_dir, sandbox_root).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                format!("# env-dep:FOO={CANONICAL_PREFIX}/out/gen"),
+                "# env-dep:ABSENT".to_string(),
+                format!("# env-dep:RAW={CANONICAL_PREFIX}/src/asset.txt"),
+                "# env-dep:SECOND=val".to_string(),
+            ]
+        );
+
+        // 3. Invalid UTF-8 in # env-dep: line -> Err
+        std::fs::write(emit_dir.join("c.d"), b"# env-dep:BAD=\xff\xfe\n").unwrap();
+        let utf8_err = collect_shard_env_dep_lines(&emit_dir, sandbox_root).unwrap_err();
+        assert!(
+            utf8_err.contains("non-UTF-8 # env-dep: line"),
+            "unexpected utf8 error: {utf8_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_shard_applies_remap_overrides_before_user_args_and_collects_env_deps() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let plugin_path = dir.path().join("libmany_rusts_codegen.so");
+        std::fs::write(&plugin_path, b"stub").unwrap();
+
+        let args_record = dir.path().join("recorded_args.txt");
+        let fake_rustc = dir.path().join("fake_rustc.sh");
+        std::fs::write(
+            &fake_rustc,
+            format!(
+                concat!(
+                    "#!/bin/sh\nset -e\n",
+                    ": > \"{args_record}\"\n",
+                    "for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{args_record}\"; done\n",
+                    "printf 'obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_1.o\"\n",
+                    "printf 'VERSION\\t1\\nSHARD\\t1\\t2\\nALL_CGU\\tcgu_0\\nALL_CGU\\tcgu_1\\n",
+                    "MODULE\\tcgu_1\\tcgu_1.o\\t\\t\\n' > \"$MANY_RUSTS_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
+                    "printf '# env-dep:OUT_DIR='\"$PWD\"'/../out/build\\n# env-dep:ONLY_LOCAL\\n' > \"$PWD/../emit/app.d\"\n",
+                ),
+                args_record = args_record.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_shard_remap", &[]).unwrap();
+        let sb_root = sb.job_dir.to_string_lossy().to_string();
+        let shard_dir = TempDir::new_in(&mgr.work_dir).unwrap();
+        let sentinel_path = sb.job_dir.join("cgu_plugin.sentinel");
+        let uploader = Arc::new(BatchTrackingUploader::default());
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+
+        let out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_shard_remap".to_string(),
+                    rustc_bin: fake_rustc.clone(),
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--remap-path-prefix".to_string(),
+                        "/user/from=/user/to".to_string(),
+                        "--".to_string(),
+                        "src/main.rs".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: Some(ShardExecutionConfig {
+                        plugin_path: plugin_path.clone(),
+                        shard_index: 1,
+                        shard_total: 2,
+                        inject_lto_off: true,
+                        sentinel_path,
+                        remap_overrides: vec![
+                            (format!("{CANONICAL_PREFIX}/src"), "/client/src".to_string()),
+                            (format!("{CANONICAL_PREFIX}/out"), "/client/out".to_string()),
+                        ],
+                        collect_env_deps: true,
+                        role: ShardExecutionRole::Shard {
+                            shard_dir: shard_dir.path().to_path_buf(),
+                        },
+                    }),
+                },
+                rx,
+                uploader,
+            )
+            .await;
+
+        match out {
+            ExecutionOutcome::ShardCompleted { env_dep_lines, .. } => {
+                assert_eq!(
+                    env_dep_lines,
+                    vec![
+                        format!("# env-dep:OUT_DIR={CANONICAL_PREFIX}/src/../out/build"),
+                        "# env-dep:ONLY_LOCAL".to_string(),
+                    ]
+                );
+            }
+            other => panic!("expected ShardCompleted, got {other:?}"),
+        }
+
+        let recorded: Vec<String> = std::fs::read_to_string(&args_record)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{sb_root}={CANONICAL_PREFIX}"),
+                "--remap-path-prefix".to_string(),
+                format!("{sb_root}/src=/client/src"),
+                "--remap-path-prefix".to_string(),
+                format!("{sb_root}/out=/client/out"),
+                "-Z".to_string(),
+                format!("codegen-backend={}", plugin_path.display()),
+                "-C".to_string(),
+                "lto=off".to_string(),
+                "--remap-path-prefix".to_string(),
+                "/user/from=/user/to".to_string(),
+                "--".to_string(),
+                "src/main.rs".to_string(),
+            ]
+        );
+
+        // Missing .d when collect_env_deps = true -> ExecutionError
+        let fake_rustc_no_d = dir.path().join("fake_rustc_no_d.sh");
+        std::fs::write(
+            &fake_rustc_no_d,
+            concat!(
+                "#!/bin/sh\nset -e\n",
+                "printf 'obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_1.o\"\n",
+                "printf 'VERSION\\t1\\nSHARD\\t1\\t2\\nALL_CGU\\tcgu_0\\nALL_CGU\\tcgu_1\\n",
+                "MODULE\\tcgu_1\\tcgu_1.o\\t\\t\\n' > \"$MANY_RUSTS_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc_no_d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sb2 = mgr.materialize("job_shard_no_d", &[]).unwrap();
+        let shard_dir2 = TempDir::new_in(&mgr.work_dir).unwrap();
+        let sentinel2 = sb2.job_dir.join("cgu_plugin.sentinel");
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        let out2 = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_shard_no_d".to_string(),
+                    rustc_bin: fake_rustc_no_d,
+                    sandbox: sb2,
+                    normalized_args: Vec::new(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: Some(ShardExecutionConfig {
+                        plugin_path,
+                        shard_index: 1,
+                        shard_total: 2,
+                        inject_lto_off: false,
+                        sentinel_path: sentinel2,
+                        remap_overrides: Vec::new(),
+                        collect_env_deps: true,
+                        role: ShardExecutionRole::Shard {
+                            shard_dir: shard_dir2.path().to_path_buf(),
+                        },
+                    }),
+                },
+                rx2,
+                Arc::new(BatchTrackingUploader::default()),
+            )
+            .await;
+        assert!(
+            matches!(out2, ExecutionOutcome::ExecutionError(ref msg) if msg.contains("missing expected .d dep-info file")),
+            "expected ExecutionError for missing .d, got {out2:?}"
+        );
     }
 }

@@ -19,12 +19,12 @@ use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
-    JobPipelinedMetadata, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
-    ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
-    coordinator_to_worker, worker_to_coordinator,
+    CANONICAL_PREFIX, DeliverShardObjects, DownloadBlobRequest, ExecuteRequest,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind,
+    JobCompleted, JobExecutionError, JobPipelinedMetadata, MAX_CONCURRENT_CAS_TRANSFERS,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted,
+    ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister,
+    WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
@@ -1114,6 +1114,8 @@ struct ValidatedShardSpec {
     shard_total: u32,
     role: ValidatedShardRole,
     inject_lto_off: bool,
+    remap_overrides: Vec<(String, String)>,
+    collect_env_deps: bool,
 }
 
 fn validate_shard_spec(
@@ -1162,11 +1164,29 @@ fn validate_shard_spec(
             return Err(format!("invalid ShardSpec role={}", spec.role));
         }
     };
+    let mut remap_overrides = Vec::with_capacity(spec.remap_overrides.len());
+    for r in spec.remap_overrides {
+        if !r.from_canonical.starts_with(CANONICAL_PREFIX) {
+            return Err(format!(
+                "invalid ShardSpec RemapOverride from_canonical {:?} (must start with {CANONICAL_PREFIX})",
+                r.from_canonical
+            ));
+        }
+        if r.from_canonical.contains('=') {
+            return Err(format!(
+                "invalid ShardSpec RemapOverride from_canonical {:?} (must not contain '=')",
+                r.from_canonical
+            ));
+        }
+        remap_overrides.push((r.from_canonical, r.to));
+    }
     Ok(ValidatedShardSpec {
         shard_index: spec.shard_index,
         shard_total: spec.shard_total,
         role,
         inject_lto_off: spec.inject_lto_off,
+        remap_overrides,
+        collect_env_deps: spec.collect_env_deps,
     })
 }
 
@@ -1836,8 +1856,8 @@ async fn run_assigned_job(
                     shard_total: spec.shard_total,
                     inject_lto_off: spec.inject_lto_off,
                     sentinel_path,
-                    remap_overrides: Vec::new(),
-                    collect_env_deps: false,
+                    remap_overrides: spec.remap_overrides,
+                    collect_env_deps: spec.collect_env_deps,
                     role: ShardExecutionRole::Shard {
                         shard_dir: shard_dir_path,
                     },
@@ -3014,5 +3034,78 @@ mod tests {
         drop(guard2);
         assert!(!mailboxes.lock().expect("lock").contains_key("job-assemble-2"));
         assert!(mb_rx2.recv().await.is_none());
+    }
+
+    #[test]
+    fn worker_validate_shard_spec_validates_remap_overrides() {
+        use crate::proto::RemapOverride;
+
+        let valid = validate_shard_spec(
+            "job-1",
+            ShardSpec {
+                shard_index: 1,
+                shard_total: 2,
+                role: ShardRole::Shard as i32,
+                inject_lto_off: true,
+                parent_job_id: "parent-1".to_string(),
+                remap_overrides: vec![
+                    RemapOverride {
+                        from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                        to: "/client/src".to_string(),
+                    },
+                    RemapOverride {
+                        from_canonical: format!("{CANONICAL_PREFIX}/out"),
+                        to: "/client/out".to_string(),
+                    },
+                ],
+                collect_env_deps: true,
+            },
+            false,
+        )
+        .expect("valid ShardSpec");
+        assert!(valid.collect_env_deps);
+        assert_eq!(
+            valid.remap_overrides,
+            vec![
+                (format!("{CANONICAL_PREFIX}/src"), "/client/src".to_string()),
+                (format!("{CANONICAL_PREFIX}/out"), "/client/out".to_string()),
+            ]
+        );
+
+        let missing_prefix = validate_shard_spec(
+            "job-1",
+            ShardSpec {
+                shard_index: 1,
+                shard_total: 2,
+                role: ShardRole::Shard as i32,
+                inject_lto_off: false,
+                parent_job_id: "parent-1".to_string(),
+                remap_overrides: vec![RemapOverride {
+                    from_canonical: "/other/src".to_string(),
+                    to: "/client/src".to_string(),
+                }],
+                collect_env_deps: false,
+            },
+            false,
+        );
+        assert!(missing_prefix.is_err());
+
+        let with_equals = validate_shard_spec(
+            "job-1",
+            ShardSpec {
+                shard_index: 1,
+                shard_total: 2,
+                role: ShardRole::Shard as i32,
+                inject_lto_off: false,
+                parent_job_id: "parent-1".to_string(),
+                remap_overrides: vec![RemapOverride {
+                    from_canonical: format!("{CANONICAL_PREFIX}/src=bad"),
+                    to: "/client/src".to_string(),
+                }],
+                collect_env_deps: false,
+            },
+            false,
+        );
+        assert!(with_equals.is_err());
     }
 }
