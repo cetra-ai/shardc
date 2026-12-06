@@ -677,6 +677,8 @@ async fn run_wrap_inner(
             let mut hedge_cancel_tx = Some(hedge_cancel_tx);
             let (spillover_tx, spillover_rx) = tokio::sync::oneshot::channel::<()>();
             let mut spillover_tx = Some(spillover_tx);
+            let (estimate_tx, estimate_rx) = tokio::sync::oneshot::channel::<u64>();
+            let mut estimate_tx = Some(estimate_tx);
             let mut hedge_done = false;
             let mut remote_fut = Box::pin(dc.execute_remote_streaming(
                 &config.client.coordinator_url,
@@ -697,6 +699,7 @@ async fn run_wrap_inner(
                 hedge_delay,
                 hedge_cancel_rx,
                 spillover_rx,
+                estimate_rx,
                 Arc::clone(&hedge_started),
             ));
 
@@ -730,7 +733,11 @@ async fn run_wrap_inner(
                                     }
                                 }
                             }
-                            Some(ExecuteRemoteStreamEvent::EstimatedDuration(_)) => {}
+                            Some(ExecuteRemoteStreamEvent::EstimatedDuration(est_ms)) => {
+                                if let Some(tx) = estimate_tx.take() {
+                                    let _ = tx.send(est_ms);
+                                }
+                            }
                             None => {
                                 stream_closed = true;
                             }
@@ -1423,10 +1430,29 @@ fn promote_speculative_result(
 }
 
 const SPILLOVER_HEDGE_FLOOR: Duration = Duration::from_millis(200);
+const ADAPTIVE_HEDGE_MIN_MS: u64 = 400;
+const ADAPTIVE_HEDGE_MAX_MS: u64 = 5_000;
+
+fn compute_adaptive_hedge_delay(base_delay_ms: u64, estimated_duration_ms: u64) -> Duration {
+    if estimated_duration_ms == 0 {
+        return Duration::from_millis(base_delay_ms);
+    }
+    let scaled = ((estimated_duration_ms as f64) * 1.25).round() as u64;
+    let low = ADAPTIVE_HEDGE_MIN_MS.min(base_delay_ms);
+    let high = ADAPTIVE_HEDGE_MAX_MS.max(base_delay_ms);
+    Duration::from_millis(scaled.clamp(low, high))
+}
 
 async fn recv_signal(rx: tokio::sync::oneshot::Receiver<()>) {
     if rx.await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+async fn recv_u64_signal(rx: tokio::sync::oneshot::Receiver<u64>) -> u64 {
+    match rx.await {
+        Ok(val) => val,
+        Err(_) => std::future::pending::<u64>().await,
     }
 }
 
@@ -1442,28 +1468,41 @@ async fn run_speculative_local(
     hedge_delay: Duration,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
     spillover_rx: tokio::sync::oneshot::Receiver<()>,
+    estimate_rx: tokio::sync::oneshot::Receiver<u64>,
     hedge_started: Arc<AtomicBool>,
 ) -> anyhow::Result<SpeculativeCompileResult> {
     let cancel_fut = recv_signal(cancel_rx);
     tokio::pin!(cancel_fut);
     let spillover_fut = recv_signal(spillover_rx);
     tokio::pin!(spillover_fut);
+    let estimate_fut = recv_u64_signal(estimate_rx);
+    tokio::pin!(estimate_fut);
 
     let started_at = tokio::time::Instant::now();
-    tokio::select! {
-        biased;
-        _ = &mut cancel_fut => {
-            anyhow::bail!("hedge cancelled before delay");
-        }
-        _ = tokio::time::sleep(hedge_delay) => {}
-        _ = &mut spillover_fut => {
-            let floor_deadline = started_at + hedge_delay.min(SPILLOVER_HEDGE_FLOOR);
-            tokio::select! {
-                biased;
-                _ = &mut cancel_fut => {
-                    anyhow::bail!("hedge cancelled before spillover floor");
+    let base_delay_ms = u64::try_from(hedge_delay.as_millis()).unwrap_or(u64::MAX);
+    let mut estimate_applied = false;
+    let mut delay_sleep = Box::pin(tokio::time::sleep_until(started_at + hedge_delay));
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut cancel_fut => {
+                anyhow::bail!("hedge cancelled before delay");
+            }
+            _ = &mut delay_sleep => break,
+            est_ms = &mut estimate_fut, if !estimate_applied => {
+                estimate_applied = true;
+                let adapted = compute_adaptive_hedge_delay(base_delay_ms, est_ms);
+                delay_sleep.as_mut().reset(started_at + adapted);
+            }
+            _ = &mut spillover_fut => {
+                let floor_deadline = started_at + hedge_delay.min(SPILLOVER_HEDGE_FLOOR);
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        anyhow::bail!("hedge cancelled before spillover floor");
+                    }
+                    _ = tokio::time::sleep_until(floor_deadline) => break,
                 }
-                _ = tokio::time::sleep_until(floor_deadline) => {}
             }
         }
     }
@@ -3591,5 +3630,34 @@ mod tests {
             "/work/target/debug/deps/libfoo.rmeta",
         );
         assert_eq!(String::from_utf8(stripped_no_trail).unwrap(), link_line);
+    }
+
+    #[test]
+    fn wrap_compute_adaptive_hedge_delay_scales_and_clamps() {
+        assert_eq!(
+            compute_adaptive_hedge_delay(1_500, 0),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            compute_adaptive_hedge_delay(1_500, 100),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            compute_adaptive_hedge_delay(1_500, 1_000),
+            Duration::from_millis(1_250)
+        );
+        assert_eq!(
+            compute_adaptive_hedge_delay(1_500, 10_000),
+            Duration::from_millis(5_000)
+        );
+        // Explicit user override outside [400, 5000] widens the clamp range.
+        assert_eq!(
+            compute_adaptive_hedge_delay(100, 50),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            compute_adaptive_hedge_delay(8_000, 10_000),
+            Duration::from_millis(8_000)
+        );
     }
 }

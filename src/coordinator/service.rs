@@ -15,7 +15,9 @@ use crate::cas::{
     inline_blob_from_hot_chunks,
 };
 use crate::config::Config;
-use crate::coordinator::state::{AssignDecision, AssignedJob, CoordinatorState, JobEvent};
+use crate::coordinator::state::{
+    AssignDecision, AssignedJob, CoordinatorState, JobEvent, QueueWaiterGuard,
+};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
@@ -669,20 +671,31 @@ async fn run_execute_task(
         let queue_deadline =
             tokio::time::Instant::now() + Duration::from_millis(state.config.queue_wait_ms);
 
+        let mut waiter: Option<QueueWaiterGuard> = None;
         let assigned = loop {
-            let notified = state.slot_notify().notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let mut notified = waiter.as_ref().map(|w| Box::pin(w.notified_owned()));
+            if let Some(ref mut n) = notified {
+                n.as_mut().enable();
+            }
 
-            match state.try_assign_job(&req, exclude_worker_id.as_deref()) {
-                AssignDecision::Assigned(job) => break job,
+            match state.try_assign_job_for_waiter(
+                &req,
+                exclude_worker_id.as_deref(),
+                waiter.as_ref(),
+            ) {
+                AssignDecision::Assigned(job) => {
+                    drop(waiter);
+                    break job;
+                }
                 AssignDecision::PreferLocal(reason) => {
+                    drop(waiter);
                     let _ = send_execute_event(&tx, execute_event::Event::TryLocalReason(reason))
                         .await;
                     return;
                 }
                 AssignDecision::Busy => {
                     if req.local_idle_slots > 0 {
+                        drop(waiter);
                         let _ = send_execute_event(
                             &tx,
                             execute_event::Event::TryLocalReason(
@@ -693,6 +706,7 @@ async fn run_execute_task(
                         return;
                     }
                     if tokio::time::Instant::now() >= queue_deadline {
+                        drop(waiter);
                         let _ = send_execute_event(
                             &tx,
                             execute_event::Event::UnavailableReason(
@@ -704,9 +718,20 @@ async fn run_execute_task(
                         .await;
                         return;
                     }
+                    if waiter.is_none() {
+                        waiter = Some(
+                            state.register_queue_waiter(&req, exclude_worker_id.as_deref()),
+                        );
+                        continue;
+                    }
+                    let notified_fut = notified.expect("waiter is Some");
                     tokio::select! {
-                        _ = tx.closed() => return,
+                        _ = tx.closed() => {
+                            drop(waiter);
+                            return;
+                        }
                         _ = tokio::time::sleep_until(queue_deadline) => {
+                            drop(waiter);
                             let _ = send_execute_event(
                                 &tx,
                                 execute_event::Event::UnavailableReason(
@@ -718,12 +743,13 @@ async fn run_execute_task(
                             .await;
                             return;
                         }
-                        _ = &mut notified => {}
+                        _ = notified_fut => {}
                     }
                 }
                 AssignDecision::NoEligibleWorker {
                     auto_install_targets,
                 } => {
+                    drop(waiter);
                     if attempt == 0 && !auto_install_targets.is_empty() {
                         let install_msg = CoordinatorToWorker {
                             msg: Some(coordinator_to_worker::Msg::InstallToolchain(
@@ -3687,5 +3713,201 @@ mod tests {
             recv_terminal_event(&mut s_spill).await,
             execute_event::Event::Completed(r) if r.exit_code == 0
         ));
+    }
+
+    #[tokio::test]
+    async fn coordinator_lpt_queue_dispatches_heaviest_job_first_and_handles_disconnect() {
+        async fn wait_for_queued_count(state: &CoordinatorState, expected: usize) {
+            for _ in 0..100 {
+                if state.queued_waiter_count() == expected {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!(
+                "timed out waiting for queued_waiter_count == {expected} (got {})",
+                state.queued_waiter_count()
+            );
+        }
+
+        async fn recv_assign_job(
+            w_rx: &mut tonic::Streaming<CoordinatorToWorker>,
+        ) -> AssignJob {
+            match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+                other => panic!("expected AssignJob, got {other:?}"),
+            }
+        }
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.queue_wait_ms = 5_000;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker(coord.channel.clone(), "w-lpt", None).await;
+
+        // 1. Hold the single slot on w-lpt.
+        let mut s_hold = exec
+            .execute(make_rs_request(&coord, b"pub fn hold() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j_hold = recv_assign_job(&mut w_rx).await.job_id;
+
+        // Enqueue light (100ms), heavy (2000ms), med_1 (500ms), med_2 (500ms) in order.
+        let mut req_light = make_rs_request(&coord, b"pub fn light() {}", true);
+        req_light.estimated_duration_ms = 100;
+        let mut s_light = exec.execute(req_light.clone()).await.unwrap().into_inner();
+        wait_for_queued_count(&coord.state, 1).await;
+
+        let mut req_heavy = make_rs_request(&coord, b"pub fn heavy() {}", true);
+        req_heavy.estimated_duration_ms = 2_000;
+        let mut s_heavy = exec.execute(req_heavy.clone()).await.unwrap().into_inner();
+        wait_for_queued_count(&coord.state, 2).await;
+
+        let mut req_med_1 = make_rs_request(&coord, b"pub fn med_1() {}", true);
+        req_med_1.estimated_duration_ms = 500;
+        let med_1_digest = req_med_1.input_manifest[0].digest.clone();
+        let mut s_med_1 = exec.execute(req_med_1).await.unwrap().into_inner();
+        wait_for_queued_count(&coord.state, 3).await;
+
+        let mut req_med_2 = make_rs_request(&coord, b"pub fn med_2() {}", true);
+        req_med_2.estimated_duration_ms = 500;
+        let med_2_digest = req_med_2.input_manifest[0].digest.clone();
+        let mut s_med_2 = exec.execute(req_med_2).await.unwrap().into_inner();
+        wait_for_queued_count(&coord.state, 4).await;
+
+        // Also verify anti-stealing: a brand-new arrival with est=300ms cannot steal the freed slot
+        // once j_hold finishes if checked before queued heavy/med jobs, and queued jobs drain in
+        // strict LPT + FIFO order: heavy (2000) -> med_1 (500) -> med_2 (500) -> light (100).
+        send_success_completion(&coord, &w_tx, j_hold).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_hold).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let aj_1 = recv_assign_job(&mut w_rx).await;
+        assert_eq!(
+            aj_1.request.as_ref().unwrap().estimated_duration_ms,
+            2_000
+        );
+        send_success_completion(&coord, &w_tx, aj_1.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_heavy).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let aj_2 = recv_assign_job(&mut w_rx).await;
+        let aj_2_req = aj_2.request.as_ref().unwrap();
+        assert_eq!(aj_2_req.estimated_duration_ms, 500);
+        assert_eq!(aj_2_req.input_manifest[0].digest, med_1_digest);
+        send_success_completion(&coord, &w_tx, aj_2.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_med_1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let aj_3 = recv_assign_job(&mut w_rx).await;
+        let aj_3_req = aj_3.request.as_ref().unwrap();
+        assert_eq!(aj_3_req.estimated_duration_ms, 500);
+        assert_eq!(aj_3_req.input_manifest[0].digest, med_2_digest);
+        send_success_completion(&coord, &w_tx, aj_3.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_med_2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let aj_4 = recv_assign_job(&mut w_rx).await;
+        assert_eq!(aj_4.request.as_ref().unwrap().estimated_duration_ms, 100);
+        send_success_completion(&coord, &w_tx, aj_4.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_light).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert_eq!(coord.state.queued_waiter_count(), 0);
+
+        // 2. Disconnect of a woken top waiter immediately wakes the next waiter (QueueWaiterGuard::drop).
+        let mut hold_req = make_rs_request(&coord, b"pub fn hold_drop() {}", true);
+        hold_req.estimated_duration_ms = 100;
+        let mut s_hold2 = exec.execute(hold_req).await.unwrap().into_inner();
+        let j_hold2 = recv_assign_job(&mut w_rx).await.job_id;
+
+        let mut req_top = make_rs_request(&coord, b"pub fn top_drop() {}", true);
+        req_top.estimated_duration_ms = 3_000;
+        let mut req_next = make_rs_request(&coord, b"pub fn next_wake() {}", true);
+        req_next.estimated_duration_ms = 400;
+
+        let g_top = coord.state.register_queue_waiter(&req_top, None);
+        let g_next = coord.state.register_queue_waiter(&req_next, None);
+        let mut n_next = Box::pin(g_next.notified_owned());
+        n_next.as_mut().enable();
+        assert_eq!(coord.state.queued_waiter_count(), 2);
+
+        // Complete hold_2 -> wakes ONLY g_top (not g_next).
+        send_success_completion(&coord, &w_tx, j_hold2).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_hold2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut n_next)
+                .await
+                .is_err(),
+            "g_next must not be woken while higher-priority g_top holds the virtual slot"
+        );
+        // Brand-new lower-priority arrival cannot steal the slot virtually reserved for g_top.
+        assert!(matches!(
+            coord.state.try_assign_job(&req_next, None),
+            AssignDecision::Busy
+        ));
+
+        // Dropping woken g_top immediately wakes g_next!
+        drop(g_top);
+        tokio::time::timeout(Duration::from_millis(200), n_next)
+            .await
+            .expect("dropping woken top waiter must immediately wake next LPT waiter");
+        drop(g_next);
+        assert_eq!(coord.state.queued_waiter_count(), 0);
+
+        // 3. Disconnecting the last eligible worker immediately wakes all queued waiters with UnavailableReason.
+        let mut s_hold3 = exec
+            .execute(make_rs_request(&coord, b"pub fn hold_dc() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let _j_hold3 = recv_assign_job(&mut w_rx).await.job_id;
+
+        let mut req_wait_a = make_rs_request(&coord, b"pub fn wait_a() {}", true);
+        req_wait_a.estimated_duration_ms = 1_000;
+        let mut s_wait_a = exec.execute(req_wait_a).await.unwrap().into_inner();
+        wait_for_queued_count(&coord.state, 1).await;
+
+        let mut req_wait_b = make_rs_request(&coord, b"pub fn wait_b() {}", true);
+        req_wait_b.estimated_duration_ms = 200;
+        let mut s_wait_b = exec.execute(req_wait_b).await.unwrap().into_inner();
+        wait_for_queued_count(&coord.state, 2).await;
+
+        // Disconnect w-lpt (last eligible worker).
+        drop(w_tx);
+        drop(w_rx);
+
+        // Both queued waiters must immediately wake (well under queue_wait_ms=5000ms) with UnavailableReason.
+        let _ = recv_terminal_event(&mut s_hold3).await;
+        let ev_a = tokio::time::timeout(Duration::from_millis(500), recv_terminal_event(&mut s_wait_a))
+            .await
+            .expect("queued waiter A did not wake immediately on worker disconnect");
+        assert!(matches!(ev_a, execute_event::Event::UnavailableReason(_)));
+        let ev_b = tokio::time::timeout(Duration::from_millis(500), recv_terminal_event(&mut s_wait_b))
+            .await
+            .expect("queued waiter B did not wake immediately on worker disconnect");
+        assert!(matches!(ev_b, execute_event::Event::UnavailableReason(_)));
+        wait_for_queued_count(&coord.state, 0).await;
     }
 }

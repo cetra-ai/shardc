@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -78,12 +78,58 @@ struct InFlightJob {
     pipelined_sent: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WaiterPriorityKey {
+    rev_est_ms: std::cmp::Reverse<u64>,
+    seq: u64,
+}
+
+#[derive(Debug)]
+struct QueuedWaiter {
+    rustc_release: String,
+    rustc_commit_hash: String,
+    host_triple: String,
+    llvm_version: String,
+    target_triple: String,
+    client_glibc: Option<GlibcVersion>,
+    needs_glibc: bool,
+    exclude_worker_id: Option<String>,
+    notify: Arc<Notify>,
+    woken: bool,
+}
+
+#[derive(Debug)]
+pub struct QueueWaiterGuard {
+    state: Arc<CoordinatorState>,
+    key: WaiterPriorityKey,
+    notify: Arc<Notify>,
+}
+
+impl QueueWaiterGuard {
+    pub fn notified_owned(&self) -> tokio::sync::futures::OwnedNotified {
+        Arc::clone(&self.notify).notified_owned()
+    }
+}
+
+impl Drop for QueueWaiterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.state.inner.lock()
+            && let Some(removed) = inner.wait_queue.remove(&self.key)
+            && removed.woken
+        {
+            wake_eligible_waiters_locked(&mut inner);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct RegistryInner {
     workers: HashMap<String, WorkerSessionEntry>,
     in_flight_jobs: HashMap<String, InFlightJob>,
     auto_install_history: HashMap<(String, String, String), Instant>,
     cluster_job_ms_ewma: Option<f64>,
+    wait_queue: BTreeMap<WaiterPriorityKey, QueuedWaiter>,
+    next_waiter_seq: u64,
 }
 
 #[derive(Debug)]
@@ -93,7 +139,6 @@ pub struct CoordinatorState {
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
     inner: Mutex<RegistryInner>,
-    slot_notify: Notify,
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
     next_session_id: AtomicU64,
@@ -112,7 +157,6 @@ impl CoordinatorState {
             action_cache,
             config,
             inner: Mutex::new(RegistryInner::default()),
-            slot_notify: Notify::new(),
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
@@ -153,8 +197,51 @@ impl CoordinatorState {
         self.action_cache_misses.load(Ordering::Relaxed)
     }
 
-    pub fn slot_notify(&self) -> &Notify {
-        &self.slot_notify
+    pub fn queued_waiter_count(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("coordinator state mutex poisoned")
+            .wait_queue
+            .len()
+    }
+
+    pub fn register_queue_waiter(
+        self: &Arc<Self>,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+    ) -> QueueWaiterGuard {
+        let needs_glibc = req
+            .input_manifest
+            .iter()
+            .any(|f| f.canonical_path.ends_with(".so"));
+        let notify = Arc::new(Notify::new());
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let seq = inner.next_waiter_seq;
+        inner.next_waiter_seq = inner.next_waiter_seq.wrapping_add(1);
+        let key = WaiterPriorityKey {
+            rev_est_ms: std::cmp::Reverse(req.estimated_duration_ms),
+            seq,
+        };
+        inner.wait_queue.insert(
+            key,
+            QueuedWaiter {
+                rustc_release: req.rustc_release.clone(),
+                rustc_commit_hash: req.rustc_commit_hash.clone(),
+                host_triple: req.host_triple.clone(),
+                llvm_version: req.llvm_version.clone(),
+                target_triple: req.target_triple.clone(),
+                client_glibc: req.client_glibc,
+                needs_glibc,
+                exclude_worker_id: exclude_worker_id.map(str::to_string),
+                notify: Arc::clone(&notify),
+                woken: false,
+            },
+        );
+        QueueWaiterGuard {
+            state: Arc::clone(self),
+            key,
+            notify,
+        }
     }
 
     pub fn register_worker(
@@ -213,6 +300,7 @@ impl CoordinatorState {
                 }
                 recompute_throughput_factors(&mut inner);
             }
+            wake_eligible_waiters_locked(&mut inner);
             (senders, old_shutdown)
         };
 
@@ -222,7 +310,6 @@ impl CoordinatorState {
         for event_tx in orphaned_senders {
             let _ = event_tx.send(JobEvent::Failed("worker session replaced".to_string()));
         }
-        self.slot_notify.notify_waiters();
     }
 
     pub fn unregister_worker_session(&self, worker_id: &str, session_id: u64) {
@@ -249,13 +336,13 @@ impl CoordinatorState {
                     senders.push(job.event_tx);
                 }
             }
+            wake_eligible_waiters_locked(&mut inner);
             senders
         };
 
         for event_tx in orphaned_senders {
             let _ = event_tx.send(JobEvent::Failed("worker disconnected".to_string()));
         }
-        self.slot_notify.notify_waiters();
     }
 
     pub fn update_heartbeat(&self, worker_id: &str, session_id: u64, hb: WorkerHeartbeat) {
@@ -279,20 +366,13 @@ impl CoordinatorState {
         session_id: u64,
         toolchains: Vec<ToolchainInfo>,
     ) {
-        let updated = {
-            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            if let Some(worker) = inner.workers.get_mut(worker_id)
-                && worker.session_id == session_id
-            {
-                worker.toolchains = toolchains;
-                worker.last_heartbeat = Instant::now();
-                true
-            } else {
-                false
-            }
-        };
-        if updated {
-            self.slot_notify.notify_waiters();
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if let Some(worker) = inner.workers.get_mut(worker_id)
+            && worker.session_id == session_id
+        {
+            worker.toolchains = toolchains;
+            worker.last_heartbeat = Instant::now();
+            wake_eligible_waiters_locked(&mut inner);
         }
     }
 
@@ -329,6 +409,7 @@ impl CoordinatorState {
             }
             if !expired_ids.is_empty() {
                 recompute_throughput_factors(&mut inner);
+                wake_eligible_waiters_locked(&mut inner);
             }
             (expired_ids, shutdown_txs, senders)
         };
@@ -341,9 +422,6 @@ impl CoordinatorState {
                 "worker heartbeat lease expired".to_string(),
             ));
         }
-        if !evicted_ids.is_empty() {
-            self.slot_notify.notify_waiters();
-        }
         evicted_ids
     }
 
@@ -351,6 +429,15 @@ impl CoordinatorState {
         &self,
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
+    ) -> AssignDecision {
+        self.try_assign_job_for_waiter(req, exclude_worker_id, None)
+    }
+
+    pub fn try_assign_job_for_waiter(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        waiter_guard: Option<&QueueWaiterGuard>,
     ) -> AssignDecision {
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return AssignDecision::NoEligibleWorker {
@@ -364,7 +451,7 @@ impl CoordinatorState {
 
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         let mut has_busy_match = false;
-        let free_candidates: Vec<&WorkerSessionEntry> = inner
+        let mut free_candidates: Vec<&WorkerSessionEntry> = inner
             .workers
             .values()
             .filter(|w| {
@@ -376,6 +463,46 @@ impl CoordinatorState {
                 w.active_jobs.len() < w.max_concurrent_jobs as usize
             })
             .collect();
+
+        if !inner.wait_queue.is_empty() && !free_candidates.is_empty() {
+            let mut free_workers = sorted_free_workers(&inner);
+            let req_rev_est = std::cmp::Reverse(req.estimated_duration_ms);
+            for (k, w) in &inner.wait_queue {
+                let is_higher = match waiter_guard {
+                    Some(g) => *k < g.key,
+                    None => k.rev_est_ms <= req_rev_est,
+                };
+                if !is_higher {
+                    break;
+                }
+                if let Some((_, free)) = free_workers.iter_mut().find(|(id, free)| {
+                    *free > 0
+                        && inner
+                            .workers
+                            .get(id)
+                            .is_some_and(|worker| waiter_matches_worker(w, worker))
+                }) {
+                    *free -= 1;
+                }
+            }
+            let avail: HashSet<&str> = free_workers
+                .iter()
+                .filter(|(_, free)| *free > 0)
+                .map(|(id, _)| id.as_str())
+                .collect();
+            free_candidates.retain(|w| avail.contains(w.worker_id.as_str()));
+
+            if free_candidates.is_empty() {
+                drop(free_workers);
+                if let Some(g) = waiter_guard
+                    && let Some(w) = inner.wait_queue.get_mut(&g.key)
+                {
+                    w.woken = false;
+                }
+                wake_eligible_waiters_locked(&mut inner);
+                return AssignDecision::Busy;
+            }
+        }
 
         let pick_best = |list: &[&WorkerSessionEntry]| -> Option<String> {
             list.iter()
@@ -390,9 +517,14 @@ impl CoordinatorState {
                 .map(|w| w.worker_id.clone())
         };
 
+        const LOCAL_FIRST_RATIO: f64 = 0.75;
         if !free_candidates.is_empty() {
-            const LOCAL_FIRST_RATIO: f64 = 0.75;
-            let chosen_id = if req.local_idle_slots > 0
+            enum CandidateOutcome {
+                Assign(String),
+                PreferLocal(String),
+            }
+
+            let outcome = if req.local_idle_slots > 0
                 && req.local_speed_score.is_finite()
                 && req.local_speed_score > 0.0
             {
@@ -409,7 +541,7 @@ impl CoordinatorState {
                     })
                     .collect();
                 if !fast_enough.is_empty() {
-                    pick_best(&fast_enough).expect("fast_enough non-empty")
+                    CandidateOutcome::Assign(pick_best(&fast_enough).expect("fast_enough non-empty"))
                 } else {
                     let best_id = pick_best(&free_candidates).expect("free_candidates non-empty");
                     let chosen = inner.workers.get(&best_id).expect("chosen worker exists");
@@ -421,23 +553,32 @@ impl CoordinatorState {
                         && chosen.last_rtt_ms > 0.0
                         && (req.estimated_duration_ms as f64) < 2.0 * chosen.last_rtt_ms
                     {
-                        return AssignDecision::PreferLocal(format!(
+                        CandidateOutcome::PreferLocal(format!(
                             "local cores idle and short crate (est_ms={} < 2 * rtt_ms={:.1}ms on {})",
                             req.estimated_duration_ms,
                             chosen.last_rtt_ms,
                             chosen.worker_id,
-                        ));
+                        ))
+                    } else {
+                        CandidateOutcome::PreferLocal(format!(
+                            "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
+                            req.local_speed_score,
+                            chosen.worker_id,
+                            worker_effective_speed(chosen),
+                            chosen.last_rtt_ms,
+                        ))
                     }
-                    return AssignDecision::PreferLocal(format!(
-                        "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
-                        req.local_speed_score,
-                        chosen.worker_id,
-                        worker_effective_speed(chosen),
-                        chosen.last_rtt_ms,
-                    ));
                 }
             } else {
-                pick_best(&free_candidates).expect("free_candidates non-empty")
+                CandidateOutcome::Assign(pick_best(&free_candidates).expect("free_candidates non-empty"))
+            };
+
+            let chosen_id = match outcome {
+                CandidateOutcome::PreferLocal(reason) => {
+                    remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
+                    return AssignDecision::PreferLocal(reason);
+                }
+                CandidateOutcome::Assign(id) => id,
             };
 
             let job_id = Uuid::new_v4().to_string();
@@ -460,6 +601,7 @@ impl CoordinatorState {
                     pipelined_sent: 0,
                 },
             );
+            remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
             return AssignDecision::Assigned(AssignedJob {
                 job_id,
                 worker_id,
@@ -470,8 +612,19 @@ impl CoordinatorState {
         }
 
         if has_busy_match {
+            if let Some(g) = waiter_guard
+                && let Some(w) = inner.wait_queue.get_mut(&g.key)
+            {
+                let was_woken = w.woken;
+                w.woken = false;
+                if was_woken && !inner.wait_queue.is_empty() {
+                    wake_eligible_waiters_locked(&mut inner);
+                }
+            }
             return AssignDecision::Busy;
         }
+
+        remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
 
         let mut auto_install_targets = Vec::new();
         if exclude_worker_id.is_none() {
@@ -581,32 +734,31 @@ impl CoordinatorState {
                 });
                 recompute_throughput_factors(&mut inner);
             }
+            wake_eligible_waiters_locked(&mut inner);
             job.event_tx
         };
 
         let _ = event_tx.send(event);
-        self.slot_notify.notify_waiters();
     }
 
     pub async fn cancel_job(&self, job_id: &str, reason: &str) {
-        let (removed, worker_tx) = {
+        let worker_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let Some(job) = inner.in_flight_jobs.remove(job_id) else {
                 return;
             };
-            if let Some(worker) = inner.workers.get_mut(&job.worker_id)
+            let tx = if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
-                (true, Some(worker.tx.clone()))
+                Some(worker.tx.clone())
             } else {
-                (true, None)
-            }
+                None
+            };
+            wake_eligible_waiters_locked(&mut inner);
+            tx
         };
 
-        if removed {
-            self.slot_notify.notify_waiters();
-        }
         if let Some(tx) = worker_tx {
             let msg = CoordinatorToWorker {
                 msg: Some(coordinator_to_worker::Msg::CancelJob(CancelJob {
@@ -740,23 +892,135 @@ fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {
     (worker_effective_speed(w) * (0.5 + 0.5 * ratio), free)
 }
 
-fn matches_requirements(
+#[allow(clippy::too_many_arguments)]
+fn worker_matches_spec(
     worker: &WorkerSessionEntry,
-    req: &ExecuteRequest,
+    rustc_release: &str,
+    rustc_commit_hash: &str,
+    host_triple: &str,
+    llvm_version: &str,
+    target_triple: &str,
+    client_glibc: Option<&GlibcVersion>,
     needs_glibc: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
     }
-    if needs_glibc && !glibc_at_least(worker.glibc_version.as_ref(), req.client_glibc.as_ref()) {
+    if rustc_commit_hash == "unknown" || rustc_commit_hash.is_empty() {
+        return false;
+    }
+    if needs_glibc && !glibc_at_least(worker.glibc_version.as_ref(), client_glibc) {
         return false;
     }
     worker.toolchains.iter().any(|tc| {
         tc.commit_hash != "unknown"
-            && tc.rustc_release == req.rustc_release
-            && tc.commit_hash == req.rustc_commit_hash
-            && tc.host_triple == req.host_triple
-            && tc.llvm_version == req.llvm_version
-            && tc.target_triples.iter().any(|t| t == &req.target_triple)
+            && tc.rustc_release == rustc_release
+            && tc.commit_hash == rustc_commit_hash
+            && tc.host_triple == host_triple
+            && tc.llvm_version == llvm_version
+            && tc.target_triples.iter().any(|t| t == target_triple)
     })
+}
+
+fn matches_requirements(
+    worker: &WorkerSessionEntry,
+    req: &ExecuteRequest,
+    needs_glibc: bool,
+) -> bool {
+    worker_matches_spec(
+        worker,
+        &req.rustc_release,
+        &req.rustc_commit_hash,
+        &req.host_triple,
+        &req.llvm_version,
+        &req.target_triple,
+        req.client_glibc.as_ref(),
+        needs_glibc,
+    )
+}
+
+fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> bool {
+    waiter
+        .exclude_worker_id
+        .as_deref()
+        .is_none_or(|ex| worker.worker_id != ex)
+        && worker_matches_spec(
+            worker,
+            &waiter.rustc_release,
+            &waiter.rustc_commit_hash,
+            &waiter.host_triple,
+            &waiter.llvm_version,
+            &waiter.target_triple,
+            waiter.client_glibc.as_ref(),
+            waiter.needs_glibc,
+        )
+}
+
+fn sorted_free_workers(inner: &RegistryInner) -> Vec<(String, usize)> {
+    let mut entries: Vec<(&WorkerSessionEntry, usize)> = inner
+        .workers
+        .values()
+        .filter_map(|w| {
+            let free = (w.max_concurrent_jobs as usize).saturating_sub(w.active_jobs.len());
+            (free > 0).then_some((w, free))
+        })
+        .collect();
+    entries.sort_by(|(a, _), (b, _)| {
+        let (wa, fa) = worker_weight(a);
+        let (wb, fb) = worker_weight(b);
+        wb.total_cmp(&wa)
+            .then_with(|| fb.cmp(&fa))
+            .then_with(|| a.worker_id.cmp(&b.worker_id))
+    });
+    entries
+        .into_iter()
+        .map(|(w, free)| (w.worker_id.clone(), free))
+        .collect()
+}
+
+fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
+    if inner.wait_queue.is_empty() {
+        return;
+    }
+    let mut free_workers = sorted_free_workers(inner);
+    let RegistryInner {
+        workers,
+        wait_queue,
+        ..
+    } = inner;
+    for waiter in wait_queue.values_mut() {
+        let any_matching_worker = workers.values().any(|w| waiter_matches_worker(waiter, w));
+        if !any_matching_worker {
+            if !waiter.woken {
+                waiter.woken = true;
+                waiter.notify.notify_one();
+            }
+            continue;
+        }
+        if let Some((_, free)) = free_workers.iter_mut().find(|(id, free)| {
+            *free > 0
+                && workers
+                    .get(id)
+                    .is_some_and(|worker| waiter_matches_worker(waiter, worker))
+        }) {
+            *free -= 1;
+            if !waiter.woken {
+                waiter.woken = true;
+                waiter.notify.notify_one();
+            }
+        }
+    }
+}
+
+fn remove_waiter_and_maybe_wake(
+    inner: &mut RegistryInner,
+    waiter_guard: Option<&QueueWaiterGuard>,
+) {
+    if let Some(g) = waiter_guard
+        && let Some(removed) = inner.wait_queue.remove(&g.key)
+        && removed.woken
+        && !inner.wait_queue.is_empty()
+    {
+        wake_eligible_waiters_locked(inner);
+    }
 }
