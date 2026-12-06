@@ -109,7 +109,7 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
     }))
 }
 
-type ToolchainDedupKey = (String, String, String, String);
+type ToolchainDedupKey = (String, String, String, String, PathBuf);
 
 fn merge_discovered_toolchain(
     list: &mut Vec<DiscoveredToolchain>,
@@ -121,6 +121,7 @@ fn merge_discovered_toolchain(
         tc.info.commit_hash.clone(),
         tc.info.host_triple.clone(),
         tc.info.llvm_version.clone(),
+        tc.rustc_bin.clone(),
     );
     if let Some(&idx) = index.get(&key) {
         let existing = &mut list[idx].info.target_triples;
@@ -158,7 +159,7 @@ fn populate_installed_targets(tc: &mut DiscoveredToolchain, tc_name: &str) {
 }
 
 /// Discovers installed `rustup` toolchains (direct `<sysroot>/bin/rustc`, never the rustup proxy)
-/// plus `rustc` on `PATH`, deduplicating by `(rustc_release, commit_hash, host_triple, llvm_version)`.
+/// plus `rustc` on `PATH`, deduplicating by `(rustc_release, commit_hash, host_triple, llvm_version, rustc_bin)`.
 pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
     let mut toolchains = Vec::new();
     let mut index = HashMap::new();
@@ -300,7 +301,7 @@ pub fn candidate_toolchain_specs(
     out
 }
 
-/// Merges `tc` into `list` in place, deduplicating by `(rustc_release, commit_hash, host_triple, llvm_version)`
+/// Merges `tc` into `list` in place, deduplicating by `(rustc_release, commit_hash, host_triple, llvm_version, rustc_bin)`
 /// and unioning `target_triples`.
 pub fn merge_toolchain_into(list: &mut Vec<DiscoveredToolchain>, tc: DiscoveredToolchain) {
     if let Some(existing) = list.iter_mut().find(|item| {
@@ -308,6 +309,7 @@ pub fn merge_toolchain_into(list: &mut Vec<DiscoveredToolchain>, tc: DiscoveredT
             && item.info.commit_hash == tc.info.commit_hash
             && item.info.host_triple == tc.info.host_triple
             && item.info.llvm_version == tc.info.llvm_version
+            && item.rustc_bin == tc.rustc_bin
     }) {
         for triple in tc.info.target_triples {
             if !existing.info.target_triples.contains(&triple) {
@@ -703,6 +705,64 @@ release: 1.88.0
                 "x86_64-unknown-linux-gnu".to_string(),
                 "aarch64-unknown-linux-gnu".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn toolchain_merge_into_preserves_distinct_rustc_bin_sysroots() {
+        let make_tc = |rustc_bin: &str, targets: Vec<&str>| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "abc123".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: targets.into_iter().map(ToString::to_string).collect(),
+            },
+            rustc_bin: PathBuf::from(rustc_bin),
+        };
+
+        let mut list = vec![make_tc(
+            "/opt/sysroot-a/bin/rustc",
+            vec!["x86_64-unknown-linux-gnu"],
+        )];
+
+        // Different rustc_bin with identical metadata must stay separate.
+        merge_toolchain_into(
+            &mut list,
+            make_tc("/opt/sysroot-b/bin/rustc", vec!["aarch64-unknown-linux-gnu"]),
+        );
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].rustc_bin, PathBuf::from("/opt/sysroot-a/bin/rustc"));
+        assert_eq!(
+            list[0].info.target_triples,
+            vec!["x86_64-unknown-linux-gnu".to_string()]
+        );
+        assert_eq!(list[1].rustc_bin, PathBuf::from("/opt/sysroot-b/bin/rustc"));
+        assert_eq!(
+            list[1].info.target_triples,
+            vec!["aarch64-unknown-linux-gnu".to_string()]
+        );
+
+        // Identical rustc_bin must still union target_triples into the matching entry.
+        merge_toolchain_into(
+            &mut list,
+            make_tc(
+                "/opt/sysroot-a/bin/rustc",
+                vec!["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"],
+            ),
+        );
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[0].info.target_triples,
+            vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "wasm32-unknown-unknown".to_string(),
+            ]
+        );
+        assert_eq!(
+            list[1].info.target_triples,
+            vec!["aarch64-unknown-linux-gnu".to_string()]
         );
     }
 

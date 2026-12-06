@@ -127,13 +127,57 @@ fn update_speed_score_error(score: &AtomicU64) {
     });
 }
 
+fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<ToolchainInfo> {
+    let mut aggregated: Vec<ToolchainInfo> = Vec::new();
+    let mut index: HashMap<(String, String, String, String), usize> = HashMap::new();
+    for tc in toolchains {
+        let key = (
+            tc.info.rustc_release.clone(),
+            tc.info.commit_hash.clone(),
+            tc.info.host_triple.clone(),
+            tc.info.llvm_version.clone(),
+        );
+        if let Some(&idx) = index.get(&key) {
+            let existing = &mut aggregated[idx].target_triples;
+            for triple in &tc.info.target_triples {
+                if !existing.contains(triple) {
+                    existing.push(triple.clone());
+                }
+            }
+        } else {
+            let mut info = tc.info.clone();
+            let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
+            for triple in info.target_triples {
+                if !dedup_targets.contains(&triple) {
+                    dedup_targets.push(triple);
+                }
+            }
+            info.target_triples = dedup_targets;
+            index.insert(key, aggregated.len());
+            aggregated.push(info);
+        }
+    }
+    aggregated
+}
+
 fn snapshot_toolchain_infos(toolchains: &RwLock<Vec<DiscoveredToolchain>>) -> Vec<ToolchainInfo> {
-    toolchains
-        .read()
-        .expect("toolchains rwlock poisoned")
-        .iter()
-        .map(|tc| tc.info.clone())
-        .collect()
+    let guard = toolchains.read().expect("toolchains rwlock poisoned");
+    aggregate_toolchain_infos(&guard)
+}
+
+fn cleanup_stale_jobserver_fifos(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("jobserver-") && name.ends_with(".fifo") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
@@ -176,10 +220,9 @@ pub async fn run_worker_with_shutdown(
         .unwrap_or(1);
     let max_concurrent_jobs = config.worker.max_concurrent_jobs.max(1);
     let jobserver_budget = (max_concurrent_jobs.min(cpu_cores)).max(1) as usize;
-    let jobserver = EpochJobserver::new(
-        config.resolved_data_dir().join("worker").join("jobserver"),
-        jobserver_budget,
-    )?;
+    let jobserver_dir = config.resolved_data_dir().join("worker").join("jobserver");
+    cleanup_stale_jobserver_fifos(&jobserver_dir);
+    let jobserver = EpochJobserver::new(jobserver_dir, jobserver_budget)?;
 
     let semaphore = Arc::new(Semaphore::new(max_concurrent_jobs as usize));
     let active_jobs = Arc::new(AtomicU32::new(0));
@@ -236,7 +279,7 @@ pub async fn run_worker_with_shutdown(
         let (reg_gen, toolchain_infos) = {
             let guard = toolchains.read().expect("toolchains rwlock poisoned");
             let gen_val = toolchain_gen.load(Ordering::SeqCst);
-            let infos: Vec<_> = guard.iter().map(|tc| tc.info.clone()).collect();
+            let infos = aggregate_toolchain_infos(&guard);
             (gen_val, infos)
         };
         let toolchain_count = toolchain_infos.len();
@@ -464,12 +507,7 @@ pub async fn run_worker_with_shutdown(
                                                 .any(|t| t == &req.target_triple)
                                     });
                                     if already_installed {
-                                        Some(
-                                            guard
-                                                .iter()
-                                                .map(|tc| tc.info.clone())
-                                                .collect::<Vec<_>>(),
-                                        )
+                                        Some(aggregate_toolchain_infos(&guard))
                                     } else {
                                         None
                                     }
@@ -523,10 +561,7 @@ pub async fn run_worker_with_shutdown(
                                                     .expect("toolchains rwlock poisoned");
                                                 merge_toolchain_into(&mut guard, tc);
                                                 toolchain_gen_c.fetch_add(1, Ordering::SeqCst);
-                                                guard
-                                                    .iter()
-                                                    .map(|item| item.info.clone())
-                                                    .collect::<Vec<_>>()
+                                                aggregate_toolchain_infos(&guard)
                                             };
                                             let maybe_tx = active_out_tx_c
                                                 .lock()
@@ -1025,5 +1060,79 @@ mod tests {
         update_speed_score_error(&score);
         let after_err = load_speed_score(&score);
         assert!((after_err - (3.4 * 0.85)).abs() < 1e-9, "got {after_err}");
+    }
+
+    #[test]
+    fn worker_find_matching_toolchain_selects_sysroot_with_target_and_snapshot_aggregates() {
+        let base_info = |targets: Vec<&str>| ToolchainInfo {
+            rustc_release: "1.88.0".to_string(),
+            commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            commit_date: "2025-06-23".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            target_triples: targets.into_iter().map(ToString::to_string).collect(),
+        };
+        let toolchains = vec![
+            DiscoveredToolchain {
+                info: base_info(vec!["x86_64-unknown-linux-gnu"]),
+                rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
+            },
+            DiscoveredToolchain {
+                info: base_info(vec![
+                    "x86_64-unknown-linux-gnu",
+                    "aarch64-unknown-linux-gnu",
+                ]),
+                rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
+            },
+        ];
+
+        let cross_req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &cross_req),
+            Some(PathBuf::from("/opt/sysroot-cross/bin/rustc"))
+        );
+
+        let host_req = ExecuteRequest {
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            ..cross_req
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &host_req),
+            Some(PathBuf::from("/opt/sysroot-host/bin/rustc"))
+        );
+
+        let lock = RwLock::new(toolchains);
+        let aggregated = snapshot_toolchain_infos(&lock);
+        assert_eq!(aggregated.len(), 1);
+        assert_eq!(
+            aggregated[0].target_triples,
+            vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-unknown-linux-gnu".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_cleanup_stale_jobserver_fifos_removes_only_matching_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stale_fifo = dir.path().join("jobserver-1234-abc.fifo");
+        let keep_file = dir.path().join("other.txt");
+        std::fs::write(&stale_fifo, b"").expect("create stale fifo placeholder");
+        std::fs::write(&keep_file, b"keep").expect("create other file");
+
+        cleanup_stale_jobserver_fifos(dir.path());
+        assert!(!stale_fifo.exists());
+        assert!(keep_file.exists());
+
+        // Non-existent directory must be ignored cleanly.
+        cleanup_stale_jobserver_fifos(&dir.path().join("missing"));
     }
 }

@@ -16,6 +16,10 @@ unset MANY_RUSTS_COORDINATOR
 unset MANY_RUSTS_DATA_DIR
 unset MANY_RUSTS_DAEMON_SOCKET
 unset MANY_RUSTS_COLOCATED_WORKER
+unset MANY_RUSTS_WORK_DIR
+unset RUSTFLAGS
+unset CARGO_ENCODED_RUSTFLAGS
+unset CARGO_BUILD_RUSTFLAGS
 
 if [[ -z "${RUSTUP_TOOLCHAIN:-}" ]] && command -v rustup >/dev/null 2>&1; then
     if rustup which --toolchain stable rustc >/dev/null 2>&1; then

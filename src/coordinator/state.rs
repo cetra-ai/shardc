@@ -464,7 +464,9 @@ impl CoordinatorState {
                     reason: reason.to_string(),
                 })),
             };
-            let _ = tx.send(Ok(msg)).await;
+            if let Err(err) = tx.try_send(Ok(msg)) {
+                tracing::warn!(%job_id, error = %err, "failed to enqueue CancelJob on worker channel");
+            }
         }
     }
 

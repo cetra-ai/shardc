@@ -483,7 +483,7 @@ async fn run_execute_task(
                 request: Some(req.clone()),
             })),
         };
-        let send_res = worker_tx.send(Ok(assign_msg)).await;
+        let send_res = worker_tx.try_send(Ok(assign_msg));
         drop(worker_tx);
         if send_res.is_err() {
             state.cancel_job(&job_id, "worker channel closed").await;
