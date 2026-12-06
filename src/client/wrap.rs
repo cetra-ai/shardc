@@ -34,8 +34,8 @@ use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION,
-    execute_event,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, MAX_GRPC_MESSAGE_BYTES,
+    PROTOCOL_VERSION, execute_event,
 };
 use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
 
@@ -602,6 +602,7 @@ async fn run_wrap_inner(
             .filter(|s| !s.is_empty())
             .cloned(),
         local_speed_score: 0.0,
+        inline_inputs: Vec::new(),
     };
 
     let mut dep_dirs: Vec<(usize, PathBuf)> = classified
@@ -1909,6 +1910,7 @@ async fn try_remote_execute(
             match finalize_remote_success(
                 &cas_client,
                 &result,
+                &resp.inline_blobs,
                 mapping,
                 client_env,
                 dag_store,
@@ -1954,6 +1956,7 @@ async fn try_remote_execute(
         while let Some(ev) = stream.message().await? {
             match ev.event {
                 Some(execute_event::Event::AcceptedJobId(_)) => {}
+                Some(execute_event::Event::PipelinedMetadata(_)) => {}
                 Some(execute_event::Event::MissingBlobs(missing)) => {
                     retry_missing = Some(missing.digests);
                     break;
@@ -1963,6 +1966,7 @@ async fn try_remote_execute(
                         match finalize_remote_success(
                             &cas_client,
                             &result,
+                            &ev.inline_blobs,
                             mapping,
                             client_env,
                             dag_store,
@@ -2289,11 +2293,27 @@ fn materialize_remote_outputs(
 async fn finalize_remote_success(
     cas_client: &CasServiceClient<Channel>,
     result: &ActionResult,
+    inline_blobs: &[InlineBlob],
     mapping: &PathMapping,
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
 ) -> Result<WrapOutput, MaterializeError> {
+    let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
+    for blob in inline_blobs {
+        CasStore::validate_digest(&blob.digest).map_err(|e| MaterializeError::Other(e.into()))?;
+        let actual = blake3::hash(&blob.data).to_hex().to_string();
+        if actual != blob.digest {
+            return Err(MaterializeError::Other(anyhow::anyhow!(
+                "inline output digest mismatch: expected {}, got {actual}",
+                blob.digest
+            )));
+        }
+        preloaded
+            .entry(blob.digest.clone())
+            .or_insert_with(|| blob.data.clone());
+    }
+
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
     for output in &result.outputs {
         if let Some(existing) = output_blobs.get(&output.digest) {
@@ -2307,7 +2327,19 @@ async fn finalize_remote_success(
             }
             continue;
         }
-        let data = download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
+        let data = if let Some(inlined) = preloaded.remove(&output.digest) {
+            if inlined.len() as u64 != output.size_bytes {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "inline output digest {} size mismatch: expected {}, got {}",
+                    output.digest,
+                    output.size_bytes,
+                    inlined.len()
+                )));
+            }
+            inlined
+        } else {
+            download_verified_blob(cas_client, &output.digest, output.size_bytes).await?
+        };
         output_blobs.insert(output.digest.clone(), data);
     }
 
@@ -2927,6 +2959,7 @@ mod tests {
         let fin_res = finalize_remote_success(
             &cas_client,
             &synthetic_result,
+            &[],
             &mapping,
             &env,
             &dag_store,

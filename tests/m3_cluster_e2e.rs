@@ -387,6 +387,7 @@ impl MockWorkerHandle {
                                     active_jobs: 0,
                                     speed_score,
                                     rtt_ms: 0.0,
+                                    ping_seq: 0,
                                 })),
                             })
                             .await
@@ -407,7 +408,9 @@ impl MockWorkerHandle {
                                 Some(coordinator_to_worker::Msg::CancelJob(cancel)) => {
                                     let _ = cancel_tx.send(cancel).await;
                                 }
-                                Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
+                                Some(coordinator_to_worker::Msg::Registered(_))
+                                | Some(coordinator_to_worker::Msg::HeartbeatAck(_))
+                                | None => {}
                             },
                             Ok(None) | Err(_) => break,
                         }
@@ -511,6 +514,7 @@ fn make_rs_request(
         local_idle_slots,
         rustup_toolchain_hint: rustup_toolchain_hint.map(ToString::to_string),
         local_speed_score: 0.0,
+        inline_inputs: Vec::new(),
     }
 }
 
@@ -528,6 +532,7 @@ async fn recv_terminal_event(
             .expect("Execute stream ended without terminal event");
         match ev.event {
             Some(execute_event::Event::AcceptedJobId(id)) => accepted_ids.push(id),
+            Some(execute_event::Event::PipelinedMetadata(_)) => continue,
             Some(other) => return (accepted_ids, other),
             None => panic!("ExecuteEvent with None"),
         }
@@ -560,6 +565,7 @@ async fn send_success_completion(
                     }],
                 }),
                 duration_ms: 5,
+                inline_outputs: Vec::new(),
             })),
         })
         .await
@@ -901,6 +907,7 @@ async fn e2e_worker_disconnect_and_execution_error_retry_failover() {
                     outputs: Vec::new(),
                 }),
                 duration_ms: 4,
+                inline_outputs: Vec::new(),
             })),
         })
         .await
@@ -1475,6 +1482,7 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
                     }],
                 }),
                 duration_ms: 10,
+                inline_outputs: Vec::new(),
             })),
         })
         .await

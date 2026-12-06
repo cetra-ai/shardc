@@ -16,8 +16,8 @@ use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InputFile, InputKind, JobCompleted, JobExecutionError,
+    DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
+    InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
     MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, ToolchainInfo, UpdateToolchains,
     WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker,
     worker_to_coordinator,
@@ -56,16 +56,10 @@ struct GrpcOutputUploader {
 impl OutputUploader for GrpcOutputUploader {
     async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
         let mut client = self.cas_client.clone();
-        let missing_resp = client
-            .find_missing_blobs(FindMissingBlobsRequest {
-                digests: vec![digest.to_string()],
-            })
-            .await?
-            .into_inner();
-        if !missing_resp.missing_digests.iter().any(|d| d == digest) {
-            return Ok(());
-        }
-        let chunks = encode_blob_chunks(digest, &data)?;
+        let d = digest.to_string();
+        let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
+            .await
+            .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
         client.upload_blob(tokio_stream::iter(chunks)).await?;
         Ok(())
     }
@@ -79,28 +73,8 @@ impl OutputUploader for GrpcOutputUploader {
             blob_map.entry(digest).or_insert(data);
         }
 
-        let digests: Vec<String> = blob_map.keys().cloned().collect();
-        let mut client = self.cas_client.clone();
-        let missing_resp = client
-            .find_missing_blobs(FindMissingBlobsRequest { digests })
-            .await?
-            .into_inner();
-
-        let mut seen_missing = HashSet::new();
-        let mut to_upload = Vec::with_capacity(missing_resp.missing_digests.len());
-        for digest in missing_resp.missing_digests {
-            if !seen_missing.insert(digest.clone()) {
-                continue;
-            }
-            let Some(data) = blob_map.remove(&digest) else {
-                anyhow::bail!("coordinator reported unknown missing digest {digest}");
-            };
-            to_upload.push((digest, data));
-        }
-        drop(blob_map);
-
         let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
-        for (digest, data) in to_upload {
+        for (digest, data) in blob_map {
             while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                 join_set
                     .join_next()
@@ -442,6 +416,7 @@ pub async fn run_worker_with_shutdown(
                     active_jobs: active_jobs.load(Ordering::Relaxed),
                     speed_score: load_speed_score(&speed_score),
                     rtt_ms: measured_rtt_ms,
+                    ping_seq: 0,
                 })),
             })
             .await
@@ -511,6 +486,7 @@ pub async fn run_worker_with_shutdown(
                             active_jobs: active_jobs.load(Ordering::Relaxed),
                             speed_score: load_speed_score(&speed_score),
                             rtt_ms: measured_rtt_ms,
+                            ping_seq: 0,
                         })),
                     };
                     if out_tx.send(hb).await.is_err() {
@@ -697,7 +673,9 @@ pub async fn run_worker_with_shutdown(
                                     }
                                 });
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
+                            Some(coordinator_to_worker::Msg::HeartbeatAck(_))
+                            | Some(coordinator_to_worker::Msg::Registered(_))
+                            | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");
@@ -806,7 +784,7 @@ async fn run_assigned_job(
     let pull_res = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => None,
-        res = pull_missing_inputs(&cas_client, &sandbox_mgr.cas, &req.input_manifest) => Some(res),
+        res = pull_missing_inputs(&cas_client, &sandbox_mgr.cas, &req.input_manifest, &req.inline_inputs) => Some(res),
     };
     let input_pins = match pull_res {
         None => {
@@ -916,20 +894,24 @@ async fn run_assigned_job(
     let duration_ms = start.elapsed().as_millis() as u64;
 
     match &outcome {
-        ExecutionOutcome::Completed(_) => lease.release_normal(),
+        ExecutionOutcome::Completed { .. } => lease.release_normal(),
         ExecutionOutcome::ExecutionError(_) => lease.release_abnormal(),
     }
 
     let removed_cancel = remove_cancel(&active_cancels, &job_id);
 
     let msg = match outcome {
-        ExecutionOutcome::Completed(result) => {
+        ExecutionOutcome::Completed {
+            result,
+            inline_outputs,
+        } => {
             update_speed_score_completed(&speed_score, base_score);
             WorkerToCoordinator {
                 msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
                     job_id,
                     result: Some(result),
                     duration_ms,
+                    inline_outputs,
                 })),
             }
         }
@@ -1002,6 +984,7 @@ async fn pull_missing_inputs(
     cas_client: &CasServiceClient<Channel>,
     cas: &Arc<CasStore>,
     manifest: &[InputFile],
+    inline_inputs: &[InlineBlob],
 ) -> anyhow::Result<Vec<PinGuard>> {
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
@@ -1017,14 +1000,63 @@ async fn pull_missing_inputs(
         }
     }
 
-    let mut pins = Vec::with_capacity(keys.len());
-    let mut missing_keys = Vec::new();
-    for key in keys {
-        match cas.pin(&key, CAS_PIN_GRACE) {
-            Ok(pin) => pins.push(pin),
-            Err(_) => missing_keys.push(key),
+    let (mut pins, missing_keys) = if !inline_inputs.is_empty() {
+        let cas_clone = Arc::clone(cas);
+        let inline_owned = inline_inputs.to_vec();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<PinGuard>, Vec<CasBlobKey>)> {
+            let mut inline_map: HashMap<String, Vec<u8>> =
+                HashMap::with_capacity(inline_owned.len());
+            for blob in inline_owned {
+                CasStore::validate_digest(&blob.digest)?;
+                let actual = blake3::hash(&blob.data).to_hex().to_string();
+                if actual != blob.digest {
+                    anyhow::bail!(
+                        "inline input digest mismatch: expected {}, got {actual}",
+                        blob.digest
+                    );
+                }
+                inline_map.entry(blob.digest).or_insert(blob.data);
+            }
+
+            let mut pins = Vec::with_capacity(keys.len());
+            let mut missing_keys = Vec::new();
+            for key in keys {
+                if let Some(data) = inline_map.get(&key.digest) {
+                    let pin = match cas_clone.pin(&key, CAS_PIN_GRACE) {
+                        Ok(pin) => pin,
+                        Err(_) => {
+                            cas_clone.put_bytes(
+                                Some(&key.digest),
+                                key.is_executable,
+                                data,
+                                CAS_PIN_GRACE,
+                            )?;
+                            cas_clone.pin(&key, CAS_PIN_GRACE)?
+                        }
+                    };
+                    pins.push(pin);
+                } else {
+                    match cas_clone.pin(&key, CAS_PIN_GRACE) {
+                        Ok(pin) => pins.push(pin),
+                        Err(_) => missing_keys.push(key),
+                    }
+                }
+            }
+            Ok((pins, missing_keys))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("inline input ingest task failed: {e}"))??
+    } else {
+        let mut pins = Vec::with_capacity(keys.len());
+        let mut missing_keys = Vec::new();
+        for key in keys {
+            match cas.pin(&key, CAS_PIN_GRACE) {
+                Ok(pin) => pins.push(pin),
+                Err(_) => missing_keys.push(key),
+            }
         }
-    }
+        (pins, missing_keys)
+    };
 
     let mut join_set: JoinSet<anyhow::Result<PinGuard>> = JoinSet::new();
     for key in missing_keys {
@@ -1065,92 +1097,129 @@ async fn download_blob_into_cas(
         .await?
         .into_inner();
 
-    let mut writer = cas.begin_write(key.digest.clone(), key.is_executable)?;
-    let mut chunk_idx = 0usize;
-    let mut expected_total = 0u64;
-    let mut expected_offset = 0u64;
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<crate::proto::BlobChunk>>(4);
+    let cas_clone = Arc::clone(cas);
+    let key_clone = key.clone();
+    let blocking_handle = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let mut writer = cas_clone.begin_write(key_clone.digest.clone(), key_clone.is_executable)?;
+        let mut chunk_idx = 0usize;
+        let mut expected_total = 0u64;
+        let mut expected_offset = 0u64;
 
-    while let Some(chunk) = stream.message().await? {
-        if chunk_idx == 0 {
-            if chunk.digest != key.digest {
-                anyhow::bail!(
-                    "DownloadBlob chunk 0 digest mismatch: expected {}, got {}",
-                    key.digest,
-                    chunk.digest
-                );
+        loop {
+            let chunk = match chunk_rx.blocking_recv() {
+                Some(Some(c)) => c,
+                Some(None) => break,
+                None => {
+                    anyhow::bail!("DownloadBlob stream aborted for {}", key_clone.digest);
+                }
+            };
+
+            if chunk_idx == 0 {
+                if chunk.digest != key_clone.digest {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 digest mismatch: expected {}, got {}",
+                        key_clone.digest,
+                        chunk.digest
+                    );
+                }
+                if chunk.offset != 0 {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 offset must be 0, got {}",
+                        chunk.offset
+                    );
+                }
+                expected_total = chunk.total_size;
+            } else {
+                if !chunk.digest.is_empty() && chunk.digest != key_clone.digest {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} digest mismatch: expected {}, got {}",
+                        key_clone.digest,
+                        chunk.digest
+                    );
+                }
+                if chunk.total_size != 0 && chunk.total_size != expected_total {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {}, got {}",
+                        expected_total,
+                        chunk.total_size
+                    );
+                }
+                if expected_total == 0 || chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob unexpected empty or trailing chunk {chunk_idx} for {}",
+                        key_clone.digest
+                    );
+                }
             }
-            if chunk.offset != 0 {
+
+            if chunk.offset != expected_offset {
                 anyhow::bail!(
-                    "DownloadBlob chunk 0 offset must be 0, got {}",
+                    "DownloadBlob non-contiguous offset at chunk {chunk_idx}: expected {}, got {}",
+                    expected_offset,
                     chunk.offset
                 );
             }
-            expected_total = chunk.total_size;
-        } else {
-            if !chunk.digest.is_empty() && chunk.digest != key.digest {
+
+            let raw_len = usize::try_from(chunk.raw_len)
+                .map_err(|_| anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))?;
+            let raw = decompress_chunk(&chunk.zstd_data, raw_len)?;
+
+            let next_offset = expected_offset
+                .checked_add(raw.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("DownloadBlob size overflow for {}", key_clone.digest))?;
+            if next_offset > expected_total {
                 anyhow::bail!(
-                    "DownloadBlob chunk {chunk_idx} digest mismatch: expected {}, got {}",
-                    key.digest,
-                    chunk.digest
-                );
-            }
-            if chunk.total_size != 0 && chunk.total_size != expected_total {
-                anyhow::bail!(
-                    "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {}, got {}",
+                    "DownloadBlob chunk exceeds declared total_size {}: {} > {}",
                     expected_total,
-                    chunk.total_size
+                    next_offset,
+                    expected_total
                 );
             }
-            if expected_total == 0 || chunk.raw_len == 0 {
-                anyhow::bail!(
-                    "DownloadBlob unexpected empty or trailing chunk {chunk_idx} for {}",
-                    key.digest
-                );
-            }
+
+            writer.write_chunk(&raw)?;
+            expected_offset = next_offset;
+            chunk_idx += 1;
         }
 
-        if chunk.offset != expected_offset {
-            anyhow::bail!(
-                "DownloadBlob non-contiguous offset at chunk {chunk_idx}: expected {}, got {}",
-                expected_offset,
-                chunk.offset
-            );
+        if chunk_idx == 0 {
+            anyhow::bail!("empty DownloadBlob stream for {}", key_clone.digest);
         }
-
-        let raw_len = usize::try_from(chunk.raw_len)
-            .map_err(|_| anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))?;
-        let raw = decompress_chunk(&chunk.zstd_data, raw_len)?;
-
-        let next_offset = expected_offset
-            .checked_add(raw.len() as u64)
-            .ok_or_else(|| anyhow::anyhow!("DownloadBlob size overflow for {}", key.digest))?;
-        if next_offset > expected_total {
+        if expected_offset != expected_total {
             anyhow::bail!(
-                "DownloadBlob chunk exceeds declared total_size {}: {} > {}",
+                "DownloadBlob truncated for {}: expected {} bytes, got {}",
+                key_clone.digest,
                 expected_total,
-                next_offset,
-                expected_total
+                expected_offset
             );
         }
 
-        writer.write_chunk(&raw)?;
-        expected_offset = next_offset;
-        chunk_idx += 1;
-    }
+        writer.commit(CAS_PIN_GRACE)?;
+        Ok(())
+    });
 
-    if chunk_idx == 0 {
-        anyhow::bail!("empty DownloadBlob stream for {}", key.digest);
+    loop {
+        match stream.message().await {
+            Ok(Some(chunk)) => {
+                if chunk_tx.send(Some(chunk)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {
+                let _ = chunk_tx.send(None).await;
+                break;
+            }
+            Err(status) => {
+                drop(chunk_tx);
+                let _ = blocking_handle.await;
+                return Err(status.into());
+            }
+        }
     }
-    if expected_offset != expected_total {
-        anyhow::bail!(
-            "DownloadBlob truncated for {}: expected {} bytes, got {}",
-            key.digest,
-            expected_total,
-            expected_offset
-        );
-    }
-
-    writer.commit(CAS_PIN_GRACE)?;
+    drop(chunk_tx);
+    blocking_handle
+        .await
+        .map_err(|e| anyhow::anyhow!("download_blob_into_cas task failed: {e}"))??;
     Ok(())
 }
 
@@ -1321,7 +1390,7 @@ mod tests {
         // Duplicate an entry in the manifest.
         manifest.push(manifest[3].clone());
 
-        let pins = pull_missing_inputs(&cas_client, &worker_cas, &manifest)
+        let pins = pull_missing_inputs(&cas_client, &worker_cas, &manifest, &[])
             .await
             .unwrap();
         assert_eq!(pins.len(), 20);
@@ -1334,7 +1403,7 @@ mod tests {
         drop(pins);
 
         // Also verify GrpcOutputUploader::upload_blobs uploads > MAX_CONCURRENT_CAS_TRANSFERS
-        // deduplicated blobs and skips blobs already in coordinator CAS.
+        // deduplicated blobs directly without a FindMissingBlobs round-trip.
         let uploader = GrpcOutputUploader {
             cas_client: cas_client.clone(),
         };

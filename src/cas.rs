@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -287,6 +287,19 @@ impl CasStore {
     pub fn contains_and_touch(&self, key: &CasBlobKey) -> bool {
         let mut inner = self.inner.lock().expect("cas mutex poisoned");
         self.contains_and_touch_locked(&mut inner, key)
+    }
+
+    pub fn touch_if_present(&self, key: &CasBlobKey) -> bool {
+        let norm = self.normalize_key(key);
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        if !inner.entries.contains_key(&norm) {
+            return false;
+        }
+        let seq = inner.alloc_seq();
+        if let Some(entry) = inner.entries.get_mut(&norm) {
+            entry.last_used_seq = seq;
+        }
+        true
     }
 
     pub fn find_missing(&self, keys: &[CasBlobKey]) -> Vec<CasBlobKey> {
@@ -691,6 +704,133 @@ pub fn encode_blob_chunks(digest: &str, data: &[u8]) -> Result<Vec<BlobChunk>, C
     Ok(chunks)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug)]
+struct HotEntry {
+    chunks: Arc<Vec<BlobChunk>>,
+    bytes: u64,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct HotCacheInner {
+    entries: HashMap<String, HotEntry>,
+    lru: BTreeSet<(u64, String)>,
+    total_bytes: u64,
+    next_seq: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl HotCacheInner {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+}
+
+#[derive(Debug)]
+pub struct HotChunkCache {
+    max_bytes: u64,
+    inner: Mutex<HotCacheInner>,
+}
+
+impl HotChunkCache {
+    pub fn new(max_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            inner: Mutex::new(HotCacheInner::default()),
+        })
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    pub fn get(&self, digest: &str) -> Option<Arc<Vec<BlobChunk>>> {
+        let mut inner = self.inner.lock().expect("hot cache mutex poisoned");
+        let Some(old_seq) = inner.entries.get(digest).map(|e| e.last_used) else {
+            inner.misses += 1;
+            return None;
+        };
+        let new_seq = inner.alloc_seq();
+        inner.lru.remove(&(old_seq, digest.to_string()));
+        inner.lru.insert((new_seq, digest.to_string()));
+        let chunks = {
+            let entry = inner.entries.get_mut(digest).expect("checked above");
+            entry.last_used = new_seq;
+            Arc::clone(&entry.chunks)
+        };
+        inner.hits += 1;
+        Some(chunks)
+    }
+
+    pub fn insert(&self, digest: String, chunks: Arc<Vec<BlobChunk>>) {
+        let entry_bytes = chunks
+            .iter()
+            .map(|c| c.zstd_data.len() as u64)
+            .sum::<u64>()
+            .max(64);
+        if self.max_bytes == 0 || entry_bytes > self.max_bytes / 4 {
+            return;
+        }
+
+        let mut inner = self.inner.lock().expect("hot cache mutex poisoned");
+        if let Some(old_entry) = inner.entries.remove(&digest) {
+            inner.lru.remove(&(old_entry.last_used, digest.clone()));
+            inner.total_bytes = inner.total_bytes.saturating_sub(old_entry.bytes);
+        }
+
+        let seq = inner.alloc_seq();
+        inner.lru.insert((seq, digest.clone()));
+        inner.entries.insert(
+            digest,
+            HotEntry {
+                chunks,
+                bytes: entry_bytes,
+                last_used: seq,
+            },
+        );
+        inner.total_bytes = inner.total_bytes.saturating_add(entry_bytes);
+
+        while inner.total_bytes > self.max_bytes {
+            let Some(oldest) = inner.lru.pop_first() else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&oldest.1) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+
+    pub fn remove(&self, digest: &str) -> bool {
+        let mut inner = self.inner.lock().expect("hot cache mutex poisoned");
+        let Some(removed) = inner.entries.remove(digest) else {
+            return false;
+        };
+        inner.lru.remove(&(removed.last_used, digest.to_string()));
+        inner.total_bytes = inner.total_bytes.saturating_sub(removed.bytes);
+        true
+    }
+
+    pub fn stats(&self) -> HotCacheStats {
+        let inner = self.inner.lock().expect("hot cache mutex poisoned");
+        HotCacheStats {
+            hits: inner.hits,
+            misses: inner.misses,
+            entries: inner.entries.len(),
+            total_bytes: inner.total_bytes,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,5 +1162,73 @@ mod tests {
             reconstructed.extend_from_slice(&raw);
         }
         assert_eq!(reconstructed, payload);
+    }
+
+    #[test]
+    fn hot_chunk_cache_lru_eviction_and_size_cap() {
+        let make_chunks = |digest: &str, len: usize| -> Arc<Vec<BlobChunk>> {
+            Arc::new(vec![BlobChunk {
+                digest: digest.to_string(),
+                total_size: len as u64,
+                offset: 0,
+                zstd_data: vec![0xAAu8; len],
+                raw_len: len as u32,
+            }])
+        };
+
+        // Disabled cache (max_bytes == 0) rejects all inserts.
+        let disabled = HotChunkCache::new(0);
+        disabled.insert("d0".to_string(), make_chunks("d0", 64));
+        assert!(disabled.get("d0").is_none());
+        assert_eq!(
+            disabled.stats(),
+            HotCacheStats {
+                hits: 0,
+                misses: 1,
+                entries: 0,
+                total_bytes: 0,
+            }
+        );
+
+        // max_bytes = 400 -> max single entry = 100.
+        let cache = HotChunkCache::new(400);
+        assert_eq!(cache.max_bytes(), 400);
+
+        // Entry > max_bytes / 4 is rejected.
+        cache.insert("too_big".to_string(), make_chunks("too_big", 101));
+        assert!(cache.get("too_big").is_none());
+        assert_eq!(cache.stats().entries, 0);
+
+        // Insert 4 entries of 100 bytes each (total 400).
+        for i in 0..4 {
+            let d = format!("k{i}");
+            cache.insert(d.clone(), make_chunks(&d, 100));
+        }
+        assert_eq!(cache.stats().entries, 4);
+        assert_eq!(cache.stats().total_bytes, 400);
+
+        // Touch k0 so k1 becomes the LRU.
+        assert!(cache.get("k0").is_some());
+
+        // Insert k4 (100 bytes) -> evicts k1 (oldest).
+        cache.insert("k4".to_string(), make_chunks("k4", 100));
+        assert!(cache.get("k1").is_none());
+        assert!(cache.get("k0").is_some());
+        assert!(cache.get("k4").is_some());
+        assert_eq!(cache.stats().entries, 4);
+        assert_eq!(cache.stats().total_bytes, 400);
+
+        // Duplicate digest overwrite updates size without byte leak or orphan LRU key.
+        cache.insert("k0".to_string(), make_chunks("k0", 80));
+        assert_eq!(cache.stats().entries, 4);
+        assert_eq!(cache.stats().total_bytes, 380);
+        assert_eq!(cache.get("k0").unwrap()[0].zstd_data.len(), 80);
+
+        // remove deletes entry and subtracts bytes.
+        assert!(cache.remove("k0"));
+        assert!(!cache.remove("k0"));
+        assert!(cache.get("k0").is_none());
+        assert_eq!(cache.stats().entries, 3);
+        assert_eq!(cache.stats().total_bytes, 300);
     }
 }

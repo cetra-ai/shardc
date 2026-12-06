@@ -29,7 +29,8 @@ use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, ClusterStatus, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
     GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
     execute_event,
 };
 
@@ -898,7 +899,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 res = execute_remote_pipeline(
                     &state,
                     &coordinator_url,
-                    &exec_req,
+                    exec_req,
                     &action_key,
                     &input_blob_paths,
                     local_claim,
@@ -1037,10 +1038,85 @@ fn is_transport_status(status: &tonic::Status) -> bool {
         || msg.contains("h2 protocol error")
 }
 
+struct ClassifiedInlineInputs {
+    small_paths: Vec<(String, PathBuf)>,
+    non_inlined_digests: Vec<String>,
+}
+
+fn classify_inline_inputs_blocking(
+    entries: Vec<(String, PathBuf)>,
+) -> Result<ClassifiedInlineInputs, String> {
+    let mut small_paths = Vec::new();
+    let mut non_inlined_digests = Vec::new();
+    let mut inline_total = 0u64;
+
+    for (digest, path) in entries {
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            format!(
+                "failed to stat input blob {} for {digest}: {e}",
+                path.display()
+            )
+        })?;
+        let size = meta.len();
+        if size <= MAX_INLINE_INPUT_FILE_BYTES as u64
+            && inline_total.saturating_add(size) <= MAX_INLINE_INPUT_TOTAL_BYTES as u64
+        {
+            inline_total += size;
+            small_paths.push((digest, path));
+        } else {
+            non_inlined_digests.push(digest);
+        }
+    }
+
+    Ok(ClassifiedInlineInputs {
+        small_paths,
+        non_inlined_digests,
+    })
+}
+
+fn read_inline_inputs_blocking(
+    small_paths: Vec<(String, PathBuf)>,
+) -> Result<Vec<InlineBlob>, String> {
+    let mut out = Vec::with_capacity(small_paths.len());
+    for (digest, path) in small_paths {
+        let data = std::fs::read(&path).map_err(|e| {
+            format!(
+                "failed to read inline input blob {} for {digest}: {e}",
+                path.display()
+            )
+        })?;
+        let actual = blake3::hash(&data).to_hex().to_string();
+        if actual != digest {
+            return Err(format!(
+                "TOCTOU digest mismatch for {}: expected {digest}, got {actual}",
+                path.display()
+            ));
+        }
+        out.push(InlineBlob { digest, data });
+    }
+    Ok(out)
+}
+
+fn verify_inline_blobs(inline_blobs: Vec<InlineBlob>) -> Result<HashMap<String, Vec<u8>>, anyhow::Error> {
+    let mut map = HashMap::with_capacity(inline_blobs.len());
+    for blob in inline_blobs {
+        CasStore::validate_digest(&blob.digest)?;
+        let actual = blake3::hash(&blob.data).to_hex().to_string();
+        if actual != blob.digest {
+            anyhow::bail!(
+                "inline output blob digest mismatch: expected {}, got {actual}",
+                blob.digest
+            );
+        }
+        map.entry(blob.digest).or_insert(blob.data);
+    }
+    Ok(map)
+}
+
 async fn execute_remote_pipeline(
     state: &DaemonState,
     coordinator_url: &str,
-    req: &ExecuteRequest,
+    mut req: ExecuteRequest,
     action_key: &str,
     input_blob_paths: &HashMap<String, PathBuf>,
     mut local_claim: Option<LocalSlotClaim>,
@@ -1061,78 +1137,144 @@ async fn execute_remote_pipeline(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
-    // Step 2: Action cache lookup when `!req.no_cache`.
-    if !req.no_cache {
-        match exec_client
-            .get_action_result(GetActionResultRequest {
-                action_key: action_key.to_string(),
-            })
-            .await
-        {
-            Ok(resp) => {
-                let resp = resp.into_inner();
-                if resp.hit
-                    && let Some(result) = resp.result
-                    && result.exit_code == 0
-                {
-                    match download_action_outputs(&cas_client, &result).await {
-                        Ok(output_blobs) => {
-                            local_claim.take();
-                            return RemotePipelineOutcome::Completed {
-                                result,
-                                output_blobs,
-                                from_action_cache: true,
-                            };
-                        }
-                        Err(OutputDownloadError::NotFound(digest)) => {
-                            tracing::warn!(
-                                %digest,
-                                "action cache output missing from CAS; falling through to Execute"
-                            );
-                        }
-                        Err(OutputDownloadError::Transport(status)) => {
-                            state.evict_channel(coordinator_url, channel_gen).await;
-                            return RemotePipelineOutcome::Fallback {
-                                reason: format!("action cache output download failed: {status}"),
-                            };
-                        }
-                        Err(OutputDownloadError::Other(err)) => {
-                            return RemotePipelineOutcome::Fallback {
-                                reason: format!(
-                                    "action cache output verification failed: {err:#}"
-                                ),
-                            };
-                        }
-                    }
-                }
-            }
-            Err(status) => {
-                if is_transport_status(&status) {
-                    state.evict_channel(coordinator_url, channel_gen).await;
-                }
-                return RemotePipelineOutcome::Fallback {
-                    reason: format!("GetActionResult failed: {status}"),
-                };
-            }
-        }
-    }
-
-    // Step 3: FindMissingBlobs + TOCTOU-checked upload for unique regular inputs.
     let mut seen_digests = HashSet::new();
-    let mut all_digests = Vec::new();
+    let mut unique_entries = Vec::new();
     for entry in &req.input_manifest {
         if entry.kind == InputKind::Regular as i32
             && !entry.digest.is_empty()
             && seen_digests.insert(entry.digest.clone())
         {
-            all_digests.push(entry.digest.clone());
+            let Some(path) = input_blob_paths.get(&entry.digest).cloned() else {
+                return RemotePipelineOutcome::Fallback {
+                    reason: format!("missing local path for input digest {}", entry.digest),
+                };
+            };
+            unique_entries.push((entry.digest.clone(), path));
         }
     }
 
-    if !all_digests.is_empty() {
+    let ClassifiedInlineInputs {
+        small_paths,
+        non_inlined_digests,
+    } = if unique_entries.is_empty() {
+        ClassifiedInlineInputs {
+            small_paths: Vec::new(),
+            non_inlined_digests: Vec::new(),
+        }
+    } else {
+        match tokio::task::spawn_blocking(move || classify_inline_inputs_blocking(unique_entries))
+            .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(reason)) => return RemotePipelineOutcome::Fallback { reason },
+            Err(err) => {
+                return RemotePipelineOutcome::Fallback {
+                    reason: format!("classify_inline_inputs task failed: {err}"),
+                };
+            }
+        }
+    };
+
+    if non_inlined_digests.is_empty() {
+        // 1-RTT fast path: all inputs fit inline, so skip GetActionResult, FindMissingBlobs, and UploadBlob.
+        if !small_paths.is_empty() {
+            match tokio::task::spawn_blocking(move || read_inline_inputs_blocking(small_paths)).await
+            {
+                Ok(Ok(inline_inputs)) => req.inline_inputs = inline_inputs,
+                Ok(Err(reason)) => return RemotePipelineOutcome::Fallback { reason },
+                Err(err) => {
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("read_inline_inputs task failed: {err}"),
+                    };
+                }
+            }
+        }
+    } else {
+        // Step 2: Action cache lookup when `!req.no_cache`.
+        if !req.no_cache {
+            match exec_client
+                .get_action_result(GetActionResultRequest {
+                    action_key: action_key.to_string(),
+                })
+                .await
+            {
+                Ok(resp) => {
+                    let resp = resp.into_inner();
+                    if resp.hit
+                        && let Some(result) = resp.result
+                        && result.exit_code == 0
+                    {
+                        let preloaded = match verify_inline_blobs(resp.inline_blobs) {
+                            Ok(map) => map,
+                            Err(err) => {
+                                return RemotePipelineOutcome::Fallback {
+                                    reason: format!(
+                                        "action cache inline blob verification failed: {err:#}"
+                                    ),
+                                };
+                            }
+                        };
+                        match download_action_outputs(&cas_client, &result, preloaded).await {
+                            Ok(output_blobs) => {
+                                local_claim.take();
+                                return RemotePipelineOutcome::Completed {
+                                    result,
+                                    output_blobs,
+                                    from_action_cache: true,
+                                };
+                            }
+                            Err(OutputDownloadError::NotFound(digest)) => {
+                                tracing::warn!(
+                                    %digest,
+                                    "action cache output missing from CAS; falling through to Execute"
+                                );
+                            }
+                            Err(OutputDownloadError::Transport(status)) => {
+                                state.evict_channel(coordinator_url, channel_gen).await;
+                                return RemotePipelineOutcome::Fallback {
+                                    reason: format!(
+                                        "action cache output download failed: {status}"
+                                    ),
+                                };
+                            }
+                            Err(OutputDownloadError::Other(err)) => {
+                                return RemotePipelineOutcome::Fallback {
+                                    reason: format!(
+                                        "action cache output verification failed: {err:#}"
+                                    ),
+                                };
+                            }
+                        }
+                    }
+                }
+                Err(status) => {
+                    if is_transport_status(&status) {
+                        state.evict_channel(coordinator_url, channel_gen).await;
+                    }
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("GetActionResult failed: {status}"),
+                    };
+                }
+            }
+        }
+
+        // Step 3: Read small inline inputs and FindMissingBlobs + upload only for non-inlined inputs.
+        if !small_paths.is_empty() {
+            match tokio::task::spawn_blocking(move || read_inline_inputs_blocking(small_paths)).await
+            {
+                Ok(Ok(inline_inputs)) => req.inline_inputs = inline_inputs,
+                Ok(Err(reason)) => return RemotePipelineOutcome::Fallback { reason },
+                Err(err) => {
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("read_inline_inputs task failed: {err}"),
+                    };
+                }
+            }
+        }
+
         let missing = match cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
-                digests: all_digests,
+                digests: non_inlined_digests,
             })
             .await
         {
@@ -1199,6 +1341,7 @@ async fn execute_remote_pipeline(
                 Some(execute_event::Event::AcceptedJobId(_)) => {
                     local_claim.take();
                 }
+                Some(execute_event::Event::PipelinedMetadata(_)) => {}
                 Some(execute_event::Event::MissingBlobs(missing)) => {
                     retry_missing = Some(missing.digests);
                     break;
@@ -1206,7 +1349,17 @@ async fn execute_remote_pipeline(
                 Some(execute_event::Event::Completed(result)) => {
                     local_claim.take();
                     if result.exit_code == 0 {
-                        match download_action_outputs(&cas_client, &result).await {
+                        let preloaded = match verify_inline_blobs(ev.inline_blobs) {
+                            Ok(map) => map,
+                            Err(err) => {
+                                return RemotePipelineOutcome::Fallback {
+                                    reason: format!(
+                                        "executed inline blob verification failed: {err:#}"
+                                    ),
+                                };
+                            }
+                        };
+                        match download_action_outputs(&cas_client, &result, preloaded).await {
                             Ok(output_blobs) => {
                                 return RemotePipelineOutcome::Completed {
                                     result,
@@ -1364,6 +1517,7 @@ async fn upload_missing_blobs_from_paths(
 async fn download_action_outputs(
     cas_client: &CasServiceClient<Channel>,
     result: &ActionResult,
+    mut preloaded: HashMap<String, Vec<u8>>,
 ) -> Result<HashMap<String, Vec<u8>>, OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
@@ -1386,6 +1540,18 @@ async fn download_action_outputs(
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_outputs.len());
     let mut join_set: JoinSet<Result<(String, Vec<u8>), OutputDownloadError>> = JoinSet::new();
     for (digest, expected_size) in unique_outputs {
+        if let Some(data) = preloaded.remove(&digest) {
+            if data.len() as u64 != expected_size {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "inline output digest {} size mismatch: expected {}, got {}",
+                    digest,
+                    expected_size,
+                    data.len()
+                )));
+            }
+            output_blobs.insert(digest, data);
+            continue;
+        }
         while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
             let (d, data) = join_set
                 .join_next()
@@ -2333,7 +2499,7 @@ esac
             stderr: Vec::new(),
             outputs: outputs.clone(),
         };
-        let downloaded = download_action_outputs(&cas_client, &result)
+        let downloaded = download_action_outputs(&cas_client, &result, HashMap::new())
             .await
             .map_err(|e| match e {
                 OutputDownloadError::NotFound(d) => anyhow::anyhow!("not found: {d}"),
@@ -2354,6 +2520,7 @@ esac
                 stderr: Vec::new(),
                 outputs: bad_size_outputs,
             },
+            HashMap::new(),
         )
         .await;
         assert!(matches!(bad_size_res, Err(OutputDownloadError::Other(_))));
@@ -2373,6 +2540,7 @@ esac
                     is_executable: false,
                 }],
             },
+            HashMap::new(),
         )
         .await;
         assert!(matches!(not_found_res, Err(OutputDownloadError::NotFound(d)) if d == missing_digest));

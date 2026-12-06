@@ -69,7 +69,7 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{EnvVar, GlibcVersion, InputFile, InputKind, PROTOCOL_VERSION};
+    use crate::proto::{EnvVar, GlibcVersion, InlineBlob, InputFile, InputKind, PROTOCOL_VERSION};
 
     fn sample_request() -> ExecuteRequest {
         ExecuteRequest {
@@ -119,6 +119,7 @@ mod tests {
             rustup_toolchain_hint: Some("stable".to_string()),
             rustc_commit_date: "2025-02-17".to_string(),
             local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
         }
     }
 
@@ -148,6 +149,10 @@ mod tests {
         req2.local_idle_slots = 0;
         req2.local_speed_score = 4.5;
         req2.rustup_toolchain_hint = Some("nightly-2026-01-01".to_string());
+        req2.inline_inputs = vec![InlineBlob {
+            digest: "b".repeat(64),
+            data: b"inline-payload".to_vec(),
+        }];
 
         assert_eq!(compute_action_key(&req1), compute_action_key(&req2));
     }

@@ -360,6 +360,7 @@ impl MockWorkerHandle {
                                     active_jobs: 0,
                                     speed_score: 1.0,
                                     rtt_ms: 0.0,
+                                    ping_seq: 0,
                                 })),
                             })
                             .await
@@ -379,6 +380,7 @@ impl MockWorkerHandle {
                                 }
                                 Some(coordinator_to_worker::Msg::Registered(_))
                                 | Some(coordinator_to_worker::Msg::InstallToolchain(_))
+                                | Some(coordinator_to_worker::Msg::HeartbeatAck(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,

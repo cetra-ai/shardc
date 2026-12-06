@@ -8,7 +8,10 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use walkdir::WalkDir;
 
-use crate::proto::{ActionResult, CANONICAL_PREFIX, EnvVar, OutputFile};
+use crate::proto::{
+    ActionResult, CANONICAL_PREFIX, EnvVar, InlineBlob, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+};
 use crate::worker::sandbox::MaterializedSandbox;
 
 const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
@@ -27,7 +30,10 @@ pub trait OutputUploader: Send + Sync {
 
 #[derive(Debug)]
 pub enum ExecutionOutcome {
-    Completed(ActionResult),
+    Completed {
+        result: ActionResult,
+        inline_outputs: Vec<InlineBlob>,
+    },
     ExecutionError(String),
 }
 
@@ -392,12 +398,15 @@ impl Executor for LocalProcessExecutor {
         let stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
 
         if exit_code != 0 {
-            return ExecutionOutcome::Completed(ActionResult {
-                exit_code,
-                stdout,
-                stderr,
-                outputs: Vec::new(),
-            });
+            return ExecutionOutcome::Completed {
+                result: ActionResult {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    outputs: Vec::new(),
+                },
+                inline_outputs: Vec::new(),
+            };
         }
 
         let mut emitted: Vec<(String, PathBuf, bool)> = Vec::new();
@@ -442,6 +451,8 @@ impl Executor for LocalProcessExecutor {
 
         let escaped_sandbox = sandbox_root_str.replace(' ', "\\ ");
         let mut seen_digests = HashSet::new();
+        let mut inline_outputs: Vec<InlineBlob> = Vec::new();
+        let mut inline_total_bytes = 0usize;
         let mut to_upload: Vec<(String, Vec<u8>)> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
         for (rel_path, full_path, is_executable) in emitted {
@@ -471,7 +482,17 @@ impl Executor for LocalProcessExecutor {
             let digest = blake3::hash(&data).to_hex().to_string();
             let size_bytes = data.len() as u64;
             if seen_digests.insert(digest.clone()) {
-                to_upload.push((digest.clone(), data));
+                if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                    && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
+                {
+                    inline_total_bytes += data.len();
+                    inline_outputs.push(InlineBlob {
+                        digest: digest.clone(),
+                        data,
+                    });
+                } else {
+                    to_upload.push((digest.clone(), data));
+                }
             }
 
             outputs.push(OutputFile {
@@ -482,31 +503,36 @@ impl Executor for LocalProcessExecutor {
             });
         }
 
-        let upload_res = tokio::select! {
-            biased;
-            _ = &mut cancel_fut => {
-                return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
-            }
-            _ = &mut sleep => {
+        if !to_upload.is_empty() {
+            let upload_res = tokio::select! {
+                biased;
+                _ = &mut cancel_fut => {
+                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                }
+                _ = &mut sleep => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "job {} timed out after {:?}",
+                        ctx.job_id, ctx.timeout
+                    ));
+                }
+                res = cas_uploader.upload_blobs(to_upload) => res,
+            };
+            if let Err(e) = upload_res {
                 return ExecutionOutcome::ExecutionError(format!(
-                    "job {} timed out after {:?}",
-                    ctx.job_id, ctx.timeout
+                    "failed uploading output blobs: {e}"
                 ));
             }
-            res = cas_uploader.upload_blobs(to_upload) => res,
-        };
-        if let Err(e) = upload_res {
-            return ExecutionOutcome::ExecutionError(format!(
-                "failed uploading output blobs: {e}"
-            ));
         }
 
-        ExecutionOutcome::Completed(ActionResult {
-            exit_code: 0,
-            stdout,
-            stderr,
-            outputs,
-        })
+        ExecutionOutcome::Completed {
+            result: ActionResult {
+                exit_code: 0,
+                stdout,
+                stderr,
+                outputs,
+            },
+            inline_outputs,
+        }
     }
 }
 
@@ -602,8 +628,11 @@ mod tests {
             )
             .await;
 
-        let res = match outcome {
-            ExecutionOutcome::Completed(r) => r,
+        let (res, inline_outputs) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -617,13 +646,12 @@ mod tests {
             .iter()
             .find(|o| o.rel_path.ends_with(".d"))
             .expect("expected .d output");
-        let d_bytes = uploader
-            .blobs
-            .lock()
-            .unwrap()
-            .get(&d_out.digest)
-            .cloned()
-            .expect("uploaded .d bytes");
+        let d_bytes = inline_outputs
+            .iter()
+            .find(|b| b.digest == d_out.digest)
+            .map(|b| b.data.clone())
+            .or_else(|| uploader.blobs.lock().unwrap().get(&d_out.digest).cloned())
+            .expect("inlined or uploaded .d bytes");
         let d_text = String::from_utf8(d_bytes).unwrap();
         assert!(
             d_text.contains("/__many_rusts__/src/lib.rs"),
@@ -681,8 +709,11 @@ mod tests {
             )
             .await;
 
-        let err_res = match err_outcome {
-            ExecutionOutcome::Completed(r) => r,
+        let (err_res, _) = match err_outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_ne!(err_res.exit_code, 0);
@@ -799,8 +830,11 @@ mod tests {
             )
             .await;
 
-        let res = match outcome {
-            ExecutionOutcome::Completed(r) => r,
+        let (res, _) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs: _,
+            } => (result, ()),
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -905,7 +939,7 @@ mod tests {
         let script_path = dir.path().join("fake-rustc.sh");
         std::fs::write(
             &script_path,
-            "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\nprintf 'identical-payload' > \"$out_dir/a.rlib\"\nprintf 'identical-payload' > \"$out_dir/b.rlib\"\nprintf 'dep: %s/src/lib.rs\\n' \"$(dirname \"$out_dir\")\" > \"$out_dir/c.d\"\n",
+            "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\ndd if=/dev/zero bs=1024 count=300 of=\"$out_dir/a.rlib\" 2>/dev/null\ndd if=/dev/zero bs=1024 count=300 of=\"$out_dir/b.rlib\" 2>/dev/null\nprintf 'dep: %s/src/lib.rs\\n' \"$(dirname \"$out_dir\")\" > \"$out_dir/c.d\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -931,8 +965,11 @@ mod tests {
             )
             .await;
 
-        let res = match outcome {
-            ExecutionOutcome::Completed(r) => r,
+        let (res, inline_outputs) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -940,15 +977,111 @@ mod tests {
 
         let batches = uploader.batches.lock().unwrap();
         assert_eq!(batches.len(), 1, "expected exactly one batched upload_blobs call");
-        assert_eq!(batches[0].len(), 2, "expected deduplicated blobs (a/b share digest)");
+        assert_eq!(batches[0].len(), 1, "expected deduplicated large blobs (a/b share digest)");
 
-        let expected_dup_digest = blake3::hash(b"identical-payload").to_hex().to_string();
+        let expected_dup_digest = blake3::hash(&vec![0u8; 300 * 1024]).to_hex().to_string();
         let expected_d_digest = blake3::hash(b"dep: /__many_rusts__/src/lib.rs\n")
             .to_hex()
             .to_string();
-        let uploaded_digests: HashSet<String> =
-            batches[0].iter().map(|(d, _)| d.clone()).collect();
-        assert!(uploaded_digests.contains(&expected_dup_digest));
-        assert!(uploaded_digests.contains(&expected_d_digest));
+        assert_eq!(batches[0][0].0, expected_dup_digest);
+        assert_eq!(inline_outputs.len(), 1);
+        assert_eq!(inline_outputs[0].digest, expected_d_digest);
+        assert_eq!(inline_outputs[0].data, b"dep: /__many_rusts__/src/lib.rs\n");
+    }
+
+    #[tokio::test]
+    async fn executor_inlines_small_outputs_and_uploads_large_only() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        // 1. When all outputs fit inline, upload_blobs is NOT called at all.
+        let small_script = dir.path().join("small-rustc.sh");
+        std::fs::write(
+            &small_script,
+            "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\nprintf 'small-rlib' > \"$out_dir/lib.rlib\"\nprintf 'small-rmeta' > \"$out_dir/lib.rmeta\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&small_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb_small = mgr.materialize("job_small_only", &[]).unwrap();
+        let emit_small = sb_small.emit_dir.to_string_lossy().into_owned();
+        let uploader_small = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel();
+        let out_small = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_small_only".to_string(),
+                    rustc_bin: small_script,
+                    sandbox: sb_small,
+                    normalized_args: vec![emit_small],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                },
+                cancel_rx1,
+                uploader_small.clone(),
+            )
+            .await;
+        let (res_small, inlines_small) = match out_small {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_eq!(res_small.outputs.len(), 2);
+        assert_eq!(inlines_small.len(), 2);
+        assert!(
+            uploader_small.batches.lock().unwrap().is_empty(),
+            "upload_blobs must not be called when all outputs fit inline"
+        );
+
+        // 2. When total small outputs exceed MAX_INLINE_OUTPUT_TOTAL_BYTES, overflow goes to upload_blobs.
+        let mixed_script = dir.path().join("mixed-rustc.sh");
+        std::fs::write(
+            &mixed_script,
+            "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\nfor i in 1 2 3 4 5; do dd if=/dev/zero bs=1024 count=250 of=\"$out_dir/part_$i.rlib\" 2>/dev/null; printf \"$i\" >> \"$out_dir/part_$i.rlib\"; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mixed_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb_mixed = mgr.materialize("job_mixed", &[]).unwrap();
+        let emit_mixed = sb_mixed.emit_dir.to_string_lossy().into_owned();
+        let uploader_mixed = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+        let out_mixed = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_mixed".to_string(),
+                    rustc_bin: mixed_script,
+                    sandbox: sb_mixed,
+                    normalized_args: vec![emit_mixed],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                },
+                cancel_rx2,
+                uploader_mixed.clone(),
+            )
+            .await;
+        let (res_mixed, inlines_mixed) = match out_mixed {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_eq!(res_mixed.outputs.len(), 5);
+        // Each file is 250 KiB + 1 byte <= 256 KiB; 4 fit in 1 MiB (1000 KiB + 4 <= 1024 KiB), 5th overflows.
+        assert_eq!(inlines_mixed.len(), 4);
+        let batches = uploader_mixed.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
     }
 }

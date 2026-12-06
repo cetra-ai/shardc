@@ -49,6 +49,11 @@ message ActionResult {
   repeated OutputFile outputs = 4;
 }
 
+message InlineBlob {
+  string digest = 1; // 64-char lowercase BLAKE3 hex of uncompressed bytes
+  bytes data = 2;    // raw uncompressed bytes
+}
+
 // --- CAS Service ---
 
 message FindMissingBlobsRequest {
@@ -119,6 +124,7 @@ message GetActionResultRequest {
 message GetActionResultResponse {
   bool hit = 1;
   optional ActionResult result = 2;
+  repeated InlineBlob inline_blobs = 3;
 }
 
 message ExecuteRequest {
@@ -137,10 +143,16 @@ message ExecuteRequest {
   optional string rustup_toolchain_hint = 13;
   string rustc_commit_date = 14;
   double local_speed_score = 15;
+  repeated InlineBlob inline_inputs = 16; // non-keyed; verified against BLAKE3
 }
 
 message MissingBlobsEvent {
   repeated string digests = 1;
+}
+
+message PipelinedMetadataEvent {
+  OutputFile metadata = 1;
+  bytes json_artifact_line = 2;
 }
 
 message ExecuteEvent {
@@ -150,7 +162,9 @@ message ExecuteEvent {
     MissingBlobsEvent missing_blobs = 3;
     string try_local_reason = 4;
     string unavailable_reason = 5;
+    PipelinedMetadataEvent pipelined_metadata = 6;
   }
+  repeated InlineBlob inline_blobs = 7;
 }
 
 service ExecutionService {
@@ -176,12 +190,14 @@ message WorkerHeartbeat {
   uint32 active_jobs = 1;
   double speed_score = 2;
   double rtt_ms = 3;
+  uint64 ping_seq = 4;
 }
 
 message JobCompleted {
   string job_id = 1;
   ActionResult result = 2;
   uint64 duration_ms = 3;
+  repeated InlineBlob inline_outputs = 4;
 }
 
 message JobExecutionError {
@@ -202,6 +218,13 @@ message InstallToolchain {
   optional string rustup_toolchain_hint = 6;
 }
 
+message JobPipelinedMetadata {
+  string job_id = 1;
+  OutputFile metadata = 2;
+  bytes json_artifact_line = 3;
+  optional InlineBlob inline_blob = 4;
+}
+
 message WorkerToCoordinator {
   oneof msg {
     WorkerRegister register = 1;
@@ -209,6 +232,7 @@ message WorkerToCoordinator {
     JobCompleted job_completed = 3;
     JobExecutionError job_error = 4;
     UpdateToolchains update_toolchains = 5;
+    JobPipelinedMetadata job_pipelined_metadata = 6;
   }
 }
 
@@ -227,12 +251,17 @@ message CancelJob {
   string reason = 2;
 }
 
+message HeartbeatAck {
+  uint64 ping_seq = 1;
+}
+
 message CoordinatorToWorker {
   oneof msg {
     WorkerRegistered registered = 1;
     AssignJob assign_job = 2;
     CancelJob cancel_job = 3;
     InstallToolchain install_toolchain = 4;
+    HeartbeatAck heartbeat_ack = 5;
   }
 }
 

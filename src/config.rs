@@ -53,6 +53,7 @@ impl Default for ClientConfig {
 pub struct CoordinatorConfig {
     pub listen_addr: String,
     pub cas_max_bytes: u64,
+    pub hot_cache_max_bytes: u64,
     pub action_cache_max_entries: u64,
     pub action_cache_max_bytes: u64,
     pub heartbeat_interval_secs: u64,
@@ -65,6 +66,7 @@ impl Default for CoordinatorConfig {
         Self {
             listen_addr: "0.0.0.0:9876".to_string(),
             cas_max_bytes: 50 * 1024 * 1024 * 1024,
+            hot_cache_max_bytes: 256 * 1024 * 1024,
             action_cache_max_entries: 100_000,
             action_cache_max_bytes: 1024 * 1024 * 1024,
             heartbeat_interval_secs: 3,
@@ -169,6 +171,10 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES") {
             config.coordinator.cas_max_bytes =
                 parse_env_int("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_HOT_CACHE_MAX_BYTES") {
+            config.coordinator.hot_cache_max_bytes =
+                parse_env_int("MANY_RUSTS_COORDINATOR_HOT_CACHE_MAX_BYTES", &val)?;
         }
         if let Some(val) = env("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS") {
             config.coordinator.queue_wait_ms =
@@ -351,6 +357,7 @@ mod tests {
         assert_eq!(cfg.worker.coordinator_url, "http://127.0.0.1:9876");
         assert_eq!(cfg.coordinator.listen_addr, "0.0.0.0:9876");
         assert_eq!(cfg.coordinator.cas_max_bytes, 50 * 1024 * 1024 * 1024);
+        assert_eq!(cfg.coordinator.hot_cache_max_bytes, 256 * 1024 * 1024);
         assert_eq!(cfg.coordinator.queue_wait_ms, 2000);
         assert_eq!(cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(
@@ -419,6 +426,7 @@ queue_wait_ms = 5000
         vars.insert("MANY_RUSTS_DISABLE", "0");
         vars.insert("MANY_RUSTS_COLOCATED_WORKER", "True");
         vars.insert("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES", "123456");
+        vars.insert("MANY_RUSTS_COORDINATOR_HOT_CACHE_MAX_BYTES", "65536");
         vars.insert("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS", "3500");
         vars.insert("MANY_RUSTS_WORKER_CAS_MAX_BYTES", "654321");
         vars.insert("MANY_RUSTS_WORKER_MAX_JOBS", "12");
@@ -441,6 +449,7 @@ queue_wait_ms = 5000
         assert!(!cfg.client.disable);
         assert!(cfg.client.colocated_worker);
         assert_eq!(cfg.coordinator.cas_max_bytes, 123_456);
+        assert_eq!(cfg.coordinator.hot_cache_max_bytes, 65_536);
         assert_eq!(cfg.coordinator.queue_wait_ms, 3500);
         assert_eq!(cfg.worker.cas_max_bytes, 654_321);
         assert_eq!(cfg.worker.max_concurrent_jobs, 12);

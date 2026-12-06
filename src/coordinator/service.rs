@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +9,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::cas::{CasBlobKey, CasError, CasStore, PinGuard, decompress_chunk, encode_blob_chunks};
+use crate::cas::{
+    CasBlobKey, CasError, CasStore, HotChunkCache, PinGuard, decompress_chunk, encode_blob_chunks,
+};
 use crate::config::Config;
 use crate::coordinator::state::{AssignDecision, AssignedJob, CoordinatorState, JobOutcome};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
@@ -19,9 +21,10 @@ use crate::proto::{
     AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent,
     ExecuteRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InputKind, InstallToolchain, MAX_GRPC_MESSAGE_BYTES,
-    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, UploadBlobResponse, WorkerRegistered,
-    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, InstallToolchain, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
+    PROTOCOL_VERSION, UploadBlobResponse, WorkerRegistered, WorkerToCoordinator,
+    coordinator_to_worker, execute_event, worker_to_coordinator,
 };
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
@@ -72,13 +75,96 @@ fn verify_and_pin_outputs(
     Ok(pins)
 }
 
+type IngestedInlineBlobs = (Vec<PinGuard>, HashMap<String, Vec<u8>>);
+
+fn ingest_inline_blobs_blocking(
+    cas: Arc<CasStore>,
+    blobs: Vec<InlineBlob>,
+) -> anyhow::Result<IngestedInlineBlobs> {
+    let mut pins = Vec::with_capacity(blobs.len());
+    let mut verified_bytes = HashMap::with_capacity(blobs.len());
+    for blob in blobs {
+        CasStore::validate_digest(&blob.digest)?;
+        let actual = blake3::hash(&blob.data).to_hex().to_string();
+        if actual != blob.digest {
+            anyhow::bail!(
+                "inline blob digest mismatch: expected {}, got {actual}",
+                blob.digest
+            );
+        }
+        if verified_bytes.contains_key(&blob.digest) {
+            continue;
+        }
+        let key = CasBlobKey::new(&blob.digest, false);
+        let pin = match cas.pin(&key, CAS_PIN_GRACE) {
+            Ok(pin) => pin,
+            Err(_) => {
+                cas.put_bytes(Some(&blob.digest), false, &blob.data, CAS_PIN_GRACE)?;
+                cas.pin(&key, CAS_PIN_GRACE)?
+            }
+        };
+        pins.push(pin);
+        verified_bytes.insert(blob.digest, blob.data);
+    }
+    Ok((pins, verified_bytes))
+}
+
+fn collect_inline_outputs_blocking(
+    cas: Arc<CasStore>,
+    outputs: &[OutputFile],
+    mut preloaded: HashMap<String, Vec<u8>>,
+) -> Vec<InlineBlob> {
+    let mut seen = HashSet::with_capacity(outputs.len());
+    let mut running_total = 0usize;
+    let mut inline_blobs = Vec::new();
+    for out in outputs {
+        if out.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+            continue;
+        }
+        if !seen.insert(out.digest.clone()) {
+            continue;
+        }
+        let data = if let Some(bytes) = preloaded.remove(&out.digest) {
+            bytes
+        } else {
+            match cas.read_bytes(&CasBlobKey::new(&out.digest, false)) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            }
+        };
+        if data.len() as u64 != out.size_bytes {
+            continue;
+        }
+        if running_total.saturating_add(data.len()) > MAX_INLINE_OUTPUT_TOTAL_BYTES {
+            continue;
+        }
+        running_total += data.len();
+        inline_blobs.push(InlineBlob {
+            digest: out.digest.clone(),
+            data,
+        });
+    }
+    inline_blobs
+}
+
+async fn send_execute_event_with_blobs(
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    event: execute_event::Event,
+    inline_blobs: Vec<InlineBlob>,
+) -> bool {
+    tx.send(Ok(ExecuteEvent {
+        event: Some(event),
+        inline_blobs,
+    }))
+    .await
+    .is_ok()
+}
+
 async fn send_execute_event(
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     event: execute_event::Event,
 ) -> bool {
-    tx.send(Ok(ExecuteEvent { event: Some(event) }))
-        .await
-        .is_ok()
+    send_execute_event_with_blobs(tx, event, Vec::new()).await
 }
 
 #[tonic::async_trait]
@@ -122,73 +208,37 @@ impl CasService for CasServiceImpl {
             )));
         }
 
-        let expected_digest = first.digest.clone();
-        let expected_total_size = first.total_size;
-        let mut writer = self
-            .state
-            .cas
-            .begin_write(expected_digest.clone(), false)
-            .map_err(cas_err_to_status)?;
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(4);
+        let cas = Arc::clone(&self.state.cas);
+        let hot_cache = Arc::clone(&self.state.hot_cache);
 
-        let mut expected_offset = 0u64;
-        let mut chunk_idx = 0usize;
-        let mut next_chunk = Some(first);
+        let blocking_handle = tokio::task::spawn_blocking(move || {
+            upload_blob_blocking(cas, hot_cache, first, &mut chunk_rx)
+        });
 
-        while let Some(chunk) = next_chunk {
-            if !chunk.digest.is_empty() && chunk.digest != expected_digest {
-                return Err(Status::invalid_argument(format!(
-                    "chunk {chunk_idx} digest mismatch: expected {expected_digest}, got {}",
-                    chunk.digest
-                )));
+        loop {
+            match stream.message().await {
+                Ok(Some(chunk)) => {
+                    if chunk_tx.send(Some(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = chunk_tx.send(None).await;
+                    break;
+                }
+                Err(status) => {
+                    drop(chunk_tx);
+                    let _ = blocking_handle.await;
+                    return Err(status);
+                }
             }
-            if chunk.offset != expected_offset {
-                return Err(Status::invalid_argument(format!(
-                    "non-contiguous offset at chunk {chunk_idx}: expected {expected_offset}, got {}",
-                    chunk.offset
-                )));
-            }
-            if chunk_idx > 0 && chunk.total_size != 0 && chunk.total_size != expected_total_size {
-                return Err(Status::invalid_argument(format!(
-                    "chunk {chunk_idx} total_size mismatch: expected {expected_total_size}, got {}",
-                    chunk.total_size
-                )));
-            }
-            if chunk_idx > 0 && (expected_total_size == 0 || chunk.raw_len == 0) {
-                return Err(Status::invalid_argument(format!(
-                    "unexpected empty or trailing chunk {chunk_idx}"
-                )));
-            }
-
-            let raw_len = usize::try_from(chunk.raw_len)
-                .map_err(|_| Status::invalid_argument("chunk raw_len overflow"))?;
-            let raw = decompress_chunk(&chunk.zstd_data, raw_len).map_err(cas_err_to_status)?;
-
-            let next_offset = expected_offset
-                .checked_add(raw.len() as u64)
-                .ok_or_else(|| Status::invalid_argument("blob size overflow"))?;
-            if next_offset > expected_total_size {
-                return Err(Status::invalid_argument(format!(
-                    "uploaded byte count {next_offset} exceeds declared total_size {expected_total_size}"
-                )));
-            }
-
-            writer.write_chunk(&raw).map_err(cas_err_to_status)?;
-            expected_offset = next_offset;
-            chunk_idx += 1;
-            next_chunk = stream.message().await?;
         }
-
-        if expected_offset != expected_total_size {
-            return Err(Status::invalid_argument(format!(
-                "incomplete upload: expected {expected_total_size} bytes, got {expected_offset}"
-            )));
-        }
-
-        let committed_bytes = writer.commit(CAS_PIN_GRACE).map_err(cas_err_to_status)?;
-        Ok(Response::new(UploadBlobResponse {
-            digest: expected_digest,
-            committed_bytes,
-        }))
+        drop(chunk_tx);
+        let resp = blocking_handle
+            .await
+            .map_err(|e| Status::internal(format!("upload_blob task failed: {e}")))??;
+        Ok(Response::new(resp))
     }
 
     type DownloadBlobStream = ReceiverStream<Result<BlobChunk, Status>>;
@@ -198,20 +248,46 @@ impl CasService for CasServiceImpl {
         request: Request<DownloadBlobRequest>,
     ) -> Result<Response<Self::DownloadBlobStream>, Status> {
         let digest = request.into_inner().digest;
-        let cas = Arc::clone(&self.state.cas);
-        let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<BlobChunk>, Status> {
-            let data = cas
-                .read_bytes(&CasBlobKey::new(digest.clone(), false))
-                .map_err(cas_err_to_status)?;
-            encode_blob_chunks(&digest, &data).map_err(cas_err_to_status)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("download_blob task failed: {e}")))??;
+        CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
+
+        let cached_chunks = self.state.hot_cache.get(&digest).and_then(|chunks| {
+            if self
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(digest.clone(), false))
+            {
+                Some(chunks)
+            } else {
+                self.state.hot_cache.remove(&digest);
+                None
+            }
+        });
+
+        let chunks = match cached_chunks {
+            Some(chunks) => chunks,
+            None => {
+                let cas = Arc::clone(&self.state.cas);
+                let digest_c = digest.clone();
+                let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<BlobChunk>, Status> {
+                    let data = cas
+                        .read_bytes(&CasBlobKey::new(digest_c.clone(), false))
+                        .map_err(cas_err_to_status)?;
+                    encode_blob_chunks(&digest_c, &data).map_err(cas_err_to_status)
+                })
+                .await
+                .map_err(|e| Status::internal(format!("download_blob task failed: {e}")))??;
+                let arc_chunks = Arc::new(encoded);
+                self.state
+                    .hot_cache
+                    .insert(digest, Arc::clone(&arc_chunks));
+                arc_chunks
+            }
+        };
 
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
-            for chunk in chunks {
-                if tx.send(Ok(chunk)).await.is_err() {
+            for chunk in chunks.iter() {
+                if tx.send(Ok(chunk.clone())).await.is_err() {
                     break;
                 }
             }
@@ -219,6 +295,103 @@ impl CasService for CasServiceImpl {
 
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+}
+
+fn upload_blob_blocking(
+    cas: Arc<CasStore>,
+    hot_cache: Arc<HotChunkCache>,
+    first: BlobChunk,
+    chunk_rx: &mut mpsc::Receiver<Option<BlobChunk>>,
+) -> Result<UploadBlobResponse, Status> {
+    let expected_digest = first.digest.clone();
+    let expected_total_size = first.total_size;
+    let mut writer = cas
+        .begin_write(expected_digest.clone(), false)
+        .map_err(cas_err_to_status)?;
+
+    let max_hot_entry = hot_cache.max_bytes() / 4;
+    let mut hot_accum: Option<Vec<BlobChunk>> = (max_hot_entry > 0).then(Vec::new);
+    let mut hot_bytes: u64 = 0;
+
+    let mut expected_offset = 0u64;
+    let mut chunk_idx = 0usize;
+    let mut next_chunk = Some(first);
+
+    loop {
+        let chunk = match next_chunk.take() {
+            Some(c) => c,
+            None => match chunk_rx.blocking_recv() {
+                Some(Some(c)) => c,
+                Some(None) => break,
+                None => return Err(Status::cancelled("upload stream aborted")),
+            },
+        };
+
+        if !chunk.digest.is_empty() && chunk.digest != expected_digest {
+            return Err(Status::invalid_argument(format!(
+                "chunk {chunk_idx} digest mismatch: expected {expected_digest}, got {}",
+                chunk.digest
+            )));
+        }
+        if chunk.offset != expected_offset {
+            return Err(Status::invalid_argument(format!(
+                "non-contiguous offset at chunk {chunk_idx}: expected {expected_offset}, got {}",
+                chunk.offset
+            )));
+        }
+        if chunk_idx > 0 && chunk.total_size != 0 && chunk.total_size != expected_total_size {
+            return Err(Status::invalid_argument(format!(
+                "chunk {chunk_idx} total_size mismatch: expected {expected_total_size}, got {}",
+                chunk.total_size
+            )));
+        }
+        if chunk_idx > 0 && (expected_total_size == 0 || chunk.raw_len == 0) {
+            return Err(Status::invalid_argument(format!(
+                "unexpected empty or trailing chunk {chunk_idx}"
+            )));
+        }
+
+        let raw_len = usize::try_from(chunk.raw_len)
+            .map_err(|_| Status::invalid_argument("chunk raw_len overflow"))?;
+        let raw = decompress_chunk(&chunk.zstd_data, raw_len).map_err(cas_err_to_status)?;
+
+        let next_offset = expected_offset
+            .checked_add(raw.len() as u64)
+            .ok_or_else(|| Status::invalid_argument("blob size overflow"))?;
+        if next_offset > expected_total_size {
+            return Err(Status::invalid_argument(format!(
+                "uploaded byte count {next_offset} exceeds declared total_size {expected_total_size}"
+            )));
+        }
+
+        writer.write_chunk(&raw).map_err(cas_err_to_status)?;
+        expected_offset = next_offset;
+        chunk_idx += 1;
+
+        if let Some(ref mut acc) = hot_accum {
+            hot_bytes = hot_bytes.saturating_add(chunk.zstd_data.len() as u64);
+            if hot_bytes > max_hot_entry {
+                hot_accum = None;
+            } else {
+                acc.push(chunk);
+            }
+        }
+    }
+
+    if expected_offset != expected_total_size {
+        return Err(Status::invalid_argument(format!(
+            "incomplete upload: expected {expected_total_size} bytes, got {expected_offset}"
+        )));
+    }
+
+    let committed_bytes = writer.commit(CAS_PIN_GRACE).map_err(cas_err_to_status)?;
+    if let Some(chunks) = hot_accum {
+        hot_cache.insert(expected_digest.clone(), Arc::new(chunks));
+    }
+    Ok(UploadBlobResponse {
+        digest: expected_digest,
+        committed_bytes,
+    })
 }
 
 #[tonic::async_trait]
@@ -251,15 +424,24 @@ impl ExecutionService for ExecutionServiceImpl {
             return Ok(Response::new(GetActionResultResponse {
                 hit: false,
                 result: None,
+                inline_blobs: Vec::new(),
             }));
         };
 
         match verify_and_pin_outputs(&self.state.cas, &result.outputs) {
             Ok(_pins) => {
                 self.state.record_cache_hit();
+                let cas = Arc::clone(&self.state.cas);
+                let outputs = result.outputs.clone();
+                let inline_blobs = tokio::task::spawn_blocking(move || {
+                    collect_inline_outputs_blocking(cas, &outputs, HashMap::new())
+                })
+                .await
+                .unwrap_or_default();
                 Ok(Response::new(GetActionResultResponse {
                     hit: true,
                     result: Some(result),
+                    inline_blobs,
                 }))
             }
             Err(_) => {
@@ -268,6 +450,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 Ok(Response::new(GetActionResultResponse {
                     hit: false,
                     result: None,
+                    inline_blobs: Vec::new(),
                 }))
             }
         }
@@ -326,7 +509,19 @@ async fn run_execute_task(
             Ok(Some(cached)) => match verify_and_pin_outputs(&state.cas, &cached.outputs) {
                 Ok(_pins) => {
                     state.record_cache_hit();
-                    let _ = send_execute_event(&tx, execute_event::Event::Completed(cached)).await;
+                    let cas = Arc::clone(&state.cas);
+                    let outputs = cached.outputs.clone();
+                    let inline_blobs = tokio::task::spawn_blocking(move || {
+                        collect_inline_outputs_blocking(cas, &outputs, HashMap::new())
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let _ = send_execute_event_with_blobs(
+                        &tx,
+                        execute_event::Event::Completed(cached),
+                        inline_blobs,
+                    )
+                    .await;
                     return;
                 }
                 Err(_) => {
@@ -342,6 +537,38 @@ async fn run_execute_task(
             }
         }
     }
+
+    let _inline_input_pins = if !req.inline_inputs.is_empty() {
+        let cas = Arc::clone(&state.cas);
+        let inline_inputs = req.inline_inputs.clone();
+        match tokio::task::spawn_blocking(move || ingest_inline_blobs_blocking(cas, inline_inputs))
+            .await
+        {
+            Ok(Ok((pins, _))) => pins,
+            Ok(Err(err)) => {
+                let _ = send_execute_event(
+                    &tx,
+                    execute_event::Event::UnavailableReason(format!(
+                        "invalid inline input blob: {err}"
+                    )),
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                let _ = send_execute_event(
+                    &tx,
+                    execute_event::Event::UnavailableReason(format!(
+                        "inline input ingest task failed: {err}"
+                    )),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let mut seen_digests = HashSet::new();
     let mut input_pins = Vec::new();
@@ -373,6 +600,7 @@ async fn run_execute_task(
     }
 
     let _pins_guard = input_pins;
+    drop(_inline_input_pins);
 
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
@@ -523,8 +751,59 @@ async fn run_execute_task(
         };
 
         match outcome {
-            JobOutcome::Completed(result) => {
+            JobOutcome::Completed {
+                result,
+                inline_outputs,
+            } => {
                 if result.exit_code == 0 {
+                    let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
+                        let cas = Arc::clone(&state.cas);
+                        match tokio::task::spawn_blocking(move || {
+                            ingest_inline_blobs_blocking(cas, inline_outputs)
+                        })
+                        .await
+                        {
+                            Ok(Ok(pair)) => pair,
+                            Ok(Err(err)) => {
+                                tracing::warn!(%action_key, %worker_id, error = %err, "worker inline output verification failed");
+                                if attempt == 0 {
+                                    exclude_worker_id = Some(worker_id);
+                                    last_failure_reason = Some(format!(
+                                        "worker inline output verification failed: {err}"
+                                    ));
+                                    continue;
+                                }
+                                let _ = send_execute_event(
+                                    &tx,
+                                    execute_event::Event::UnavailableReason(format!(
+                                        "worker inline output verification failed: {err}"
+                                    )),
+                                )
+                                .await;
+                                return;
+                            }
+                            Err(err) => {
+                                tracing::warn!(%action_key, %worker_id, error = %err, "inline output ingest task failed");
+                                if attempt == 0 {
+                                    exclude_worker_id = Some(worker_id);
+                                    last_failure_reason =
+                                        Some(format!("inline output ingest task failed: {err}"));
+                                    continue;
+                                }
+                                let _ = send_execute_event(
+                                    &tx,
+                                    execute_event::Event::UnavailableReason(format!(
+                                        "inline output ingest task failed: {err}"
+                                    )),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    } else {
+                        (Vec::new(), HashMap::new())
+                    };
+
                     match verify_and_pin_outputs(&state.cas, &result.outputs) {
                         Ok(_output_pins) => {
                             if !req.no_cache
@@ -532,9 +811,17 @@ async fn run_execute_task(
                             {
                                 tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
                             }
-                            let _ = send_execute_event(
+                            let cas = Arc::clone(&state.cas);
+                            let outputs = result.outputs.clone();
+                            let out_inline_blobs = tokio::task::spawn_blocking(move || {
+                                collect_inline_outputs_blocking(cas, &outputs, verified_inline_map)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            let _ = send_execute_event_with_blobs(
                                 &tx,
                                 execute_event::Event::Completed(result),
+                                out_inline_blobs,
                             )
                             .await;
                             return;
@@ -647,13 +934,17 @@ impl WorkerService for WorkerServiceImpl {
                                 }
                                 Some(worker_to_coordinator::Msg::JobCompleted(done)) => {
                                     let outcome = match done.result {
-                                        Some(res) => JobOutcome::Completed(res),
+                                        Some(res) => JobOutcome::Completed {
+                                            result: res,
+                                            inline_outputs: done.inline_outputs,
+                                        },
                                         None => JobOutcome::Failed(
                                             "worker sent JobCompleted without result".to_string(),
                                         ),
                                     };
                                     state.finish_job(session_id, &done.job_id, outcome);
                                 }
+                                Some(worker_to_coordinator::Msg::JobPipelinedMetadata(_)) => {}
                                 Some(worker_to_coordinator::Msg::JobError(err)) => {
                                     state.finish_job(
                                         session_id,
@@ -862,6 +1153,7 @@ mod tests {
             local_idle_slots: 0,
             rustup_toolchain_hint: None,
             local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
         }
     }
 
@@ -1260,6 +1552,7 @@ mod tests {
                         }],
                     }),
                     duration_ms: 5,
+                    inline_outputs: Vec::new(),
                 })),
             })
             .await
@@ -1452,6 +1745,7 @@ mod tests {
                         }],
                     }),
                     duration_ms: 5,
+                    inline_outputs: Vec::new(),
                 })),
             })
             .await
@@ -1754,6 +2048,7 @@ mod tests {
                         outputs: Vec::new(),
                     }),
                     duration_ms: 4,
+                    inline_outputs: Vec::new(),
                 })),
             })
             .await
@@ -1810,6 +2105,7 @@ mod tests {
                             active_jobs: 0,
                             speed_score: 1.0,
                             rtt_ms: 0.0,
+                            ping_seq: 0,
                         })),
                     })
                     .await
@@ -2006,6 +2302,7 @@ mod tests {
                     active_jobs: 0,
                     speed_score: 3.2,
                     rtt_ms: 120.0,
+                    ping_seq: 0,
                 })),
             })
             .await
@@ -2085,6 +2382,7 @@ mod tests {
                     active_jobs: 0,
                     speed_score: 4.4,
                     rtt_ms: 0.5,
+                    ping_seq: 0,
                 })),
             })
             .await
@@ -2128,5 +2426,182 @@ mod tests {
             recv_terminal_event(&mut s3).await,
             execute_event::Event::Completed(r) if r.exit_code == 0
         ));
+    }
+
+    #[tokio::test]
+    async fn coordinator_inline_inputs_and_outputs_and_hot_cache_hit() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.cas_max_bytes = 200;
+            cfg.coordinator.hot_cache_max_bytes = 4096;
+        })
+        .await;
+        let mut cas = cas_client(coord.channel.clone());
+
+        // 1. HotChunkCache populated on UploadBlob, hit on DownloadBlob, and cleaned on CAS eviction.
+        let blob1 = vec![0x11u8; 150];
+        let d1 = blake3::hash(&blob1).to_hex().to_string();
+        let chunks1 = encode_blob_chunks(&d1, &blob1).unwrap();
+        cas.upload_blob(tokio_stream::iter(chunks1)).await.unwrap();
+        assert_eq!(coord.state.hot_cache.stats().entries, 1);
+
+        let mut dl1 = cas
+            .download_blob(DownloadBlobRequest { digest: d1.clone() })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got1 = Vec::new();
+        while let Some(c) = dl1.message().await.unwrap() {
+            got1.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got1, blob1);
+        assert!(coord.state.hot_cache.stats().hits >= 1);
+
+        // Put a second blob directly in CAS with 0 grace so d1 (unpinned, grace expired) gets evicted.
+        // First wait past CAS_PIN_GRACE? Instead, test eviction directly via a smaller store or remove/evict:
+        // Put two blobs via CasStore::put_bytes with Duration::ZERO, or reset grace:
+        // Upload a second 150-byte blob after expiring d1's grace won't wait 60s, so let's remove d1 from CAS
+        // or use cas_max_bytes with put_bytes(Duration::ZERO):
+        let blob_a = vec![0x22u8; 150];
+        let da = coord
+            .state
+            .cas
+            .put_bytes(None, false, &blob_a, Duration::ZERO)
+            .unwrap();
+        // Download da to populate hot_cache on miss.
+        let mut dl_a = cas
+            .download_blob(DownloadBlobRequest { digest: da.clone() })
+            .await
+            .unwrap()
+            .into_inner();
+        while dl_a.message().await.unwrap().is_some() {}
+        assert!(coord.state.hot_cache.get(&da).is_some());
+
+        // Put blob_b (150 bytes) with Duration::ZERO -> total > 200 bytes, evicting da from disk CAS.
+        let blob_b = vec![0x33u8; 150];
+        let _db = coord
+            .state
+            .cas
+            .put_bytes(None, false, &blob_b, Duration::ZERO)
+            .unwrap();
+        assert!(!coord.state.cas.contains_and_touch(&CasBlobKey::new(&da, false)));
+
+        // DownloadBlob for evicted da must detect stale hot_cache, remove it, and return NotFound.
+        let err = cas
+            .download_blob(DownloadBlobRequest { digest: da.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::NotFound);
+        assert!(coord.state.hot_cache.get(&da).is_none());
+
+        // 2. Inline inputs & inline outputs end-to-end on Execute + GetActionResult.
+        let coord2 = spawn_test_coordinator().await;
+        let mut exec2 = exec_client(coord2.channel.clone());
+        let (w_tx, mut w_rx) = connect_mock_worker(coord2.channel.clone(), "w-inline", None).await;
+
+        let src_bytes = b"pub fn inline_me() -> i32 { 42 }\n".to_vec();
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+
+        // Corrupt inline input is rejected before reaching worker.
+        let mut bad_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        bad_req.inline_inputs = vec![InlineBlob {
+            digest: src_digest.clone(),
+            data: b"tampered".to_vec(),
+        }];
+        let mut s_bad = exec2.execute(bad_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_bad).await,
+            execute_event::Event::UnavailableReason(r) if r.contains("invalid inline input blob")
+        ));
+
+        // Valid inline input is ingested into CAS and forwarded to worker.
+        let mut good_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        good_req.inline_inputs = vec![InlineBlob {
+            digest: src_digest.clone(),
+            data: src_bytes.clone(),
+        }];
+        let action_key = compute_action_key(&good_req);
+
+        let mut s_good = exec2.execute(good_req).await.unwrap().into_inner();
+        let assign = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        let req_on_worker = assign.request.unwrap();
+        assert_eq!(req_on_worker.inline_inputs.len(), 1);
+        assert_eq!(req_on_worker.inline_inputs[0].digest, src_digest);
+        assert_eq!(req_on_worker.inline_inputs[0].data, src_bytes);
+
+        let out_bytes = b"inline-rlib-bytes".to_vec();
+        let out_digest = blake3::hash(&out_bytes).to_hex().to_string();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libinline.rlib".to_string(),
+                        digest: out_digest.clone(),
+                        size_bytes: out_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                }),
+                duration_ms: 3,
+                inline_outputs: vec![InlineBlob {
+                    digest: out_digest.clone(),
+                    data: out_bytes.clone(),
+                }],
+            })),
+        })
+        .await
+        .unwrap();
+
+        let mut completed_ev = None;
+        while let Some(ev) = s_good.message().await.unwrap() {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                completed_ev = Some(ev);
+                break;
+            }
+        }
+        let completed_ev = completed_ev.expect("expected Completed event");
+        assert_eq!(completed_ev.inline_blobs.len(), 1);
+        assert_eq!(completed_ev.inline_blobs[0].digest, out_digest);
+        assert_eq!(completed_ev.inline_blobs[0].data, out_bytes);
+
+        // Subsequent GetActionResult hit also returns inline_blobs.
+        let gar = exec2
+            .get_action_result(GetActionResultRequest { action_key })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar.hit);
+        assert_eq!(gar.inline_blobs.len(), 1);
+        assert_eq!(gar.inline_blobs[0].digest, out_digest);
+        assert_eq!(gar.inline_blobs[0].data, out_bytes);
     }
 }

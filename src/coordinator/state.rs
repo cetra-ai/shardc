@@ -9,18 +9,22 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::action_cache::ActionCache;
-use crate::cas::{CasKeyMode, CasStore};
+use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::proto::{
     ActionResult, CancelJob, ClusterStatus, CoordinatorToWorker, ExecuteRequest, GlibcVersion,
-    ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
+    InlineBlob, ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary,
+    coordinator_to_worker,
 };
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
 
 #[derive(Debug)]
 pub enum JobOutcome {
-    Completed(ActionResult),
+    Completed {
+        result: ActionResult,
+        inline_outputs: Vec<InlineBlob>,
+    },
     Failed(String),
 }
 
@@ -77,6 +81,7 @@ struct RegistryInner {
 #[derive(Debug)]
 pub struct CoordinatorState {
     pub cas: Arc<CasStore>,
+    pub hot_cache: Arc<HotChunkCache>,
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
     inner: Mutex<RegistryInner>,
@@ -92,8 +97,10 @@ impl CoordinatorState {
         action_cache: Arc<ActionCache>,
         config: CoordinatorConfig,
     ) -> Arc<Self> {
+        let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
         Arc::new(Self {
             cas,
+            hot_cache,
             action_cache,
             config,
             inner: Mutex::new(RegistryInner::default()),

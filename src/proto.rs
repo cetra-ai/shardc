@@ -13,3 +13,7 @@ pub const MAX_CONCURRENT_CAS_TRANSFERS: usize = 16;
 pub const CANONICAL_PREFIX: &str = "/__many_rusts__";
 pub const EMPTY_BLAKE3_HEX: &str =
     "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
+pub const MAX_INLINE_INPUT_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_INLINE_INPUT_TOTAL_BYTES: usize = 512 * 1024;
+pub const MAX_INLINE_OUTPUT_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_INLINE_OUTPUT_TOTAL_BYTES: usize = 1024 * 1024;
