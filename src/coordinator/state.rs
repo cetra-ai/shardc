@@ -37,6 +37,7 @@ pub struct AssignedJob {
     pub worker_id: String,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
+    pub is_slow_spillover: bool,
 }
 
 #[derive(Debug)]
@@ -421,6 +422,10 @@ impl CoordinatorState {
             let job_id = Uuid::new_v4().to_string();
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+            let is_slow_spillover = req.local_speed_score.is_finite()
+                && req.local_speed_score > 0.0
+                && worker.has_calibrated_speed
+                && worker_effective_speed(worker) < req.local_speed_score * LOCAL_FIRST_RATIO;
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
@@ -439,6 +444,7 @@ impl CoordinatorState {
                 worker_id,
                 worker_tx,
                 event_rx,
+                is_slow_spillover,
             });
         }
 

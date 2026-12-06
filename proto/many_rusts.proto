@@ -167,6 +167,7 @@ message ExecuteEvent {
     PipelinedMetadataEvent pipelined_metadata = 6;
   }
   repeated InlineBlob inline_blobs = 7;
+  bool slow_spillover = 8;
 }
 
 service ExecutionService {
@@ -246,6 +247,7 @@ message WorkerRegistered {
 message AssignJob {
   string job_id = 1;
   ExecuteRequest request = 2;
+  bool disable_pipelining = 3;
 }
 
 message CancelJob {

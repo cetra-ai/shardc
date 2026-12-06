@@ -1307,3 +1307,217 @@ async fn e2e_m4a_continuous_rtt_and_throughput_ewma_adaptation() {
     w_a.shutdown().await;
     w_b.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
+    let mut coord = TestCoordinator::start().await;
+    let toolchains: Vec<ToolchainInfo> = discover_toolchains()
+        .into_iter()
+        .map(|tc| tc.info)
+        .collect();
+    let mut w_slow = MockWorkerHandle::connect(
+        coord.channel.clone(),
+        MockWorkerOpts {
+            worker_id: "w-slow-spillover-e2e",
+            max_concurrent_jobs: 2,
+            speed_score: 0.5,
+            rtt_ms: 200.0,
+            auto_install_toolchains: false,
+            toolchains,
+            heartbeat_interval: None,
+        },
+    )
+    .await;
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let proj = TempDir::new().unwrap();
+    let out_dir = proj.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    write_file(
+        &proj.path().join("lib.rs"),
+        "pub fn slow_spillover_answer() -> i32 { 42 }\n",
+    );
+
+    // Start the daemon explicitly with 1 local job slot.
+    let mut daemon_child = ChildGuard(Some(
+        env.many_rusts_command(
+            proj.path(),
+            &[
+                "daemon",
+                "--socket",
+                env.daemon_socket.to_str().unwrap(),
+                "--idle-timeout",
+                "60",
+            ],
+        )
+        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap(),
+    ));
+    let daemon_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if UnixStream::connect(&env.daemon_socket).await.is_ok() {
+            break;
+        }
+        if let Some(status) = daemon_child.0.as_mut().unwrap().try_wait().unwrap() {
+            panic!("daemon exited unexpectedly before socket ready: {status}");
+        }
+        assert!(
+            Instant::now() < daemon_deadline,
+            "timed out waiting for explicit daemon socket {}",
+            env.daemon_socket.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Saturate the 1 local core before launching `many-rusts wrap` (simulating Wave 1).
+    let dc = DaemonClient::for_socket(&env.daemon_socket);
+    let wave1_permit = dc.acquire_local_permit().await.unwrap();
+
+    let (assign_seen_tx, assign_seen_rx) = oneshot::channel::<()>();
+    let responder_task = tokio::spawn(async move {
+        let assigned = tokio::time::timeout(Duration::from_secs(5), w_slow.assign_rx.recv())
+            .await
+            .expect("timed out waiting for AssignJob on slow mock worker")
+            .expect("assign_rx closed unexpectedly");
+        assert!(
+            assigned.disable_pipelining,
+            "expected AssignJob.disable_pipelining == true on slow spillover worker"
+        );
+
+        // Send JobPipelinedMetadata anyway to verify coordinator defense-in-depth suppression.
+        let fake_rmeta = b"suppressed-slow-worker-rmeta".to_vec();
+        let fake_rmeta_digest = blake3::hash(&fake_rmeta).to_hex().to_string();
+        let meta_json_line = br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libslow_spill_e2e.rmeta","emit":"metadata"}"#.to_vec();
+        let mut meta_json_with_nl = meta_json_line;
+        meta_json_with_nl.push(b'\n');
+
+        w_slow
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                    JobPipelinedMetadata {
+                        job_id: assigned.job_id.clone(),
+                        metadata: Some(OutputFile {
+                            rel_path: "libslow_spill_e2e.rmeta".to_string(),
+                            digest: fake_rmeta_digest.clone(),
+                            size_bytes: fake_rmeta.len() as u64,
+                            is_executable: false,
+                        }),
+                        json_artifact_line: meta_json_with_nl,
+                        inline_blob: Some(encode_inline_blob(fake_rmeta_digest, fake_rmeta)),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let _ = assign_seen_tx.send(());
+
+        let cancel = tokio::select! {
+            res = w_slow.cancel_rx.recv() => {
+                res.expect("cancel_rx closed before receiving CancelJob")
+            }
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                panic!("timed out waiting for CancelJob on slow mock worker");
+            }
+        };
+        assert_eq!(cancel.job_id, assigned.job_id);
+        w_slow
+    });
+
+    let started = Instant::now();
+    let shim_child = env
+        .many_rusts_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "slow_spill_e2e",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=dep-info,metadata,link",
+                "--error-format=json",
+                "--json=artifacts",
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "lib.rs",
+            ],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "5000")
+        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), assign_seen_rx)
+        .await
+        .expect("timed out waiting for slow worker AssignJob notification")
+        .expect("assign_seen_tx dropped unexpectedly");
+
+    // Simulate Wave 1 finishing so the speculative local hedge can wake up immediately.
+    wave1_permit.release(false).await;
+
+    let output = tokio::time::timeout(Duration::from_secs(6), shim_child.wait_with_output())
+        .await
+        .expect("timed out waiting for wrap child to exit")
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert_output_ok(&output, "slow spillover accelerated local hedge wrap");
+    assert!(
+        elapsed < Duration::from_millis(3500),
+        "expected wrap to finish in < 3.5s via accelerated spillover hedge (hedge_delay=5000ms), took {elapsed:?}"
+    );
+
+    let rlib_out = out_dir.join("libslow_spill_e2e.rlib");
+    let rmeta_out = out_dir.join("libslow_spill_e2e.rmeta");
+    assert!(
+        rlib_out.is_file() && fs::metadata(&rlib_out).unwrap().len() > 0,
+        "expected compiled .rlib at {}",
+        rlib_out.display()
+    );
+    assert!(
+        rmeta_out.is_file() && fs::metadata(&rmeta_out).unwrap().len() > 0,
+        "expected compiled .rmeta at {}",
+        rmeta_out.display()
+    );
+
+    let mut metadata_json_count = 0usize;
+    for line in output.stderr.split(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if !trimmed.starts_with(b"{") {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed)
+            && val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
+            && val.get("emit").and_then(|v| v.as_str()) == Some("metadata")
+        {
+            metadata_json_count += 1;
+        }
+    }
+    assert_eq!(
+        metadata_json_count,
+        1,
+        "expected exactly 1 metadata JSON artifact line in stderr, got {metadata_json_count}:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let w_slow = responder_task.await.unwrap();
+    env.shutdown_daemon().await;
+    if let Some(mut child) = daemon_child.0.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        let _ = child.start_kill();
+    }
+    w_slow.shutdown().await;
+}

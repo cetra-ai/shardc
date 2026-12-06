@@ -111,6 +111,7 @@ pub enum DaemonResponse {
         size_bytes: u64,
         json_artifact_line: Vec<u8>,
     },
+    ExecuteRemoteSpillover,
     ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
     ShutdownAck,
@@ -123,6 +124,12 @@ pub struct PipelinedMetadataDelivery {
     pub digest: String,
     pub data: Vec<u8>,
     pub json_artifact_line: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExecuteRemoteStreamEvent {
+    PipelinedMetadata(PipelinedMetadataDelivery),
+    SlowSpillover,
 }
 
 #[derive(Debug)]
@@ -964,7 +971,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 Some(claim)
             } else {
                 exec_req.local_idle_slots = 0;
-                exec_req.local_speed_score = 0.0;
+                exec_req.local_speed_score = state.local_speed_score;
                 None
             };
             let action_key = compute_action_key(&exec_req);
@@ -974,8 +981,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 Finished(RemotePipelineOutcome),
             }
 
-            let (pm_tx, mut pm_rx) = mpsc::channel::<PipelinedMetadataDelivery>(4);
-            let mut pm_closed = false;
+            let (event_tx, mut event_rx) = mpsc::channel::<ExecuteRemoteStreamEvent>(8);
+            let mut event_closed = false;
             let pipeline_fut = execute_remote_pipeline(
                 &state,
                 &coordinator_url,
@@ -983,7 +990,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 &action_key,
                 &input_blob_paths,
                 local_claim,
-                Some(pm_tx),
+                Some(event_tx),
             );
             tokio::pin!(pipeline_fut);
 
@@ -992,8 +999,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     biased;
                     () = wait_for_uds_eof(&mut read_half) => break SelectOutcome::Cancelled,
                     res = &mut pipeline_fut => break SelectOutcome::Finished(res),
-                    msg = pm_rx.recv(), if !pm_closed => match msg {
-                        Some(pm) => {
+                    msg = event_rx.recv(), if !event_closed => match msg {
+                        Some(ExecuteRemoteStreamEvent::PipelinedMetadata(pm)) => {
                             let resp = DaemonResponse::ExecuteRemotePipelinedMetadata {
                                 rel_path: pm.rel_path,
                                 digest: pm.digest.clone(),
@@ -1009,8 +1016,16 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                                 return Ok(());
                             }
                         }
+                        Some(ExecuteRemoteStreamEvent::SlowSpillover) => {
+                            if write_json_frame(&mut write_half, &DaemonResponse::ExecuteRemoteSpillover)
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
                         None => {
-                            pm_closed = true;
+                            event_closed = true;
                         }
                     }
                 }
@@ -1224,7 +1239,7 @@ async fn execute_remote_pipeline(
     action_key: &str,
     input_blob_paths: &HashMap<String, PathBuf>,
     mut local_claim: Option<LocalSlotClaim>,
-    pm_tx: Option<mpsc::Sender<PipelinedMetadataDelivery>>,
+    event_tx: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
 ) -> RemotePipelineOutcome {
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
@@ -1485,6 +1500,11 @@ async fn execute_remote_pipeline(
             match ev.event {
                 Some(execute_event::Event::AcceptedJobId(_)) => {
                     local_claim.take();
+                    if ev.slow_spillover
+                        && let Some(ref tx) = event_tx
+                    {
+                        let _ = tx.send(ExecuteRemoteStreamEvent::SlowSpillover).await;
+                    }
                 }
                 Some(execute_event::Event::PipelinedMetadata(pm)) => {
                     local_claim.take();
@@ -1540,14 +1560,16 @@ async fn execute_remote_pipeline(
                             std::iter::once(meta.digest.clone()),
                         );
                         pipelined_blobs.insert(meta.digest.clone(), data.clone());
-                        if let Some(ref tx) = pm_tx {
+                        if let Some(ref tx) = event_tx {
                             let _ = tx
-                                .send(PipelinedMetadataDelivery {
-                                    rel_path: meta.rel_path,
-                                    digest: meta.digest,
-                                    data,
-                                    json_artifact_line: pm.json_artifact_line,
-                                })
+                                .send(ExecuteRemoteStreamEvent::PipelinedMetadata(
+                                    PipelinedMetadataDelivery {
+                                        rel_path: meta.rel_path,
+                                        digest: meta.digest,
+                                        data,
+                                        json_artifact_line: pm.json_artifact_line,
+                                    },
+                                ))
                                 .await;
                         }
                     }
@@ -2231,7 +2253,7 @@ impl DaemonClient {
         req: &ExecuteRequest,
         input_blob_paths: &HashMap<String, PathBuf>,
         colocated_worker: bool,
-        on_pipelined: Option<mpsc::Sender<PipelinedMetadataDelivery>>,
+        on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -2263,18 +2285,25 @@ impl DaemonClient {
                     json_artifact_line,
                 } => {
                     let mut blobs = read_binary_blobs(&mut stream, 1).await?;
-                    if let Some(ref tx) = on_pipelined
+                    if let Some(ref tx) = on_event
                         && let Some(data) = blobs.remove(&digest)
                         && data.len() as u64 == size_bytes
                     {
                         let _ = tx
-                            .send(PipelinedMetadataDelivery {
-                                rel_path,
-                                digest,
-                                data,
-                                json_artifact_line,
-                            })
+                            .send(ExecuteRemoteStreamEvent::PipelinedMetadata(
+                                PipelinedMetadataDelivery {
+                                    rel_path,
+                                    digest,
+                                    data,
+                                    json_artifact_line,
+                                },
+                            ))
                             .await;
+                    }
+                }
+                DaemonResponse::ExecuteRemoteSpillover => {
+                    if let Some(ref tx) = on_event {
+                        let _ = tx.send(ExecuteRemoteStreamEvent::SlowSpillover).await;
                     }
                 }
                 DaemonResponse::ExecuteRemoteResult { outcome } => match outcome {

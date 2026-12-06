@@ -21,7 +21,9 @@ use crate::client::classify::{
     lexical_normalize,
 };
 use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
-use crate::client::daemon::{DaemonClient, PipelinedMetadataDelivery, RemoteDaemonOutcome};
+use crate::client::daemon::{
+    DaemonClient, ExecuteRemoteStreamEvent, PipelinedMetadataDelivery, RemoteDaemonOutcome,
+};
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
 use crate::client::rewrite::{
@@ -642,8 +644,8 @@ async fn run_wrap_inner(
     };
 
     if let Some(dc) = daemon {
-        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel::<PipelinedMetadataDelivery>(4);
-        let mut pm_closed = false;
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
+        let mut stream_closed = false;
         let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
 
         let winner_out: Option<WrapOutput> = if !config.client.colocated_worker
@@ -653,13 +655,15 @@ async fn run_wrap_inner(
             let hedge_started = Arc::new(AtomicBool::new(false));
             let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
             let mut hedge_cancel_tx = Some(hedge_cancel_tx);
+            let (spillover_tx, spillover_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut spillover_tx = Some(spillover_tx);
             let mut hedge_done = false;
             let mut remote_fut = Box::pin(dc.execute_remote_streaming(
                 &config.client.coordinator_url,
                 &req,
                 &collected.blob_paths,
                 config.client.colocated_worker,
-                Some(pm_tx),
+                Some(stream_tx),
             ));
             let mut hedge_fut = Box::pin(run_speculative_local(
                 rustc_path,
@@ -671,15 +675,21 @@ async fn run_wrap_inner(
                 dc,
                 hedge_delay,
                 hedge_cancel_rx,
+                spillover_rx,
                 Arc::clone(&hedge_started),
             ));
 
             loop {
                 tokio::select! {
                     biased;
-                    msg = pm_rx.recv(), if !pm_closed => {
+                    msg = stream_rx.recv(), if !stream_closed => {
                         match msg {
-                            Some(delivery) => {
+                            Some(ExecuteRemoteStreamEvent::SlowSpillover) => {
+                                if let Some(tx) = spillover_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
                                 if pipelined_emitted.is_none()
                                     && let Some(emitted) = handle_pipelined_metadata(
                                         delivery,
@@ -700,7 +710,7 @@ async fn run_wrap_inner(
                                 }
                             }
                             None => {
-                                pm_closed = true;
+                                stream_closed = true;
                             }
                         }
                     }
@@ -801,14 +811,15 @@ async fn run_wrap_inner(
                 &req,
                 &collected.blob_paths,
                 config.client.colocated_worker,
-                Some(pm_tx),
+                Some(stream_tx),
             ));
             loop {
                 tokio::select! {
                     biased;
-                    msg = pm_rx.recv(), if !pm_closed => {
+                    msg = stream_rx.recv(), if !stream_closed => {
                         match msg {
-                            Some(delivery) => {
+                            Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
+                            Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
                                 if pipelined_emitted.is_none()
                                     && let Some(emitted) = handle_pipelined_metadata(
                                         delivery,
@@ -822,7 +833,7 @@ async fn run_wrap_inner(
                                 }
                             }
                             None => {
-                                pm_closed = true;
+                                stream_closed = true;
                             }
                         }
                     }
@@ -1362,7 +1373,15 @@ fn promote_speculative_result(
     })
 }
 
+const SPILLOVER_HEDGE_FLOOR: Duration = Duration::from_millis(200);
+
 async fn recv_cancel(rx: tokio::sync::oneshot::Receiver<()>) {
+    if rx.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn recv_signal(rx: tokio::sync::oneshot::Receiver<()>) {
     if rx.await.is_err() {
         std::future::pending::<()>().await;
     }
@@ -1379,17 +1398,31 @@ async fn run_speculative_local(
     dc: &DaemonClient,
     hedge_delay: Duration,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    spillover_rx: tokio::sync::oneshot::Receiver<()>,
     hedge_started: Arc<AtomicBool>,
 ) -> anyhow::Result<SpeculativeCompileResult> {
     let cancel_fut = recv_cancel(cancel_rx);
     tokio::pin!(cancel_fut);
+    let spillover_fut = recv_signal(spillover_rx);
+    tokio::pin!(spillover_fut);
 
+    let started_at = tokio::time::Instant::now();
     tokio::select! {
         biased;
         _ = &mut cancel_fut => {
             anyhow::bail!("hedge cancelled before delay");
         }
         _ = tokio::time::sleep(hedge_delay) => {}
+        _ = &mut spillover_fut => {
+            let floor_deadline = started_at + hedge_delay.min(SPILLOVER_HEDGE_FLOOR);
+            tokio::select! {
+                biased;
+                _ = &mut cancel_fut => {
+                    anyhow::bail!("hedge cancelled before spillover floor");
+                }
+                _ = tokio::time::sleep_until(floor_deadline) => {}
+            }
+        }
     }
 
     let permit = tokio::select! {

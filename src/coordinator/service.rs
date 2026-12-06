@@ -154,6 +154,21 @@ async fn send_execute_event_with_blobs(
     tx.send(Ok(ExecuteEvent {
         event: Some(event),
         inline_blobs,
+        slow_spillover: false,
+    }))
+    .await
+    .is_ok()
+}
+
+async fn send_accepted_event(
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    job_id: String,
+    slow_spillover: bool,
+) -> bool {
+    tx.send(Ok(ExecuteEvent {
+        event: Some(execute_event::Event::AcceptedJobId(job_id)),
+        inline_blobs: Vec::new(),
+        slow_spillover,
     }))
     .await
     .is_ok()
@@ -698,12 +713,7 @@ async fn run_execute_task(
             }
         };
 
-        if !send_execute_event(
-            &tx,
-            execute_event::Event::AcceptedJobId(assigned.job_id.clone()),
-        )
-        .await
-        {
+        if !send_accepted_event(&tx, assigned.job_id.clone(), assigned.is_slow_spillover).await {
             state
                 .cancel_job(&assigned.job_id, "client disconnected")
                 .await;
@@ -715,12 +725,14 @@ async fn run_execute_task(
             worker_id,
             worker_tx,
             mut event_rx,
+            is_slow_spillover,
         } = assigned;
 
         let assign_msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: job_id.clone(),
                 request: Some(req.clone()),
+                disable_pipelining: is_slow_spillover,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -753,6 +765,9 @@ async fn run_execute_task(
 
             match ev {
                 Some(JobEvent::PipelinedMetadata(pm)) => {
+                    if is_slow_spillover {
+                        continue;
+                    }
                     let Some(meta) = pm.metadata else {
                         continue;
                     };
@@ -3174,5 +3189,216 @@ mod tests {
             "w-b speed_score did not reset to 4.0 after w-a disconnected"
         );
         drop(wb_tx);
+    }
+
+    #[tokio::test]
+    async fn coordinator_marks_slow_spillover_and_suppresses_pipelined_metadata() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // 1. Slow/high-RTT worker: speed_score=1.0, rtt_ms=200.0 -> effective = 1.0 / 3.0 = 0.333 < 4.0 * 0.75 = 3.0.
+        let (slow_tx, mut slow_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-slow-spill",
+            1,
+            1.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        slow_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                    active_jobs: 0,
+                    speed_score: 1.0,
+                    rtt_ms: 200.0,
+                    ping_seq: 0,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let mut slow_rtt_visible = false;
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "w-slow-spill" && (w.rtt_ms - 200.0).abs() < f64::EPSILON)
+            {
+                slow_rtt_visible = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            slow_rtt_visible,
+            "w-slow-spill rtt_ms did not appear in cluster status"
+        );
+
+        let mut req_slow = make_rs_request(&coord, b"pub fn slow_spill() {}", true);
+        req_slow.local_idle_slots = 0;
+        req_slow.local_speed_score = 4.0;
+        let mut s_slow = exec.execute(req_slow).await.unwrap().into_inner();
+
+        let assign_slow = match tokio::time::timeout(Duration::from_secs(2), slow_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w-slow-spill, got {other:?}"),
+        };
+        assert!(
+            assign_slow.disable_pipelining,
+            "slow spillover AssignJob must set disable_pipelining = true"
+        );
+
+        let accepted_ev = tokio::time::timeout(Duration::from_secs(2), s_slow.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            accepted_ev.event,
+            Some(execute_event::Event::AcceptedJobId(ref id)) if id == &assign_slow.job_id
+        ));
+        assert!(
+            accepted_ev.slow_spillover,
+            "AcceptedJobId ExecuteEvent must set slow_spillover = true"
+        );
+
+        // Even if the slow worker emits JobPipelinedMetadata, Coordinator suppresses it.
+        let rmeta_bytes = b"suppressed-rmeta-bytes".to_vec();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        slow_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                    JobPipelinedMetadata {
+                        job_id: assign_slow.job_id.clone(),
+                        metadata: Some(OutputFile {
+                            rel_path: "libpipe.rmeta".to_string(),
+                            digest: rmeta_digest.clone(),
+                            size_bytes: rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        }),
+                        json_artifact_line: b"{\"$message_type\":\"artifact\",\"artifact\":\"/__many_rusts__/emit/libpipe.rmeta\",\"emit\":\"metadata\"}\n".to_vec(),
+                        inline_blob: Some(encode_inline_blob(rmeta_digest, rmeta_bytes)),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        send_success_completion(&coord, &slow_tx, assign_slow.job_id).await;
+
+        let next_ev = tokio::time::timeout(Duration::from_secs(2), s_slow.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                next_ev.event,
+                Some(execute_event::Event::Completed(ref r)) if r.exit_code == 0
+            ),
+            "expected Completed directly (with PipelinedMetadata suppressed), got {:?}",
+            next_ev.event
+        );
+
+        // 2. Fast worker: speed_score=4.5, rtt_ms=1.0 -> effective ~= 4.455 >= 3.0 -> NOT slow spillover.
+        let (fast_tx, mut fast_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-fast-spill",
+            1,
+            4.5,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        fast_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                    active_jobs: 0,
+                    speed_score: 4.5,
+                    rtt_ms: 1.0,
+                    ping_seq: 0,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let mut fast_rtt_visible = false;
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "w-fast-spill" && (w.rtt_ms - 1.0).abs() < f64::EPSILON)
+            {
+                fast_rtt_visible = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            fast_rtt_visible,
+            "w-fast-spill rtt_ms did not appear in cluster status"
+        );
+
+        let mut req_fast = make_rs_request(&coord, b"pub fn fast_spill() {}", true);
+        req_fast.local_idle_slots = 0;
+        req_fast.local_speed_score = 4.0;
+        let mut s_fast = exec.execute(req_fast).await.unwrap().into_inner();
+
+        let assign_fast = match tokio::time::timeout(Duration::from_secs(2), fast_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w-fast-spill, got {other:?}"),
+        };
+        assert!(
+            !assign_fast.disable_pipelining,
+            "fast worker AssignJob must keep disable_pipelining = false"
+        );
+
+        let accepted_fast = tokio::time::timeout(Duration::from_secs(2), s_fast.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            accepted_fast.event,
+            Some(execute_event::Event::AcceptedJobId(ref id)) if id == &assign_fast.job_id
+        ));
+        assert!(
+            !accepted_fast.slow_spillover,
+            "fast worker AcceptedJobId ExecuteEvent must set slow_spillover = false"
+        );
+
+        send_success_completion(&coord, &fast_tx, assign_fast.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_fast).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        drop(slow_tx);
+        drop(fast_tx);
     }
 }

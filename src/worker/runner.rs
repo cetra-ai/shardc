@@ -530,6 +530,7 @@ pub async fn run_worker_with_shutdown(
                         Ok(Some(msg)) => match msg.msg {
                             Some(coordinator_to_worker::Msg::AssignJob(assign)) => {
                                 let job_id = assign.job_id;
+                                let disable_pipelining = assign.disable_pipelining;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx.send(WorkerToCoordinator {
                                         msg: Some(worker_to_coordinator::Msg::JobError(
@@ -563,6 +564,7 @@ pub async fn run_worker_with_shutdown(
                                     run_assigned_job(
                                         job_id,
                                         req,
+                                        disable_pipelining,
                                         cancel_rx,
                                         cas_client_c,
                                         sandbox_mgr_c,
@@ -762,6 +764,7 @@ async fn recv_cancel(rx: &mut oneshot::Receiver<()>) {
 async fn run_assigned_job(
     job_id: String,
     req: ExecuteRequest,
+    disable_pipelining: bool,
     mut cancel_rx: oneshot::Receiver<()>,
     cas_client: CasServiceClient<Channel>,
     sandbox_mgr: Arc<SandboxManager>,
@@ -911,26 +914,31 @@ async fn run_assigned_job(
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader { cas_client });
-    let (pipelined_tx, mut pipelined_rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
-    let out_tx_c = out_tx.clone();
-    let job_id_c = job_id.clone();
-    let forwarder_task = tokio::spawn(async move {
-        while let Some(pm) = pipelined_rx.recv().await {
-            let msg = WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
-                    JobPipelinedMetadata {
-                        job_id: job_id_c.clone(),
-                        metadata: Some(pm.metadata),
-                        json_artifact_line: pm.json_artifact_line,
-                        inline_blob: pm.inline_blob,
-                    },
-                )),
-            };
-            if out_tx_c.send(msg).await.is_err() {
-                break;
+    let (pipelined_tx, forwarder_task) = if disable_pipelining {
+        (None, None)
+    } else {
+        let (tx, mut rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
+        let out_tx_c = out_tx.clone();
+        let job_id_c = job_id.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(pm) = rx.recv().await {
+                let msg = WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                        JobPipelinedMetadata {
+                            job_id: job_id_c.clone(),
+                            metadata: Some(pm.metadata),
+                            json_artifact_line: pm.json_artifact_line,
+                            inline_blob: pm.inline_blob,
+                        },
+                    )),
+                };
+                if out_tx_c.send(msg).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+        (Some(tx), Some(handle))
+    };
 
     let start = Instant::now();
     let outcome = executor
@@ -943,7 +951,7 @@ async fn run_assigned_job(
                 normalized_env: req.normalized_env,
                 timeout: job_timeout,
                 jobserver_fifo: Some(lease.fifo_path().to_path_buf()),
-                pipelined_tx: Some(pipelined_tx),
+                pipelined_tx,
             },
             cancel_rx,
             uploader,
@@ -954,11 +962,15 @@ async fn run_assigned_job(
     match &outcome {
         ExecutionOutcome::Completed { .. } => {
             lease.release_normal();
-            let _ = forwarder_task.await;
+            if let Some(handle) = forwarder_task {
+                let _ = handle.await;
+            }
         }
         ExecutionOutcome::ExecutionError(_) => {
             lease.release_abnormal();
-            forwarder_task.abort();
+            if let Some(handle) = forwarder_task {
+                handle.abort();
+            }
         }
     }
 
