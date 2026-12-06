@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -26,6 +26,10 @@ use crate::proto::{
     WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker,
     worker_to_coordinator,
 };
+use crate::worker::codegen_plugin::{
+    cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
+    is_nightly_release, lookup_cached_plugin, sysroot_has_rustc_dev,
+};
 use crate::worker::executor::{
     ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploader,
     PipelinedMetadataEmit,
@@ -33,7 +37,7 @@ use crate::worker::executor::{
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
     DiscoveredToolchain, detect_glibc_version, discover_toolchains, install_toolchain_blocking,
-    merge_toolchain_into,
+    merge_toolchain_into, try_install_rustc_dev_component,
 };
 
 struct ActiveJobGuard {
@@ -105,6 +109,14 @@ impl OutputUploader for GrpcOutputUploader {
             joined.map_err(|e| anyhow::anyhow!("output upload task failed: {e}"))??;
         }
         Ok(())
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -195,6 +207,7 @@ fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<Toolchai
             tc.info.llvm_version.clone(),
         );
         if let Some(&idx) = index.get(&key) {
+            aggregated[idx].cgu_sharding_supported |= tc.info.cgu_sharding_supported;
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
@@ -220,6 +233,143 @@ fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<Toolchai
 fn snapshot_toolchain_infos(toolchains: &RwLock<Vec<DiscoveredToolchain>>) -> Vec<ToolchainInfo> {
     let guard = toolchains.read().expect("toolchains rwlock poisoned");
     aggregate_toolchain_infos(&guard)
+}
+
+fn hydrate_cached_cgu_plugins(toolchains: &mut [DiscoveredToolchain], plugins_dir: &Path) {
+    for tc in toolchains {
+        if let Some(plugin_path) = lookup_cached_plugin(
+            plugins_dir,
+            &tc.info.rustc_release,
+            &tc.info.commit_hash,
+            &tc.info.host_triple,
+        ) {
+            tc.cgu_plugin_path = Some(plugin_path);
+            tc.info.cgu_sharding_supported = true;
+        }
+    }
+}
+
+fn spawn_plugin_warmup_task(
+    plugins_dir: PathBuf,
+    auto_install_toolchains: bool,
+    install_lock: Arc<tokio::sync::Mutex<()>>,
+    toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
+    toolchain_gen: Arc<AtomicU64>,
+    active_out_tx: Arc<Mutex<Option<mpsc::Sender<WorkerToCoordinator>>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut candidates = {
+            let guard = toolchains.read().expect("toolchains rwlock poisoned");
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for tc in guard.iter() {
+                if is_nightly_release(&tc.info.rustc_release) && tc.cgu_plugin_path.is_none() {
+                    let key = (
+                        tc.info.commit_hash.clone(),
+                        tc.info.host_triple.clone(),
+                        tc.rustc_bin.clone(),
+                    );
+                    if seen.insert(key) {
+                        let has_dev = sysroot_has_rustc_dev(&tc.rustc_bin, &tc.info.host_triple);
+                        out.push((tc.clone(), has_dev));
+                    }
+                }
+            }
+            out
+        };
+        candidates.sort_by_key(|(_, has_dev)| !*has_dev);
+
+        for (tc, _) in candidates {
+            let cached_path = cached_plugin_path(
+                &plugins_dir,
+                &tc.info.commit_hash,
+                &tc.info.host_triple,
+            );
+            let failed_path = failed_marker_path(
+                &plugins_dir,
+                &tc.info.commit_hash,
+                &tc.info.host_triple,
+            );
+            if failed_path.is_file() {
+                continue;
+            }
+            if !cached_path.is_file()
+                && auto_install_toolchains
+                && !sysroot_has_rustc_dev(&tc.rustc_bin, &tc.info.host_triple)
+                && let Some(tc_name) = tc.rustup_toolchain_name.clone()
+            {
+                let _lock = install_lock.lock().await;
+                if !cached_path.is_file()
+                    && !failed_path.is_file()
+                    && !sysroot_has_rustc_dev(&tc.rustc_bin, &tc.info.host_triple)
+                {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        try_install_rustc_dev_component(&tc_name)
+                    })
+                    .await;
+                }
+            }
+
+            match ensure_plugin_built_async(
+                plugins_dir.clone(),
+                tc.rustc_bin.clone(),
+                tc.info.rustc_release.clone(),
+                tc.info.commit_hash.clone(),
+                tc.info.host_triple.clone(),
+            )
+            .await
+            {
+                Ok(Some(plugin_path)) => {
+                    let maybe_infos = {
+                        let mut guard = toolchains.write().expect("toolchains rwlock poisoned");
+                        let mut transitioned = false;
+                        for entry in guard.iter_mut() {
+                            if entry.info.commit_hash == tc.info.commit_hash
+                                && entry.info.host_triple == tc.info.host_triple
+                            {
+                                let was_supported = entry.info.cgu_sharding_supported;
+                                entry.cgu_plugin_path = Some(plugin_path.clone());
+                                entry.info.cgu_sharding_supported = true;
+                                if !was_supported {
+                                    transitioned = true;
+                                }
+                            }
+                        }
+                        if transitioned {
+                            toolchain_gen.fetch_add(1, Ordering::SeqCst);
+                            Some(aggregate_toolchain_infos(&guard))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(infos) = maybe_infos {
+                        let maybe_tx = active_out_tx
+                            .lock()
+                            .expect("active_out_tx mutex poisoned")
+                            .clone();
+                        if let Some(tx) = maybe_tx {
+                            let _ = tx
+                                .send(WorkerToCoordinator {
+                                    msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
+                                        UpdateToolchains { toolchains: infos },
+                                    )),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        commit_hash = %tc.info.commit_hash,
+                        host_triple = %tc.info.host_triple,
+                        "background CGU plugin build failed"
+                    );
+                }
+            }
+        }
+    })
 }
 
 fn cleanup_stale_jobserver_fifos(dir: &std::path::Path) {
@@ -252,9 +402,15 @@ pub async fn run_worker_with_shutdown(
         .clone()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let discovered = discover_toolchains();
+    let plugins_dir = config.worker_codegen_plugins_dir();
+    let enable_cgu_sharding = config.worker.enable_cgu_sharding;
+
+    let mut discovered = discover_toolchains();
     if discovered.is_empty() {
         tracing::warn!("no rustc toolchains discovered on worker");
+    }
+    if enable_cgu_sharding {
+        hydrate_cached_cgu_plugins(&mut discovered, &plugins_dir);
     }
     let toolchains = Arc::new(RwLock::new(discovered));
     let toolchain_gen = Arc::new(AtomicU64::new(0));
@@ -289,6 +445,18 @@ pub async fn run_worker_with_shutdown(
     let active_out_tx: Arc<Mutex<Option<mpsc::Sender<WorkerToCoordinator>>>> =
         Arc::new(Mutex::new(None));
     let install_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let _plugin_warmup_guard: Option<AbortOnDrop> = if enable_cgu_sharding {
+        Some(AbortOnDrop(spawn_plugin_warmup_task(
+            plugins_dir.clone(),
+            config.worker.auto_install_toolchains,
+            Arc::clone(&install_lock),
+            Arc::clone(&toolchains),
+            Arc::clone(&toolchain_gen),
+            Arc::clone(&active_out_tx),
+        )))
+    } else {
+        None
+    };
     let in_flight_installs: Arc<Mutex<HashSet<(String, String)>>> =
         Arc::new(Mutex::new(HashSet::new()));
 
@@ -649,6 +817,7 @@ pub async fn run_worker_with_shutdown(
                                 let toolchains_c = Arc::clone(&toolchains);
                                 let toolchain_gen_c = Arc::clone(&toolchain_gen);
                                 let active_out_tx_c = Arc::clone(&active_out_tx);
+                                let plugins_dir_c = plugins_dir.clone();
 
                                 tokio::spawn(async move {
                                     let _guard = InFlightInstallGuard {
@@ -657,7 +826,58 @@ pub async fn run_worker_with_shutdown(
                                     };
                                     let _lock = install_lock_c.lock().await;
                                     let res = tokio::task::spawn_blocking(move || {
-                                        install_toolchain_blocking(&req)
+                                        let maybe_tc = install_toolchain_blocking(&req)?;
+                                        let Some(mut tc) = maybe_tc else {
+                                            return Ok(None);
+                                        };
+                                        if enable_cgu_sharding
+                                            && is_nightly_release(&tc.info.rustc_release)
+                                        {
+                                            let already_cached_or_failed = cached_plugin_path(
+                                                &plugins_dir_c,
+                                                &tc.info.commit_hash,
+                                                &tc.info.host_triple,
+                                            )
+                                            .is_file()
+                                                || failed_marker_path(
+                                                    &plugins_dir_c,
+                                                    &tc.info.commit_hash,
+                                                    &tc.info.host_triple,
+                                                )
+                                                .is_file();
+                                            if !already_cached_or_failed
+                                                && !sysroot_has_rustc_dev(
+                                                    &tc.rustc_bin,
+                                                    &tc.info.host_triple,
+                                                )
+                                                && let Some(tc_name) =
+                                                    tc.rustup_toolchain_name.as_deref()
+                                            {
+                                                let _ = try_install_rustc_dev_component(tc_name);
+                                            }
+                                            match ensure_plugin_built(
+                                                &plugins_dir_c,
+                                                &tc.rustc_bin,
+                                                &tc.info.rustc_release,
+                                                &tc.info.commit_hash,
+                                                &tc.info.host_triple,
+                                            ) {
+                                                Ok(Some(plugin_path)) => {
+                                                    tc.cgu_plugin_path = Some(plugin_path);
+                                                    tc.info.cgu_sharding_supported = true;
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        error = %err,
+                                                        commit_hash = %tc.info.commit_hash,
+                                                        host_triple = %tc.info.host_triple,
+                                                        "CGU plugin build after toolchain auto-install failed"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok::<Option<DiscoveredToolchain>, anyhow::Error>(Some(tc))
                                     })
                                     .await;
 
@@ -1712,5 +1932,124 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    #[test]
+    fn worker_aggregate_toolchain_infos_ors_cgu_sharding_supported() {
+        let make_tc = |targets: Vec<&str>, bin: &str, supported: bool| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.101.0-nightly".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-11-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: targets.into_iter().map(ToString::to_string).collect(),
+                cgu_sharding_supported: supported,
+            },
+            rustc_bin: PathBuf::from(bin),
+            cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libmany_rusts_codegen.so")),
+            rustup_toolchain_name: None,
+        };
+
+        let aggregated = aggregate_toolchain_infos(&[
+            make_tc(vec!["x86_64-unknown-linux-gnu"], "/opt/a/bin/rustc", false),
+            make_tc(
+                vec!["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+                "/opt/b/bin/rustc",
+                true,
+            ),
+        ]);
+        assert_eq!(aggregated.len(), 1);
+        assert!(aggregated[0].cgu_sharding_supported);
+        assert_eq!(
+            aggregated[0].target_triples,
+            vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-unknown-linux-gnu".to_string(),
+            ]
+        );
+
+        let aggregated_false = aggregate_toolchain_infos(&[
+            make_tc(vec!["x86_64-unknown-linux-gnu"], "/opt/a/bin/rustc", false),
+            make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", false),
+        ]);
+        assert_eq!(aggregated_false.len(), 1);
+        assert!(!aggregated_false[0].cgu_sharding_supported);
+    }
+
+    #[test]
+    fn worker_hydrate_cached_cgu_plugins_sets_flag_only_for_cached_nightly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = dir.path();
+
+        let cached_commit = "aaaa1111bbbb2222";
+        let uncached_commit = "cccc3333dddd4444";
+        let stable_commit = "eeee5555ffff6666";
+        let host = "x86_64-unknown-linux-gnu";
+
+        let cached_path = cached_plugin_path(plugins_dir, cached_commit, host);
+        std::fs::create_dir_all(cached_path.parent().unwrap()).expect("create plugin dir");
+        std::fs::write(&cached_path, b"fake-plugin").expect("write cached plugin");
+
+        // Even if a file exists at the cache path for a stable toolchain, it must not hydrate.
+        let stable_path = cached_plugin_path(plugins_dir, stable_commit, host);
+        std::fs::create_dir_all(stable_path.parent().unwrap()).expect("create stable plugin dir");
+        std::fs::write(&stable_path, b"fake-stable-plugin").expect("write stable plugin");
+
+        let mut toolchains = vec![
+            DiscoveredToolchain {
+                info: ToolchainInfo {
+                    rustc_release: "1.101.0-nightly".to_string(),
+                    commit_hash: cached_commit.to_string(),
+                    commit_date: "2026-11-01".to_string(),
+                    host_triple: host.to_string(),
+                    llvm_version: "22.0.0".to_string(),
+                    target_triples: vec![host.to_string()],
+                    cgu_sharding_supported: false,
+                },
+                rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
+                cgu_plugin_path: None,
+                rustup_toolchain_name: None,
+            },
+            DiscoveredToolchain {
+                info: ToolchainInfo {
+                    rustc_release: "1.101.0-nightly".to_string(),
+                    commit_hash: uncached_commit.to_string(),
+                    commit_date: "2026-11-01".to_string(),
+                    host_triple: host.to_string(),
+                    llvm_version: "22.0.0".to_string(),
+                    target_triples: vec![host.to_string()],
+                    cgu_sharding_supported: false,
+                },
+                rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
+                cgu_plugin_path: None,
+                rustup_toolchain_name: None,
+            },
+            DiscoveredToolchain {
+                info: ToolchainInfo {
+                    rustc_release: "1.88.0".to_string(),
+                    commit_hash: stable_commit.to_string(),
+                    commit_date: "2025-06-23".to_string(),
+                    host_triple: host.to_string(),
+                    llvm_version: "20.1.5".to_string(),
+                    target_triples: vec![host.to_string()],
+                    cgu_sharding_supported: false,
+                },
+                rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
+                cgu_plugin_path: None,
+                rustup_toolchain_name: None,
+            },
+        ];
+
+        hydrate_cached_cgu_plugins(&mut toolchains, plugins_dir);
+
+        assert_eq!(toolchains[0].cgu_plugin_path.as_ref(), Some(&cached_path));
+        assert!(toolchains[0].info.cgu_sharding_supported);
+
+        assert!(toolchains[1].cgu_plugin_path.is_none());
+        assert!(!toolchains[1].info.cgu_sharding_supported);
+
+        assert!(toolchains[2].cgu_plugin_path.is_none());
+        assert!(!toolchains[2].info.cgu_sharding_supported);
     }
 }
