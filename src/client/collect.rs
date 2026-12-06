@@ -134,7 +134,7 @@ pub fn workspace_excluded_member_dirs(manifest_dir: &Path) -> Vec<PathBuf> {
     let mut result: Vec<PathBuf> = expand_workspace_patterns(&mdir_norm, &member_pats)
         .into_iter()
         .filter(|dir| {
-            !excluded_set.contains(dir)
+            !excluded_set.iter().any(|ex| dir.starts_with(ex))
                 && *dir != mdir_norm
                 && dir.is_dir()
                 && dir.join("Cargo.toml").is_file()
@@ -396,19 +396,25 @@ pub fn collect_cargo_inputs(
         (client_src_root, filename.to_string())
     };
 
-    if let Some(odir) = out_dir_env_norm.as_deref()
-        && odir.is_dir()
-    {
-        walk_source_tree(
-            odir,
-            "out",
-            |_| true,
-            None,
-            &mut source_bytes,
-            max_source_bytes,
-            &mut input_manifest,
-            &mut blob_bytes,
-        )?;
+    if let Some(odir) = out_dir_env_norm.as_deref() {
+        match fs::symlink_metadata(odir) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(meta) if meta.is_dir() => {
+                walk_source_tree(
+                    odir,
+                    "out",
+                    |_| true,
+                    None,
+                    &mut source_bytes,
+                    max_source_bytes,
+                    &mut input_manifest,
+                    &mut blob_bytes,
+                )?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
     }
 
     for dep in &resolved_deps.files {
@@ -596,6 +602,40 @@ exclude = ["crates/ignored"]
         assert!(!paths.iter().any(|p| p.starts_with("src/gen_out")));
         assert!(!paths.iter().any(|p| p.starts_with("src/target/")));
         assert_eq!(collected.rel_rs_canonical, "src/lib.rs");
+
+        // Parent `exclude = ["crates"]` must also exclude nested member `crates/sub`.
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"
+[package]
+name = "root"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["crates/*", "src"]
+exclude = ["crates"]
+"#,
+        )
+        .unwrap();
+        assert!(workspace_excluded_member_dirs(&ws).is_empty());
+
+        // Symlinked OUT_DIR must return None (triggering local fallback).
+        let real_out = tmp.path().join("real_out");
+        let symlink_out = tmp.path().join("symlink_out");
+        fs::create_dir_all(&real_out).unwrap();
+        fs::write(real_out.join("generated.rs"), "pub const Y: i32 = 2;\n").unwrap();
+        std::os::unix::fs::symlink(&real_out, &symlink_out).unwrap();
+        assert!(
+            collect_cargo_inputs(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&ws),
+                Some(&symlink_out),
+                1024 * 1024,
+            )
+            .is_none()
+        );
     }
 
     #[test]

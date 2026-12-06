@@ -59,8 +59,32 @@ pub async fn run_wrap(
     args: &[String],
     cwd: &Path,
 ) -> anyhow::Result<i32> {
-    let client_env: HashMap<String, String> = std::env::vars().collect();
-    let out = run_wrap_inner(config, rustc_path, args, cwd, &client_env, true, true).await?;
+    let has_non_utf8_critical_env = ["CARGO_MANIFEST_DIR", "OUT_DIR", "CARGO_TARGET_DIR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| v.into_string().is_err()));
+    let client_env: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let out = if has_non_utf8_critical_env {
+        tracing::debug!(
+            "non-UTF-8 CARGO_MANIFEST_DIR, OUT_DIR, or CARGO_TARGET_DIR; forcing local rustc"
+        );
+        let dag_store = DagStore::new(config.client_dag_dir());
+        run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            &client_env,
+            true,
+            true,
+            &dag_store,
+            None,
+        )
+        .await?
+    } else {
+        run_wrap_inner(config, rustc_path, args, cwd, &client_env, true, true).await?
+    };
 
     if !out.stdout.is_empty() {
         let mut stdout = std::io::stdout().lock();
@@ -127,6 +151,7 @@ fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext
             .map(|e| e.path.clone())
             .collect(),
         out_dir: classified.client_out_dir.clone(),
+        has_untracked_externs: false,
     }
 }
 
@@ -184,6 +209,14 @@ async fn run_wrap_inner(
         Classification::RemoteEligible(c) => c,
         Classification::LocalOnly { reason, dag_ctx } => {
             tracing::debug!(reason, "rustc invocation classified as local-only");
+            let dag_ctx_opt = if dag_ctx.has_untracked_externs && !dag_ctx.is_proc_macro_crate {
+                tracing::debug!(
+                    "skipping local DAG recording for invocation with untracked externs"
+                );
+                None
+            } else {
+                Some(&dag_ctx)
+            };
             return run_local_with_dag(
                 config,
                 rustc_path,
@@ -193,7 +226,7 @@ async fn run_wrap_inner(
                 inherit_os_env,
                 stream_stdio,
                 &dag_store,
-                Some(&dag_ctx),
+                dag_ctx_opt,
             )
             .await;
         }
@@ -469,6 +502,9 @@ fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
     if dag_ctx.is_proc_macro_crate {
         return Some(Vec::new());
     }
+    if dag_ctx.has_untracked_externs {
+        return None;
+    }
 
     let mut entries = Vec::with_capacity(dag_ctx.direct_extern_paths.len());
     let mut seen = HashSet::new();
@@ -558,6 +594,16 @@ fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
 }
 
+struct AbortTaskGuard<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortTaskGuard<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_with_dag(
     config: &Config,
@@ -585,7 +631,7 @@ async fn run_local_with_dag(
     };
 
     let mut cmd = tokio::process::Command::new(&program);
-    cmd.args(args).current_dir(cwd);
+    cmd.args(args).current_dir(cwd).kill_on_drop(true);
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
@@ -637,7 +683,7 @@ async fn run_local_with_dag(
         .spawn()
         .with_context(|| format!("failed to execute local rustc {}", program.display()))?;
 
-    let stdout_task = if !stream_stdio {
+    let mut stdout_guard = AbortTaskGuard(if !stream_stdio {
         let mut stdout_pipe = child.stdout.take().expect("stdout piped");
         Some(tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -645,7 +691,7 @@ async fn run_local_with_dag(
         }))
     } else {
         None
-    };
+    });
 
     let stderr_pipe = child.stderr.take().expect("stderr piped");
     let mut reader = BufReader::new(stderr_pipe);
@@ -671,10 +717,11 @@ async fn run_local_with_dag(
     }
 
     let status = child.wait().await?;
-    let captured_stdout = match stdout_task {
+    let captured_stdout = match stdout_guard.0.as_mut() {
         Some(task) => task.await??,
         None => Vec::new(),
     };
+    stdout_guard.0 = None;
 
     Ok(WrapOutput {
         exit_code: exit_code_from_status(status),
@@ -748,7 +795,6 @@ async fn verify_driver_and_probe(
     let canonical_path = fs::canonicalize(&driver_path).ok()?;
     let canonical_name = canonical_path.file_name().and_then(|n| n.to_str())?;
     if canonical_name != "rustc"
-        && canonical_name != "rustup"
         && !canonical_name.starts_with("rustc-")
         && !canonical_name.starts_with("rustup")
     {
@@ -757,7 +803,7 @@ async fn verify_driver_and_probe(
 
     // Run `driver_path` (NOT `canonical_path`!) so rustup proxy resolution respects `cwd`.
     let mut v_cmd = tokio::process::Command::new(&driver_path);
-    v_cmd.arg("-V").current_dir(cwd);
+    v_cmd.arg("-V").current_dir(cwd).stdin(Stdio::null());
     if !inherit_os_env {
         v_cmd.env_clear().envs(client_env);
     }
@@ -771,7 +817,7 @@ async fn verify_driver_and_probe(
     }
 
     let mut vv_cmd = tokio::process::Command::new(&driver_path);
-    vv_cmd.arg("-vV").current_dir(cwd);
+    vv_cmd.arg("-vV").current_dir(cwd).stdin(Stdio::null());
     if !inherit_os_env {
         vv_cmd.env_clear().envs(client_env);
     }
@@ -1571,6 +1617,46 @@ mod tests {
             dag_store.load(&rlib_digest).unwrap().as_deref(),
             Some(expected_deps.as_slice())
         );
+
+        // Bare non-sysroot `--extern dep_crate` must NOT poison the DAG with an incomplete entry.
+        let out_dir_untracked = tmp.path().join("out_untracked");
+        fs::create_dir_all(&out_dir_untracked).unwrap();
+        let untracked_args = vec![
+            "--crate-name".to_string(),
+            "mycrate_untracked".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--edition".to_string(),
+            "2021".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            out_dir_untracked.to_string_lossy().into_owned(),
+            "-L".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "--extern".to_string(),
+            "dep_crate".to_string(),
+            "lib.rs".to_string(),
+        ];
+        let out_untracked = run_wrap_with_env(
+            &cfg,
+            Path::new("rustc"),
+            &untracked_args,
+            tmp.path(),
+            &client_env,
+        )
+        .await
+        .expect("run_wrap_with_env should succeed");
+        assert_eq!(
+            out_untracked.exit_code,
+            0,
+            "local rustc failed: {}",
+            String::from_utf8_lossy(&out_untracked.stderr)
+        );
+        let untracked_rlib_digest =
+            DagStore::hash_file(&out_dir_untracked.join("libmycrate_untracked.rlib")).unwrap();
+        assert_eq!(dag_store.load(&untracked_rlib_digest).unwrap(), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -440,18 +440,26 @@ fn extract_missing_file_candidates(text: &str) -> Vec<String> {
         if !line.contains("No such file or directory") || is_source_snippet_or_span_line(trimmed) {
             continue;
         }
-        let mut scan = line;
-        while let Some(q_idx) = scan.find(['`', '"', '\'']) {
-            let q = scan[q_idx..].chars().next().unwrap();
-            let rest = &scan[q_idx + q.len_utf8()..];
-            if let Some(close) = rest.find(q) {
-                let inner = clean_extracted_path(&rest[..close]);
+        let mut offset = 0;
+        while let Some(rel_idx) = line[offset..].find(['`', '"', '\'']) {
+            let q_idx = offset + rel_idx;
+            let q = line[q_idx..].chars().next().unwrap();
+            let after_q = q_idx + q.len_utf8();
+            if q == '\''
+                && q_idx > 0
+                && line.as_bytes()[q_idx - 1].is_ascii_alphanumeric()
+            {
+                offset = after_q;
+                continue;
+            }
+            if let Some(close) = line[after_q..].find(q) {
+                let inner = clean_extracted_path(&line[after_q..after_q + close]);
                 if !inner.is_empty() && (inner.contains('/') || inner.contains('.')) {
                     candidates.push(inner.to_string());
                 }
-                scan = &rest[close + q.len_utf8()..];
+                offset = after_q + close + q.len_utf8();
             } else {
-                break;
+                offset = after_q;
             }
         }
         for tok in line.split_whitespace() {
@@ -536,21 +544,21 @@ pub fn should_fallback_on_compile_error(
 
         // 3. Missing compile-time env var that is set locally
         let mut search_from = 0;
-        while let Some(rel_start) = text[search_from..].find('`') {
-            let key_start = search_from + rel_start + 1;
-            let Some(rel_end) = text[key_start..].find('`') else {
-                break;
-            };
-            let key = &text[key_start..key_start + rel_end];
-            let after = &text[key_start + rel_end + 1..];
-            if !key.is_empty()
-                && !key.contains(char::is_whitespace)
-                && after.starts_with(" not defined")
-                && client_env.contains_key(key)
+        let not_def_needle = " not defined";
+        while let Some(rel_pos) = text[search_from..].find(not_def_needle) {
+            let nd_idx = search_from + rel_pos;
+            if let Some(without_close) = text[..nd_idx].strip_suffix('`')
+                && let Some(open_idx) = without_close.rfind('`')
             {
-                return true;
+                let key = &without_close[open_idx + 1..];
+                if !key.is_empty()
+                    && !key.contains(char::is_whitespace)
+                    && client_env.contains_key(key)
+                {
+                    return true;
+                }
             }
-            search_from = key_start + rel_end + 1;
+            search_from = nd_idx + not_def_needle.len();
         }
 
         if text.contains("couldn't read ")
@@ -862,6 +870,42 @@ mod tests {
         });
         assert!(!should_fallback_on_compile_error(
             &serde_json::to_vec(&type_err_json).unwrap(),
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // 9. Proc-macro message with contraction + quoted path, and stray backtick before `MY_ENV` not defined
+        let data_txt = workspace_dir.join("data.txt");
+        std::fs::write(&data_txt, "hello\n").unwrap();
+        assert_eq!(
+            extract_missing_file_candidates(
+                r#"error: proc-macro panicked: can't open "data.txt": No such file or directory"#,
+            ),
+            vec!["data.txt".to_string()]
+        );
+        assert!(should_fallback_on_compile_error(
+            br#"error: proc-macro panicked: can't open "data.txt": No such file or directory"#,
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+        assert!(should_fallback_on_compile_error(
+            br#"error: proc-macro panicked: `unclosed; can't open "data.txt": No such file or directory"#,
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        env.insert("MY_ENV".to_string(), "value".to_string());
+        assert!(should_fallback_on_compile_error(
+            b"note: stray ` backtick; error: environment variable `MY_ENV` not defined at compile time",
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+        assert!(!should_fallback_on_compile_error(
+            b"note: stray ` backtick; error: environment variable `OTHER_UNSET` not defined at compile time",
             Some(&crate_dir),
             workspace_dir,
             &env,

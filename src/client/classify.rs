@@ -27,6 +27,7 @@ pub struct DagLocalContext {
     pub json_artifacts_requested: bool,
     pub direct_extern_paths: Vec<PathBuf>,
     pub out_dir: PathBuf,
+    pub has_untracked_externs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -189,6 +190,7 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
     let mut json_artifacts_requested = false;
     let mut direct_extern_paths = Vec::new();
     let mut explicit_out_dir = None;
+    let mut has_untracked_externs = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -226,10 +228,18 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
         if let Some(res) = take_eq_or_next(args, i, "--extern") {
             match res {
                 Ok((val, two)) => {
-                    if let Some((_, path_part)) = val.split_once('=')
-                        && !path_part.is_empty()
-                    {
-                        direct_extern_paths.push(lexical_normalize(&cwd.join(path_part)));
+                    if let Some((_, path_part)) = val.split_once('=') {
+                        if !path_part.is_empty() {
+                            direct_extern_paths.push(lexical_normalize(&cwd.join(path_part)));
+                        }
+                    } else {
+                        let crate_name = val.rsplit(':').next().unwrap_or(val);
+                        if !matches!(
+                            crate_name,
+                            "std" | "core" | "alloc" | "proc_macro" | "test"
+                        ) {
+                            has_untracked_externs = true;
+                        }
                     }
                     i += if two { 2 } else { 1 };
                 }
@@ -268,6 +278,7 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
             json_artifacts_requested,
             direct_extern_paths,
             out_dir,
+            has_untracked_externs,
         },
         explicit_out_dir,
     )
@@ -349,10 +360,9 @@ pub fn classify_rustc_args(
     let expanded = match expand_response_files(args, cwd) {
         Ok(exp) => exp,
         Err(reason) => {
-            return Classification::LocalOnly {
-                reason,
-                dag_ctx: extract_dag_context(args, cwd).0,
-            };
+            let mut dag_ctx = extract_dag_context(args, cwd).0;
+            dag_ctx.has_untracked_externs = true;
+            return Classification::LocalOnly { reason, dag_ctx };
         }
     };
 
@@ -731,13 +741,14 @@ pub fn classify_rustc_args(
                 local_only!("empty -l value");
             }
             if let Some((kind_mods, name_rename)) = val.split_once('=') {
-                let name = name_rename
+                let (name, rename) = name_rename
                     .split_once(':')
-                    .map(|(n, _)| n)
-                    .unwrap_or(name_rename);
-                if name.is_empty() {
+                    .map(|(n, r)| (n, Some(r)))
+                    .unwrap_or((name_rename, None));
+                if name.is_empty() || rename.is_some_and(str::is_empty) {
                     local_only!("empty -l library name");
                 }
+                let lookup_name = rename.unwrap_or(name);
                 let (kind, mods_opt) = kind_mods
                     .split_once(':')
                     .map(|(k, m)| (k, Some(m)))
@@ -757,15 +768,18 @@ pub fn classify_rustc_args(
                         }
                     }
                     if bundle {
-                        if is_verbatim && (name.contains('/') || name.contains("..")) {
-                            local_only!("unsafe verbatim static library name");
+                        if lookup_name.contains('/') || lookup_name.contains("..") {
+                            local_only!("unsafe static library name");
                         }
-                        pending_static_libs.push((name.to_string(), is_verbatim));
+                        pending_static_libs.push((lookup_name.to_string(), is_verbatim));
                     }
                 }
             } else {
-                let name = val.split_once(':').map(|(n, _)| n).unwrap_or(val);
-                if name.is_empty() {
+                let (name, rename) = val
+                    .split_once(':')
+                    .map(|(n, r)| (n, Some(r)))
+                    .unwrap_or((val, None));
+                if name.is_empty() || rename.is_some_and(str::is_empty) {
                     local_only!("empty -l library name");
                 }
             }
@@ -1188,7 +1202,37 @@ mod tests {
             Classification::LocalOnly { .. }
         ));
 
-        // -l static:-bundle=z + -l static:+verbatim=custom.obj + unqualified in-target -L + external -L native=/usr/lib
+        // Unsafe non-verbatim bundling static library names (`/` or `..`) -> LocalOnly
+        for unsafe_lib in ["static=foo/bar", "static=foo..bar"] {
+            let unsafe_args = s(&[
+                "--crate-type",
+                "rlib",
+                "--out-dir",
+                &out_dir_flag,
+                "-L",
+                &native_flag,
+                "-l",
+                unsafe_lib,
+                "src/lib.rs",
+            ]);
+            assert!(
+                matches!(
+                    classify_rustc_args(
+                        &unsafe_args,
+                        cwd,
+                        Some(cwd),
+                        Some(&native_dir),
+                        Some(&target_dir),
+                        &[],
+                    ),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly for -l {unsafe_lib}"
+            );
+        }
+
+        // -l static:-bundle=z + -l static:+verbatim=orig_alias:custom.obj + -l static=logical:renamed + unqualified in-target -L + external -L native=/usr/lib
+        fs::write(native_dir.join("librenamed.a"), b"archive").unwrap();
         let deps_str = deps_dir.to_string_lossy().into_owned();
         let ok_args = s(&[
             "--crate-type",
@@ -1204,7 +1248,9 @@ mod tests {
             "-l",
             "static:-bundle=z",
             "-l",
-            "static:+verbatim=custom.obj",
+            "static:+verbatim=orig_alias:custom.obj",
+            "-l",
+            "static=logical:renamed",
             "src/lib.rs",
         ]);
         match classify_rustc_args(
@@ -1354,10 +1400,46 @@ mod tests {
             Classification::LocalOnly { dag_ctx, .. } => {
                 assert!(dag_ctx.is_proc_macro_crate);
                 assert!(dag_ctx.json_artifacts_requested);
+                assert!(!dag_ctx.has_untracked_externs);
                 assert_eq!(dag_ctx.direct_extern_paths, vec![PathBuf::from("/deps/libquote.rlib")]);
                 assert_eq!(dag_ctx.out_dir, cwd.join("target/debug/deps"));
             }
             Classification::RemoteEligible(_) => panic!("expected LocalOnly for proc-macro + incremental"),
+        }
+    }
+
+    #[test]
+    fn classify_dag_local_context_marks_untracked_externs() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        // Bare non-sysroot `--extern foo` alongside `-C incremental=...`
+        let bare_extern_args = s(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "incremental=target/inc",
+            "--extern",
+            "foo",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&bare_extern_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::LocalOnly { dag_ctx, .. } => {
+                assert!(dag_ctx.has_untracked_externs);
+                assert!(!dag_ctx.is_proc_macro_crate);
+            }
+            Classification::RemoteEligible(_) => panic!("expected LocalOnly"),
+        }
+
+        // Unreadable `@missing.rsp` also marks `has_untracked_externs = true`.
+        let missing_rsp_args = s(&["@missing.rsp", "--crate-type", "rlib", "src/lib.rs"]);
+        match classify_rustc_args(&missing_rsp_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::LocalOnly { dag_ctx, .. } => {
+                assert!(dag_ctx.has_untracked_externs);
+            }
+            Classification::RemoteEligible(_) => panic!("expected LocalOnly"),
         }
     }
 }
