@@ -1,0 +1,464 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::cas::CasStore;
+use crate::client::classify::{DirectExtern, SearchDir};
+use crate::proto::CANONICAL_PREFIX;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Rmeta,
+    Rlib,
+    So,
+    Other,
+}
+
+impl ArtifactKind {
+    pub fn from_path(path: &Path) -> Self {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("rmeta") => Self::Rmeta,
+            Some("rlib") => Self::Rlib,
+            Some("so") => Self::So,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepEntry {
+    pub filename: String,
+    pub digest: String,
+    pub artifact_kind: ArtifactKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDepFile {
+    pub local_path: PathBuf,
+    pub canonical_path: String,
+    pub digest: String,
+    pub is_executable: bool,
+    pub is_so: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedDeps {
+    pub files: Vec<ResolvedDepFile>,
+    pub direct_dep_entries: Vec<DepEntry>,
+    pub direct_extern_canonical: HashMap<PathBuf, String>,
+    pub extra_dep_dirs: Vec<SearchDir>,
+    pub has_so_inputs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DagStore {
+    root: PathBuf,
+}
+
+impl DagStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn entry_path(&self, output_digest: &str) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(output_digest)?;
+        let ab = &output_digest[0..2];
+        let cd = &output_digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{output_digest}.json")))
+    }
+
+    pub fn record(&self, output_digest: &str, deps: &[DepEntry]) -> anyhow::Result<()> {
+        let final_path = self.entry_path(output_digest)?;
+        let parent = final_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("dag entry path missing parent"))?;
+        fs::create_dir_all(parent)?;
+
+        let json_bytes = serde_json::to_vec(deps)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(&json_bytes)?;
+        tmp.as_file_mut().flush()?;
+        tmp.persist(&final_path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub fn load(&self, output_digest: &str) -> anyhow::Result<Option<Vec<DepEntry>>> {
+        let path = self.entry_path(output_digest)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn hash_file(path: &Path) -> anyhow::Result<String> {
+        let mut file = fs::File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    fn hash_file_memo(memo: &mut HashMap<PathBuf, String>, path: &Path) -> Option<String> {
+        if let Some(digest) = memo.get(path) {
+            return Some(digest.clone());
+        }
+        let digest = Self::hash_file(path).ok()?;
+        memo.insert(path.to_path_buf(), digest.clone());
+        Some(digest)
+    }
+
+    pub fn resolve_transitive_closure(
+        &self,
+        direct_externs: &[DirectExtern],
+        dep_search_dirs: &[SearchDir],
+    ) -> Option<ResolvedDeps> {
+        let mut hash_memo: HashMap<PathBuf, String> = HashMap::new();
+        let mut seen_canonical: HashSet<String> = HashSet::new();
+        let mut visited_digests: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+
+        let mut dir_list: Vec<SearchDir> = dep_search_dirs.to_vec();
+        let mut extra_dep_dirs: Vec<SearchDir> = Vec::new();
+        let mut files: Vec<ResolvedDepFile> = Vec::new();
+        let mut direct_dep_entries: Vec<DepEntry> = Vec::new();
+        let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
+        let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
+        let mut has_so_inputs = false;
+
+        for ext in direct_externs {
+            let filename = ext.path.file_name()?.to_str()?.to_string();
+            if filename.is_empty() || filename.contains('\0') {
+                return None;
+            }
+            let parent = ext.path.parent()?.to_path_buf();
+            let dir_idx = if let Some(existing) = dir_list.iter().find(|d| d.path == parent) {
+                existing.idx
+            } else {
+                let next_idx = dir_list.iter().map(|d| d.idx + 1).max().unwrap_or(0);
+                let new_dir = SearchDir {
+                    path: parent,
+                    idx: next_idx,
+                };
+                dir_list.push(new_dir.clone());
+                extra_dep_dirs.push(new_dir);
+                next_idx
+            };
+
+            let digest = Self::hash_file_memo(&mut hash_memo, &ext.path)?;
+            let kind = ArtifactKind::from_path(&ext.path);
+            let is_so = matches!(kind, ArtifactKind::So);
+            let is_executable =
+                is_so || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
+            if is_so {
+                has_so_inputs = true;
+            }
+
+            if seen_direct_entries.insert((filename.clone(), digest.clone())) {
+                direct_dep_entries.push(DepEntry {
+                    filename: filename.clone(),
+                    digest: digest.clone(),
+                    artifact_kind: kind,
+                });
+            }
+
+            direct_extern_canonical.insert(
+                ext.path.clone(),
+                format!("{CANONICAL_PREFIX}/deps/{dir_idx}/{filename}"),
+            );
+
+            let canonical_path = format!("deps/{dir_idx}/{filename}");
+            if seen_canonical.insert(canonical_path.clone()) {
+                files.push(ResolvedDepFile {
+                    local_path: ext.path.clone(),
+                    canonical_path,
+                    digest: digest.clone(),
+                    is_executable,
+                    is_so,
+                });
+            }
+
+            if visited_digests.insert(digest.clone()) {
+                queue.push_back(digest);
+            }
+        }
+
+        while let Some(digest) = queue.pop_front() {
+            let entries = self.load(&digest).ok()??;
+            for entry in entries {
+                if entry.filename.is_empty()
+                    || entry.filename == "."
+                    || entry.filename == ".."
+                    || entry.filename.contains('/')
+                    || entry.filename.contains('\0')
+                {
+                    return None;
+                }
+
+                let mut matched: Option<(usize, PathBuf)> = None;
+                for dir in &dir_list {
+                    let candidate = dir.path.join(&entry.filename);
+                    if let Some(candidate_digest) = Self::hash_file_memo(&mut hash_memo, &candidate)
+                        && candidate_digest == entry.digest
+                    {
+                        matched = Some((dir.idx, candidate));
+                        break;
+                    }
+                }
+                let (dir_idx, matched_path) = matched?;
+
+                let is_so = matches!(entry.artifact_kind, ArtifactKind::So);
+                let is_executable = is_so
+                    || ((fs::metadata(&matched_path).ok()?.permissions().mode() & 0o111) != 0);
+                if is_so {
+                    has_so_inputs = true;
+                }
+
+                let canonical_path = format!("deps/{dir_idx}/{}", entry.filename);
+                if seen_canonical.insert(canonical_path.clone()) {
+                    files.push(ResolvedDepFile {
+                        local_path: matched_path,
+                        canonical_path,
+                        digest: entry.digest.clone(),
+                        is_executable,
+                        is_so,
+                    });
+                }
+
+                if visited_digests.insert(entry.digest.clone()) {
+                    queue.push_back(entry.digest);
+                }
+            }
+        }
+
+        Some(ResolvedDeps {
+            files,
+            direct_dep_entries,
+            direct_extern_canonical,
+            extra_dep_dirs,
+            has_so_inputs,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write_and_hash(path: &Path, data: &[u8]) -> String {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, data).unwrap();
+        DagStore::hash_file(path).unwrap()
+    }
+
+    #[test]
+    fn dag_record_load_and_transitive_resolution() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps0 = tmp.path().join("deps0");
+        let deps1 = tmp.path().join("deps1");
+
+        let a_path = deps0.join("liba-111.rlib");
+        let b_path = deps1.join("libb-222.rlib");
+        let pm_path = deps0.join("libpm-333.so");
+        let c_path = deps1.join("libc-444.rlib");
+
+        let a_digest = write_and_hash(&a_path, b"crate a");
+        let b_digest = write_and_hash(&b_path, b"crate b");
+        let pm_digest = write_and_hash(&pm_path, b"proc macro so");
+        let c_digest = write_and_hash(&c_path, b"crate c");
+
+        dag.record(&a_digest, &[]).unwrap();
+        dag.record(
+            &b_digest,
+            &[DepEntry {
+                filename: "liba-111.rlib".to_string(),
+                digest: a_digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+        )
+        .unwrap();
+        dag.record(&pm_digest, &[]).unwrap();
+        dag.record(
+            &c_digest,
+            &[
+                DepEntry {
+                    filename: "libb-222.rlib".to_string(),
+                    digest: b_digest.clone(),
+                    artifact_kind: ArtifactKind::Rlib,
+                },
+                DepEntry {
+                    filename: "libpm-333.so".to_string(),
+                    digest: pm_digest.clone(),
+                    artifact_kind: ArtifactKind::So,
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(dag.load(&a_digest).unwrap().unwrap().len(), 0);
+        assert_eq!(dag.load(&c_digest).unwrap().unwrap().len(), 2);
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 1,
+            attached_eq: false,
+            prefix_with_eq: "c=".to_string(),
+            crate_name: "c".to_string(),
+            path: c_path.clone(),
+        }];
+        let search_dirs = vec![
+            SearchDir {
+                path: deps0.clone(),
+                idx: 0,
+            },
+            SearchDir {
+                path: deps1.clone(),
+                idx: 1,
+            },
+        ];
+
+        let resolved = dag
+            .resolve_transitive_closure(&direct_externs, &search_dirs)
+            .expect("transitive closure should resolve");
+
+        assert!(resolved.has_so_inputs);
+        assert!(resolved.extra_dep_dirs.is_empty());
+        assert_eq!(
+            resolved.direct_extern_canonical.get(&c_path).map(String::as_str),
+            Some("/__many_rusts__/deps/1/libc-444.rlib")
+        );
+        assert_eq!(resolved.direct_dep_entries.len(), 1);
+        assert_eq!(resolved.direct_dep_entries[0].digest, c_digest);
+
+        let mut canonicals: Vec<String> = resolved
+            .files
+            .iter()
+            .map(|f| f.canonical_path.clone())
+            .collect();
+        canonicals.sort();
+        assert_eq!(
+            canonicals,
+            vec![
+                "deps/0/liba-111.rlib",
+                "deps/0/libpm-333.so",
+                "deps/1/libb-222.rlib",
+                "deps/1/libc-444.rlib",
+            ]
+        );
+
+        let pm_entry = resolved
+            .files
+            .iter()
+            .find(|f| f.canonical_path == "deps/0/libpm-333.so")
+            .unwrap();
+        assert!(pm_entry.is_so);
+        assert!(pm_entry.is_executable);
+    }
+
+    #[test]
+    fn dag_missing_entry_or_digest_mismatch_returns_none() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+
+        let a_path = deps.join("liba.rlib");
+        let b_path = deps.join("libb.rlib");
+        let a_digest = write_and_hash(&a_path, b"a v1");
+        let b_digest = write_and_hash(&b_path, b"b v1");
+
+        // Missing DAG record for b_digest
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "b=".to_string(),
+            crate_name: "b".to_string(),
+            path: b_path.clone(),
+        }];
+        let search_dirs = vec![SearchDir {
+            path: deps.clone(),
+            idx: 0,
+        }];
+        assert!(
+            dag.resolve_transitive_closure(&direct_externs, &search_dirs)
+                .is_none()
+        );
+
+        // Record B -> [A], A -> [], then modify A on disk so digest mismatches.
+        dag.record(&a_digest, &[]).unwrap();
+        dag.record(
+            &b_digest,
+            &[DepEntry {
+                filename: "liba.rlib".to_string(),
+                digest: a_digest,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+        )
+        .unwrap();
+        assert!(
+            dag.resolve_transitive_closure(&direct_externs, &search_dirs)
+                .is_some()
+        );
+
+        fs::write(&a_path, b"a v2 modified").unwrap();
+        assert!(
+            dag.resolve_transitive_closure(&direct_externs, &search_dirs)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dag_proc_macro_empty_edges_prevents_dragging_build_deps() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+
+        // Build-only dep (not recorded in DAG, shouldn't even be touched)
+        let syn_path = deps.join("libsyn.rlib");
+        let _syn_digest = write_and_hash(&syn_path, b"syn");
+
+        let pm_path = deps.join("libmy_macro.so");
+        let pm_digest = write_and_hash(&pm_path, b"macro so");
+        dag.record(&pm_digest, &[]).unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "my_macro=".to_string(),
+            crate_name: "my_macro".to_string(),
+            path: pm_path,
+        }];
+        let resolved = dag
+            .resolve_transitive_closure(
+                &direct_externs,
+                &[SearchDir {
+                    path: deps,
+                    idx: 0,
+                }],
+            )
+            .expect("proc-macro with [] should resolve cleanly");
+
+        assert!(resolved.has_so_inputs);
+        assert_eq!(resolved.files.len(), 1);
+        assert_eq!(resolved.files[0].canonical_path, "deps/0/libmy_macro.so");
+    }
+}
