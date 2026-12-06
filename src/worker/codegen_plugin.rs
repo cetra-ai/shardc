@@ -322,9 +322,20 @@ fn parse_rustc_minor_version(rustc_release: &str) -> Option<u32> {
     parts.next()?.parse::<u32>().ok()
 }
 
+fn plugin_api_cfg_variants(rustc_release: &str) -> &'static [&'static [&'static str]] {
+    if parse_rustc_minor_version(rustc_release).is_some_and(|minor| minor >= 102) {
+        &[
+            &["many_rusts_rustc_102", "many_rusts_rustc_102_v2"],
+            &["many_rusts_rustc_102"],
+        ]
+    } else {
+        &[&[]]
+    }
+}
+
 fn plugin_rustc_args(
     rustc_bin: &Path,
-    rustc_release: &str,
+    cfgs: &[&str],
     tmp_out: &Path,
     tmp_src: &Path,
 ) -> Vec<std::ffi::OsString> {
@@ -339,9 +350,9 @@ fn plugin_rustc_args(
         "prefer-dynamic".into(),
         "-O".into(),
     ];
-    if parse_rustc_minor_version(rustc_release).is_some_and(|minor| minor >= 102) {
+    for cfg in cfgs {
         args.push("--cfg".into());
-        args.push("many_rusts_rustc_102".into());
+        args.push((*cfg).into());
     }
     if let Some(sysroot) = rustc_bin.parent().and_then(Path::parent) {
         let mut native_dir = std::ffi::OsString::from("native=");
@@ -470,19 +481,28 @@ pub fn ensure_plugin_built(
     }
 
     let (temp_dir, tmp_src, tmp_out) = prepare_build_tempdir(plugins_dir)?;
-    let args = plugin_rustc_args(rustc_bin, rustc_release, &tmp_out, &tmp_src);
-    let output = Command::new(rustc_bin)
-        .args(&args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", temp_dir.path())
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to spawn {} to compile CGU codegen plugin",
-                rustc_bin.display()
-            )
-        })?;
+    let mut last_output: Option<Output> = None;
+    for cfgs in plugin_api_cfg_variants(rustc_release) {
+        let args = plugin_rustc_args(rustc_bin, cfgs, &tmp_out, &tmp_src);
+        let output = Command::new(rustc_bin)
+            .args(&args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", temp_dir.path())
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to spawn {} to compile CGU codegen plugin",
+                    rustc_bin.display()
+                )
+            })?;
+        let succeeded = output.status.success();
+        last_output = Some(output);
+        if succeeded {
+            break;
+        }
+    }
+    let output = last_output.expect("plugin_api_cfg_variants is non-empty");
 
     finalize_plugin_build(
         &output,
@@ -528,21 +548,30 @@ pub async fn ensure_plugin_built_async(
     }
 
     let (temp_dir, tmp_src, tmp_out) = prepare_build_tempdir(&plugins_dir)?;
-    let args = plugin_rustc_args(&rustc_bin, &rustc_release, &tmp_out, &tmp_src);
-    let output = tokio::process::Command::new(&rustc_bin)
-        .args(&args)
-        .kill_on_drop(true)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("TMPDIR", temp_dir.path())
-        .output()
-        .await
-        .with_context(|| {
-            format!(
-                "failed to spawn {} to compile CGU codegen plugin",
-                rustc_bin.display()
-            )
-        })?;
+    let mut last_output: Option<Output> = None;
+    for cfgs in plugin_api_cfg_variants(&rustc_release) {
+        let args = plugin_rustc_args(&rustc_bin, cfgs, &tmp_out, &tmp_src);
+        let output = tokio::process::Command::new(&rustc_bin)
+            .args(&args)
+            .kill_on_drop(true)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", temp_dir.path())
+            .output()
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to spawn {} to compile CGU codegen plugin",
+                    rustc_bin.display()
+                )
+            })?;
+        let succeeded = output.status.success();
+        last_output = Some(output);
+        if succeeded {
+            break;
+        }
+    }
+    let output = last_output.expect("plugin_api_cfg_variants is non-empty");
 
     finalize_plugin_build(
         &output,
