@@ -62,6 +62,13 @@ pub struct ResolvedDeps {
     pub direct_extern_canonical: HashMap<PathBuf, String>,
     pub extra_dep_dirs: Vec<SearchDir>,
     pub has_so_inputs: bool,
+    pub has_dylib_inputs: bool,
+}
+
+impl ResolvedDeps {
+    pub fn has_host_dylib_inputs(&self) -> bool {
+        self.has_so_inputs || self.has_dylib_inputs
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +156,7 @@ impl DagStore {
         let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
         let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
         let mut has_so_inputs = false;
+        let mut has_dylib_inputs = false;
 
         for ext in direct_externs {
             let filename = ext.path.file_name()?.to_str()?.to_string();
@@ -176,6 +184,9 @@ impl DagStore {
                 || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
             if is_so {
                 has_so_inputs = true;
+            }
+            if matches!(kind, ArtifactKind::Dylib) {
+                has_dylib_inputs = true;
             }
 
             if seen_direct_entries.insert((filename.clone(), digest.clone())) {
@@ -237,6 +248,9 @@ impl DagStore {
                 if is_so {
                     has_so_inputs = true;
                 }
+                if matches!(entry.artifact_kind, ArtifactKind::Dylib) {
+                    has_dylib_inputs = true;
+                }
 
                 let canonical_path = format!("deps/{dir_idx}/{}", entry.filename);
                 if seen_canonical.insert(canonical_path.clone()) {
@@ -261,6 +275,7 @@ impl DagStore {
             direct_extern_canonical,
             extra_dep_dirs,
             has_so_inputs,
+            has_dylib_inputs,
         })
     }
 
@@ -327,6 +342,7 @@ impl DagStore {
         let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
         let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
         let mut has_so_inputs = false;
+        let mut has_dylib_inputs = false;
 
         let direct_paths: Vec<PathBuf> = direct_externs.iter().map(|e| e.path.clone()).collect();
         Self::batch_hash_paths(&mut hash_memo, &direct_paths, daemon).await;
@@ -357,6 +373,9 @@ impl DagStore {
                 || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
             if is_so {
                 has_so_inputs = true;
+            }
+            if matches!(kind, ArtifactKind::Dylib) {
+                has_dylib_inputs = true;
             }
 
             if seen_direct_entries.insert((filename.clone(), digest.clone())) {
@@ -440,6 +459,9 @@ impl DagStore {
                 if is_so {
                     has_so_inputs = true;
                 }
+                if matches!(entry.artifact_kind, ArtifactKind::Dylib) {
+                    has_dylib_inputs = true;
+                }
 
                 let canonical_path = format!("deps/{dir_idx}/{}", entry.filename);
                 if seen_canonical.insert(canonical_path.clone()) {
@@ -466,6 +488,7 @@ impl DagStore {
             direct_extern_canonical,
             extra_dep_dirs,
             has_so_inputs,
+            has_dylib_inputs,
         })
     }
 }
@@ -740,6 +763,8 @@ mod tests {
             .await
             .expect("daemon-batched transitive closure with .dylib should resolve");
         assert!(!daemon_resolved.has_so_inputs);
+        assert!(daemon_resolved.has_dylib_inputs);
+        assert!(daemon_resolved.has_host_dylib_inputs());
         let daemon_dylib = daemon_resolved
             .files
             .iter()
@@ -760,6 +785,8 @@ mod tests {
             .resolve_transitive_closure(&direct_dylib_externs, &search_dirs)
             .expect("sync direct .dylib should resolve");
         assert!(!direct_sync.has_so_inputs);
+        assert!(direct_sync.has_dylib_inputs);
+        assert!(direct_sync.has_host_dylib_inputs());
         assert!(direct_sync.files[0].is_executable);
         assert!(!direct_sync.files[0].is_so);
 
@@ -768,6 +795,8 @@ mod tests {
             .await
             .expect("daemon direct .dylib should resolve");
         assert!(!direct_daemon.has_so_inputs);
+        assert!(direct_daemon.has_dylib_inputs);
+        assert!(direct_daemon.has_host_dylib_inputs());
         assert!(direct_daemon.files[0].is_executable);
         assert!(!direct_daemon.files[0].is_so);
     }

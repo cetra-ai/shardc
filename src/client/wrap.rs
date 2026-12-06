@@ -559,6 +559,35 @@ async fn run_wrap_inner(
         .await;
     }
 
+    if resolved_deps.has_host_dylib_inputs()
+        && let Some(dc) = daemon
+        && matches!(
+            dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
+                .await,
+            Ok(false)
+        )
+    {
+        tracing::debug!(
+            host_triple = %toolchain.host_triple,
+            "proc-macro host-dylib input has no matching-host online worker; short-circuiting locally"
+        );
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+            daemon,
+            None,
+            None,
+        )
+        .await;
+    }
+
     let collected_opt = if let Some(dc) = daemon {
         collect_cargo_inputs_with_daemon(
             &classified,
@@ -3014,6 +3043,7 @@ mod tests {
             direct_extern_canonical: HashMap::new(),
             extra_dep_dirs: Vec::new(),
             has_so_inputs: false,
+            has_dylib_inputs: false,
         };
 
         let Classification::RemoteEligible(classified) = classify_rustc_args(

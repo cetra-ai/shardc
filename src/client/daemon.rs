@@ -78,6 +78,10 @@ pub enum DaemonRequest {
         host_triple: Option<String>,
         timeout_ms: u64,
     },
+    HasMatchingHostWorker {
+        coordinator_url: String,
+        host_triple: String,
+    },
     Shutdown,
 }
 
@@ -123,6 +127,7 @@ pub enum DaemonResponse {
     ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
     CrateTimeRecorded,
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
+    MatchingHostWorker { has_worker: bool },
     ShutdownAck,
     Error { message: String },
 }
@@ -373,6 +378,42 @@ impl Drop for SpeculativeNotifyOnDrop {
     }
 }
 
+const CLUSTER_HOSTS_CACHE_TTL: Duration = Duration::from_secs(5);
+const CLUSTER_HOSTS_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone)]
+struct ClusterHostSnapshot {
+    fetched_at: Instant,
+    host_triples: HashSet<String>,
+    has_unprobed_auto_install: bool,
+}
+
+impl ClusterHostSnapshot {
+    fn from_status(status: &ClusterStatus) -> Self {
+        let mut host_triples = HashSet::new();
+        let mut has_unprobed_auto_install = false;
+        for w in &status.workers {
+            if w.toolchains.is_empty() && w.auto_install_toolchains {
+                has_unprobed_auto_install = true;
+            }
+            for tc in &w.toolchains {
+                if !tc.host_triple.is_empty() {
+                    host_triples.insert(tc.host_triple.clone());
+                }
+            }
+        }
+        Self {
+            fetched_at: Instant::now(),
+            host_triples,
+            has_unprobed_auto_install,
+        }
+    }
+
+    fn matches(&self, host_triple: &str) -> bool {
+        self.has_unprobed_auto_install || self.host_triples.contains(host_triple)
+    }
+}
+
 struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
@@ -388,6 +429,7 @@ struct DaemonState {
     normal_permit_waiters: Arc<AtomicUsize>,
     speculative_notify: Arc<Notify>,
     known_remote_digests: std::sync::Mutex<HashMap<String, HashSet<String>>>,
+    cluster_host_snapshots: std::sync::Mutex<HashMap<String, ClusterHostSnapshot>>,
     crate_times: Arc<CrateTimeStore>,
 }
 
@@ -505,7 +547,32 @@ impl DaemonState {
         };
         if evicted {
             self.clear_remote_digests(coordinator_url);
+            if let Ok(mut guard) = self.cluster_host_snapshots.lock() {
+                guard.remove(coordinator_url);
+            }
         }
+    }
+
+    fn record_cluster_status(&self, coordinator_url: &str, status: &ClusterStatus) {
+        if let Ok(mut guard) = self.cluster_host_snapshots.lock() {
+            guard.insert(
+                coordinator_url.to_string(),
+                ClusterHostSnapshot::from_status(status),
+            );
+        }
+    }
+
+    fn cached_has_matching_host_worker(
+        &self,
+        coordinator_url: &str,
+        host_triple: &str,
+    ) -> Option<bool> {
+        self.cluster_host_snapshots.lock().ok().and_then(|guard| {
+            guard
+                .get(coordinator_url)
+                .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
+                .map(|snap| snap.matches(host_triple))
+        })
     }
 
     fn is_remote_digest_known(&self, coordinator_url: &str, digest: &str) -> bool {
@@ -722,6 +789,7 @@ pub async fn run_daemon_with_shutdown(
         normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
         speculative_notify: Arc::new(Notify::new()),
         known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+        cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
     });
 
@@ -1159,7 +1227,10 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
 
             let prost_bytes =
                 match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
-                    Ok(Ok(status)) => Some(status.encode_to_vec()),
+                    Ok(Ok(status)) => {
+                        state.record_cluster_status(&coordinator_url, &status);
+                        Some(status.encode_to_vec())
+                    }
                     Ok(Err(err)) => {
                         tracing::debug!(
                             %coordinator_url,
@@ -1181,6 +1252,51 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             write_json_frame(
                 &mut write_half,
                 &DaemonResponse::ClusterStatusResult { prost_bytes },
+            )
+            .await?;
+        }
+
+        DaemonRequest::HasMatchingHostWorker {
+            coordinator_url,
+            host_triple,
+        } => {
+            let has_worker = if let Some(cached) =
+                state.cached_has_matching_host_worker(&coordinator_url, &host_triple)
+            {
+                cached
+            } else {
+                let fut = async {
+                    let (channel_gen, channel) =
+                        state.get_or_connect_channel(&coordinator_url).await?;
+                    let mut client = ExecutionServiceClient::new(channel)
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+                    match client
+                        .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                        .await
+                    {
+                        Ok(resp) => Ok::<_, anyhow::Error>(resp.into_inner()),
+                        Err(status) => {
+                            if is_transport_status(&status) {
+                                state.evict_channel(&coordinator_url, channel_gen).await;
+                            }
+                            Err(status.into())
+                        }
+                    }
+                };
+                match tokio::time::timeout(CLUSTER_HOSTS_PROBE_TIMEOUT, fut).await {
+                    Ok(Ok(status)) => {
+                        let snap = ClusterHostSnapshot::from_status(&status);
+                        let matched = snap.matches(&host_triple);
+                        state.record_cluster_status(&coordinator_url, &status);
+                        matched
+                    }
+                    _ => false,
+                }
+            };
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::MatchingHostWorker { has_worker },
             )
             .await?;
         }
@@ -2484,6 +2600,34 @@ impl DaemonClient {
         }
     }
 
+    pub async fn has_matching_host_worker(
+        &self,
+        coordinator_url: &str,
+        host_triple: &str,
+    ) -> anyhow::Result<bool> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::HasMatchingHostWorker {
+                coordinator_url: coordinator_url.to_string(),
+                host_triple: host_triple.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::MatchingHostWorker { has_worker } => Ok(has_worker),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -2979,6 +3123,7 @@ esac
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
         };
 
@@ -3046,6 +3191,7 @@ esac
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
         });
 
@@ -3187,6 +3333,7 @@ esac
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
         };
 
@@ -3447,5 +3594,63 @@ esac
 
         worker_task.abort();
         server_task.abort();
+    }
+
+    #[test]
+    fn daemon_cluster_host_snapshot_matches_hosts_and_unprobed_auto_install() {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        let linux_only = ClusterStatus {
+            workers: vec![WorkerSummary {
+                worker_id: "w-linux".to_string(),
+                cpu_cores: 16,
+                max_concurrent_jobs: 16,
+                active_jobs: 0,
+                toolchains: vec![ToolchainInfo {
+                    rustc_release: "1.99.1".to_string(),
+                    commit_hash: "abc".to_string(),
+                    commit_date: "2026-10-13".to_string(),
+                    host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    llvm_version: "23.1.1".to_string(),
+                    target_triples: vec![
+                        "x86_64-unknown-linux-gnu".to_string(),
+                        "aarch64-apple-darwin".to_string(),
+                    ],
+                }],
+                glibc_version: None,
+                speed_score: 4.0,
+                auto_install_toolchains: true,
+                last_heartbeat_ms_ago: 0,
+                rtt_ms: 1.0,
+            }],
+            cluster_cores: 16,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+        };
+
+        let snap = ClusterHostSnapshot::from_status(&linux_only);
+        assert!(snap.matches("x86_64-unknown-linux-gnu"));
+        assert!(!snap.matches("aarch64-apple-darwin"));
+
+        // A worker with empty toolchains and auto_install_toolchains=true is treated as a potential match.
+        let mut with_unprobed = linux_only;
+        with_unprobed.workers.push(WorkerSummary {
+            worker_id: "w-bootstrap".to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: Vec::new(),
+            glibc_version: None,
+            speed_score: 1.0,
+            auto_install_toolchains: true,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+        });
+        let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
+        assert!(snap2.matches("aarch64-apple-darwin"));
     }
 }

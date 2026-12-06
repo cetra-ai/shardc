@@ -800,6 +800,7 @@ mod tests {
             direct_extern_canonical: HashMap::new(),
             extra_dep_dirs: Vec::new(),
             has_so_inputs: false,
+            has_dylib_inputs: false,
         }
     }
 
@@ -1044,6 +1045,7 @@ exclude = ["crates"]
                 idx: 0,
             }],
             has_so_inputs: false,
+            has_dylib_inputs: false,
         };
 
         // Small source budget (128 bytes) succeeds despite 2048-byte dep .rlib.
