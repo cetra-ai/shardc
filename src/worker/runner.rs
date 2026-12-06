@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -59,14 +59,52 @@ impl Drop for ActiveJobGuard {
     }
 }
 
+const WORKER_CAS_POOL_SIZE: usize = 4;
+const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 16;
+
+type InFlightDownloadMap =
+    Arc<Mutex<HashMap<CasBlobKey, tokio::sync::watch::Receiver<Option<Result<(), String>>>>>>;
+
+pub(crate) struct WorkerCasPool {
+    clients: Vec<CasServiceClient<Channel>>,
+    next_idx: AtomicUsize,
+    download_sem: Arc<Semaphore>,
+    in_flight_downloads: InFlightDownloadMap,
+}
+
+impl WorkerCasPool {
+    #[cfg(test)]
+    pub(crate) fn from_single(client: CasServiceClient<Channel>) -> Self {
+        Self::new(vec![client])
+    }
+
+    fn new(clients: Vec<CasServiceClient<Channel>>) -> Self {
+        assert!(
+            !clients.is_empty(),
+            "WorkerCasPool requires at least one CasServiceClient"
+        );
+        Self {
+            clients,
+            next_idx: AtomicUsize::new(0),
+            download_sem: Arc::new(Semaphore::new(MAX_WORKER_CONCURRENT_CAS_DOWNLOADS)),
+            in_flight_downloads: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn next_client(&self) -> CasServiceClient<Channel> {
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.clients.len();
+        self.clients[idx].clone()
+    }
+}
+
 struct GrpcOutputUploader {
-    cas_client: CasServiceClient<Channel>,
+    cas_pool: Arc<WorkerCasPool>,
 }
 
 #[async_trait::async_trait]
 impl OutputUploader for GrpcOutputUploader {
     async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
-        let mut client = self.cas_client.clone();
+        let mut client = self.cas_pool.next_client();
         let d = digest.to_string();
         let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
             .await
@@ -93,7 +131,7 @@ impl OutputUploader for GrpcOutputUploader {
                     .expect("join_set non-empty")
                     .map_err(|e| anyhow::anyhow!("output upload task failed: {e}"))??;
             }
-            let mut task_client = self.cas_client.clone();
+            let mut task_client = self.cas_pool.next_client();
             join_set.spawn(async move {
                 let d = digest.clone();
                 let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
@@ -780,7 +818,7 @@ pub async fn run_worker_with_shutdown(
             _ = &mut shutdown => return Ok(()),
         };
 
-        let cas_channel = match cas_channel {
+        let first_cas_channel = match cas_channel {
             Ok(ch) => ch,
             Err(err) => {
                 tracing::warn!(
@@ -800,9 +838,51 @@ pub async fn run_worker_with_shutdown(
         let mut worker_client = WorkerServiceClient::new(control_channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        let cas_client = CasServiceClient::new(cas_channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let wrap_cas_client = |ch: Channel| {
+            CasServiceClient::new(ch)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        };
+        let mut cas_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
+        cas_clients.push(wrap_cas_client(first_cas_channel));
+
+        if WORKER_CAS_POOL_SIZE > 1 {
+            let extra_dials = async {
+                let mut set = JoinSet::new();
+                for _ in 1..WORKER_CAS_POOL_SIZE {
+                    let ep = endpoint.clone();
+                    set.spawn(async move { ep.connect().await });
+                }
+                let mut out = Vec::new();
+                while let Some(res) = set.join_next().await {
+                    out.push(res);
+                }
+                out
+            };
+            let extra_results = tokio::select! {
+                res = extra_dials => res,
+                _ = &mut shutdown => return Ok(()),
+            };
+            for joined in extra_results {
+                match joined {
+                    Ok(Ok(ch)) => cas_clients.push(wrap_cas_client(ch)),
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            error = %err,
+                            url = %config.worker.coordinator_url,
+                            "best-effort extra CAS channel connect failed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "best-effort extra CAS channel dial task failed"
+                        );
+                    }
+                }
+            }
+        }
+        let cas_pool = Arc::new(WorkerCasPool::new(cas_clients));
 
         let (reg_gen, toolchain_infos) = {
             let guard = toolchains.read().expect("toolchains rwlock poisoned");
@@ -1040,7 +1120,7 @@ pub async fn run_worker_with_shutdown(
                                     .expect("active_cancels mutex poisoned")
                                     .insert(job_id.clone(), cancel_tx);
 
-                                let cas_client_c = cas_client.clone();
+                                let cas_pool_c = Arc::clone(&cas_pool);
                                 let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
                                 let toolchains_c = Arc::clone(&toolchains);
                                 let semaphore_c = Arc::clone(&semaphore);
@@ -1059,7 +1139,7 @@ pub async fn run_worker_with_shutdown(
                                         shard_spec,
                                         assemble_mailbox,
                                         cancel_rx,
-                                        cas_client_c,
+                                        cas_pool_c,
                                         sandbox_mgr_c,
                                         toolchains_c,
                                         semaphore_c,
@@ -1475,7 +1555,7 @@ async fn run_assemble_mailbox_collector(
     mut mb_rx: mpsc::UnboundedReceiver<DeliverShardObjects>,
     shard_total: u32,
     shard_dir: Arc<tempfile::TempDir>,
-    cas_client: CasServiceClient<Channel>,
+    cas_pool: Arc<WorkerCasPool>,
     sandbox_mgr: Arc<SandboxManager>,
     decision_slot: Arc<Mutex<Option<oneshot::Sender<BarrierDecision>>>>,
 ) {
@@ -1676,11 +1756,10 @@ async fn run_assemble_mailbox_collector(
                     }
                 }
             }
-            let client = cas_client.clone();
+            let pool = Arc::clone(&cas_pool);
             let cas_clone = Arc::clone(&sandbox_mgr.cas);
             join_set.spawn(async move {
-                download_blob_into_cas(client, &cas_clone, &key).await?;
-                let pin = cas_clone.pin(&key, CAS_PIN_GRACE)?;
+                let pin = ensure_blob_in_cas_singleflight(&pool, &cas_clone, &key).await?;
                 Ok((key.digest, pin))
             });
         }
@@ -1821,7 +1900,7 @@ async fn run_assigned_job(
     shard_spec: Option<ShardSpec>,
     mut assemble_mailbox: Option<(mpsc::UnboundedReceiver<DeliverShardObjects>, AssembleMailboxGuard)>,
     mut cancel_rx: oneshot::Receiver<()>,
-    cas_client: CasServiceClient<Channel>,
+    cas_pool: Arc<WorkerCasPool>,
     sandbox_mgr: Arc<SandboxManager>,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
     semaphore: Arc<Semaphore>,
@@ -1909,7 +1988,7 @@ async fn run_assigned_job(
     let pull_res = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => None,
-        res = pull_missing_inputs(&cas_client, &sandbox_mgr.cas, &req.input_manifest, &req.inline_inputs) => Some(res),
+        res = pull_missing_inputs_with_pool(&cas_pool, &sandbox_mgr.cas, &req.input_manifest, &req.inline_inputs) => Some(res),
     };
     let input_pins = match pull_res {
         None => {
@@ -2000,7 +2079,7 @@ async fn run_assigned_job(
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader {
-        cas_client: cas_client.clone(),
+        cas_pool: Arc::clone(&cas_pool),
     });
     let is_sharded = validated_shard.is_some();
     let shard_role_index = validated_shard.as_ref().and_then(|s| match s.role {
@@ -2116,7 +2195,7 @@ async fn run_assigned_job(
                     mb_rx,
                     spec.shard_total,
                     dir,
-                    cas_client,
+                    cas_pool,
                     Arc::clone(&sandbox_mgr),
                     Arc::clone(&decision_slot),
                 ));
@@ -2387,8 +2466,123 @@ fn ensure_worker_target_arg(
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
 
+struct InFlightDownloadGuard {
+    map: InFlightDownloadMap,
+    key: CasBlobKey,
+    tx: Option<tokio::sync::watch::Sender<Option<Result<(), String>>>>,
+}
+
+impl InFlightDownloadGuard {
+    fn complete(mut self, res: Result<(), String>) {
+        {
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+
+impl Drop for InFlightDownloadGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = self
+                    .map
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&self.key);
+            }
+            let _ = tx.send(Some(Err("download task aborted".to_string())));
+        }
+    }
+}
+
+async fn ensure_blob_in_cas_singleflight(
+    cas_pool: &Arc<WorkerCasPool>,
+    cas: &Arc<CasStore>,
+    key: &CasBlobKey,
+) -> anyhow::Result<PinGuard> {
+    if let Ok(pin) = cas.pin(key, CAS_PIN_GRACE) {
+        return Ok(pin);
+    }
+
+    let (mut rx, spawn_tx) = {
+        let mut map = cas_pool
+            .in_flight_downloads
+            .lock()
+            .expect("in_flight_downloads mutex poisoned");
+        if let Ok(pin) = cas.pin(key, CAS_PIN_GRACE) {
+            return Ok(pin);
+        }
+        if let Some(existing_rx) = map.get(key) {
+            (existing_rx.clone(), None)
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel::<Option<Result<(), String>>>(None);
+            map.insert(key.clone(), rx.clone());
+            (rx, Some(tx))
+        }
+    };
+
+    if let Some(tx) = spawn_tx {
+        let pool_clone = Arc::clone(cas_pool);
+        let cas_clone = Arc::clone(cas);
+        let key_clone = key.clone();
+        tokio::spawn(async move {
+            let guard = InFlightDownloadGuard {
+                map: Arc::clone(&pool_clone.in_flight_downloads),
+                key: key_clone.clone(),
+                tx: Some(tx),
+            };
+            let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
+                guard.complete(Err("worker CAS download semaphore closed".to_string()));
+                return;
+            };
+            if let Ok(_pin) = cas_clone.pin(&key_clone, CAS_PIN_GRACE) {
+                guard.complete(Ok(()));
+                return;
+            }
+            let client = pool_clone.next_client();
+            let res = download_blob_into_cas(client, &cas_clone, &key_clone)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            guard.complete(res);
+        });
+    }
+
+    loop {
+        if let Some(ref outcome) = *rx.borrow_and_update() {
+            match outcome {
+                Ok(()) => return cas.pin(key, CAS_PIN_GRACE).map_err(Into::into),
+                Err(msg) => anyhow::bail!("{msg}"),
+            }
+        }
+        if rx.changed().await.is_err() {
+            anyhow::bail!(
+                "singleflight download channel closed unexpectedly for {}",
+                key.digest
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 async fn pull_missing_inputs(
     cas_client: &CasServiceClient<Channel>,
+    cas: &Arc<CasStore>,
+    manifest: &[InputFile],
+    inline_inputs: &[InlineBlob],
+) -> anyhow::Result<Vec<PinGuard>> {
+    let pool = Arc::new(WorkerCasPool::from_single(cas_client.clone()));
+    pull_missing_inputs_with_pool(&pool, cas, manifest, inline_inputs).await
+}
+
+async fn pull_missing_inputs_with_pool(
+    cas_pool: &Arc<WorkerCasPool>,
     cas: &Arc<CasStore>,
     manifest: &[InputFile],
     inline_inputs: &[InlineBlob],
@@ -2468,12 +2662,10 @@ async fn pull_missing_inputs(
                 .map_err(|e| anyhow::anyhow!("input download task failed: {e}"))??;
             pins.push(pin);
         }
-        let client = cas_client.clone();
+        let pool = Arc::clone(cas_pool);
         let cas_clone = Arc::clone(cas);
         join_set.spawn(async move {
-            download_blob_into_cas(client, &cas_clone, &key).await?;
-            let pin = cas_clone.pin(&key, CAS_PIN_GRACE)?;
-            Ok(pin)
+            ensure_blob_in_cas_singleflight(&pool, &cas_clone, &key).await
         });
     }
 
@@ -3019,7 +3211,7 @@ mod tests {
         // Also verify GrpcOutputUploader::upload_blobs uploads > MAX_CONCURRENT_CAS_TRANSFERS
         // deduplicated blobs directly without a FindMissingBlobs round-trip.
         let uploader = GrpcOutputUploader {
-            cas_client: cas_client.clone(),
+            cas_pool: Arc::new(WorkerCasPool::from_single(cas_client.clone())),
         };
         let mut out_blobs = Vec::new();
         let mut expected_outputs = Vec::new();
@@ -3355,5 +3547,148 @@ mod tests {
             false,
         );
         assert!(with_equals.is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_pull_missing_inputs_singleflight_deduplicates_concurrent_downloads() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::cas::CasKeyMode;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BlobChunk, FindMissingBlobsRequest, FindMissingBlobsResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct CountingMockCas {
+            digest: String,
+            data: Vec<u8>,
+            download_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for CountingMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let req = request.into_inner();
+                if req.digest != self.digest {
+                    return Err(tonic::Status::not_found("unexpected digest"));
+                }
+                self.download_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let chunks = encode_blob_chunks(&self.digest, &self.data)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        let _ = tx.send(Ok(chunk)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+        }
+
+        let payload = b"shared-singleflight-rlib-payload-for-many-workers".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let download_calls = Arc::new(AtomicUsize::new(0));
+        let mock_cas = CountingMockCas {
+            digest: digest.clone(),
+            data: payload.clone(),
+            download_calls: Arc::clone(&download_calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true);
+        let mut clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
+        for _ in 0..WORKER_CAS_POOL_SIZE {
+            let ch = endpoint.connect().await.unwrap();
+            clients.push(
+                CasServiceClient::new(ch)
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+            );
+        }
+        let cas_pool = Arc::new(WorkerCasPool::new(clients));
+
+        let worker_dir = tempfile::tempdir().unwrap();
+        let worker_cas = CasStore::open(
+            worker_dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let manifest = vec![InputFile {
+            canonical_path: "deps/libshared.rlib".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.clone(),
+            symlink_target: String::new(),
+        }];
+
+        let mut tasks = JoinSet::new();
+        for _ in 0..10 {
+            let pool = Arc::clone(&cas_pool);
+            let cas = Arc::clone(&worker_cas);
+            let m = manifest.clone();
+            tasks.spawn(async move { pull_missing_inputs_with_pool(&pool, &cas, &m, &[]).await });
+        }
+
+        let mut all_pins = Vec::new();
+        while let Some(res) = tasks.join_next().await {
+            let pins = res.unwrap().unwrap();
+            assert_eq!(pins.len(), 1);
+            all_pins.push(pins);
+        }
+
+        assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+        let stored = worker_cas
+            .read_bytes(&CasBlobKey::new(&digest, false))
+            .unwrap();
+        assert_eq!(stored, payload);
+        assert!(
+            cas_pool
+                .in_flight_downloads
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        drop(all_pins);
+        server_task.abort();
     }
 }

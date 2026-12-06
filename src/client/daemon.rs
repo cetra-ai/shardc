@@ -12,7 +12,7 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
@@ -482,6 +482,18 @@ impl ClusterHostSnapshot {
     }
 }
 
+#[derive(Clone)]
+enum UploadOutcome {
+    Transport(String),
+    Other(String),
+}
+
+type InFlightUploadMap = Arc<
+    std::sync::Mutex<
+        HashMap<(String, String), watch::Receiver<Option<Result<(), UploadOutcome>>>>,
+    >,
+>;
+
 struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
@@ -499,6 +511,8 @@ struct DaemonState {
     known_remote_digests: std::sync::Mutex<HashMap<String, HashSet<String>>>,
     cluster_host_snapshots: std::sync::Mutex<HashMap<String, ClusterHostSnapshot>>,
     crate_times: Arc<CrateTimeStore>,
+    in_flight_uploads: InFlightUploadMap,
+    upload_sem: Arc<Semaphore>,
 }
 
 impl DaemonState {
@@ -867,6 +881,8 @@ pub async fn run_daemon_with_shutdown(
         known_remote_digests: std::sync::Mutex::new(HashMap::new()),
         cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
+        in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
     });
 
     let tick_interval = idle_timeout
@@ -1482,7 +1498,7 @@ enum OutputDownloadError {
 }
 
 enum UploadError {
-    Transport(tonic::Status),
+    Transport(String),
     Other(String),
 }
 
@@ -1769,8 +1785,14 @@ async fn execute_remote_pipeline(
                 .cloned(),
         );
 
-        if let Err(err) =
-            upload_missing_blobs_from_paths(&cas_client, input_blob_paths, &missing).await
+        if let Err(err) = upload_missing_blobs_from_paths(
+            state,
+            coordinator_url,
+            &cas_client,
+            input_blob_paths,
+            &missing,
+        )
+        .await
         {
             match err {
                 UploadError::Transport(status) => {
@@ -2005,9 +2027,14 @@ async fn execute_remote_pipeline(
         if let Some(ref missing_digests) = retry_missing
             && attempt == 0
         {
-            if let Err(err) =
-                upload_missing_blobs_from_paths(&cas_client, input_blob_paths, missing_digests)
-                    .await
+            if let Err(err) = upload_missing_blobs_from_paths(
+                state,
+                coordinator_url,
+                &cas_client,
+                input_blob_paths,
+                missing_digests,
+            )
+            .await
             {
                 match err {
                     UploadError::Transport(status) => {
@@ -2368,9 +2395,14 @@ async fn run_execute_shards_uds(
         if let Some(ref missing_digests) = retry_missing
             && attempt == 0
         {
-            if let Err(err) =
-                upload_missing_blobs_from_paths(&cas_client, input_blob_paths, missing_digests)
-                    .await
+            if let Err(err) = upload_missing_blobs_from_paths(
+                state,
+                coordinator_url,
+                &cas_client,
+                input_blob_paths,
+                missing_digests,
+            )
+            .await
             {
                 let reason = match err {
                     UploadError::Transport(status) => {
@@ -2422,7 +2454,150 @@ async fn run_execute_shards_uds(
     Ok(())
 }
 
+struct InFlightUploadGuard {
+    map: InFlightUploadMap,
+    key: (String, String),
+    tx: Option<watch::Sender<Option<Result<(), UploadOutcome>>>>,
+}
+
+impl InFlightUploadGuard {
+    fn complete(mut self, res: Result<(), UploadOutcome>) {
+        {
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&self.key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+
+impl Drop for InFlightUploadGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = self
+                    .map
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&self.key);
+            }
+            let _ = tx.send(Some(Err(UploadOutcome::Other(
+                "upload task aborted".to_string(),
+            ))));
+        }
+    }
+}
+
+async fn upload_single_blob_singleflight(
+    in_flight_uploads: InFlightUploadMap,
+    upload_sem: Arc<Semaphore>,
+    coordinator_url: String,
+    mut cas_client: CasServiceClient<Channel>,
+    digest: String,
+    path: PathBuf,
+) -> Result<(), UploadError> {
+    let key = (coordinator_url, digest.clone());
+    let (mut rx, spawn_tx) = {
+        let mut map = in_flight_uploads
+            .lock()
+            .expect("in_flight_uploads mutex poisoned");
+        if let Some(existing_rx) = map.get(&key) {
+            (existing_rx.clone(), None)
+        } else {
+            let (tx, rx) = watch::channel::<Option<Result<(), UploadOutcome>>>(None);
+            map.insert(key.clone(), rx.clone());
+            (rx, Some(tx))
+        }
+    };
+
+    if let Some(tx) = spawn_tx {
+        let map_clone = Arc::clone(&in_flight_uploads);
+        let digest_clone = digest.clone();
+        tokio::spawn(async move {
+            let guard = InFlightUploadGuard {
+                map: map_clone,
+                key,
+                tx: Some(tx),
+            };
+            let Ok(_permit) = upload_sem.acquire_owned().await else {
+                guard.complete(Err(UploadOutcome::Other(
+                    "daemon CAS upload semaphore closed".to_string(),
+                )));
+                return;
+            };
+            let expected_digest = digest_clone.clone();
+            let chunks_res = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
+                let bytes = std::fs::read(&path).map_err(|e| {
+                    format!(
+                        "failed to read input blob {} for {expected_digest}: {e}",
+                        path.display()
+                    )
+                })?;
+                let actual = blake3::hash(&bytes).to_hex().to_string();
+                if actual != expected_digest {
+                    return Err(format!(
+                        "TOCTOU digest mismatch for {}: expected {expected_digest}, got {actual}",
+                        path.display()
+                    ));
+                }
+                encode_blob_chunks(&expected_digest, &bytes)
+                    .map_err(|e| format!("failed to encode chunks for {expected_digest}: {e}"))
+            })
+            .await;
+
+            let chunks = match chunks_res {
+                Ok(Ok(c)) => c,
+                Ok(Err(msg)) => {
+                    guard.complete(Err(UploadOutcome::Other(msg)));
+                    return;
+                }
+                Err(e) => {
+                    guard.complete(Err(UploadOutcome::Other(format!(
+                        "upload prep task failed: {e}"
+                    ))));
+                    return;
+                }
+            };
+
+            let outcome = match cas_client.upload_blob(tokio_stream::iter(chunks)).await {
+                Ok(_) => Ok(()),
+                Err(status) => {
+                    if is_transport_status(&status) {
+                        Err(UploadOutcome::Transport(status.to_string()))
+                    } else {
+                        Err(UploadOutcome::Other(format!(
+                            "UploadBlob failed for {digest_clone}: {status}"
+                        )))
+                    }
+                }
+            };
+            guard.complete(outcome);
+        });
+    }
+
+    loop {
+        if let Some(ref outcome) = *rx.borrow_and_update() {
+            return match outcome {
+                Ok(()) => Ok(()),
+                Err(UploadOutcome::Transport(msg)) => Err(UploadError::Transport(msg.clone())),
+                Err(UploadOutcome::Other(msg)) => Err(UploadError::Other(msg.clone())),
+            };
+        }
+        if rx.changed().await.is_err() {
+            return Err(UploadError::Other(format!(
+                "singleflight upload channel closed unexpectedly for {digest}"
+            )));
+        }
+    }
+}
+
 async fn upload_missing_blobs_from_paths(
+    state: &DaemonState,
+    coordinator_url: &str,
     cas_client: &CasServiceClient<Channel>,
     input_blob_paths: &HashMap<String, PathBuf>,
     missing_digests: &[String],
@@ -2442,7 +2617,6 @@ async fn upload_missing_blobs_from_paths(
 
     let mut join_set: JoinSet<Result<(), UploadError>> = JoinSet::new();
     for (digest, path) in upload_items {
-
         while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
             join_set
                 .join_next()
@@ -2451,40 +2625,13 @@ async fn upload_missing_blobs_from_paths(
                 .map_err(|e| UploadError::Other(format!("upload task failed: {e}")))??;
         }
 
-        let mut client = cas_client.clone();
-        join_set.spawn(async move {
-            let expected_digest = digest.clone();
-            let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
-                let bytes = std::fs::read(&path).map_err(|e| {
-                    format!(
-                        "failed to read input blob {} for {expected_digest}: {e}",
-                        path.display()
-                    )
-                })?;
-                let actual = blake3::hash(&bytes).to_hex().to_string();
-                if actual != expected_digest {
-                    return Err(format!(
-                        "TOCTOU digest mismatch for {}: expected {expected_digest}, got {actual}",
-                        path.display()
-                    ));
-                }
-                encode_blob_chunks(&expected_digest, &bytes)
-                    .map_err(|e| format!("failed to encode chunks for {expected_digest}: {e}"))
-            })
-            .await
-            .map_err(|e| UploadError::Other(format!("upload prep task failed: {e}")))?
-            .map_err(UploadError::Other)?;
-
-            if let Err(status) = client.upload_blob(tokio_stream::iter(chunks)).await {
-                if is_transport_status(&status) {
-                    return Err(UploadError::Transport(status));
-                }
-                return Err(UploadError::Other(format!(
-                    "UploadBlob failed for {digest}: {status}"
-                )));
-            }
-            Ok(())
-        });
+        let in_flight = Arc::clone(&state.in_flight_uploads);
+        let upload_sem = Arc::clone(&state.upload_sem);
+        let coord_url = coordinator_url.to_string();
+        let client = cas_client.clone();
+        join_set.spawn(upload_single_blob_singleflight(
+            in_flight, upload_sem, coord_url, client, digest, path,
+        ));
     }
 
     while let Some(joined) = join_set.join_next().await {
@@ -3640,13 +3787,23 @@ esac
         }
         missing_digests.push(missing_digests[0].clone());
 
-        upload_missing_blobs_from_paths(&cas_client, &blob_paths, &missing_digests)
-            .await
-            .map_err(|e| match e {
-                UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
-                UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
-            })
-            .unwrap();
+        let daemon_dir = tempfile::tempdir().unwrap();
+        let daemon_state = make_daemon_state_for_test(daemon_dir.path());
+        let coord_url = format!("http://{addr}");
+
+        upload_missing_blobs_from_paths(
+            &daemon_state,
+            &coord_url,
+            &cas_client,
+            &blob_paths,
+            &missing_digests,
+        )
+        .await
+        .map_err(|e| match e {
+            UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
+        })
+        .unwrap();
 
         for (digest, data) in &expected {
             let stored = state.cas.read_bytes(&CasBlobKey::new(digest, false)).unwrap();
@@ -3656,8 +3813,14 @@ esac
         // TOCTOU mismatch is detected cleanly.
         let first_digest = missing_digests[0].clone();
         std::fs::write(blob_paths.get(&first_digest).unwrap(), b"mutated").unwrap();
-        let toctou_res =
-            upload_missing_blobs_from_paths(&cas_client, &blob_paths, &[first_digest]).await;
+        let toctou_res = upload_missing_blobs_from_paths(
+            &daemon_state,
+            &coord_url,
+            &cas_client,
+            &blob_paths,
+            &[first_digest],
+        )
+        .await;
         assert!(matches!(toctou_res, Err(UploadError::Other(msg)) if msg.contains("TOCTOU")));
 
         // 2. Concurrent multi-blob download with duplicate output digest.
@@ -3754,6 +3917,8 @@ esac
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -3822,6 +3987,8 @@ esac
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -3964,6 +4131,8 @@ esac
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -4476,6 +4645,8 @@ esac
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
+            in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
         })
     }
 
@@ -4992,5 +5163,121 @@ esac
         cancel_gate.notify_waiters();
         accept_task.abort();
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_upload_missing_blobs_singleflight_deduplicates_concurrent_uploads() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{BlobChunk, FindMissingBlobsResponse, UploadBlobResponse};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct CountingUploadMockCas {
+            expected_digest: String,
+            upload_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for CountingUploadMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                let mut stream = request.into_inner();
+                let mut committed_bytes = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    committed_bytes += u64::from(chunk.raw_len);
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest: self.expected_digest.clone(),
+                    committed_bytes,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("not used"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let payload = b"shared-singleflight-upload-rlib-bytes".to_vec();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let blob_path = dir.path().join("libshared.rlib");
+        std::fs::write(&blob_path, &payload).unwrap();
+
+        let upload_calls = Arc::new(AtomicUsize::new(0));
+        let mock_cas = CountingUploadMockCas {
+            expected_digest: digest.clone(),
+            upload_calls: Arc::clone(&upload_calls),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true)
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let mut input_blob_paths = HashMap::new();
+        input_blob_paths.insert(digest.clone(), blob_path);
+        let missing = vec![digest];
+
+        let mut tasks = JoinSet::new();
+        for _ in 0..8 {
+            let st = Arc::clone(&state);
+            let url = coord_url.clone();
+            let client = cas_client.clone();
+            let paths = input_blob_paths.clone();
+            let m = missing.clone();
+            tasks.spawn(async move {
+                upload_missing_blobs_from_paths(&st, &url, &client, &paths, &m).await
+            });
+        }
+
+        while let Some(res) = tasks.join_next().await {
+            res.unwrap().unwrap_or_else(|e| match e {
+                UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+                UploadError::Other(s) => panic!("unexpected upload error: {s}"),
+            });
+        }
+
+        assert_eq!(upload_calls.load(Ordering::SeqCst), 1);
+        assert!(state.in_flight_uploads.lock().unwrap().is_empty());
+        server_task.abort();
     }
 }
