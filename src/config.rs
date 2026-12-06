@@ -27,6 +27,7 @@ pub struct ClientConfig {
     pub daemon_socket: Option<PathBuf>,
     pub exclude_crates: Vec<String>,
     pub forward_env: Vec<String>,
+    pub cgu_sharding: bool,
 }
 
 impl Default for ClientConfig {
@@ -44,6 +45,7 @@ impl Default for ClientConfig {
             daemon_socket: None,
             exclude_crates: Vec::new(),
             forward_env: Vec::new(),
+            cgu_sharding: true,
         }
     }
 }
@@ -94,6 +96,7 @@ pub struct WorkerConfig {
     pub job_timeout_secs: u64,
     pub allow_root: bool,
     pub auto_install_toolchains: bool,
+    pub enable_cgu_sharding: bool,
 }
 
 impl Default for WorkerConfig {
@@ -107,6 +110,7 @@ impl Default for WorkerConfig {
             job_timeout_secs: 300,
             allow_root: false,
             auto_install_toolchains: false,
+            enable_cgu_sharding: true,
         }
     }
 }
@@ -194,6 +198,13 @@ impl Config {
             config.worker.auto_install_toolchains =
                 parse_env_bool("MANY_RUSTS_WORKER_AUTO_INSTALL", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_CGU_SHARDING") {
+            config.client.cgu_sharding = parse_env_bool("MANY_RUSTS_CGU_SHARDING", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_CGU_SHARDING") {
+            config.worker.enable_cgu_sharding =
+                parse_env_bool("MANY_RUSTS_WORKER_CGU_SHARDING", &val)?;
+        }
         if let Some(worker_id) = env("MANY_RUSTS_WORKER_ID").filter(|s| !s.is_empty()) {
             config.worker.worker_id = Some(worker_id);
         }
@@ -258,6 +269,18 @@ impl Config {
         self.resolved_data_dir()
             .join("client")
             .join("crate_times.json")
+    }
+
+    pub fn worker_codegen_plugins_dir(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("worker")
+            .join("codegen-plugins")
+    }
+
+    pub fn client_codegen_plugins_dir(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join("codegen-plugins")
     }
 
     pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf> {
@@ -678,6 +701,43 @@ max_cargo_jobs = 24
                 _ => None,
             }),
             PathBuf::from("/explicit/data")
+        );
+    }
+
+    #[test]
+    fn config_cgu_sharding_defaults_env_overrides_and_plugin_dirs() {
+        let mut cfg = Config::default();
+        assert!(cfg.client.cgu_sharding);
+        assert!(cfg.worker.enable_cgu_sharding);
+
+        cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        assert_eq!(
+            cfg.worker_codegen_plugins_dir(),
+            PathBuf::from("/var/lib/many-rusts/worker/codegen-plugins")
+        );
+        assert_eq!(
+            cfg.client_codegen_plugins_dir(),
+            PathBuf::from("/var/lib/many-rusts/client/codegen-plugins")
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_CGU_SHARDING", "0");
+        vars.insert("MANY_RUSTS_WORKER_CGU_SHARDING", "0");
+
+        let overridden = Config::load_with_env(None, &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(!overridden.client.cgu_sharding);
+        assert!(!overridden.worker.enable_cgu_sharding);
+
+        let mut bad_client = HashMap::new();
+        bad_client.insert("MANY_RUSTS_CGU_SHARDING", "maybe");
+        assert!(
+            Config::load_with_env(None, &|k| {
+                bad_client.get(k).map(|v| (*v).to_string())
+            })
+            .is_err()
         );
     }
 }

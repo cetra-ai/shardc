@@ -1,3 +1,4 @@
+pub mod codegen_plugin;
 pub mod executor;
 pub mod runner;
 pub mod sandbox;
