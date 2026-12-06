@@ -139,6 +139,45 @@ impl Drop for AssembleMailboxGuard {
     }
 }
 
+struct AssembleTasksGuard {
+    handles: [Option<tokio::task::JoinHandle<()>>; 3],
+}
+
+impl AssembleTasksGuard {
+    fn new(
+        cancel_bridge: tokio::task::JoinHandle<()>,
+        mailbox_collector: tokio::task::JoinHandle<()>,
+        barrier_task: tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            handles: [
+                Some(cancel_bridge),
+                Some(mailbox_collector),
+                Some(barrier_task),
+            ],
+        }
+    }
+
+    async fn abort_and_await(mut self) {
+        for handle in self.handles.iter().flatten() {
+            handle.abort();
+        }
+        for slot in &mut self.handles {
+            if let Some(handle) = slot.take() {
+                let _ = handle.await;
+            }
+        }
+    }
+}
+
+impl Drop for AssembleTasksGuard {
+    fn drop(&mut self) {
+        for handle in self.handles.iter().flatten() {
+            handle.abort();
+        }
+    }
+}
+
 struct InFlightInstallGuard {
     in_flight: Arc<Mutex<HashSet<(String, String)>>>,
     key: (String, String),
@@ -1734,7 +1773,7 @@ async fn run_assigned_job(
     };
 
     let mut shard_dir_guard: Option<Arc<tempfile::TempDir>> = None;
-    let mut assemble_tasks = None;
+    let mut assemble_tasks: Option<AssembleTasksGuard> = None;
     let mut _assemble_mb_guard: Option<AssembleMailboxGuard> = None;
 
     let (shard_execution, exec_cancel_rx) = if let Some(spec) = validated_shard {
@@ -1800,7 +1839,9 @@ async fn run_assigned_job(
                     }
                 };
                 let (decision_tx, decision_rx) = oneshot::channel::<BarrierDecision>();
-                let barrier_task = tokio::spawn(barrier.wait_and_respond(decision_rx));
+                let barrier_task = tokio::spawn(async move {
+                    let _ = barrier.wait_and_respond(decision_rx).await;
+                });
                 let decision_slot = Arc::new(Mutex::new(Some(decision_tx)));
 
                 let (mb_rx, mb_guard) = assemble_mailbox
@@ -1828,7 +1869,11 @@ async fn run_assigned_job(
                     }
                 });
 
-                assemble_tasks = Some((cancel_bridge, mailbox_collector, barrier_task));
+                assemble_tasks = Some(AssembleTasksGuard::new(
+                    cancel_bridge,
+                    mailbox_collector,
+                    barrier_task,
+                ));
 
                 (
                     Some(ShardExecutionConfig {
@@ -1872,13 +1917,8 @@ async fn run_assigned_job(
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    if let Some((cancel_bridge, mailbox_collector, barrier_task)) = assemble_tasks {
-        cancel_bridge.abort();
-        mailbox_collector.abort();
-        barrier_task.abort();
-        let _ = cancel_bridge.await;
-        let _ = mailbox_collector.await;
-        let _ = barrier_task.await;
+    if let Some(guard) = assemble_tasks.take() {
+        guard.abort_and_await().await;
     }
     drop(shard_dir_guard);
     drop(_assemble_mb_guard);

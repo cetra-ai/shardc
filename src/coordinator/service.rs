@@ -623,6 +623,16 @@ fn make_deliver_abort_msg(
     }
 }
 
+async fn send_w0_abort(
+    w0_tx: &mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    parent_job_id: &str,
+    shard_index: u32,
+    reason: &str,
+) {
+    let msg = make_deliver_abort_msg(parent_job_id, shard_index, reason);
+    let _ = tokio::time::timeout(Duration::from_millis(500), w0_tx.send(Ok(msg))).await;
+}
+
 async fn cancel_remaining_shards(
     state: &CoordinatorState,
     w0_job_id: Option<&str>,
@@ -870,7 +880,7 @@ async fn run_sharded_attempt(
                 match joined {
                     Err(join_err) => {
                         let reason = format!("remote shard waiter task failed: {join_err}");
-                        let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, 0, &reason)));
+                        send_w0_abort(&w0_tx, &parent_job_id, 0, &reason).await;
                         cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
@@ -878,9 +888,9 @@ async fn run_sharded_attempt(
                         };
                     }
                     Ok((shard_idx, remote_ev)) => {
-                        let Some((_remote_job_id, remote_worker_id)) = pending_remote_shards.remove(&shard_idx) else {
+                        let Some((remote_job_id, remote_worker_id)) = pending_remote_shards.remove(&shard_idx) else {
                             let reason = format!("unknown remote shard index {shard_idx}");
-                            let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                            send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                             cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                             return ShardedAttemptOutcome::FallbackUnsharded {
                                 reason,
@@ -894,7 +904,7 @@ async fn run_sharded_attempt(
                                         "shard {shard_idx} worker {remote_worker_id} reported mismatched shard_index {}",
                                         sc.shard_index
                                     );
-                                    let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                    send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                                     cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
@@ -928,7 +938,7 @@ async fn run_sharded_attempt(
                                     }
                                 }
                                 if let Some(reason) = validation_err {
-                                    let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                    send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                                     cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
@@ -952,7 +962,7 @@ async fn run_sharded_attempt(
                                             let reason = format!(
                                                 "shard {shard_idx} worker {remote_worker_id} inline output ingest failed: {err}"
                                             );
-                                            let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                            send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                                             cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                             return ShardedAttemptOutcome::FallbackUnsharded {
                                                 reason,
@@ -963,7 +973,7 @@ async fn run_sharded_attempt(
                                             let reason = format!(
                                                 "shard {shard_idx} worker {remote_worker_id} inline output ingest task failed: {err}"
                                             );
-                                            let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                            send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                                             cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                             return ShardedAttemptOutcome::FallbackUnsharded {
                                                 reason,
@@ -981,7 +991,7 @@ async fn run_sharded_attempt(
                                         let reason = format!(
                                             "shard {shard_idx} worker {remote_worker_id} outputs missing from CAS: {err}"
                                         );
-                                        let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                        send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                                         cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                         return ShardedAttemptOutcome::FallbackUnsharded {
                                             reason,
@@ -1054,11 +1064,13 @@ async fn run_sharded_attempt(
                             }
                             Some(JobEvent::ShardCompileError(ce)) => {
                                 let exit_code = if ce.exit_code == 0 { 1 } else { ce.exit_code };
-                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(
+                                send_w0_abort(
+                                    &w0_tx,
                                     &parent_job_id,
                                     shard_idx,
                                     "peer shard compile error",
-                                )));
+                                )
+                                .await;
                                 cancel_remaining_shards(
                                     state,
                                     Some(&w0_job_id),
@@ -1082,7 +1094,7 @@ async fn run_sharded_attempt(
                                 return ShardedAttemptOutcome::Done;
                             }
                             Some(JobEvent::Failed(reason)) => {
-                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                                 cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
@@ -1093,7 +1105,7 @@ async fn run_sharded_attempt(
                                 let reason = format!(
                                     "shard {shard_idx} worker {remote_worker_id} job channel dropped"
                                 );
-                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
                                 cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
@@ -1104,7 +1116,8 @@ async fn run_sharded_attempt(
                                 let reason = format!(
                                     "unexpected event from shard {shard_idx} worker {remote_worker_id}: {other:?}"
                                 );
-                                let _ = w0_tx.try_send(Ok(make_deliver_abort_msg(&parent_job_id, shard_idx, &reason)));
+                                send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
+                                state.cancel_job(&remote_job_id, &reason).await;
                                 cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
