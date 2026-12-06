@@ -54,6 +54,46 @@ impl From<anyhow::Error> for MaterializeError {
     }
 }
 
+fn is_known_two_arg_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--crate-name"
+            | "--crate-type"
+            | "--edition"
+            | "--out-dir"
+            | "--target"
+            | "--emit"
+            | "-C"
+            | "--codegen"
+            | "--cfg"
+            | "--check-cfg"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--diagnostic-width"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--cap-lints"
+            | "-W"
+            | "-A"
+            | "-D"
+            | "-F"
+            | "--allow"
+            | "--warn"
+            | "--deny"
+            | "--forbid"
+            | "--force-warn"
+            | "--sysroot"
+            | "--extern"
+            | "--print"
+            | "--explain"
+            | "-o"
+            | "-L"
+            | "-l"
+            | "-Z"
+    )
+}
+
 /// Returns `true` when `args` (up to `--`) is a fast compiler probe/help/stdin
 /// invocation that should bypass the local daemon and jobserver permit.
 pub fn is_fast_probe(args: &[String]) -> bool {
@@ -87,6 +127,10 @@ pub fn is_fast_probe(args: &[String]) -> bool {
             && args.get(i + 1).map(String::as_str) == Some("help")
         {
             return true;
+        }
+        if is_known_two_arg_flag(arg) {
+            i += 2;
+            continue;
         }
         i += 1;
     }
@@ -880,6 +924,14 @@ async fn run_local_with_dag(
     dag_ctx: Option<&DagLocalContext>,
     daemon: Option<&DaemonClient>,
 ) -> anyhow::Result<WrapOutput> {
+    let intercept_json =
+        !config.client.disable && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested);
+    let dep_entries = if intercept_json {
+        dag_ctx.and_then(pre_hash_direct_externs)
+    } else {
+        None
+    };
+
     let permit = if !config.client.disable && !is_fast_probe(args) {
         match daemon {
             Some(dc) => dc.acquire_local_permit().await.ok(),
@@ -918,16 +970,23 @@ async fn run_local_with_dag(
             );
     }
 
-    let intercept_json =
-        !config.client.disable && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested);
-
     if !intercept_json {
         if stream_stdio {
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
-            let status_res = cmd.status().await;
-            return match status_res {
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(p) = permit {
+                        p.release(false).await;
+                    }
+                    return Err(err).with_context(|| {
+                        format!("failed to execute local rustc {}", program.display())
+                    });
+                }
+            };
+            return match child.wait().await {
                 Ok(status) => {
                     if let Some(p) = permit {
                         p.release(status.signal().is_some()).await;
@@ -940,7 +999,7 @@ async fn run_local_with_dag(
                 }
                 Err(err) => {
                     if let Some(p) = permit {
-                        p.release(false).await;
+                        p.release(true).await;
                     }
                     Err(err).with_context(|| {
                         format!("failed to execute local rustc {}", program.display())
@@ -949,9 +1008,21 @@ async fn run_local_with_dag(
             };
         }
 
-        cmd.stdin(Stdio::null());
-        let output_res = cmd.output().await;
-        return match output_res {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(p) = permit {
+                    p.release(false).await;
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to execute local rustc {}", program.display())
+                });
+            }
+        };
+        return match child.wait_with_output().await {
             Ok(output) => {
                 if let Some(p) = permit {
                     p.release(output.status.signal().is_some()).await;
@@ -964,15 +1035,13 @@ async fn run_local_with_dag(
             }
             Err(err) => {
                 if let Some(p) = permit {
-                    p.release(false).await;
+                    p.release(true).await;
                 }
                 Err(err)
                     .with_context(|| format!("failed to execute local rustc {}", program.display()))
             }
         };
     }
-
-    let dep_entries = dag_ctx.and_then(pre_hash_direct_externs);
 
     if stream_stdio {
         cmd.stdin(Stdio::inherit())
@@ -1029,10 +1098,15 @@ async fn run_local_with_dag(
     }
 
     let status = match child.wait().await {
-        Ok(s) => s,
+        Ok(s) => {
+            if let Some(p) = permit {
+                p.release(s.signal().is_some()).await;
+            }
+            s
+        }
         Err(err) => {
             if let Some(p) = permit {
-                p.release(false).await;
+                p.release(true).await;
             }
             return Err(err.into());
         }
@@ -1042,10 +1116,6 @@ async fn run_local_with_dag(
         None => Vec::new(),
     };
     stdout_guard.0 = None;
-
-    if let Some(p) = permit {
-        p.release(status.signal().is_some()).await;
-    }
 
     Ok(WrapOutput {
         exit_code: exit_code_from_status(status),
@@ -1490,8 +1560,15 @@ fn materialize_remote_outputs(
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
 ) -> Result<WrapOutput, MaterializeError> {
-    let mut staged: Vec<(PathBuf, Vec<u8>, bool, String, ArtifactKind)> =
-        Vec::with_capacity(result.outputs.len());
+    struct StagedOutput<'a> {
+        rel_path: PathBuf,
+        data: std::borrow::Cow<'a, [u8]>,
+        is_executable: bool,
+        digest: &'a str,
+        kind: ArtifactKind,
+    }
+
+    let mut staged: Vec<StagedOutput<'_>> = Vec::with_capacity(result.outputs.len());
 
     // Validate and rewrite every `.d` `# env-dep:` BEFORE persisting any file.
     for output in &result.outputs {
@@ -1508,23 +1585,25 @@ fn materialize_remote_outputs(
             )));
         }
         let data = if output.rel_path.ends_with(".d") {
-            rewrite_dep_info_and_verify_env(raw, mapping, client_env)
-                .map_err(MaterializeError::EnvDepMismatch)?
+            std::borrow::Cow::Owned(
+                rewrite_dep_info_and_verify_env(raw, mapping, client_env)
+                    .map_err(MaterializeError::EnvDepMismatch)?,
+            )
         } else {
-            raw.clone()
+            std::borrow::Cow::Borrowed(raw.as_slice())
         };
         let kind = ArtifactKind::from_path(&rel_path);
-        staged.push((
+        staged.push(StagedOutput {
             rel_path,
             data,
-            output.is_executable,
-            output.digest.clone(),
+            is_executable: output.is_executable,
+            digest: &output.digest,
             kind,
-        ));
+        });
     }
 
-    for (rel_path, data, is_executable, _, _) in &staged {
-        let dest = mapping.emit_root.join(rel_path);
+    for entry in &staged {
+        let dest = mapping.emit_root.join(&entry.rel_path);
         let dest_parent = dest
             .parent()
             .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
@@ -1532,12 +1611,12 @@ fn materialize_remote_outputs(
 
         let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
             .map_err(|e| MaterializeError::Other(e.into()))?;
-        tmp.write_all(data)
+        tmp.write_all(&entry.data)
             .map_err(|e| MaterializeError::Other(e.into()))?;
         tmp.as_file()
             .flush()
             .map_err(|e| MaterializeError::Other(e.into()))?;
-        let mode = if *is_executable { 0o755 } else { 0o644 };
+        let mode = if entry.is_executable { 0o755 } else { 0o644 };
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| MaterializeError::Other(e.into()))?;
@@ -1546,14 +1625,14 @@ fn materialize_remote_outputs(
     }
 
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
-    for (rel_path, _, _, digest, kind) in &staged {
-        if matches!(kind, ArtifactKind::Rmeta | ArtifactKind::Rlib)
-            && let Err(err) = dag_store.record(digest, direct_dep_entries)
+    for entry in &staged {
+        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib)
+            && let Err(err) = dag_store.record(entry.digest, direct_dep_entries)
         {
             tracing::warn!(
                 error = %err,
-                output = %rel_path.display(),
-                %digest,
+                output = %entry.rel_path.display(),
+                digest = %entry.digest,
                 "failed to record remote DAG entry"
             );
         }
@@ -2249,6 +2328,8 @@ mod tests {
         assert!(!is_fast_probe(&vec_args(&["-v", "lib.rs"])));
         assert!(!is_fast_probe(&vec_args(&["--verbose", "lib.rs"])));
         assert!(!is_fast_probe(&vec_args(&["--crate-type=rlib", "lib.rs"])));
+        assert!(!is_fast_probe(&vec_args(&["--crate-type=rlib", "-o", "-", "lib.rs"])));
+        assert!(!is_fast_probe(&vec_args(&["-o", "-"])));
         assert!(!is_fast_probe(&vec_args(&["--", "-V"])));
     }
 }

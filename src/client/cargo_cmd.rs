@@ -96,6 +96,12 @@ pub async fn run_cargo(
     if let Some(p) = cli_config_path {
         let resolved = lexical_normalize(&cwd.join(p));
         cmd.env("MANY_RUSTS_CONFIG", resolved);
+    } else if let Some(env_p) = std::env::var_os("MANY_RUSTS_CONFIG").filter(|s| !s.is_empty()) {
+        let p = Path::new(&env_p);
+        if p.is_relative() {
+            let resolved = lexical_normalize(&cwd.join(p));
+            cmd.env("MANY_RUSTS_CONFIG", resolved);
+        }
     }
     if cli_no_cache {
         cmd.env("MANY_RUSTS_NO_CACHE", "1");
@@ -110,37 +116,32 @@ pub async fn run_cargo(
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
 
-        if let Ok(dc) = DaemonClient::connect_or_spawn(config).await {
-            let host_triple = dc
+        if let Ok(dc) = DaemonClient::connect_or_spawn(config).await
+            && let Ok((Some(tc), _)) = dc
                 .probe_driver(Path::new(&rustc_bin), cwd, &client_env)
                 .await
-                .ok()
-                .and_then(|(tc, _)| tc)
-                .map(|tc| tc.host_triple);
-
-            if let Ok(Some(status)) = dc
+            && let Ok(Some(status)) = dc
                 .get_cluster_status(
                     &config.client.coordinator_url,
-                    host_triple,
+                    Some(tc.host_triple),
                     CLUSTER_STATUS_TIMEOUT,
                 )
                 .await
-            {
-                let local_cores = u32::try_from(
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1),
-                )
-                .unwrap_or(u32::MAX);
+        {
+            let local_cores = u32::try_from(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1),
+            )
+            .unwrap_or(u32::MAX);
 
-                if let Some(jobs) = compute_cargo_build_jobs(
-                    status.cluster_cores,
-                    local_cores,
-                    config.client.max_cargo_jobs,
-                    config.client.colocated_worker,
-                ) {
-                    cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
-                }
+            if let Some(jobs) = compute_cargo_build_jobs(
+                status.cluster_cores,
+                local_cores,
+                config.client.max_cargo_jobs,
+                config.client.colocated_worker,
+            ) {
+                cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
             }
         }
     }

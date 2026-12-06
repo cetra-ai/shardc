@@ -230,44 +230,49 @@ impl Config {
             return Ok(p.clone());
         }
 
+        let uid = unsafe { libc::geteuid() };
         if let Some(dir) = xdg_runtime_dir
             && !dir.as_os_str().is_empty()
             && dir.is_dir()
         {
             let sub = dir.join("many-rusts");
-            create_dir_0700(&sub)?;
+            ensure_private_dir_0700(&sub, uid)?;
             return Ok(sub.join("daemon.sock"));
         }
 
-        let uid = unsafe { libc::geteuid() };
         let dir = tmp_base.join(format!("many-rusts-{uid}"));
-        create_dir_0700(&dir)?;
-        let meta = std::fs::symlink_metadata(&dir).with_context(|| {
-            format!(
-                "failed to inspect daemon socket directory {}",
-                dir.display()
-            )
-        })?;
-        anyhow::ensure!(
-            meta.file_type().is_dir(),
-            "daemon socket directory {} is not a real directory",
-            dir.display()
-        );
-        anyhow::ensure!(
-            meta.uid() == uid,
-            "daemon socket directory {} is owned by uid {}, expected {}",
-            dir.display(),
-            meta.uid(),
-            uid
-        );
-        anyhow::ensure!(
-            (meta.mode() & 0o777) == 0o700,
-            "daemon socket directory {} has insecure permissions {:04o}, expected 0700",
-            dir.display(),
-            meta.mode() & 0o777
-        );
+        ensure_private_dir_0700(&dir, uid)?;
         Ok(dir.join("daemon.sock"))
     }
+}
+
+fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
+    create_dir_0700(dir)?;
+    let meta = std::fs::symlink_metadata(dir).with_context(|| {
+        format!(
+            "failed to inspect daemon socket directory {}",
+            dir.display()
+        )
+    })?;
+    anyhow::ensure!(
+        meta.file_type().is_dir(),
+        "daemon socket directory {} is not a real directory",
+        dir.display()
+    );
+    anyhow::ensure!(
+        meta.uid() == uid,
+        "daemon socket directory {} is owned by uid {}, expected {}",
+        dir.display(),
+        meta.uid(),
+        uid
+    );
+    anyhow::ensure!(
+        (meta.mode() & 0o777) == 0o700,
+        "daemon socket directory {} has insecure permissions {:04o}, expected 0700",
+        dir.display(),
+        meta.mode() & 0o777
+    );
+    Ok(())
 }
 
 fn create_dir_0700(dir: &Path) -> anyhow::Result<()> {
@@ -476,14 +481,44 @@ cas_max_bytes = 1000
             "unexpected error: {err:#}"
         );
 
-        // 4. XDG_RUNTIME_DIR takes precedence over tmp_base when present and is a directory.
+        // 4. XDG_RUNTIME_DIR takes precedence over tmp_base when present and is a directory,
+        //    and also verifies 0o700 real-directory invariants on `<XDG_RUNTIME_DIR>/many-rusts`.
         let xdg_dir = tempfile::tempdir().unwrap();
         let xdg_sock = cfg
             .resolved_daemon_socket_with_env(Some(xdg_dir.path()), tmp3.path())
             .unwrap();
-        assert_eq!(
-            xdg_sock,
-            xdg_dir.path().join("many-rusts").join("daemon.sock")
+        let xdg_sub = xdg_dir.path().join("many-rusts");
+        assert_eq!(xdg_sock, xdg_sub.join("daemon.sock"));
+        let xdg_meta = std::fs::symlink_metadata(&xdg_sub).unwrap();
+        assert!(xdg_meta.file_type().is_dir());
+        assert_eq!(xdg_meta.mode() & 0o777, 0o700);
+
+        // Tampered permissions (0o755) on `<XDG_RUNTIME_DIR>/many-rusts` must be rejected.
+        std::fs::set_permissions(&xdg_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let xdg_perm_err = cfg
+            .resolved_daemon_socket_with_env(Some(xdg_dir.path()), tmp1.path())
+            .unwrap_err();
+        assert!(
+            xdg_perm_err.to_string().contains("0700")
+                || xdg_perm_err.to_string().contains("permissions"),
+            "unexpected error: {xdg_perm_err:#}"
+        );
+
+        // Symlinked `<XDG_RUNTIME_DIR>/many-rusts` must be rejected.
+        let xdg_symlink_base = tempfile::tempdir().unwrap();
+        let xdg_target = xdg_symlink_base.path().join("real-xdg-target");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&xdg_target)
+            .unwrap();
+        std::os::unix::fs::symlink(&xdg_target, xdg_symlink_base.path().join("many-rusts"))
+            .unwrap();
+        let xdg_sym_err = cfg
+            .resolved_daemon_socket_with_env(Some(xdg_symlink_base.path()), tmp1.path())
+            .unwrap_err();
+        assert!(
+            xdg_sym_err.to_string().contains("not a real directory"),
+            "unexpected error: {xdg_sym_err:#}"
         );
 
         // 5. Explicit MANY_RUSTS_DAEMON_SOCKET override takes highest precedence and creates parent.

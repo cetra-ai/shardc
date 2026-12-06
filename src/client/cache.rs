@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -9,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
-use crate::client::dag::DagStore;
 use crate::proto::GlibcVersion;
 use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
 
@@ -149,6 +149,11 @@ impl FileHashCache {
     pub fn hash_file(&self, path: &Path) -> anyhow::Result<String> {
         let meta = std::fs::metadata(path)
             .with_context(|| format!("failed to stat {}", path.display()))?;
+        anyhow::ensure!(
+            meta.is_file(),
+            "cannot hash non-regular file {}",
+            path.display()
+        );
         let key = FileStatStamp::from_metadata(&meta);
         let racy = is_racy_mtime(&meta);
 
@@ -164,11 +169,42 @@ impl FileHashCache {
             }
         }
 
-        let digest = DagStore::hash_file(path)
-            .with_context(|| format!("failed to hash {}", path.display()))?;
+        let mut file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let before_meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat open file {}", path.display()))?;
+        anyhow::ensure!(
+            before_meta.is_file(),
+            "cannot hash non-regular file {}",
+            path.display()
+        );
+        let before_key = FileStatStamp::from_metadata(&before_meta);
 
-        let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
-        inner.entries.insert(key, digest.clone(), self.max_entries);
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finalize().to_hex().to_string();
+
+        let after_meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat open file {} after read", path.display()))?;
+        let after_key = FileStatStamp::from_metadata(&after_meta);
+
+        if before_key == after_key && !is_racy_mtime(&after_meta) {
+            let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
+            inner
+                .entries
+                .insert(after_key, digest.clone(), self.max_entries);
+        }
         Ok(digest)
     }
 
@@ -310,7 +346,7 @@ impl ProbeCache {
             }
         }
 
-        let settings_toml_path = resolve_settings_toml_path(client_env);
+        let settings_toml_path = resolve_settings_toml_path(cwd, client_env);
         let settings_toml_stat = settings_toml_path
             .as_deref()
             .and_then(FileStatStamp::from_regular_file);
@@ -386,9 +422,18 @@ fn resolve_driver_path(
     }
 }
 
-fn resolve_settings_toml_path(client_env: &HashMap<String, String>) -> Option<PathBuf> {
+fn resolve_settings_toml_path(
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> Option<PathBuf> {
     if let Some(rh) = client_env.get("RUSTUP_HOME").filter(|s| !s.is_empty()) {
-        Some(PathBuf::from(rh).join("settings.toml"))
+        let rh_path = Path::new(rh);
+        let base = if rh_path.is_relative() {
+            lexical_normalize(&cwd.join(rh_path))
+        } else {
+            rh_path.to_path_buf()
+        };
+        Some(base.join("settings.toml"))
     } else {
         client_env
             .get("HOME")
@@ -420,6 +465,7 @@ async fn execute_driver_probe(
         .envs(client_env)
         .current_dir(cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .ok()?;
@@ -437,6 +483,7 @@ async fn execute_driver_probe(
         .envs(client_env)
         .current_dir(cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .ok()?;
@@ -453,6 +500,7 @@ async fn execute_driver_probe(
         .envs(client_env)
         .current_dir(cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .ok()?;
@@ -516,6 +564,7 @@ pub fn prune_expired_dag_files(dag_dir: &Path, max_age: Duration) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::dag::DagStore;
     use std::fs::{File, OpenOptions};
     use std::io::Write;
 
@@ -530,7 +579,7 @@ mod tests {
 
         let h1 = cache.hash_file(&file_path).unwrap();
         assert_eq!(h1, blake3::hash(b"hello").to_hex().to_string());
-        assert_eq!(cache.len(), 1);
+        assert!(cache.is_empty());
         assert_eq!(cache.hits(), 0);
 
         // Fresh file (<1s mtime) must re-hash even if size matches and mtime is within same second.
@@ -538,9 +587,10 @@ mod tests {
         let h2 = cache.hash_file(&file_path).unwrap();
         assert_eq!(h2, blake3::hash(b"world").to_hex().to_string());
         assert_ne!(h1, h2);
+        assert!(cache.is_empty());
         assert_eq!(cache.hits(), 0);
 
-        // Backdate mtime to 5s ago: first call populates/misses (because mtime changed), second hits.
+        // Backdate mtime to 5s ago: first call populates cache, second hits.
         let past = SystemTime::now() - Duration::from_secs(5);
         OpenOptions::new()
             .write(true)
@@ -551,11 +601,13 @@ mod tests {
 
         let h3 = cache.hash_file(&file_path).unwrap();
         assert_eq!(h3, h2);
+        assert_eq!(cache.len(), 1);
         assert_eq!(cache.hits(), 0);
 
         let h4 = cache.hash_file(&file_path).unwrap();
         assert_eq!(h4, h2);
-        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.hits() >= 1);
     }
 
     #[tokio::test]

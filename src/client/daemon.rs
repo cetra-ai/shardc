@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -211,7 +212,7 @@ async fn read_binary_blobs<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut blobs = HashMap::with_capacity(count as usize);
+    let mut blobs = HashMap::with_capacity((count as usize).min(1024));
     for _ in 0..count {
         let mut digest_len_buf = [0u8; 4];
         reader.read_exact(&mut digest_len_buf).await?;
@@ -263,11 +264,18 @@ fn normalize_socket_parent(socket_path: &Path) -> PathBuf {
 
 struct SocketFileGuard {
     path: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 impl Drop for SocketFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -275,18 +283,22 @@ struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
     probe_cache: ProbeCache,
-    channels: Mutex<HashMap<String, Channel>>,
+    channels: Mutex<HashMap<String, (u64, Channel)>>,
+    next_channel_gen: AtomicU64,
     active_conns: AtomicUsize,
     last_activity: std::sync::Mutex<Instant>,
     rpc_shutdown_tx: watch::Sender<bool>,
 }
 
 impl DaemonState {
-    async fn get_or_connect_channel(&self, coordinator_url: &str) -> anyhow::Result<Channel> {
+    async fn get_or_connect_channel(
+        &self,
+        coordinator_url: &str,
+    ) -> anyhow::Result<(u64, Channel)> {
         {
             let guard = self.channels.lock().await;
-            if let Some(ch) = guard.get(coordinator_url) {
-                return Ok(ch.clone());
+            if let Some((channel_gen, ch)) = guard.get(coordinator_url) {
+                return Ok((*channel_gen, ch.clone()));
             }
         }
 
@@ -298,15 +310,20 @@ impl DaemonState {
             .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
 
         let mut guard = self.channels.lock().await;
-        let entry = guard
-            .entry(coordinator_url.to_string())
-            .or_insert_with(|| channel.clone());
-        Ok(entry.clone())
+        let (channel_gen, ch) = guard.entry(coordinator_url.to_string()).or_insert_with(|| {
+            let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
+            (channel_gen, channel.clone())
+        });
+        Ok((*channel_gen, ch.clone()))
     }
 
-    async fn evict_channel(&self, coordinator_url: &str) {
+    async fn evict_channel(&self, coordinator_url: &str, expected_gen: u64) {
         let mut guard = self.channels.lock().await;
-        guard.remove(coordinator_url);
+        if let Some((channel_gen, _)) = guard.get(coordinator_url)
+            && *channel_gen == expected_gen
+        {
+            guard.remove(coordinator_url);
+        }
     }
 }
 
@@ -418,9 +435,25 @@ pub async fn run_daemon_with_shutdown(
             socket_path.display()
         )
     })?;
+    let socket_meta = std::fs::symlink_metadata(&socket_path).with_context(|| {
+        format!(
+            "failed to inspect daemon Unix socket at {}",
+            socket_path.display()
+        )
+    })?;
     let _socket_guard = SocketFileGuard {
         path: socket_path.clone(),
+        dev: socket_meta.dev(),
+        ino: socket_meta.ino(),
     };
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).with_context(
+        || {
+            format!(
+                "failed to set permissions on daemon Unix socket {}",
+                socket_path.display()
+            )
+        },
+    )?;
 
     let dag_dir = config.client_dag_dir();
     tokio::task::spawn_blocking(move || {
@@ -436,6 +469,7 @@ pub async fn run_daemon_with_shutdown(
         hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
         probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
         channels: Mutex::new(HashMap::new()),
+        next_channel_gen: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
         last_activity: std::sync::Mutex::new(Instant::now()),
         rpc_shutdown_tx,
@@ -463,6 +497,7 @@ pub async fn run_daemon_with_shutdown(
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "daemon UDS accept error");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 }
             }
@@ -698,7 +733,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             timeout_ms,
         } => {
             let fut = async {
-                let channel = state.get_or_connect_channel(&coordinator_url).await?;
+                let (channel_gen, channel) = state.get_or_connect_channel(&coordinator_url).await?;
                 let mut client = ExecutionServiceClient::new(channel)
                     .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                     .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -709,7 +744,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     Ok(resp) => Ok::<_, anyhow::Error>(resp.into_inner()),
                     Err(status) => {
                         if is_transport_status(&status) {
-                            state.evict_channel(&coordinator_url).await;
+                            state.evict_channel(&coordinator_url, channel_gen).await;
                         }
                         Err(status.into())
                     }
@@ -733,7 +768,6 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                             timeout_ms,
                             "GetClusterStatus timed out"
                         );
-                        state.evict_channel(&coordinator_url).await;
                         None
                     }
                 };
@@ -797,7 +831,7 @@ async fn execute_remote_pipeline(
     action_key: &str,
     input_blob_paths: &HashMap<String, PathBuf>,
 ) -> RemotePipelineOutcome {
-    let channel = match state.get_or_connect_channel(coordinator_url).await {
+    let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
         Err(err) => {
             return RemotePipelineOutcome::Fallback {
@@ -842,7 +876,7 @@ async fn execute_remote_pipeline(
                             );
                         }
                         Err(OutputDownloadError::Transport(status)) => {
-                            state.evict_channel(coordinator_url).await;
+                            state.evict_channel(coordinator_url, channel_gen).await;
                             return RemotePipelineOutcome::Fallback {
                                 reason: format!("action cache output download failed: {status}"),
                             };
@@ -859,7 +893,7 @@ async fn execute_remote_pipeline(
             }
             Err(status) => {
                 if is_transport_status(&status) {
-                    state.evict_channel(coordinator_url).await;
+                    state.evict_channel(coordinator_url, channel_gen).await;
                 }
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("GetActionResult failed: {status}"),
@@ -890,7 +924,7 @@ async fn execute_remote_pipeline(
             Ok(resp) => resp.into_inner().missing_digests,
             Err(status) => {
                 if is_transport_status(&status) {
-                    state.evict_channel(coordinator_url).await;
+                    state.evict_channel(coordinator_url, channel_gen).await;
                 }
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("FindMissingBlobs failed: {status}"),
@@ -903,7 +937,7 @@ async fn execute_remote_pipeline(
         {
             match err {
                 UploadError::Transport(status) => {
-                    state.evict_channel(coordinator_url).await;
+                    state.evict_channel(coordinator_url, channel_gen).await;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("UploadBlob failed: {status}"),
                     };
@@ -921,7 +955,7 @@ async fn execute_remote_pipeline(
             Ok(resp) => resp.into_inner(),
             Err(status) => {
                 if is_transport_status(&status) {
-                    state.evict_channel(coordinator_url).await;
+                    state.evict_channel(coordinator_url, channel_gen).await;
                 }
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("Execute RPC failed: {status}"),
@@ -935,7 +969,7 @@ async fn execute_remote_pipeline(
                 Ok(m) => m,
                 Err(status) => {
                     if is_transport_status(&status) {
-                        state.evict_channel(coordinator_url).await;
+                        state.evict_channel(coordinator_url, channel_gen).await;
                     }
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("Execute stream error: {status}"),
@@ -968,7 +1002,7 @@ async fn execute_remote_pipeline(
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
-                                state.evict_channel(coordinator_url).await;
+                                state.evict_channel(coordinator_url, channel_gen).await;
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output download failed: {status}"),
                                 };
@@ -1012,7 +1046,7 @@ async fn execute_remote_pipeline(
             {
                 match err {
                     UploadError::Transport(status) => {
-                        state.evict_channel(coordinator_url).await;
+                        state.evict_channel(coordinator_url, channel_gen).await;
                         return RemotePipelineOutcome::Fallback {
                             reason: format!("retry UploadBlob failed: {status}"),
                         };
@@ -1165,6 +1199,11 @@ async fn download_verified_blob(
                 )));
             }
             declared_total = chunk.total_size;
+            if declared_total != expected_size {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk 0 total_size mismatch for {digest}: expected {expected_size}, got {declared_total}"
+                )));
+            }
         } else {
             if !chunk.digest.is_empty() && chunk.digest != digest {
                 return Err(OutputDownloadError::Other(anyhow::anyhow!(
@@ -1332,13 +1371,22 @@ impl DaemonClient {
             )
         })?;
 
-        let lock_path = socket_parent.join("daemon.lock");
+        let lock_path = {
+            let mut name = socket_path
+                .file_name()
+                .filter(|n| !n.is_empty())
+                .map(|n| n.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from("daemon"));
+            name.push(".lock");
+            socket_parent.join(name)
+        };
         let _lock_file = tokio::task::spawn_blocking(move || -> anyhow::Result<std::fs::File> {
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
                 .truncate(false)
+                .mode(0o600)
                 .open(&lock_path)
                 .with_context(|| {
                     format!("failed to open daemon lockfile {}", lock_path.display())
