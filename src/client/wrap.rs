@@ -705,6 +705,7 @@ async fn run_wrap_inner(
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
+        allow_cgu_sharding: false,
     };
 
     let mut dep_dirs: Vec<(usize, PathBuf)> = classified
@@ -2358,6 +2359,7 @@ async fn try_remote_execute(
         let resp = exec_client
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.to_string(),
+                secondary_action_key: None,
             })
             .await?
             .into_inner();

@@ -410,6 +410,7 @@ impl MockWorkerHandle {
                                 }
                                 Some(coordinator_to_worker::Msg::Registered(_))
                                 | Some(coordinator_to_worker::Msg::HeartbeatAck(_))
+                                | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -517,6 +518,7 @@ fn make_rs_request(
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
+        allow_cgu_sharding: false,
     }
 }
 

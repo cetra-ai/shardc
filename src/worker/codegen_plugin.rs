@@ -1,5 +1,5 @@
 use std::fs::OpenOptions;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -542,13 +542,13 @@ pub async fn ensure_plugin_built_async(
     )
 }
 
-fn is_safe_filename(name: &str) -> bool {
+pub fn is_safe_filename(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
         && !name.contains('/')
         && !name.contains('\\')
-        && !name.contains('\0')
+        && !name.bytes().any(|b| b < 0x20)
 }
 
 pub fn parse_shard_manifest(contents: &str) -> anyhow::Result<ShardManifest> {
@@ -684,10 +684,9 @@ pub fn format_imported_manifest(modules: &[ShardManifestModule]) -> String {
 }
 
 pub fn read_plugin_sentinel(sentinel_path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(sentinel_path).ok()?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf).ok()?;
-    let trimmed = buf.trim();
+    let bytes = std::fs::read(sentinel_path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -955,5 +954,34 @@ mod tests {
         )
         .expect("cached ensure_plugin_built should succeed");
         assert_eq!(cached.as_ref(), Some(&path));
+    }
+
+    #[test]
+    fn codegen_plugin_is_safe_filename_rejects_control_chars_and_sentinel_lossy() {
+        assert!(is_safe_filename("cgu_0.o"));
+        assert!(!is_safe_filename(""));
+        assert!(!is_safe_filename("."));
+        assert!(!is_safe_filename(".."));
+        assert!(!is_safe_filename("a/b.o"));
+        assert!(!is_safe_filename("a\\b.o"));
+        assert!(!is_safe_filename("bad\0.o"));
+        assert!(!is_safe_filename("bad\t.o"));
+        assert!(!is_safe_filename("bad\r.o"));
+        assert!(!is_safe_filename("bad\n.o"));
+        assert!(!is_safe_filename("bad\x1f.o"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("cgu_plugin.sentinel");
+        assert_eq!(read_plugin_sentinel(&sentinel), None);
+
+        std::fs::write(&sentinel, b"  \n\t ").unwrap();
+        assert_eq!(read_plugin_sentinel(&sentinel), None);
+
+        std::fs::write(&sentinel, b"invalid sentinel: \xff\xfe\n").unwrap();
+        let read_back = read_plugin_sentinel(&sentinel);
+        assert!(
+            matches!(read_back.as_deref(), Some(s) if s.starts_with("invalid sentinel:")),
+            "expected Some(...) for non-UTF-8 sentinel, got {read_back:?}"
+        );
     }
 }

@@ -388,6 +388,7 @@ impl MockWorkerHandle {
                                 }
                                 Some(coordinator_to_worker::Msg::Registered(_))
                                 | Some(coordinator_to_worker::Msg::HeartbeatAck(_))
+                                | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -783,6 +784,7 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
+        allow_cgu_sharding: false,
     };
 
     let mut exec = coord.exec_client.clone();
@@ -933,6 +935,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
+        allow_cgu_sharding: false,
     };
 
     // 1. Only Linux worker online: must return UnavailableReason, never AssignJob, never InstallToolchain.
@@ -1077,6 +1080,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
+        allow_cgu_sharding: false,
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();

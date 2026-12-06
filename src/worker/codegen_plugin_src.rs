@@ -132,7 +132,7 @@ fn is_safe_filename(name: &str) -> bool {
         && name != ".."
         && !name.contains('/')
         && !name.contains('\\')
-        && !name.contains('\0')
+        && !name.bytes().any(|b| b < 0x20)
 }
 
 fn clone_cgu<'tcx>(cgu: &CodegenUnit<'tcx>) -> CodegenUnit<'tcx> {

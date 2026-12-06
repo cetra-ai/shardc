@@ -1504,6 +1504,7 @@ async fn execute_remote_pipeline(
             match exec_client
                 .get_action_result(GetActionResultRequest {
                     action_key: action_key.to_string(),
+                    secondary_action_key: None,
                 })
                 .await
             {
@@ -3513,6 +3514,7 @@ esac
             local_speed_score: 0.0,
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
+            allow_cgu_sharding: false,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.

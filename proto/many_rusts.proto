@@ -122,6 +122,7 @@ message ClusterStatus {
 
 message GetActionResultRequest {
   string action_key = 1;
+  optional string secondary_action_key = 2;
 }
 
 message GetActionResultResponse {
@@ -148,6 +149,7 @@ message ExecuteRequest {
   double local_speed_score = 15;
   repeated InlineBlob inline_inputs = 16; // non-keyed; verified against BLAKE3
   uint64 estimated_duration_ms = 17;      // non-keyed; 0 = unknown
+  bool allow_cgu_sharding = 18;
 }
 
 message MissingBlobsEvent {
@@ -171,6 +173,8 @@ message ExecuteEvent {
   repeated InlineBlob inline_blobs = 7;
   bool slow_spillover = 8;
   uint64 remote_duration_ms = 9; // worker compile duration on non-cached Completed (0 on cache hit)
+  bool is_sharded = 10;
+  bool was_sharded = 11;
 }
 
 service ExecutionService {
@@ -232,6 +236,54 @@ message JobPipelinedMetadata {
   optional InlineBlob inline_blob = 4;
 }
 
+enum ShardRole {
+  SHARD_ROLE_UNSPECIFIED = 0;
+  SHARD_ROLE_SHARD = 1;
+  SHARD_ROLE_ASSEMBLE = 2;
+}
+
+message ShardSpec {
+  uint32 shard_index = 1;
+  uint32 shard_total = 2;
+  ShardRole role = 3;
+  bool inject_lto_off = 4;
+  string parent_job_id = 5;
+}
+
+message ShardCguArtifact {
+  string cgu_name = 1;
+  OutputFile object = 2;
+  optional OutputFile global_asm_object = 3;
+  optional OutputFile dwarf_object = 4;
+}
+
+message ShardCompleted {
+  string job_id = 1;
+  uint32 shard_index = 2;
+  repeated string all_cgu_names = 3;
+  repeated ShardCguArtifact artifacts = 4;
+  repeated InlineBlob inline_outputs = 5;
+  uint64 duration_ms = 6;
+}
+
+message ShardCompileError {
+  string job_id = 1;
+  uint32 shard_index = 2;
+  int32 exit_code = 3;
+  bytes stdout = 4;
+  bytes stderr = 5;
+}
+
+message DeliverShardObjects {
+  string parent_job_id = 1;
+  uint32 shard_index = 2;
+  repeated string all_cgu_names = 3;
+  repeated ShardCguArtifact artifacts = 4;
+  repeated InlineBlob inline_outputs = 5;
+  bool abort = 6;
+  string abort_reason = 7;
+}
+
 message WorkerToCoordinator {
   oneof msg {
     WorkerRegister register = 1;
@@ -240,6 +292,8 @@ message WorkerToCoordinator {
     JobExecutionError job_error = 4;
     UpdateToolchains update_toolchains = 5;
     JobPipelinedMetadata job_pipelined_metadata = 6;
+    ShardCompleted shard_completed = 7;
+    ShardCompileError shard_compile_error = 8;
   }
 }
 
@@ -252,6 +306,7 @@ message AssignJob {
   string job_id = 1;
   ExecuteRequest request = 2;
   bool disable_pipelining = 3;
+  optional ShardSpec shard_spec = 4;
 }
 
 message CancelJob {
@@ -270,6 +325,7 @@ message CoordinatorToWorker {
     CancelJob cancel_job = 3;
     InstallToolchain install_toolchain = 4;
     HeartbeatAck heartbeat_ack = 5;
+    DeliverShardObjects deliver_shard_objects = 6;
   }
 }
 

@@ -178,6 +178,8 @@ async fn send_execute_event_with_blobs(
         inline_blobs,
         slow_spillover: false,
         remote_duration_ms: 0,
+        is_sharded: false,
+        was_sharded: false,
     }))
     .await
     .is_ok()
@@ -194,6 +196,8 @@ async fn send_completed_event(
         inline_blobs,
         slow_spillover: false,
         remote_duration_ms,
+        is_sharded: false,
+        was_sharded: false,
     }))
     .await
     .is_ok()
@@ -209,6 +213,8 @@ async fn send_accepted_event(
         inline_blobs: Vec::new(),
         slow_spillover,
         remote_duration_ms: 0,
+        is_sharded: false,
+        was_sharded: false,
     }))
     .await
     .is_ok()
@@ -804,6 +810,7 @@ async fn run_execute_task(
                 job_id: job_id.clone(),
                 request: Some(req.clone()),
                 disable_pipelining: is_slow_spillover,
+                shard_spec: None,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -1213,7 +1220,9 @@ impl WorkerService for WorkerServiceImpl {
                                         "ignoring duplicate WorkerRegister on active session"
                                     );
                                 }
-                                None => {}
+                                Some(worker_to_coordinator::Msg::ShardCompleted(_))
+                                | Some(worker_to_coordinator::Msg::ShardCompileError(_))
+                                | None => {}
                             },
                             Ok(None) | Err(_) => break,
                         }
@@ -1408,6 +1417,7 @@ mod tests {
             local_speed_score: 0.0,
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
+            allow_cgu_sharding: false,
         }
     }
 
@@ -1644,6 +1654,7 @@ mod tests {
         let resp = client
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.clone(),
+                secondary_action_key: None,
             })
             .await
             .unwrap()
@@ -2858,7 +2869,10 @@ mod tests {
 
         // Subsequent GetActionResult hit also returns inline_blobs.
         let gar = exec2
-            .get_action_result(GetActionResultRequest { action_key })
+            .get_action_result(GetActionResultRequest {
+                action_key,
+                secondary_action_key: None,
+            })
             .await
             .unwrap()
             .into_inner();
@@ -3539,6 +3553,7 @@ mod tests {
         let gar1 = exec
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.clone(),
+                secondary_action_key: None,
             })
             .await
             .unwrap()
@@ -3560,6 +3575,7 @@ mod tests {
         let gar2 = exec
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.clone(),
+                secondary_action_key: None,
             })
             .await
             .unwrap()

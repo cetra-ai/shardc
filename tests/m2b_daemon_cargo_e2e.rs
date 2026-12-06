@@ -381,6 +381,7 @@ impl MockWorkerHandle {
                                 Some(coordinator_to_worker::Msg::Registered(_))
                                 | Some(coordinator_to_worker::Msg::InstallToolchain(_))
                                 | Some(coordinator_to_worker::Msg::HeartbeatAck(_))
+                                | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,

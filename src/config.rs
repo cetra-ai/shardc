@@ -61,6 +61,8 @@ pub struct CoordinatorConfig {
     pub heartbeat_interval_secs: u64,
     pub lease_ttl_secs: u64,
     pub queue_wait_ms: u64,
+    pub cgu_shard_min_duration_ms: u64,
+    pub cgu_max_shards: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -74,6 +76,8 @@ impl Default for CoordinatorConfig {
             heartbeat_interval_secs: 3,
             lease_ttl_secs: 10,
             queue_wait_ms: 2000,
+            cgu_shard_min_duration_ms: 2000,
+            cgu_max_shards: 4,
         }
     }
 }
@@ -187,6 +191,20 @@ impl Config {
             config.coordinator.queue_wait_ms =
                 parse_env_int("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS") {
+            config.coordinator.cgu_shard_min_duration_ms = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS") {
+            let max_shards: u32 = parse_env_int("MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS", &val)?;
+            anyhow::ensure!(
+                (2..=8).contains(&max_shards),
+                "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS must be in 2..=8, got {max_shards}"
+            );
+            config.coordinator.cgu_max_shards = max_shards;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
         }
@@ -221,6 +239,12 @@ impl Config {
         if let Some(sock) = env("MANY_RUSTS_DAEMON_SOCKET").filter(|s| !s.is_empty()) {
             config.client.daemon_socket = Some(PathBuf::from(sock));
         }
+
+        anyhow::ensure!(
+            (2..=8).contains(&config.coordinator.cgu_max_shards),
+            "coordinator.cgu_max_shards must be in 2..=8, got {}",
+            config.coordinator.cgu_max_shards
+        );
 
         Ok(config)
     }
@@ -739,5 +763,62 @@ max_cargo_jobs = 24
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn config_coordinator_cgu_sharding_defaults_env_and_bounds() {
+        let cfg = Config::default();
+        assert_eq!(cfg.coordinator.cgu_shard_min_duration_ms, 2000);
+        assert_eq!(cfg.coordinator.cgu_max_shards, 4);
+
+        // Env overrides: 0 allowed for min duration, 2..=8 accepted for max shards.
+        for max_shards in 2..=8 {
+            let max_str = max_shards.to_string();
+            let loaded = Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS" => Some("0".to_string()),
+                "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS" => Some(max_str.clone()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(loaded.coordinator.cgu_shard_min_duration_ms, 0);
+            assert_eq!(loaded.coordinator.cgu_max_shards, max_shards);
+        }
+
+        // Env bounds: 1 and 9 rejected.
+        for bad in ["1", "9"] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS" => Some(bad.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected error for MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS={bad}"
+            );
+        }
+
+        // TOML bounds: 1 and 9 rejected.
+        for bad in [1, 9] {
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                tmp,
+                "[coordinator]\ncgu_max_shards = {bad}\n"
+            )
+            .unwrap();
+            assert!(
+                Config::load_with_env(Some(tmp.path()), &|_| None).is_err(),
+                "expected error for TOML cgu_max_shards={bad}"
+            );
+        }
+
+        // Valid TOML values accepted.
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            "[coordinator]\ncgu_shard_min_duration_ms = 500\ncgu_max_shards = 6\n"
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.cgu_shard_min_duration_ms, 500);
+        assert_eq!(toml_cfg.coordinator.cgu_max_shards, 6);
     }
 }

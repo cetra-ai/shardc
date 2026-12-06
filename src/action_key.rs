@@ -85,6 +85,193 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
     h.finalize().to_hex().to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CguShardingAnalysis {
+    pub eligible: bool,
+    pub inject_lto_off: bool,
+    pub explicit_codegen_units: Option<u32>,
+}
+
+const SHARDED_LTO_OFF_DOMAIN: &str = "many-rusts-action-key-v2-sharded-lto-off";
+
+fn is_off_value(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "n")
+}
+
+pub fn analyze_cgu_sharding(req: &ExecuteRequest) -> CguShardingAnalysis {
+    if !req.allow_cgu_sharding || !req.rustc_release.contains("-nightly") {
+        return CguShardingAnalysis {
+            eligible: false,
+            inject_lto_off: false,
+            explicit_codegen_units: None,
+        };
+    }
+
+    let mut opt_level = "0".to_string();
+    let mut explicit_lto: Option<String> = None;
+    let mut linker_plugin_lto = false;
+    let mut has_save_temps = false;
+    let mut explicit_codegen_units: Option<u32> = None;
+    let mut crate_types: Vec<String> = Vec::new();
+    let mut emit_kinds: Vec<String> = Vec::new();
+
+    let mut apply_codegen = |val: &str| {
+        let (raw_key, opt_val) = match val.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (val, None),
+        };
+        let key = raw_key.replace('_', "-");
+        match key.as_str() {
+            "opt-level" => {
+                if let Some(v) = opt_val {
+                    opt_level = v.to_string();
+                }
+            }
+            "lto" => {
+                explicit_lto = Some(
+                    opt_val
+                        .map(|v| v.to_ascii_lowercase())
+                        .unwrap_or_else(|| "yes".to_string()),
+                );
+            }
+            "linker-plugin-lto" => {
+                linker_plugin_lto = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "save-temps" => {
+                has_save_temps = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "codegen-units" => {
+                explicit_codegen_units =
+                    opt_val.and_then(|v| v.parse::<u32>().ok()).or(Some(1));
+            }
+            _ => {}
+        }
+    };
+
+    let args = &req.normalized_args;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-O" {
+            apply_codegen("opt-level=2");
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                apply_codegen(val);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            apply_codegen(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            apply_codegen(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                for item in val.split(',').filter(|s| !s.is_empty()) {
+                    crate_types.push(item.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            for item in val.split(',').filter(|s| !s.is_empty()) {
+                crate_types.push(item.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--emit" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                for item in val.split(',').filter(|s| !s.is_empty()) {
+                    emit_kinds.push(item.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            for item in val.split(',').filter(|s| !s.is_empty()) {
+                emit_kinds.push(item.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    let crate_type_ok = !crate_types.is_empty()
+        && crate_types.iter().all(|ct| ct == "lib" || ct == "rlib");
+    let emit_ok = emit_kinds.is_empty()
+        || (emit_kinds.iter().any(|e| e == "link")
+            && !emit_kinds.iter().any(|e| {
+                matches!(e.as_str(), "asm" | "llvm-ir" | "llvm-bc" | "obj") || e.contains('=')
+            }));
+    let codegen_units_ok = !matches!(explicit_codegen_units, Some(0 | 1));
+    let lto_ok = explicit_lto.as_deref().is_none_or(is_off_value);
+
+    if !crate_type_ok
+        || !emit_ok
+        || has_save_temps
+        || linker_plugin_lto
+        || !codegen_units_ok
+        || !lto_ok
+    {
+        return CguShardingAnalysis {
+            eligible: false,
+            inject_lto_off: false,
+            explicit_codegen_units: None,
+        };
+    }
+
+    let opt_level_optimized = matches!(opt_level.as_str(), "1" | "2" | "3" | "s" | "z");
+    let inject_lto_off = opt_level_optimized && explicit_lto.is_none();
+
+    CguShardingAnalysis {
+        eligible: true,
+        inject_lto_off,
+        explicit_codegen_units,
+    }
+}
+
+pub fn compute_sharded_action_key(req: &ExecuteRequest) -> Option<String> {
+    let analysis = analyze_cgu_sharding(req);
+    if !analysis.eligible || !analysis.inject_lto_off {
+        return None;
+    }
+    let normal_key = compute_action_key(req);
+    let mut hasher = blake3::Hasher::new();
+    write_str(&mut hasher, SHARDED_LTO_OFF_DOMAIN);
+    write_str(&mut hasher, &normal_key);
+    Some(hasher.finalize().to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +327,7 @@ mod tests {
             local_speed_score: 0.0,
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
+            allow_cgu_sharding: false,
         }
     }
 
@@ -257,5 +445,221 @@ mod tests {
         assert!(request_requires_host_abi(&mac_so));
         assert!(request_needs_glibc(&mac_so));
         assert_ne!(compute_action_key(&mac_so), compute_action_key(&linux_so));
+    }
+
+    #[test]
+    fn action_key_cgu_sharding_analysis_eligibility_lto_and_two_key() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let base_nightly = |args: Vec<String>| -> ExecuteRequest {
+            let mut req = sample_request();
+            req.rustc_release = "1.101.0-nightly".to_string();
+            req.allow_cgu_sharding = true;
+            req.normalized_args = args;
+            req
+        };
+
+        // 1. allow_cgu_sharding does NOT change compute_action_key (K_normal unchanged).
+        let mut req_no_shard = base_nightly(s(&["--crate-type", "rlib", "-O", "/__many_rusts__/src/lib.rs"]));
+        req_no_shard.allow_cgu_sharding = false;
+        let req_shard = base_nightly(s(&["--crate-type", "rlib", "-O", "/__many_rusts__/src/lib.rs"]));
+        let k_normal = compute_action_key(&req_no_shard);
+        assert_eq!(k_normal, compute_action_key(&req_shard));
+
+        // 2. Stable toolchain or allow_cgu_sharding = false -> ineligible & None.
+        let mut stable_req = req_shard.clone();
+        stable_req.rustc_release = "1.85.0".to_string();
+        assert_eq!(
+            analyze_cgu_sharding(&stable_req),
+            CguShardingAnalysis {
+                eligible: false,
+                inject_lto_off: false,
+                explicit_codegen_units: None,
+            }
+        );
+        assert_eq!(compute_sharded_action_key(&stable_req), None);
+        assert_eq!(
+            analyze_cgu_sharding(&req_no_shard),
+            CguShardingAnalysis {
+                eligible: false,
+                inject_lto_off: false,
+                explicit_codegen_units: None,
+            }
+        );
+        assert_eq!(compute_sharded_action_key(&req_no_shard), None);
+
+        // 3. Nightly rlib at opt-level=0 -> eligible, inject_lto_off = false, None.
+        let opt0_req = base_nightly(s(&["--crate-type", "rlib", "/__many_rusts__/src/lib.rs"]));
+        assert_eq!(
+            analyze_cgu_sharding(&opt0_req),
+            CguShardingAnalysis {
+                eligible: true,
+                inject_lto_off: false,
+                explicit_codegen_units: None,
+            }
+        );
+        assert_eq!(compute_sharded_action_key(&opt0_req), None);
+
+        // 4. Nightly rlib at -O / -C opt-level=3 / --codegen=opt_level=s without explicit -C lto -> inject_lto_off = true, Some(k != K_normal).
+        for opt_args in [
+            s(&["--crate-type", "rlib", "-O", "lib.rs"]),
+            s(&["--crate-type=lib", "-C", "opt-level=3", "lib.rs"]),
+            s(&["--crate-type", "lib,rlib", "--codegen=opt_level=s", "lib.rs"]),
+            s(&["--crate-type", "rlib", "-Copt-level=z", "lib.rs"]),
+            s(&["--crate-type", "rlib", "--codegen", "opt-level=1", "lib.rs"]),
+        ] {
+            let r = base_nightly(opt_args);
+            let a = analyze_cgu_sharding(&r);
+            assert!(a.eligible && a.inject_lto_off, "expected eligible+inject_lto_off for {r:?}");
+            let k_sharded = compute_sharded_action_key(&r).expect("expected sharded key");
+            assert_eq!(k_sharded.len(), 64);
+            assert_ne!(k_sharded, compute_action_key(&r));
+        }
+
+        // 5. Explicit -C lto=off/false/no/n -> eligible, inject_lto_off = false, None.
+        for lto_off in ["off", "false", "no", "n", "OFF"] {
+            let r = base_nightly(s(&[
+                "--crate-type",
+                "rlib",
+                "-O",
+                "-C",
+                &format!("lto={lto_off}"),
+                "lib.rs",
+            ]));
+            assert_eq!(
+                analyze_cgu_sharding(&r),
+                CguShardingAnalysis {
+                    eligible: true,
+                    inject_lto_off: false,
+                    explicit_codegen_units: None,
+                }
+            );
+            assert_eq!(compute_sharded_action_key(&r), None);
+        }
+
+        // 6. Last-flag-wins for -C lto.
+        let lto_thin_then_off = base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-O",
+            "-C",
+            "lto=thin",
+            "-C",
+            "lto=off",
+            "lib.rs",
+        ]));
+        assert_eq!(
+            analyze_cgu_sharding(&lto_thin_then_off),
+            CguShardingAnalysis {
+                eligible: true,
+                inject_lto_off: false,
+                explicit_codegen_units: None,
+            }
+        );
+
+        let lto_off_then_thin = base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-O",
+            "-C",
+            "lto=off",
+            "-C",
+            "lto=thin",
+            "lib.rs",
+        ]));
+        assert!(!analyze_cgu_sharding(&lto_off_then_thin).eligible);
+
+        let lto_bare = base_nightly(s(&["--crate-type", "rlib", "-O", "-C", "lto", "lib.rs"]));
+        assert!(!analyze_cgu_sharding(&lto_bare).eligible);
+
+        // 7. linker-plugin-lto, codegen-units, emit, crate-type, save-temps.
+        assert!(!analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-C",
+            "linker-plugin-lto",
+            "lib.rs",
+        ]))).eligible);
+        assert!(!analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-Clinker-plugin-lto=on",
+            "lib.rs",
+        ]))).eligible);
+        assert!(analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-C",
+            "linker-plugin-lto=off",
+            "lib.rs",
+        ]))).eligible);
+
+        assert!(!analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-C",
+            "codegen-units=1",
+            "lib.rs",
+        ]))).eligible);
+        assert_eq!(
+            analyze_cgu_sharding(&base_nightly(s(&[
+                "--crate-type",
+                "rlib",
+                "-O",
+                "-C",
+                "codegen-units=6",
+                "lib.rs",
+            ]))),
+            CguShardingAnalysis {
+                eligible: true,
+                inject_lto_off: true,
+                explicit_codegen_units: Some(6),
+            }
+        );
+
+        assert!(!analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "--emit=metadata",
+            "lib.rs",
+        ]))).eligible);
+        assert!(!analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "--emit=asm",
+            "lib.rs",
+        ]))).eligible);
+        assert!(analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "--emit=dep-info,metadata,link",
+            "lib.rs",
+        ]))).eligible);
+
+        assert!(!analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "bin",
+            "main.rs",
+        ]))).eligible);
+        assert!(!analyze_cgu_sharding(&base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-C",
+            "save-temps",
+            "lib.rs",
+        ]))).eligible);
+
+        // Flags after `--` are ignored.
+        let after_sep = base_nightly(s(&[
+            "--crate-type",
+            "rlib",
+            "-O",
+            "--",
+            "-C",
+            "lto=fat",
+            "--crate-type",
+            "bin",
+        ]));
+        assert!(analyze_cgu_sharding(&after_sep).eligible);
     }
 }
