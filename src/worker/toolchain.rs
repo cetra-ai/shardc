@@ -419,6 +419,7 @@ pub fn install_toolchain_blocking(
     Ok(None)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_major_minor(token: &str) -> Option<GlibcVersion> {
     let (maj_str, rest) = token.split_once('.')?;
     if maj_str.is_empty() || !maj_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -433,6 +434,7 @@ fn parse_major_minor(token: &str) -> Option<GlibcVersion> {
     Some(GlibcVersion { major, minor })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_getconf_glibc(output: &str) -> Option<GlibcVersion> {
     let mut parts = output.split_whitespace();
     let label = parts.next()?;
@@ -443,6 +445,7 @@ fn parse_getconf_glibc(output: &str) -> Option<GlibcVersion> {
     parse_major_minor(version)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_ldd_glibc(output: &str) -> Option<GlibcVersion> {
     let line1 = output.lines().next()?.trim();
     let lower = line1.to_ascii_lowercase();
@@ -453,7 +456,17 @@ fn parse_ldd_glibc(output: &str) -> Option<GlibcVersion> {
 }
 
 /// Probes host runtime glibc version via `getconf GNU_LIBC_VERSION` with `ldd --version`
-/// fallback (only when line 1 explicitly identifies GNU libc / glibc; returns `None` on musl).
+/// fallback (only when line 1 explicitly identifies GNU libc / glibc; returns `None` on musl
+/// and on non-Linux operating systems).
+#[cfg(not(target_os = "linux"))]
+pub fn detect_glibc_version() -> Option<GlibcVersion> {
+    None
+}
+
+/// Probes host runtime glibc version via `getconf GNU_LIBC_VERSION` with `ldd --version`
+/// fallback (only when line 1 explicitly identifies GNU libc / glibc; returns `None` on musl
+/// and on non-Linux operating systems).
+#[cfg(target_os = "linux")]
 pub fn detect_glibc_version() -> Option<GlibcVersion> {
     if let Ok(out) = Command::new("getconf").arg("GNU_LIBC_VERSION").output()
         && out.status.success()
@@ -582,11 +595,16 @@ release: 1.88.0
             assert!(!tc.info.target_triples.is_empty());
         }
 
-        let glibc = detect_glibc_version();
-        assert!(
-            glibc.is_some(),
-            "expected glibc detection on Linux glibc host"
-        );
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let glibc = detect_glibc_version();
+            assert!(
+                glibc.is_some(),
+                "expected glibc detection on Linux glibc host"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(detect_glibc_version().is_none());
     }
 
     #[test]

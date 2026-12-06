@@ -131,8 +131,11 @@ impl Config {
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
             toml::from_str(&contents)
                 .with_context(|| format!("failed to parse config file {}", path.display()))?
-        } else if let Some(default_path) =
-            dirs::config_dir().map(|d| d.join("many-rusts").join("config.toml"))
+        } else if let Some(default_path) = env("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .map(|d| d.join("many-rusts").join("config.toml"))
         {
             match std::fs::read_to_string(&default_path) {
                 Ok(contents) => toml::from_str(&contents).with_context(|| {
@@ -212,8 +215,15 @@ impl Config {
     }
 
     pub fn resolved_data_dir(&self) -> PathBuf {
+        self.resolved_data_dir_with_env(&|k| std::env::var(k).ok())
+    }
+
+    pub fn resolved_data_dir_with_env(&self, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
         self.data_dir.clone().unwrap_or_else(|| {
-            dirs::cache_dir()
+            env("XDG_CACHE_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(dirs::cache_dir)
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
                 .join("many-rusts")
         })
@@ -617,5 +627,57 @@ queue_wait_ms = 5000
             .unwrap();
         assert_eq!(resolved_override, explicit_sock);
         assert!(explicit_sock.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn config_honors_xdg_config_and_cache_home_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let xdg_config_home = dir.path().join("xdg-config");
+        let cfg_dir = xdg_config_home.join("many-rusts");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[client]
+coordinator_url = "http://xdg-config:7777"
+max_cargo_jobs = 24
+"#,
+        )
+        .unwrap();
+
+        let xdg_cache_home = dir.path().join("xdg-cache");
+        let xdg_config_str = xdg_config_home.to_string_lossy().to_string();
+        let xdg_cache_str = xdg_cache_home.to_string_lossy().to_string();
+
+        // Reads <XDG_CONFIG_HOME>/many-rusts/config.toml when neither CLI path nor MANY_RUSTS_CONFIG is set.
+        let cfg = Config::load_with_env(None, &|k| match k {
+            "XDG_CONFIG_HOME" => Some(xdg_config_str.clone()),
+            "XDG_CACHE_HOME" => Some(xdg_cache_str.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.client.coordinator_url, "http://xdg-config:7777");
+        assert_eq!(cfg.client.max_cargo_jobs, 24);
+        assert!(cfg.data_dir.is_none());
+
+        // resolved_data_dir_with_env returns <XDG_CACHE_HOME>/many-rusts when data_dir is None.
+        assert_eq!(
+            cfg.resolved_data_dir_with_env(&|k| match k {
+                "XDG_CACHE_HOME" => Some(xdg_cache_str.clone()),
+                _ => None,
+            }),
+            xdg_cache_home.join("many-rusts")
+        );
+
+        // Explicit data_dir takes precedence over XDG_CACHE_HOME.
+        let mut explicit_cfg = cfg;
+        explicit_cfg.data_dir = Some(PathBuf::from("/explicit/data"));
+        assert_eq!(
+            explicit_cfg.resolved_data_dir_with_env(&|k| match k {
+                "XDG_CACHE_HOME" => Some(xdg_cache_str.clone()),
+                _ => None,
+            }),
+            PathBuf::from("/explicit/data")
+        );
     }
 }

@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -153,22 +154,7 @@ impl SandboxManager {
             })?;
         }
 
-        // Verify work_dir is not mounted noexec.
-        let c_work_dir = CString::new(work_dir.as_os_str().as_encoded_bytes())
-            .context("worker work_dir path contains NUL byte")?;
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(c_work_dir.as_ptr(), &mut stat) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!("statvfs failed for work_dir {}", work_dir.display())
-            });
-        }
-        if (stat.f_flag & libc::ST_NOEXEC) != 0 {
-            anyhow::bail!(
-                "worker work_dir {} is mounted noexec; cannot execute proc-macros or binaries",
-                work_dir.display()
-            );
-        }
+        verify_work_dir_not_noexec(&work_dir)?;
 
         Ok(Self {
             cas,
@@ -293,6 +279,49 @@ impl SandboxManager {
 
         Ok(sandbox)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_work_dir_not_noexec(work_dir: &Path) -> anyhow::Result<()> {
+    let c_work_dir = CString::new(work_dir.as_os_str().as_encoded_bytes())
+        .context("worker work_dir path contains NUL byte")?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_work_dir.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("statvfs failed for work_dir {}", work_dir.display()));
+    }
+    if (stat.f_flag & libc::ST_NOEXEC) != 0 {
+        anyhow::bail!(
+            "worker work_dir {} is mounted noexec; cannot execute proc-macros or binaries",
+            work_dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_work_dir_not_noexec(work_dir: &Path) -> anyhow::Result<()> {
+    let c_work_dir = CString::new(work_dir.as_os_str().as_encoded_bytes())
+        .context("worker work_dir path contains NUL byte")?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_work_dir.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("statfs failed for work_dir {}", work_dir.display()));
+    }
+    if (stat.f_flags & (libc::MNT_NOEXEC as u32)) != 0 {
+        anyhow::bail!(
+            "worker work_dir {} is mounted noexec; cannot execute proc-macros or binaries",
+            work_dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn verify_work_dir_not_noexec(_work_dir: &Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 fn validate_job_id(job_id: &str) -> anyhow::Result<()> {

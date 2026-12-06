@@ -16,7 +16,8 @@ const TOKEN_BUF: [u8; MAX_BUDGET] = [b'+'; MAX_BUDGET];
 struct Epoch {
     id: u64,
     fifo_path: PathBuf,
-    async_fd: Arc<AsyncFd<OwnedFd>>,
+    read_fd: Arc<AsyncFd<OwnedFd>>,
+    write_fd: OwnedFd,
     active_children: usize,
 }
 
@@ -124,7 +125,7 @@ impl EpochJobserver {
         let mut gen_rx = self.inner.watch_tx.subscribe();
 
         loop {
-            let (epoch_id, fifo_path, async_fd, blocked_by_draining) = {
+            let (epoch_id, fifo_path, read_fd, blocked_by_draining) = {
                 let state = self
                     .inner
                     .state
@@ -135,7 +136,7 @@ impl EpochJobserver {
                 (
                     state.current_epoch.id,
                     state.current_epoch.fifo_path.clone(),
-                    state.current_epoch.async_fd.clone(),
+                    state.current_epoch.read_fd.clone(),
                     blocked,
                 )
             };
@@ -149,7 +150,7 @@ impl EpochJobserver {
                 _ = gen_rx.changed() => {
                     continue;
                 }
-                guard_res = async_fd.readable() => {
+                guard_res = read_fd.readable() => {
                     let mut guard = guard_res?;
                     let mut state = self
                         .inner
@@ -204,7 +205,7 @@ impl EpochJobserver {
             return Ok(None);
         }
 
-        match read_one_token_nonblocking(state.current_epoch.async_fd.as_raw_fd()) {
+        match read_one_token_nonblocking(state.current_epoch.read_fd.as_raw_fd()) {
             Ok(()) => {
                 state.current_epoch.active_children += 1;
                 Ok(Some(JobserverLease {
@@ -254,7 +255,7 @@ impl EpochJobserverInner {
             state.current_epoch.active_children =
                 state.current_epoch.active_children.saturating_sub(1);
             if !abnormal {
-                if let Err(err) = write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1) {
+                if let Err(err) = write_tokens(state.current_epoch.write_fd.as_raw_fd(), 1) {
                     tracing::warn!(error = %err, epoch_id, "failed to return jobserver token");
                 }
                 self.watch_tx.send_modify(|g| *g = g.wrapping_add(1));
@@ -289,7 +290,7 @@ impl EpochJobserverInner {
                             epoch_id,
                             "failed to rotate jobserver epoch; falling back to +1 token in current epoch"
                         );
-                        if let Err(werr) = write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1)
+                        if let Err(werr) = write_tokens(state.current_epoch.write_fd.as_raw_fd(), 1)
                         {
                             tracing::warn!(error = %werr, epoch_id, "fallback token write failed");
                         }
@@ -312,7 +313,7 @@ impl EpochJobserverInner {
             drop(old);
             let _ = std::fs::remove_file(old_path);
         }
-        if let Err(err) = write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1) {
+        if let Err(err) = write_tokens(state.current_epoch.write_fd.as_raw_fd(), 1) {
             tracing::warn!(
                 error = %err,
                 draining_epoch_id = epoch_id,
@@ -341,25 +342,49 @@ fn create_epoch(
             .with_context(|| format!("mkfifo failed at {}", fifo_path.display()));
     }
 
-    let open_fd = unsafe {
+    let read_raw = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
-    if open_fd < 0 {
+    if read_raw < 0 {
         let err = std::io::Error::last_os_error();
         let _ = std::fs::remove_file(&fifo_path);
-        return Err(err)
-            .with_context(|| format!("open jobserver FIFO failed at {}", fifo_path.display()));
+        return Err(err).with_context(|| {
+            format!(
+                "open read end of jobserver FIFO failed at {}",
+                fifo_path.display()
+            )
+        });
     }
+    let read_owned = unsafe { OwnedFd::from_raw_fd(read_raw) };
 
-    let owned_fd = unsafe { OwnedFd::from_raw_fd(open_fd) };
-    // SAFETY: `owned_fd` is a valid open file descriptor owned exclusively by `AsyncFd`
+    let write_raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if write_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        drop(read_owned);
+        let _ = std::fs::remove_file(&fifo_path);
+        return Err(err).with_context(|| {
+            format!(
+                "open write end of jobserver FIFO failed at {}",
+                fifo_path.display()
+            )
+        });
+    }
+    let write_fd = unsafe { OwnedFd::from_raw_fd(write_raw) };
+
+    // SAFETY: `read_owned` is a valid open file descriptor owned exclusively by `AsyncFd`
     // for its entire lifetime, and `OwnedFd::as_raw_fd` always returns that same fd.
-    let async_fd = match unsafe { AsyncFd::register_with_interest(owned_fd, Interest::READABLE) } {
+    let read_fd = match unsafe { AsyncFd::register_with_interest(read_owned, Interest::READABLE) } {
         Ok(afd) => Arc::new(afd),
         Err(err) => {
+            drop(write_fd);
             let _ = std::fs::remove_file(&fifo_path);
             return Err(anyhow::anyhow!(
                 "AsyncFd registration failed for {}: {err}",
@@ -368,8 +393,9 @@ fn create_epoch(
         }
     };
 
-    if let Err(err) = write_tokens(async_fd.as_raw_fd(), initial_tokens) {
-        drop(async_fd);
+    if let Err(err) = write_tokens(write_fd.as_raw_fd(), initial_tokens) {
+        drop(read_fd);
+        drop(write_fd);
         let _ = std::fs::remove_file(&fifo_path);
         return Err(err).with_context(|| {
             format!(
@@ -382,7 +408,8 @@ fn create_epoch(
     Ok(Epoch {
         id,
         fifo_path,
-        async_fd,
+        read_fd,
+        write_fd,
         active_children: 0,
     })
 }
@@ -662,12 +689,12 @@ mod tests {
         assert_eq!(js.free_slots_estimate(), 1);
         {
             let state = js.inner.state.lock().unwrap();
-            read_one_token_nonblocking(state.current_epoch.async_fd.as_raw_fd()).unwrap();
+            read_one_token_nonblocking(state.current_epoch.read_fd.as_raw_fd()).unwrap();
         }
         assert!(js.try_acquire(0).unwrap().is_none());
         {
             let state = js.inner.state.lock().unwrap();
-            write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1).unwrap();
+            write_tokens(state.current_epoch.write_fd.as_raw_fd(), 1).unwrap();
         }
 
         let l5 = js.try_acquire(0).unwrap().unwrap();
@@ -675,5 +702,72 @@ mod tests {
         l2.release_normal();
         l5.release_normal();
         assert_eq!(js.free_slots_estimate(), 3);
+    }
+
+    #[tokio::test]
+    async fn jobserver_split_fifo_supports_external_writer_return_and_epoch_rotation() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let js = EpochJobserver::new(dir.path().to_path_buf(), 2).unwrap();
+        let e0 = js.current_epoch_id();
+
+        let l1 = js.acquire().await.unwrap();
+        let l2 = js.acquire().await.unwrap();
+        let e0_fifo = l1.fifo_path().to_path_buf();
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        let js_waiter = js.clone();
+        let waiter = tokio::spawn(async move { js_waiter.acquire().await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+
+        // External writer opens the FIFO and returns a token (simulating a child rustc),
+        // then closes its fd; Epoch's write_fd keeps the FIFO open so read_fd does not hit EOF.
+        {
+            let mut ext_writer = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&e0_fifo)
+                .unwrap();
+            ext_writer.write_all(b"+").unwrap();
+        }
+
+        let l3 = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(l3.epoch_id(), e0);
+
+        // Abnormal release rotates to a new epoch while draining l2 and l3 cleanly.
+        l1.release_abnormal();
+        let e1 = js.current_epoch_id();
+        assert_ne!(e1, e0);
+        assert!(e0_fifo.exists());
+
+        l2.release_normal();
+        assert!(e0_fifo.exists());
+        l3.release_normal();
+        assert!(!e0_fifo.exists());
+        assert_eq!(js.free_slots_estimate(), 2);
+
+        let a = js.acquire().await.unwrap();
+        let b = js.acquire().await.unwrap();
+        assert_eq!(a.epoch_id(), e1);
+        assert_eq!(b.epoch_id(), e1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), js.acquire())
+                .await
+                .is_err()
+        );
+        a.release_normal();
+        b.release_normal();
+        assert_eq!(js.free_slots_estimate(), 2);
+
+        drop(js);
+        let remaining: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(remaining.is_empty());
     }
 }
