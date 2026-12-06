@@ -31,7 +31,8 @@ use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
-    MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION, execute_event,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION,
+    execute_event,
 };
 use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
 
@@ -855,7 +856,10 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
 
 pub async fn run_status(config: &Config) -> anyhow::Result<()> {
     let endpoint = Endpoint::from_shared(config.client.coordinator_url.clone())?
-        .connect_timeout(Duration::from_secs(5));
+        .connect_timeout(Duration::from_secs(5))
+        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+        .tcp_nodelay(true);
     let channel = endpoint
         .connect()
         .await
@@ -1319,7 +1323,10 @@ async fn try_remote_execute(
     direct_dep_entries: &[DepEntry],
 ) -> anyhow::Result<Option<WrapOutput>> {
     let endpoint = Endpoint::from_shared(config.client.coordinator_url.clone())?
-        .connect_timeout(Duration::from_secs(2));
+        .connect_timeout(Duration::from_secs(2))
+        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+        .tcp_nodelay(true);
     let channel = endpoint.connect().await?;
 
     let mut cas_client = CasServiceClient::new(channel.clone())
@@ -2214,6 +2221,9 @@ mod tests {
         let channel = Endpoint::from_shared(coord_url.clone())
             .unwrap()
             .connect_timeout(Duration::from_secs(5))
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true)
             .connect()
             .await
             .unwrap();

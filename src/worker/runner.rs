@@ -16,8 +16,9 @@ use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest, InputFile, InputKind,
-    JobCompleted, JobExecutionError, MAX_GRPC_MESSAGE_BYTES, ToolchainInfo, UpdateToolchains,
+    DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InputFile, InputKind, JobCompleted, JobExecutionError,
+    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, ToolchainInfo, UpdateToolchains,
     WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker,
     worker_to_coordinator,
 };
@@ -66,6 +67,55 @@ impl OutputUploader for GrpcOutputUploader {
         }
         let chunks = encode_blob_chunks(digest, &data)?;
         client.upload_blob(tokio_stream::iter(chunks)).await?;
+        Ok(())
+    }
+
+    async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let mut blob_map: HashMap<String, Vec<u8>> = HashMap::with_capacity(blobs.len());
+        for (digest, data) in blobs {
+            blob_map.entry(digest).or_insert(data);
+        }
+
+        let digests: Vec<String> = blob_map.keys().cloned().collect();
+        let mut client = self.cas_client.clone();
+        let missing_resp = client
+            .find_missing_blobs(FindMissingBlobsRequest { digests })
+            .await?
+            .into_inner();
+
+        let mut seen_missing = HashSet::new();
+        let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
+        for digest in missing_resp.missing_digests {
+            if !seen_missing.insert(digest.clone()) {
+                continue;
+            }
+            let Some(data) = blob_map.remove(&digest) else {
+                anyhow::bail!("coordinator reported unknown missing digest {digest}");
+            };
+            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+                join_set
+                    .join_next()
+                    .await
+                    .expect("join_set non-empty")
+                    .map_err(|e| anyhow::anyhow!("output upload task failed: {e}"))??;
+            }
+            let mut task_client = self.cas_client.clone();
+            join_set.spawn(async move {
+                let d = digest.clone();
+                let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed: {e}"))??;
+                task_client.upload_blob(tokio_stream::iter(chunks)).await?;
+                Ok(())
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            joined.map_err(|e| anyhow::anyhow!("output upload task failed: {e}"))??;
+        }
         Ok(())
     }
 }
@@ -236,7 +286,10 @@ pub async fn run_worker_with_shutdown(
         Arc::new(Mutex::new(HashSet::new()));
 
     let endpoint = Endpoint::from_shared(config.worker.coordinator_url.clone())?
-        .connect_timeout(Duration::from_secs(5));
+        .connect_timeout(Duration::from_secs(5))
+        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+        .tcp_nodelay(true);
 
     let mut backoff = Duration::from_millis(500);
     let max_backoff = Duration::from_secs(5);
@@ -922,16 +975,38 @@ async fn pull_missing_inputs(
     }
 
     let mut pins = Vec::with_capacity(keys.len());
+    let mut missing_keys = Vec::new();
     for key in keys {
         match cas.pin(&key, CAS_PIN_GRACE) {
             Ok(pin) => pins.push(pin),
-            Err(_) => {
-                download_blob_into_cas(cas_client.clone(), cas, &key).await?;
-                let pin = cas.pin(&key, CAS_PIN_GRACE)?;
-                pins.push(pin);
-            }
+            Err(_) => missing_keys.push(key),
         }
     }
+
+    let mut join_set: JoinSet<anyhow::Result<PinGuard>> = JoinSet::new();
+    for key in missing_keys {
+        while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+            let pin = join_set
+                .join_next()
+                .await
+                .expect("join_set non-empty")
+                .map_err(|e| anyhow::anyhow!("input download task failed: {e}"))??;
+            pins.push(pin);
+        }
+        let client = cas_client.clone();
+        let cas_clone = Arc::clone(cas);
+        join_set.spawn(async move {
+            download_blob_into_cas(client, &cas_clone, &key).await?;
+            let pin = cas_clone.pin(&key, CAS_PIN_GRACE)?;
+            Ok(pin)
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        let pin = joined.map_err(|e| anyhow::anyhow!("input download task failed: {e}"))??;
+        pins.push(pin);
+    }
+
     Ok(pins)
 }
 
@@ -1134,5 +1209,113 @@ mod tests {
 
         // Non-existent directory must be ignored cleanly.
         cleanup_stale_jobserver_fifos(&dir.path().join("missing"));
+    }
+
+    #[tokio::test]
+    async fn worker_pull_missing_inputs_and_upload_blobs_concurrently() {
+        use crate::cas::CasKeyMode;
+        use crate::coordinator::service::serve_coordinator_on_listener;
+        use crate::coordinator::state::CoordinatorState;
+        use tokio::net::TcpListener;
+
+        let coord_dir = tempfile::tempdir().unwrap();
+        let worker_dir = tempfile::tempdir().unwrap();
+        let coord_cfg = Config {
+            data_dir: Some(coord_dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, server_state).await;
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true)
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let worker_cas = CasStore::open(
+            worker_dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+
+        // Populate 20 blobs in coordinator CAS (> MAX_CONCURRENT_CAS_TRANSFERS),
+        // with 1 already present in worker CAS and 1 duplicate entry in manifest.
+        let mut manifest = Vec::new();
+        let mut expected_blobs = Vec::new();
+        for i in 0..20usize {
+            let data = format!("concurrent-input-blob-{i:02}-{}", "x".repeat(i * 64)).into_bytes();
+            let digest = state
+                .cas
+                .put_bytes(None, false, &data, CAS_PIN_GRACE)
+                .unwrap();
+            if i == 0 {
+                worker_cas
+                    .put_bytes(None, i % 5 == 0, &data, CAS_PIN_GRACE)
+                    .unwrap();
+            }
+            manifest.push(InputFile {
+                canonical_path: format!("src/f{i}.rs"),
+                kind: InputKind::Regular as i32,
+                is_executable: i % 5 == 0,
+                digest: digest.clone(),
+                symlink_target: String::new(),
+            });
+            expected_blobs.push((digest, data, i % 5 == 0));
+        }
+        // Duplicate an entry in the manifest.
+        manifest.push(manifest[3].clone());
+
+        let pins = pull_missing_inputs(&cas_client, &worker_cas, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(pins.len(), 20);
+        for (digest, expected_data, is_exec) in &expected_blobs {
+            let got = worker_cas
+                .read_bytes(&CasBlobKey::new(digest, *is_exec))
+                .unwrap();
+            assert_eq!(&got, expected_data);
+        }
+        drop(pins);
+
+        // Also verify GrpcOutputUploader::upload_blobs uploads > MAX_CONCURRENT_CAS_TRANSFERS
+        // deduplicated blobs and skips blobs already in coordinator CAS.
+        let uploader = GrpcOutputUploader {
+            cas_client: cas_client.clone(),
+        };
+        let mut out_blobs = Vec::new();
+        let mut expected_outputs = Vec::new();
+        for i in 0..20usize {
+            let data = format!("concurrent-output-blob-{i:02}-{}", "y".repeat(i * 64)).into_bytes();
+            let digest = blake3::hash(&data).to_hex().to_string();
+            out_blobs.push((digest.clone(), data.clone()));
+            expected_outputs.push((digest, data));
+        }
+        // Add a duplicate and an already-existing blob.
+        out_blobs.push(out_blobs[0].clone());
+        out_blobs.push((expected_blobs[1].0.clone(), expected_blobs[1].1.clone()));
+
+        uploader.upload_blobs(out_blobs).await.unwrap();
+        for (digest, expected_data) in &expected_outputs {
+            let got = state
+                .cas
+                .read_bytes(&CasBlobKey::new(digest, false))
+                .unwrap();
+            assert_eq!(&got, expected_data);
+        }
+
+        server_task.abort();
     }
 }

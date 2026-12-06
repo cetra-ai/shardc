@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, oneshot, watch};
+use tokio::task::JoinSet;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
 
@@ -27,8 +28,9 @@ use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, ClusterStatus, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
-    GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, InputKind,
-    MAX_GRPC_MESSAGE_BYTES, execute_event,
+    GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    execute_event,
 };
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
@@ -303,7 +305,10 @@ impl DaemonState {
         }
 
         let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
-            .connect_timeout(CHANNEL_CONNECT_TIMEOUT);
+            .connect_timeout(CHANNEL_CONNECT_TIMEOUT)
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true);
         let channel = endpoint
             .connect()
             .await
@@ -933,7 +938,7 @@ async fn execute_remote_pipeline(
         };
 
         if let Err(err) =
-            upload_missing_blobs_from_paths(&mut cas_client, input_blob_paths, &missing).await
+            upload_missing_blobs_from_paths(&cas_client, input_blob_paths, &missing).await
         {
             match err {
                 UploadError::Transport(status) => {
@@ -1041,7 +1046,7 @@ async fn execute_remote_pipeline(
             && attempt == 0
         {
             if let Err(err) =
-                upload_missing_blobs_from_paths(&mut cas_client, input_blob_paths, &missing_digests)
+                upload_missing_blobs_from_paths(&cas_client, input_blob_paths, &missing_digests)
                     .await
             {
                 match err {
@@ -1070,46 +1075,72 @@ async fn execute_remote_pipeline(
 }
 
 async fn upload_missing_blobs_from_paths(
-    cas_client: &mut CasServiceClient<Channel>,
+    cas_client: &CasServiceClient<Channel>,
     input_blob_paths: &HashMap<String, PathBuf>,
     missing_digests: &[String],
 ) -> Result<(), UploadError> {
+    let mut seen = HashSet::with_capacity(missing_digests.len());
+    let mut unique_digests = Vec::with_capacity(missing_digests.len());
     for digest in missing_digests {
-        let Some(path) = input_blob_paths.get(digest).cloned() else {
+        if seen.insert(digest.clone()) {
+            unique_digests.push(digest.clone());
+        }
+    }
+
+    let mut join_set: JoinSet<Result<(), UploadError>> = JoinSet::new();
+    for digest in unique_digests {
+        let Some(path) = input_blob_paths.get(&digest).cloned() else {
             return Err(UploadError::Other(format!(
                 "missing local path for input digest {digest}"
             )));
         };
-        let expected_digest = digest.clone();
-        let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
-            let bytes = std::fs::read(&path).map_err(|e| {
-                format!(
-                    "failed to read input blob {} for {expected_digest}: {e}",
-                    path.display()
-                )
-            })?;
-            let actual = blake3::hash(&bytes).to_hex().to_string();
-            if actual != expected_digest {
-                return Err(format!(
-                    "TOCTOU digest mismatch for {}: expected {expected_digest}, got {actual}",
-                    path.display()
-                ));
-            }
-            encode_blob_chunks(&expected_digest, &bytes)
-                .map_err(|e| format!("failed to encode chunks for {expected_digest}: {e}"))
-        })
-        .await
-        .map_err(|e| UploadError::Other(format!("upload prep task failed: {e}")))?
-        .map_err(UploadError::Other)?;
 
-        if let Err(status) = cas_client.upload_blob(tokio_stream::iter(chunks)).await {
-            if is_transport_status(&status) {
-                return Err(UploadError::Transport(status));
-            }
-            return Err(UploadError::Other(format!(
-                "UploadBlob failed for {digest}: {status}"
-            )));
+        while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+            join_set
+                .join_next()
+                .await
+                .expect("join_set non-empty")
+                .map_err(|e| UploadError::Other(format!("upload task failed: {e}")))??;
         }
+
+        let mut client = cas_client.clone();
+        join_set.spawn(async move {
+            let expected_digest = digest.clone();
+            let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
+                let bytes = std::fs::read(&path).map_err(|e| {
+                    format!(
+                        "failed to read input blob {} for {expected_digest}: {e}",
+                        path.display()
+                    )
+                })?;
+                let actual = blake3::hash(&bytes).to_hex().to_string();
+                if actual != expected_digest {
+                    return Err(format!(
+                        "TOCTOU digest mismatch for {}: expected {expected_digest}, got {actual}",
+                        path.display()
+                    ));
+                }
+                encode_blob_chunks(&expected_digest, &bytes)
+                    .map_err(|e| format!("failed to encode chunks for {expected_digest}: {e}"))
+            })
+            .await
+            .map_err(|e| UploadError::Other(format!("upload prep task failed: {e}")))?
+            .map_err(UploadError::Other)?;
+
+            if let Err(status) = client.upload_blob(tokio_stream::iter(chunks)).await {
+                if is_transport_status(&status) {
+                    return Err(UploadError::Transport(status));
+                }
+                return Err(UploadError::Other(format!(
+                    "UploadBlob failed for {digest}: {status}"
+                )));
+            }
+            Ok(())
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        joined.map_err(|e| UploadError::Other(format!("upload task failed: {e}")))??;
     }
     Ok(())
 }
@@ -1118,21 +1149,51 @@ async fn download_action_outputs(
     cas_client: &CasServiceClient<Channel>,
     result: &ActionResult,
 ) -> Result<HashMap<String, Vec<u8>>, OutputDownloadError> {
-    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
+    let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     for output in &result.outputs {
-        if let Some(existing) = output_blobs.get(&output.digest) {
-            if existing.len() as u64 != output.size_bytes {
+        if let Some(&existing_size) = expected_sizes.get(&output.digest) {
+            if existing_size != output.size_bytes {
                 return Err(OutputDownloadError::Other(anyhow::anyhow!(
                     "duplicate output digest {} size mismatch: cached {} vs {}",
                     output.digest,
-                    existing.len(),
+                    existing_size,
                     output.size_bytes
                 )));
             }
             continue;
         }
-        let data = download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
-        output_blobs.insert(output.digest.clone(), data);
+        expected_sizes.insert(output.digest.clone(), output.size_bytes);
+        unique_outputs.push((output.digest.clone(), output.size_bytes));
+    }
+
+    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_outputs.len());
+    let mut join_set: JoinSet<Result<(String, Vec<u8>), OutputDownloadError>> = JoinSet::new();
+    for (digest, expected_size) in unique_outputs {
+        while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+            let (d, data) = join_set
+                .join_next()
+                .await
+                .expect("join_set non-empty")
+                .map_err(|e| {
+                    OutputDownloadError::Other(anyhow::anyhow!(
+                        "output download task failed: {e}"
+                    ))
+                })??;
+            output_blobs.insert(d, data);
+        }
+        let client = cas_client.clone();
+        join_set.spawn(async move {
+            let data = download_verified_blob(&client, &digest, expected_size).await?;
+            Ok((digest, data))
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        let (d, data) = joined.map_err(|e| {
+            OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
+        })??;
+        output_blobs.insert(d, data);
     }
     Ok(output_blobs)
 }
@@ -1952,5 +2013,144 @@ esac
 
         client.shutdown().await.unwrap();
         daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_concurrent_cas_upload_and_download() {
+        use crate::cas::CasBlobKey;
+        use crate::coordinator::service::serve_coordinator_on_listener;
+        use crate::coordinator::state::CoordinatorState;
+        use crate::proto::OutputFile;
+        use tokio::net::TcpListener;
+
+        let coord_dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let coord_cfg = Config {
+            data_dir: Some(coord_dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, server_state).await;
+        });
+
+        let channel = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true)
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        // 1. Concurrent multi-blob upload (> MAX_CONCURRENT_CAS_TRANSFERS) with duplicate digest.
+        let mut blob_paths = HashMap::new();
+        let mut missing_digests = Vec::new();
+        let mut expected = HashMap::new();
+        for i in 0..20usize {
+            let data = format!("daemon-upload-blob-{i:02}-{}", "z".repeat(i * 64)).into_bytes();
+            let digest = blake3::hash(&data).to_hex().to_string();
+            let path = src_dir.path().join(format!("blob_{i}.bin"));
+            std::fs::write(&path, &data).unwrap();
+            blob_paths.insert(digest.clone(), path);
+            missing_digests.push(digest.clone());
+            expected.insert(digest, data);
+        }
+        missing_digests.push(missing_digests[0].clone());
+
+        upload_missing_blobs_from_paths(&cas_client, &blob_paths, &missing_digests)
+            .await
+            .map_err(|e| match e {
+                UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+                UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
+            })
+            .unwrap();
+
+        for (digest, data) in &expected {
+            let stored = state.cas.read_bytes(&CasBlobKey::new(digest, false)).unwrap();
+            assert_eq!(&stored, data);
+        }
+
+        // TOCTOU mismatch is detected cleanly.
+        let first_digest = missing_digests[0].clone();
+        std::fs::write(blob_paths.get(&first_digest).unwrap(), b"mutated").unwrap();
+        let toctou_res =
+            upload_missing_blobs_from_paths(&cas_client, &blob_paths, &[first_digest]).await;
+        assert!(matches!(toctou_res, Err(UploadError::Other(msg)) if msg.contains("TOCTOU")));
+
+        // 2. Concurrent multi-blob download with duplicate output digest.
+        let mut outputs = Vec::new();
+        for (i, (digest, data)) in expected.iter().enumerate() {
+            outputs.push(OutputFile {
+                rel_path: format!("out/file_{i}.rlib"),
+                digest: digest.clone(),
+                size_bytes: data.len() as u64,
+                is_executable: false,
+            });
+        }
+        outputs.push(OutputFile {
+            rel_path: "out/dup.rlib".to_string(),
+            digest: outputs[0].digest.clone(),
+            size_bytes: outputs[0].size_bytes,
+            is_executable: false,
+        });
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: outputs.clone(),
+        };
+        let downloaded = download_action_outputs(&cas_client, &result)
+            .await
+            .map_err(|e| match e {
+                OutputDownloadError::NotFound(d) => anyhow::anyhow!("not found: {d}"),
+                OutputDownloadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+                OutputDownloadError::Other(err) => err,
+            })
+            .unwrap();
+        assert_eq!(downloaded, expected);
+
+        // Duplicate digest size mismatch fails fast with OutputDownloadError::Other.
+        let mut bad_size_outputs = outputs.clone();
+        bad_size_outputs.last_mut().unwrap().size_bytes += 1;
+        let bad_size_res = download_action_outputs(
+            &cas_client,
+            &ActionResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                outputs: bad_size_outputs,
+            },
+        )
+        .await;
+        assert!(matches!(bad_size_res, Err(OutputDownloadError::Other(_))));
+
+        // Missing digest classifies as OutputDownloadError::NotFound.
+        let missing_digest = blake3::hash(b"missing-output").to_hex().to_string();
+        let not_found_res = download_action_outputs(
+            &cas_client,
+            &ActionResult {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                outputs: vec![OutputFile {
+                    rel_path: "out/missing.rlib".to_string(),
+                    digest: missing_digest.clone(),
+                    size_bytes: 14,
+                    is_executable: false,
+                }],
+            },
+        )
+        .await;
+        assert!(matches!(not_found_res, Err(OutputDownloadError::NotFound(d)) if d == missing_digest));
+
+        server_task.abort();
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -15,6 +16,13 @@ const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
 #[async_trait::async_trait]
 pub trait OutputUploader: Send + Sync {
     async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()>;
+
+    async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+        for (digest, data) in blobs {
+            self.upload_blob(&digest, data).await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -433,6 +441,8 @@ impl Executor for LocalProcessExecutor {
         emitted.sort_by(|a, b| a.0.cmp(&b.0));
 
         let escaped_sandbox = sandbox_root_str.replace(' ', "\\ ");
+        let mut seen_digests = HashSet::new();
+        let mut to_upload: Vec<(String, Vec<u8>)> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
         for (rel_path, full_path, is_executable) in emitted {
             let mut data = match tokio::fs::read(&full_path).await {
@@ -460,23 +470,8 @@ impl Executor for LocalProcessExecutor {
 
             let digest = blake3::hash(&data).to_hex().to_string();
             let size_bytes = data.len() as u64;
-            let upload_res = tokio::select! {
-                biased;
-                _ = &mut cancel_fut => {
-                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
-                }
-                _ = &mut sleep => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "job {} timed out after {:?}",
-                        ctx.job_id, ctx.timeout
-                    ));
-                }
-                res = cas_uploader.upload_blob(&digest, data) => res,
-            };
-            if let Err(e) = upload_res {
-                return ExecutionOutcome::ExecutionError(format!(
-                    "failed uploading output blob {rel_path} ({digest}): {e}"
-                ));
+            if seen_digests.insert(digest.clone()) {
+                to_upload.push((digest.clone(), data));
             }
 
             outputs.push(OutputFile {
@@ -485,6 +480,25 @@ impl Executor for LocalProcessExecutor {
                 size_bytes,
                 is_executable,
             });
+        }
+
+        let upload_res = tokio::select! {
+            biased;
+            _ = &mut cancel_fut => {
+                return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+            }
+            _ = &mut sleep => {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "job {} timed out after {:?}",
+                    ctx.job_id, ctx.timeout
+                ));
+            }
+            res = cas_uploader.upload_blobs(to_upload) => res,
+        };
+        if let Err(e) = upload_res {
+            return ExecutionOutcome::ExecutionError(format!(
+                "failed uploading output blobs: {e}"
+            ));
         }
 
         ExecutionOutcome::Completed(ActionResult {
@@ -856,5 +870,85 @@ mod tests {
         );
         assert_eq!(lines[1], "plain note: /__many_rusts__/emit/libdemo.rlib\n");
         assert_eq!(lines[2], "tail /__many_rusts__/src/main.rs");
+    }
+
+    type UploadedBatch = Vec<(String, Vec<u8>)>;
+
+    #[derive(Default)]
+    struct BatchTrackingUploader {
+        batches: Mutex<Vec<UploadedBatch>>,
+    }
+
+    #[async_trait::async_trait]
+    impl OutputUploader for BatchTrackingUploader {
+        async fn upload_blob(&self, _digest: &str, _data: Vec<u8>) -> anyhow::Result<()> {
+            panic!("LocalProcessExecutor should call upload_blobs instead of upload_blob");
+        }
+
+        async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+            self.batches.lock().unwrap().push(blobs);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_batches_and_deduplicates_output_uploads() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("fake-rustc.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\nprintf 'identical-payload' > \"$out_dir/a.rlib\"\nprintf 'identical-payload' > \"$out_dir/b.rlib\"\nprintf 'dep: %s/src/lib.rs\\n' \"$(dirname \"$out_dir\")\" > \"$out_dir/c.d\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_batch_dedup", &[]).unwrap();
+        let emit_arg = sb.emit_dir.to_string_lossy().into_owned();
+        let uploader = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_batch_dedup".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb,
+                    normalized_args: vec![emit_arg],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                },
+                cancel_rx,
+                uploader.clone(),
+            )
+            .await;
+
+        let res = match outcome {
+            ExecutionOutcome::Completed(r) => r,
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.outputs.len(), 3);
+
+        let batches = uploader.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1, "expected exactly one batched upload_blobs call");
+        assert_eq!(batches[0].len(), 2, "expected deduplicated blobs (a/b share digest)");
+
+        let expected_dup_digest = blake3::hash(b"identical-payload").to_hex().to_string();
+        let expected_d_digest = blake3::hash(b"dep: /__many_rusts__/src/lib.rs\n")
+            .to_hex()
+            .to_string();
+        let uploaded_digests: HashSet<String> =
+            batches[0].iter().map(|(d, _)| d.clone()).collect();
+        assert!(uploaded_digests.contains(&expected_dup_digest));
+        assert!(uploaded_digests.contains(&expected_d_digest));
     }
 }

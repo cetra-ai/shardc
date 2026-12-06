@@ -17,10 +17,10 @@ use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent,
     ExecuteRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, InputKind, InstallToolchain,
-    MAX_GRPC_MESSAGE_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, UploadBlobResponse,
-    WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
-    worker_to_coordinator,
+    GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InputKind, InstallToolchain, MAX_GRPC_MESSAGE_BYTES,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, UploadBlobResponse, WorkerRegistered,
+    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
 };
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
@@ -197,12 +197,15 @@ impl CasService for CasServiceImpl {
         request: Request<DownloadBlobRequest>,
     ) -> Result<Response<Self::DownloadBlobStream>, Status> {
         let digest = request.into_inner().digest;
-        let data = self
-            .state
-            .cas
-            .read_bytes(&CasBlobKey::new(digest.clone(), false))
-            .map_err(cas_err_to_status)?;
-        let chunks = encode_blob_chunks(&digest, &data).map_err(cas_err_to_status)?;
+        let cas = Arc::clone(&self.state.cas);
+        let chunks = tokio::task::spawn_blocking(move || -> Result<Vec<BlobChunk>, Status> {
+            let data = cas
+                .read_bytes(&CasBlobKey::new(digest.clone(), false))
+                .map_err(cas_err_to_status)?;
+            encode_blob_chunks(&digest, &data).map_err(cas_err_to_status)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("download_blob task failed: {e}")))??;
 
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
@@ -729,6 +732,9 @@ pub async fn serve_coordinator_on_listener(
 
     let incoming = TcpListenerStream::new(listener);
     tonic::transport::Server::builder()
+        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+        .tcp_nodelay(true)
         .add_service(cas_svc)
         .add_service(exec_svc)
         .add_service(worker_svc)
