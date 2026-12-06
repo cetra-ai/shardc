@@ -191,14 +191,13 @@ impl Drop for InFlightInstallGuard {
     }
 }
 
-pub fn measure_cpu_speed_score() -> f64 {
-    let buf = vec![0x5Au8; 4 * 1024 * 1024];
-    std::hint::black_box(blake3::hash(std::hint::black_box(&buf)));
+fn measure_single_thread_cpu_speed_score(buf: &[u8], iterations: usize) -> f64 {
+    std::hint::black_box(blake3::hash(std::hint::black_box(buf)));
 
     let mut min_elapsed = Duration::MAX;
-    for _ in 0..5 {
+    for _ in 0..iterations.max(1) {
         let start = Instant::now();
-        let digest = blake3::hash(std::hint::black_box(&buf));
+        let digest = blake3::hash(std::hint::black_box(buf));
         std::hint::black_box(digest);
         let elapsed = start.elapsed();
         if elapsed < min_elapsed {
@@ -215,6 +214,93 @@ pub fn measure_cpu_speed_score() -> f64 {
         return 1.0;
     }
     score.clamp(0.2, 20.0)
+}
+
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Vec<usize> {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        let mut cpus = Vec::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &set) {
+                cpus.push(cpu);
+            }
+        }
+        cpus
+    }
+}
+
+pub fn measure_cpu_speed_score() -> f64 {
+    const MAX_CPU_PROBES: usize = 10;
+    const PROBE_ITERATIONS: usize = 3;
+
+    let buf = Arc::new(vec![0x5Au8; 4 * 1024 * 1024]);
+
+    #[cfg(target_os = "linux")]
+    {
+        let cpus = allowed_cpus();
+        if cpus.len() > 1 {
+            let probe_count = cpus.len().min(MAX_CPU_PROBES);
+            let mut best: Option<f64> = None;
+            for i in 0..probe_count {
+                let cpu = cpus[i * cpus.len() / probe_count];
+                let buf_c = Arc::clone(&buf);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("cpu-speed-probe".to_string())
+                    .spawn(move || {
+                        unsafe {
+                            let mut set: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_ZERO(&mut set);
+                            libc::CPU_SET(cpu, &mut set);
+                            let _ = libc::sched_setaffinity(
+                                0,
+                                std::mem::size_of::<libc::cpu_set_t>(),
+                                &set,
+                            );
+                        }
+                        measure_single_thread_cpu_speed_score(&buf_c, PROBE_ITERATIONS)
+                    })
+                    && let Ok(score) = handle.join()
+                    && score.is_finite()
+                {
+                    best = Some(best.map_or(score, |prev| prev.max(score)));
+                }
+            }
+            if let Some(score) = best {
+                return score;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let ncpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        if ncpus > 1 {
+            let probe_count = ncpus.min(4);
+            let mut best: Option<f64> = None;
+            for _ in 0..probe_count {
+                let buf_c = Arc::clone(&buf);
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("cpu-speed-probe".to_string())
+                    .spawn(move || measure_single_thread_cpu_speed_score(&buf_c, PROBE_ITERATIONS))
+                    && let Ok(score) = handle.join()
+                    && score.is_finite()
+                {
+                    best = Some(best.map_or(score, |prev| prev.max(score)));
+                }
+            }
+            if let Some(score) = best {
+                return score;
+            }
+        }
+    }
+
+    measure_single_thread_cpu_speed_score(&buf, 5)
 }
 
 fn load_speed_score(score: &AtomicU64) -> f64 {
@@ -464,6 +550,12 @@ fn persist_worker_id_file(path: &Path, worker_id: &str) -> std::io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(worker_id.as_bytes())?;
     tmp.as_file().flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    }
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -2419,6 +2511,20 @@ mod tests {
             (0.2..=20.0).contains(&score),
             "score must be within [0.2, 20.0], got {score}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_persist_worker_id_file_sets_0644_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("worker").join("worker_id");
+        persist_worker_id_file(&path, "test-worker-id").unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents, "test-worker-id");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "expected 0o644 permissions, got {mode:#o}");
     }
 
     #[test]

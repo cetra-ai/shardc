@@ -2478,6 +2478,17 @@ async fn abort_local_shard0(
     drop(shard_dir);
 }
 
+fn resolve_same_cwd_input_rs_arg(input_rs_raw: &str, rel_rs_canonical: &str) -> String {
+    if Path::new(input_rs_raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        rel_rs_canonical.to_string()
+    } else {
+        input_rs_raw.to_string()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_client_assembler_sharding(
     config: &Config,
@@ -2584,7 +2595,7 @@ async fn try_client_assembler_sharding(
     if local_link.input_rs_is_relative {
         if collected.client_src_root == cwd_norm {
             normalized_args[local_link.remote_shard.input_rs_arg_idx] =
-                local_link.input_rs_raw.clone();
+                resolve_same_cwd_input_rs_arg(&local_link.input_rs_raw, &collected.rel_rs_canonical);
             remap_overrides.push(WireRemapOverride {
                 from_canonical: format!("{CANONICAL_PREFIX}/src"),
                 to: collected.client_src_root.to_string_lossy().into_owned(),
@@ -3206,10 +3217,12 @@ async fn try_client_assembler_sharding(
                 }
             }
             status_res = child.wait() => {
-                pg_guard.disarm_process();
                 drop(shards_stream.take());
                 let status = match status_res {
-                    Ok(s) => s,
+                    Ok(s) => {
+                        pg_guard.disarm_process();
+                        s
+                    }
                     Err(err) => {
                         stdout_task.abort();
                         let _ = stdout_task.await;
@@ -5176,5 +5189,21 @@ mod tests {
             .unwrap();
         assert!(run_out.status.success());
         assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "hello-m5b");
+    }
+
+    #[test]
+    fn wrap_resolve_same_cwd_input_rs_arg_rejects_parent_dir_escape() {
+        assert_eq!(
+            resolve_same_cwd_input_rs_arg("src/main.rs", "src/main.rs"),
+            "src/main.rs"
+        );
+        assert_eq!(
+            resolve_same_cwd_input_rs_arg("./src/main.rs", "src/main.rs"),
+            "./src/main.rs"
+        );
+        assert_eq!(
+            resolve_same_cwd_input_rs_arg("../proj/src/main.rs", "src/main.rs"),
+            "src/main.rs"
+        );
     }
 }
