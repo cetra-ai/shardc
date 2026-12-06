@@ -1382,11 +1382,14 @@ mod tests {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
             llvm_version: "20.1.5".to_string(),
             target_triples: targets.into_iter().map(ToString::to_string).collect(),
+            cgu_sharding_supported: false,
         };
         let toolchains = vec![
             DiscoveredToolchain {
                 info: base_info(vec!["x86_64-unknown-linux-gnu"]),
                 rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
+                cgu_plugin_path: None,
+                rustup_toolchain_name: None,
             },
             DiscoveredToolchain {
                 info: base_info(vec![
@@ -1394,6 +1397,8 @@ mod tests {
                     "aarch64-unknown-linux-gnu",
                 ]),
                 rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
+                cgu_plugin_path: None,
+                rustup_toolchain_name: None,
             },
         ];
 
@@ -1463,8 +1468,11 @@ mod tests {
                 host_triple: host.to_string(),
                 llvm_version: "20.1.5".to_string(),
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
+                cgu_sharding_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
+            cgu_plugin_path: None,
+            rustup_toolchain_name: None,
         };
 
         let linux_only = vec![make_tc(

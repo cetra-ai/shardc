@@ -1134,14 +1134,20 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
                             .filter(|t| t.as_str() != tc.host_triple)
                             .map(String::as_str)
                             .collect();
+                        let cgu_badge = if tc.cgu_sharding_supported {
+                            ", cgu-shard"
+                        } else {
+                            ""
+                        };
                         if extras.is_empty() {
-                            format!("{} ({})", tc.rustc_release, tc.host_triple)
+                            format!("{} ({}{})", tc.rustc_release, tc.host_triple, cgu_badge)
                         } else {
                             format!(
-                                "{} ({} [+{}])",
+                                "{} ({} [+{}]{})",
                                 tc.rustc_release,
                                 tc.host_triple,
-                                extras.join(",")
+                                extras.join(","),
+                                cgu_badge
                             )
                         }
                     })
@@ -3525,6 +3531,7 @@ mod tests {
                         host_triple: "x86_64-unknown-linux-gnu".to_string(),
                         llvm_version: "20.1".to_string(),
                         target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                        cgu_sharding_supported: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -3843,6 +3850,7 @@ mod tests {
                             "x86_64-unknown-linux-gnu".to_string(),
                             "aarch64-apple-darwin".to_string(),
                         ],
+                        cgu_sharding_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -3862,6 +3870,7 @@ mod tests {
                         host_triple: "aarch64-apple-darwin".to_string(),
                         llvm_version: "21.1".to_string(),
                         target_triples: vec!["aarch64-apple-darwin".to_string()],
+                        cgu_sharding_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -3882,5 +3891,91 @@ mod tests {
         assert!(rendered.contains("1.90.0 (x86_64-unknown-linux-gnu [+aarch64-apple-darwin])"));
         assert!(rendered.contains("1.90.0 (aarch64-apple-darwin)"));
         assert!(!rendered.contains("1.90.0 (aarch64-apple-darwin [+"));
+    }
+
+    #[test]
+    fn status_formatting_includes_cgu_shard_badge_only_when_supported() {
+        use crate::proto::{ToolchainInfo, WorkerSummary};
+
+        let status = ClusterStatus {
+            workers: vec![
+                WorkerSummary {
+                    worker_id: "w-nightly-no-extra".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.101.0-nightly".to_string(),
+                        commit_hash: "1c3a6506".to_string(),
+                        commit_date: "2026-11-02".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "23.1.5".to_string(),
+                        target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                        cgu_sharding_supported: true,
+                    }],
+                    glibc_version: None,
+                    speed_score: 2.0,
+                    auto_install_toolchains: true,
+                    last_heartbeat_ms_ago: 50,
+                    rtt_ms: 0.0,
+                },
+                WorkerSummary {
+                    worker_id: "w-nightly-cross".to_string(),
+                    cpu_cores: 16,
+                    max_concurrent_jobs: 16,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.101.0-nightly".to_string(),
+                        commit_hash: "1c3a6506".to_string(),
+                        commit_date: "2026-11-02".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "23.1.5".to_string(),
+                        target_triples: vec![
+                            "x86_64-unknown-linux-gnu".to_string(),
+                            "aarch64-apple-darwin".to_string(),
+                        ],
+                        cgu_sharding_supported: true,
+                    }],
+                    glibc_version: None,
+                    speed_score: 3.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 50,
+                    rtt_ms: 0.0,
+                },
+                WorkerSummary {
+                    worker_id: "w-stable".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.88.0".to_string(),
+                        commit_hash: "6b00bc38".to_string(),
+                        commit_date: "2025-06-23".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "20.1.5".to_string(),
+                        target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                        cgu_sharding_supported: false,
+                    }],
+                    glibc_version: None,
+                    speed_score: 1.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 50,
+                    rtt_ms: 0.0,
+                },
+            ],
+            cluster_cores: 28,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+        };
+
+        let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
+        assert!(rendered.contains("1.101.0-nightly (x86_64-unknown-linux-gnu, cgu-shard)"));
+        assert!(rendered.contains("1.101.0-nightly (x86_64-unknown-linux-gnu [+aarch64-apple-darwin], cgu-shard)"));
+        assert!(rendered.contains("1.88.0 (x86_64-unknown-linux-gnu)"));
+        assert!(!rendered.contains("1.88.0 (x86_64-unknown-linux-gnu, cgu-shard)"));
     }
 }

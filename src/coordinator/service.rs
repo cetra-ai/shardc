@@ -1381,6 +1381,7 @@ mod tests {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
             llvm_version: "19.1".to_string(),
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
         }
     }
 
@@ -3942,6 +3943,7 @@ mod tests {
                 "x86_64-unknown-linux-gnu".to_string(),
                 "aarch64-apple-darwin".to_string(),
             ],
+            cgu_sharding_supported: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -4016,6 +4018,7 @@ mod tests {
             host_triple: "aarch64-apple-darwin".to_string(),
             llvm_version: "19.1".to_string(),
             target_triples: vec!["aarch64-apple-darwin".to_string()],
+            cgu_sharding_supported: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -4066,6 +4069,7 @@ mod tests {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
             llvm_version: "19.1".to_string(),
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
         };
         linux_tx
             .send(WorkerToCoordinator {

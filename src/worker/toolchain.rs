@@ -10,6 +10,8 @@ use crate::proto::{GlibcVersion, ToolchainInfo};
 pub struct DiscoveredToolchain {
     pub info: ToolchainInfo,
     pub rustc_bin: PathBuf,
+    pub cgu_plugin_path: Option<PathBuf>,
+    pub rustup_toolchain_name: Option<String>,
 }
 
 /// Parses `rustc -vV` output into
@@ -104,12 +106,30 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
             host_triple: host_triple.clone(),
             llvm_version,
             target_triples: vec![host_triple],
+            cgu_sharding_supported: false,
         },
         rustc_bin: direct_bin,
+        cgu_plugin_path: None,
+        rustup_toolchain_name: None,
     }))
 }
 
 type ToolchainDedupKey = (String, String, String, String, PathBuf);
+
+fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolchain) {
+    for triple in tc.info.target_triples {
+        if !existing.info.target_triples.contains(&triple) {
+            existing.info.target_triples.push(triple);
+        }
+    }
+    existing.info.cgu_sharding_supported |= tc.info.cgu_sharding_supported;
+    if existing.cgu_plugin_path.is_none() && tc.cgu_plugin_path.is_some() {
+        existing.cgu_plugin_path = tc.cgu_plugin_path;
+    }
+    if existing.rustup_toolchain_name.is_none() && tc.rustup_toolchain_name.is_some() {
+        existing.rustup_toolchain_name = tc.rustup_toolchain_name;
+    }
+}
 
 fn merge_discovered_toolchain(
     list: &mut Vec<DiscoveredToolchain>,
@@ -124,12 +144,7 @@ fn merge_discovered_toolchain(
         tc.rustc_bin.clone(),
     );
     if let Some(&idx) = index.get(&key) {
-        let existing = &mut list[idx].info.target_triples;
-        for triple in tc.info.target_triples {
-            if !existing.contains(&triple) {
-                existing.push(triple);
-            }
-        }
+        merge_into_existing(&mut list[idx], tc);
     } else {
         let idx = list.len();
         index.insert(key, idx);
@@ -192,6 +207,7 @@ pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
                 continue;
             };
             populate_installed_targets(&mut tc, tc_name);
+            tc.rustup_toolchain_name = Some(tc_name.to_string());
             merge_discovered_toolchain(&mut toolchains, &mut index, tc);
         }
     }
@@ -311,11 +327,7 @@ pub fn merge_toolchain_into(list: &mut Vec<DiscoveredToolchain>, tc: DiscoveredT
             && item.info.llvm_version == tc.info.llvm_version
             && item.rustc_bin == tc.rustc_bin
     }) {
-        for triple in tc.info.target_triples {
-            if !existing.info.target_triples.contains(&triple) {
-                existing.info.target_triples.push(triple);
-            }
-        }
+        merge_into_existing(existing, tc);
     } else {
         list.push(tc);
     }
@@ -433,11 +445,25 @@ pub fn install_toolchain_blocking(
 
         populate_installed_targets(&mut tc, &spec);
         if tc.info.target_triples.contains(&req.target_triple) {
+            tc.rustup_toolchain_name = Some(spec.clone());
             return Ok(Some(tc));
         }
     }
 
     Ok(None)
+}
+
+/// Best-effort installation of `rustc-dev` for a rustup nightly toolchain.
+/// Returns `true` if `rustup component add rustc-dev --toolchain <tc_name>` exits 0.
+pub fn try_install_rustc_dev_component(tc_name: &str) -> bool {
+    if !validate_toolchain_spec(tc_name) {
+        return false;
+    }
+    Command::new("rustup")
+        .args(["component", "add", "rustc-dev", "--toolchain", tc_name])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -718,10 +744,13 @@ release: 1.88.0
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
             llvm_version: "20.1.5".to_string(),
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/usr/bin/rustc"),
+            cgu_plugin_path: None,
+            rustup_toolchain_name: None,
         }];
 
         let mut second_info = base_info;
@@ -734,6 +763,8 @@ release: 1.88.0
             DiscoveredToolchain {
                 info: second_info,
                 rustc_bin: PathBuf::from("/usr/bin/rustc"),
+                cgu_plugin_path: None,
+                rustup_toolchain_name: None,
             },
         );
 
@@ -757,8 +788,11 @@ release: 1.88.0
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 llvm_version: "20.1.5".to_string(),
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
+                cgu_sharding_supported: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
+            cgu_plugin_path: None,
+            rustup_toolchain_name: None,
         };
 
         let mut list = vec![make_tc(
@@ -855,5 +889,78 @@ release: 1.88.0
             strip_host_triple_suffix("-aarch64-apple-darwin", "aarch64-apple-darwin"),
             "-aarch64-apple-darwin"
         );
+    }
+
+    #[test]
+    fn toolchain_merge_into_preserves_cgu_plugin_and_rustup_name() {
+        let base_info = ToolchainInfo {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: "1c3a6506966e21845b31de0b075d2527660db132".to_string(),
+            commit_date: "2026-11-02".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+            cgu_plugin_path: None,
+            rustup_toolchain_name: None,
+        }];
+
+        let mut second_info = base_info;
+        second_info.cgu_sharding_supported = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: second_info,
+                rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+                cgu_plugin_path: Some(PathBuf::from("/cache/libmany_rusts_codegen.so")),
+                rustup_toolchain_name: Some("nightly-2026-11-03".to_string()),
+            },
+        );
+
+        assert_eq!(list.len(), 1);
+        assert!(list[0].info.cgu_sharding_supported);
+        assert_eq!(
+            list[0].cgu_plugin_path.as_deref(),
+            Some(Path::new("/cache/libmany_rusts_codegen.so"))
+        );
+        assert_eq!(
+            list[0].rustup_toolchain_name.as_deref(),
+            Some("nightly-2026-11-03")
+        );
+
+        // Merging an entry without plugin/name must not overwrite existing values.
+        let third_info = ToolchainInfo {
+            cgu_sharding_supported: false,
+            ..list[0].info.clone()
+        };
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: third_info,
+                rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+                cgu_plugin_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.cgu_sharding_supported);
+        assert_eq!(
+            list[0].cgu_plugin_path.as_deref(),
+            Some(Path::new("/cache/libmany_rusts_codegen.so"))
+        );
+        assert_eq!(
+            list[0].rustup_toolchain_name.as_deref(),
+            Some("nightly-2026-11-03")
+        );
+    }
+
+    #[test]
+    fn toolchain_try_install_rustc_dev_rejects_invalid_spec() {
+        assert!(!try_install_rustc_dev_component("--bad"));
+        assert!(!try_install_rustc_dev_component(""));
+        assert!(!try_install_rustc_dev_component("a..b"));
     }
 }

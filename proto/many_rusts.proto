@@ -15,6 +15,7 @@ message ToolchainInfo {
   string host_triple = 4;
   string llvm_version = 5;
   repeated string target_triples = 6;
+  bool cgu_sharding_supported = 7;
 }
 
 enum InputKind {

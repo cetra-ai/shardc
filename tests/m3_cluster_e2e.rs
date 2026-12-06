@@ -473,6 +473,7 @@ fn sample_toolchain() -> ToolchainInfo {
         host_triple: "x86_64-unknown-linux-gnu".to_string(),
         llvm_version: "19.1".to_string(),
         target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+        cgu_sharding_supported: false,
     }
 }
 
