@@ -11,7 +11,11 @@ use walkdir::WalkDir;
 use crate::cas::encode_inline_blob;
 use crate::proto::{
     ActionResult, CANONICAL_PREFIX, EnvVar, InlineBlob, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ShardCguArtifact,
+};
+use crate::worker::codegen_plugin::{
+    ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL, ENV_CGU_SHARD, ENV_CGU_SHARD_DIR,
+    SHARD_MANIFEST_FILENAME, parse_shard_manifest, read_plugin_sentinel,
 };
 use crate::worker::sandbox::MaterializedSandbox;
 
@@ -29,10 +33,36 @@ pub trait OutputUploader: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum ShardExecutionRole {
+    Shard {
+        shard_dir: PathBuf,
+    },
+    Assemble {
+        shard_dir: PathBuf,
+        ipc_socket_path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ShardExecutionConfig {
+    pub plugin_path: PathBuf,
+    pub shard_index: u32,
+    pub shard_total: u32,
+    pub inject_lto_off: bool,
+    pub sentinel_path: PathBuf,
+    pub role: ShardExecutionRole,
+}
+
 #[derive(Debug)]
 pub enum ExecutionOutcome {
     Completed {
         result: ActionResult,
+        inline_outputs: Vec<InlineBlob>,
+    },
+    ShardCompleted {
+        all_cgu_names: Vec<String>,
+        artifacts: Vec<ShardCguArtifact>,
         inline_outputs: Vec<InlineBlob>,
     },
     ExecutionError(String),
@@ -54,6 +84,19 @@ pub struct ExecutionContext {
     pub timeout: Duration,
     pub jobserver_fifo: Option<PathBuf>,
     pub pipelined_tx: Option<tokio::sync::mpsc::Sender<PipelinedMetadataEmit>>,
+    pub shard_execution: Option<ShardExecutionConfig>,
+}
+
+pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_lowercase();
+    lower.contains("couldn't load codegen backend")
+        || lower.contains("error loading codegen backend")
+        || (lower.contains("many_rusts_codegen")
+            && (lower.contains("cannot open shared object file")
+                || lower.contains("dlopen")
+                || lower.contains("image not found")
+                || lower.contains("symbol not found")
+                || lower.contains("undefined symbol")))
 }
 
 pub fn should_pipeline_rmeta(normalized_args: &[String]) -> bool {
@@ -217,6 +260,38 @@ pub(crate) fn normalize_worker_stderr(stderr_raw: &[u8], sandbox_root_str: &str)
     out
 }
 
+async fn collect_shard_blob(
+    shard_dir: &Path,
+    filename: &str,
+    seen_digests: &mut HashSet<String>,
+    inline_total_bytes: &mut usize,
+    inline_outputs: &mut Vec<InlineBlob>,
+    to_upload: &mut Vec<(String, Vec<u8>)>,
+) -> Result<OutputFile, String> {
+    let full_path = shard_dir.join(filename);
+    let data = tokio::fs::read(&full_path)
+        .await
+        .map_err(|e| format!("failed reading shard artifact {}: {e}", full_path.display()))?;
+    let digest = blake3::hash(&data).to_hex().to_string();
+    let size_bytes = data.len() as u64;
+    if seen_digests.insert(digest.clone()) {
+        if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+            && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
+        {
+            *inline_total_bytes += data.len();
+            inline_outputs.push(encode_inline_blob(digest.clone(), data));
+        } else {
+            to_upload.push((digest.clone(), data));
+        }
+    }
+    Ok(OutputFile {
+        rel_path: filename.to_string(),
+        digest,
+        size_bytes,
+        is_executable: false,
+    })
+}
+
 async fn recv_cancel(cancel: tokio::sync::oneshot::Receiver<()>) {
     if cancel.await.is_err() {
         std::future::pending::<()>().await;
@@ -292,9 +367,17 @@ impl Executor for LocalProcessExecutor {
             .map(|arg| arg.replace(CANONICAL_PREFIX, sandbox_root_str))
             .collect();
 
-        let mut final_args = Vec::with_capacity(expanded_args.len() + 2);
+        let mut final_args = Vec::with_capacity(expanded_args.len() + 6);
         final_args.push("--remap-path-prefix".to_string());
         final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
+        if let Some(ref shard_cfg) = ctx.shard_execution {
+            final_args.push("-Z".to_string());
+            final_args.push(format!("codegen-backend={}", shard_cfg.plugin_path.display()));
+            if shard_cfg.inject_lto_off {
+                final_args.push("-C".to_string());
+                final_args.push("lto=off".to_string());
+            }
+        }
         final_args.extend(expanded_args);
 
         let total_arg_bytes: usize = final_args.iter().map(String::len).sum();
@@ -333,6 +416,25 @@ impl Executor for LocalProcessExecutor {
             makeflags.push(fifo);
             cmd.env("CARGO_MAKEFLAGS", makeflags);
         }
+        if let Some(ref shard_cfg) = ctx.shard_execution {
+            let (mode, shard_dir, ipc_socket_path) = match &shard_cfg.role {
+                ShardExecutionRole::Shard { shard_dir } => ("shard", shard_dir.as_path(), None),
+                ShardExecutionRole::Assemble {
+                    shard_dir,
+                    ipc_socket_path,
+                } => ("assemble", shard_dir.as_path(), Some(ipc_socket_path.as_path())),
+            };
+            cmd.env(ENV_CGU_MODE, mode)
+                .env(
+                    ENV_CGU_SHARD,
+                    format!("{}/{}", shard_cfg.shard_index, shard_cfg.shard_total),
+                )
+                .env(ENV_CGU_SHARD_DIR, shard_dir)
+                .env(ENV_CGU_SENTINEL, &shard_cfg.sentinel_path);
+            if let Some(socket_path) = ipc_socket_path {
+                cmd.env(ENV_CGU_IPC_SOCKET, socket_path);
+            }
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -356,7 +458,9 @@ impl Executor for LocalProcessExecutor {
             let mut buf = Vec::new();
             stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
         });
-        let pipelined_tx = if should_pipeline_rmeta(&ctx.normalized_args) {
+        let pipelined_tx = if ctx.shard_execution.is_none()
+            && should_pipeline_rmeta(&ctx.normalized_args)
+        {
             ctx.pipelined_tx
         } else {
             drop(ctx.pipelined_tx);
@@ -575,6 +679,19 @@ impl Executor for LocalProcessExecutor {
         let stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
 
         if exit_code != 0 {
+            if let Some(ref shard_cfg) = ctx.shard_execution {
+                if let Some(reason) = read_plugin_sentinel(&shard_cfg.sentinel_path) {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "CGU plugin error: {reason}"
+                    ));
+                }
+                if is_plugin_loader_error(&stderr) {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "CGU plugin load error: {}",
+                        String::from_utf8_lossy(&stderr).trim()
+                    ));
+                }
+            }
             return ExecutionOutcome::Completed {
                 result: ActionResult {
                     exit_code,
@@ -583,6 +700,133 @@ impl Executor for LocalProcessExecutor {
                     outputs: Vec::new(),
                 },
                 inline_outputs: Vec::new(),
+            };
+        }
+
+        if let Some(ShardExecutionConfig {
+            shard_index,
+            shard_total,
+            role: ShardExecutionRole::Shard { ref shard_dir },
+            ..
+        }) = ctx.shard_execution
+        {
+            let manifest_path = shard_dir.join(SHARD_MANIFEST_FILENAME);
+            let manifest_contents = match tokio::fs::read_to_string(&manifest_path).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed reading shard manifest {}: {e}",
+                        manifest_path.display()
+                    ));
+                }
+            };
+            let manifest = match parse_shard_manifest(&manifest_contents) {
+                Ok(m) => m,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "invalid shard manifest {}: {e:#}",
+                        manifest_path.display()
+                    ));
+                }
+            };
+            if manifest.shard_index != shard_index as usize
+                || manifest.shard_total != shard_total as usize
+            {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "shard manifest mismatch: expected {shard_index}/{shard_total}, got {}/{}",
+                    manifest.shard_index, manifest.shard_total
+                ));
+            }
+
+            let mut seen_digests = HashSet::new();
+            let mut inline_outputs: Vec<InlineBlob> = Vec::new();
+            let mut inline_total_bytes = 0usize;
+            let mut to_upload: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut artifacts: Vec<ShardCguArtifact> =
+                Vec::with_capacity(manifest.modules.len());
+
+            for module in manifest.modules {
+                let object = match collect_shard_blob(
+                    shard_dir,
+                    &module.object_filename,
+                    &mut seen_digests,
+                    &mut inline_total_bytes,
+                    &mut inline_outputs,
+                    &mut to_upload,
+                )
+                .await
+                {
+                    Ok(out) => out,
+                    Err(msg) => return ExecutionOutcome::ExecutionError(msg),
+                };
+
+                let global_asm_object = match module.global_asm_filename {
+                    Some(ref name) => match collect_shard_blob(
+                        shard_dir,
+                        name,
+                        &mut seen_digests,
+                        &mut inline_total_bytes,
+                        &mut inline_outputs,
+                        &mut to_upload,
+                    )
+                    .await
+                    {
+                        Ok(out) => Some(out),
+                        Err(msg) => return ExecutionOutcome::ExecutionError(msg),
+                    },
+                    None => None,
+                };
+
+                let dwarf_object = match module.dwarf_filename {
+                    Some(ref name) => match collect_shard_blob(
+                        shard_dir,
+                        name,
+                        &mut seen_digests,
+                        &mut inline_total_bytes,
+                        &mut inline_outputs,
+                        &mut to_upload,
+                    )
+                    .await
+                    {
+                        Ok(out) => Some(out),
+                        Err(msg) => return ExecutionOutcome::ExecutionError(msg),
+                    },
+                    None => None,
+                };
+
+                artifacts.push(ShardCguArtifact {
+                    cgu_name: module.cgu_name,
+                    object: Some(object),
+                    global_asm_object,
+                    dwarf_object,
+                });
+            }
+
+            if !to_upload.is_empty() {
+                let upload_res = tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                    }
+                    _ = &mut sleep => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "job {} timed out after {:?}",
+                            ctx.job_id, ctx.timeout
+                        ));
+                    }
+                    res = cas_uploader.upload_blobs(to_upload) => res,
+                };
+                if let Err(e) = upload_res {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed uploading shard blobs: {e}"
+                    ));
+                }
+            }
+
+            return ExecutionOutcome::ShardCompleted {
+                all_cgu_names: manifest.all_cgu_names,
+                artifacts,
+                inline_outputs,
             };
         }
 
@@ -802,6 +1046,7 @@ mod tests {
                     timeout: Duration::from_secs(30),
                     jobserver_fifo: None,
                     pipelined_tx: None,
+                    shard_execution: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -813,6 +1058,9 @@ mod tests {
                 result,
                 inline_outputs,
             } => (result, inline_outputs),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -888,6 +1136,7 @@ mod tests {
                     timeout: Duration::from_secs(30),
                     jobserver_fifo: None,
                     pipelined_tx: None,
+                    shard_execution: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -899,6 +1148,9 @@ mod tests {
                 result,
                 inline_outputs,
             } => (result, inline_outputs),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_ne!(err_res.exit_code, 0);
@@ -946,6 +1198,7 @@ mod tests {
                     timeout: Duration::from_millis(150),
                     jobserver_fifo: None,
                     pipelined_tx: None,
+                    shard_execution: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1011,6 +1264,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: Some(fifo_path.clone()),
                     pipelined_tx: None,
+                    shard_execution: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1022,6 +1276,9 @@ mod tests {
                 result,
                 inline_outputs: _,
             } => (result, ()),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -1147,6 +1404,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: None,
                     pipelined_tx: None,
+                    shard_execution: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1158,6 +1416,9 @@ mod tests {
                 result,
                 inline_outputs,
             } => (result, inline_outputs),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -1215,6 +1476,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: None,
                     pipelined_tx: None,
+                    shard_execution: None,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -1225,6 +1487,9 @@ mod tests {
                 result,
                 inline_outputs,
             } => (result, inline_outputs),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res_small.outputs.len(), 2);
@@ -1262,6 +1527,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: None,
                     pipelined_tx: None,
+                    shard_execution: None,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -1272,6 +1538,9 @@ mod tests {
                 result,
                 inline_outputs,
             } => (result, inline_outputs),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res_mixed.outputs.len(), 5);
@@ -1382,6 +1651,7 @@ mod tests {
                     timeout: Duration::from_secs(30),
                     jobserver_fifo: None,
                     pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1393,6 +1663,9 @@ mod tests {
                 result,
                 inline_outputs,
             } => (result, inline_outputs),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -1478,6 +1751,7 @@ mod tests {
                     timeout: Duration::from_secs(5),
                     jobserver_fifo: None,
                     pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1489,6 +1763,9 @@ mod tests {
                 result,
                 inline_outputs,
             } => (result, inline_outputs),
+            ExecutionOutcome::ShardCompleted { .. } => {
+                panic!("expected Completed, got ShardCompleted")
+            }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
         assert_eq!(res.exit_code, 0);
@@ -1510,5 +1787,244 @@ mod tests {
         assert_eq!(batches[0][0].0, rmeta_digest);
         assert_eq!(batches[1].len(), 1);
         assert_eq!(batches[1][0].0, rlib_digest);
+    }
+
+    #[test]
+    fn executor_is_plugin_loader_error_detects_loader_and_ignores_compile_errors() {
+        assert!(is_plugin_loader_error(
+            b"error: couldn't load codegen backend /tmp/libmany_rusts_codegen.so: file not found"
+        ));
+        assert!(is_plugin_loader_error(
+            b"error loading codegen backend `/tmp/libmany_rusts_codegen.dylib`"
+        ));
+        assert!(is_plugin_loader_error(
+            b"dlopen(/tmp/libmany_rusts_codegen.dylib, 0x0005): image not found"
+        ));
+        assert!(is_plugin_loader_error(
+            b"libmany_rusts_codegen.so: cannot open shared object file: No such file or directory"
+        ));
+        assert!(is_plugin_loader_error(
+            b"undefined symbol: _ZN... in libmany_rusts_codegen.so"
+        ));
+        assert!(!is_plugin_loader_error(
+            b"error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:1:1\n"
+        ));
+        assert!(!is_plugin_loader_error(
+            b"note: crate `many_rusts_codegen` failed type check"
+        ));
+    }
+
+    #[tokio::test]
+    async fn executor_sharded_sentinel_loader_compile_error_and_manifest_collection() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let plugin_path = dir.path().join("libmany_rusts_codegen.so");
+        std::fs::write(&plugin_path, b"stub").unwrap();
+
+        // 1. Sentinel takes precedence over non-zero exit code -> ExecutionError("CGU plugin error: ...")
+        let sentinel_script = dir.path().join("sentinel.sh");
+        std::fs::write(
+            &sentinel_script,
+            "#!/bin/sh\nprintf 'ipc barrier aborted\\n' > \"$MANY_RUSTS_CGU_SENTINEL\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sentinel_script, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let shard_dir_1 = TempDir::new_in(&mgr.work_dir).unwrap();
+        let sb_1 = mgr.materialize("job_shard_sentinel", &[]).unwrap();
+        let sentinel_1 = sb_1.job_dir.join("cgu_plugin.sentinel");
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let out_1 = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_shard_sentinel".to_string(),
+                    rustc_bin: sentinel_script,
+                    sandbox: sb_1,
+                    normalized_args: Vec::new(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: Some(ShardExecutionConfig {
+                        plugin_path: plugin_path.clone(),
+                        shard_index: 1,
+                        shard_total: 2,
+                        inject_lto_off: true,
+                        sentinel_path: sentinel_1,
+                        role: ShardExecutionRole::Shard {
+                            shard_dir: shard_dir_1.path().to_path_buf(),
+                        },
+                    }),
+                },
+                rx1,
+                Arc::new(BatchTrackingUploader::default()),
+            )
+            .await;
+        assert!(
+            matches!(out_1, ExecutionOutcome::ExecutionError(ref msg) if msg.contains("CGU plugin error: ipc barrier aborted")),
+            "expected CGU plugin error, got {out_1:?}"
+        );
+
+        // 2. Loader error on stderr -> ExecutionError("CGU plugin load error: ...")
+        let loader_script = dir.path().join("loader_err.sh");
+        std::fs::write(
+            &loader_script,
+            "#!/bin/sh\nprintf \"error: couldn't load codegen backend\\n\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&loader_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shard_dir_2 = TempDir::new_in(&mgr.work_dir).unwrap();
+        let sb_2 = mgr.materialize("job_shard_loader", &[]).unwrap();
+        let sentinel_2 = sb_2.job_dir.join("cgu_plugin.sentinel");
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        let out_2 = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_shard_loader".to_string(),
+                    rustc_bin: loader_script,
+                    sandbox: sb_2,
+                    normalized_args: Vec::new(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: Some(ShardExecutionConfig {
+                        plugin_path: plugin_path.clone(),
+                        shard_index: 1,
+                        shard_total: 2,
+                        inject_lto_off: false,
+                        sentinel_path: sentinel_2,
+                        role: ShardExecutionRole::Shard {
+                            shard_dir: shard_dir_2.path().to_path_buf(),
+                        },
+                    }),
+                },
+                rx2,
+                Arc::new(BatchTrackingUploader::default()),
+            )
+            .await;
+        assert!(
+            matches!(out_2, ExecutionOutcome::ExecutionError(ref msg) if msg.contains("CGU plugin load error:")),
+            "expected CGU plugin load error, got {out_2:?}"
+        );
+
+        // 3. Genuine compile error (no sentinel, no loader error) -> Completed(exit_code != 0)
+        let compile_err_script = dir.path().join("compile_err.sh");
+        std::fs::write(
+            &compile_err_script,
+            "#!/bin/sh\nprintf 'error[E0425]: cannot find value `x`\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&compile_err_script, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let shard_dir_3 = TempDir::new_in(&mgr.work_dir).unwrap();
+        let sb_3 = mgr.materialize("job_shard_compile_err", &[]).unwrap();
+        let sentinel_3 = sb_3.job_dir.join("cgu_plugin.sentinel");
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let out_3 = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_shard_compile_err".to_string(),
+                    rustc_bin: compile_err_script,
+                    sandbox: sb_3,
+                    normalized_args: Vec::new(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: Some(ShardExecutionConfig {
+                        plugin_path: plugin_path.clone(),
+                        shard_index: 1,
+                        shard_total: 2,
+                        inject_lto_off: false,
+                        sentinel_path: sentinel_3,
+                        role: ShardExecutionRole::Shard {
+                            shard_dir: shard_dir_3.path().to_path_buf(),
+                        },
+                    }),
+                },
+                rx3,
+                Arc::new(BatchTrackingUploader::default()),
+            )
+            .await;
+        assert!(
+            matches!(out_3, ExecutionOutcome::Completed { ref result, .. } if result.exit_code == 1),
+            "expected Completed(exit_code=1), got {out_3:?}"
+        );
+
+        // 4. SHARD success collects shard_manifest.tsv, dedups identical blobs, and verifies -Z/-C before `--`
+        let shard_ok_script = dir.path().join("shard_ok.sh");
+        std::fs::write(
+            &shard_ok_script,
+            concat!(
+                "#!/bin/sh\nset -e\n",
+                "printf 'args:%s\\n' \"$*\"\n",
+                "printf 'same-obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_a.o\"\n",
+                "printf 'same-obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_b.o\"\n",
+                "dd if=/dev/zero bs=1024 count=300 of=\"$MANY_RUSTS_CGU_SHARD_DIR/cgu_a.dwo\" 2>/dev/null\n",
+                "printf 'VERSION\\t1\\nSHARD\\t1\\t2\\nALL_CGU\\tcgu_0\\nALL_CGU\\tcgu_a\\nALL_CGU\\tcgu_b\\n",
+                "MODULE\\tcgu_a\\tcgu_a.o\\t\\tcgu_a.dwo\\n",
+                "MODULE\\tcgu_b\\tcgu_b.o\\t\\t\\n' > \"$MANY_RUSTS_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shard_ok_script, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let shard_dir_4 = TempDir::new_in(&mgr.work_dir).unwrap();
+        let sb_4 = mgr.materialize("job_shard_ok", &[]).unwrap();
+        let sentinel_4 = sb_4.job_dir.join("cgu_plugin.sentinel");
+        let uploader_4 = Arc::new(BatchTrackingUploader::default());
+        let (_tx4, rx4) = tokio::sync::oneshot::channel();
+        let out_4 = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_shard_ok".to_string(),
+                    rustc_bin: shard_ok_script,
+                    sandbox: sb_4,
+                    normalized_args: vec!["--".to_string(), "src/lib.rs".to_string()],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: Some(ShardExecutionConfig {
+                        plugin_path,
+                        shard_index: 1,
+                        shard_total: 2,
+                        inject_lto_off: true,
+                        sentinel_path: sentinel_4,
+                        role: ShardExecutionRole::Shard {
+                            shard_dir: shard_dir_4.path().to_path_buf(),
+                        },
+                    }),
+                },
+                rx4,
+                uploader_4.clone(),
+            )
+            .await;
+        match out_4 {
+            ExecutionOutcome::ShardCompleted {
+                all_cgu_names,
+                artifacts,
+                inline_outputs,
+            } => {
+                assert_eq!(all_cgu_names, vec!["cgu_0", "cgu_a", "cgu_b"]);
+                assert_eq!(artifacts.len(), 2);
+                assert_eq!(artifacts[0].cgu_name, "cgu_a");
+                assert!(artifacts[0].dwarf_object.is_some());
+                assert_eq!(artifacts[1].cgu_name, "cgu_b");
+                assert_eq!(inline_outputs.len(), 1, "identical .o blobs must dedup inline");
+                let batches = uploader_4.batches.lock().unwrap();
+                assert_eq!(batches.len(), 1);
+                assert_eq!(batches[0].len(), 1, "large .dwo uploaded once");
+            }
+            other => panic!("expected ShardCompleted, got {other:?}"),
+        }
     }
 }

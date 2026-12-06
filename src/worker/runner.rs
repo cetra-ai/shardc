@@ -19,20 +19,22 @@ use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
-    InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError, JobPipelinedMetadata,
-    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    ToolchainInfo, UpdateToolchains,
-    WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker,
-    worker_to_coordinator,
+    DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
+    JobPipelinedMetadata, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
+    ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
+    coordinator_to_worker, worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::{
+    AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
     cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
-    is_nightly_release, lookup_cached_plugin, sysroot_has_rustc_dev,
+    format_imported_manifest, is_nightly_release, is_safe_filename, lookup_cached_plugin,
+    sysroot_has_rustc_dev,
 };
 use crate::worker::executor::{
     ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploader,
-    PipelinedMetadataEmit,
+    PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole,
 };
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
@@ -117,6 +119,23 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+type AssembleMailboxMap =
+    Arc<Mutex<HashMap<String, mpsc::UnboundedSender<DeliverShardObjects>>>>;
+
+struct AssembleMailboxGuard {
+    mailboxes: AssembleMailboxMap,
+    parent_job_id: String,
+}
+
+impl Drop for AssembleMailboxGuard {
+    fn drop(&mut self) {
+        self.mailboxes
+            .lock()
+            .expect("assemble_mailboxes mutex poisoned")
+            .remove(&self.parent_job_id);
     }
 }
 
@@ -651,6 +670,7 @@ pub async fn run_worker_with_shutdown(
 
         let active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let assemble_mailboxes: AssembleMailboxMap = Arc::new(Mutex::new(HashMap::new()));
         let mut job_tasks: JoinSet<()> = JoinSet::new();
         let mut should_shutdown = false;
         let mut next_ping_seq: u64 = 1;
@@ -700,6 +720,7 @@ pub async fn run_worker_with_shutdown(
                             Some(coordinator_to_worker::Msg::AssignJob(assign)) => {
                                 let job_id = assign.job_id;
                                 let disable_pipelining = assign.disable_pipelining;
+                                let shard_spec = assign.shard_spec;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx.send(WorkerToCoordinator {
                                         msg: Some(worker_to_coordinator::Msg::JobError(
@@ -710,6 +731,26 @@ pub async fn run_worker_with_shutdown(
                                         )),
                                     }).await;
                                     continue;
+                                };
+
+                                let assemble_mailbox = if shard_spec
+                                    .as_ref()
+                                    .is_some_and(|s| s.role == ShardRole::Assemble as i32)
+                                {
+                                    let (mb_tx, mb_rx) = mpsc::unbounded_channel();
+                                    assemble_mailboxes
+                                        .lock()
+                                        .expect("assemble_mailboxes mutex poisoned")
+                                        .insert(job_id.clone(), mb_tx);
+                                    Some((
+                                        mb_rx,
+                                        AssembleMailboxGuard {
+                                            mailboxes: Arc::clone(&assemble_mailboxes),
+                                            parent_job_id: job_id.clone(),
+                                        },
+                                    ))
+                                } else {
+                                    None
                                 };
 
                                 let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -734,6 +775,8 @@ pub async fn run_worker_with_shutdown(
                                         job_id,
                                         req,
                                         disable_pipelining,
+                                        shard_spec,
+                                        assemble_mailbox,
                                         cancel_rx,
                                         cas_client_c,
                                         sandbox_mgr_c,
@@ -935,9 +978,17 @@ pub async fn run_worker_with_shutdown(
                                     measured_rtt_ms = update_rtt_ewma(measured_rtt_ms, sample_ms);
                                 }
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_))
-                            | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
-                            | None => {}
+                            Some(coordinator_to_worker::Msg::DeliverShardObjects(msg)) => {
+                                let maybe_tx = assemble_mailboxes
+                                    .lock()
+                                    .expect("assemble_mailboxes mutex poisoned")
+                                    .get(&msg.parent_job_id)
+                                    .cloned();
+                                if let Some(tx) = maybe_tx {
+                                    let _ = tx.send(msg);
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");
@@ -964,6 +1015,10 @@ pub async fn run_worker_with_shutdown(
         for tx in pending_cancels {
             let _ = tx.send(());
         }
+        assemble_mailboxes
+            .lock()
+            .expect("assemble_mailboxes mutex poisoned")
+            .clear();
         while job_tasks.join_next().await.is_some() {}
 
         if should_shutdown {
@@ -984,11 +1039,486 @@ async fn recv_cancel(rx: &mut oneshot::Receiver<()>) {
     }
 }
 
+enum ValidatedShardRole {
+    Shard,
+    Assemble,
+}
+
+struct ValidatedShardSpec {
+    shard_index: u32,
+    shard_total: u32,
+    role: ValidatedShardRole,
+    inject_lto_off: bool,
+}
+
+fn validate_shard_spec(
+    job_id: &str,
+    spec: ShardSpec,
+    has_mailbox: bool,
+) -> Result<ValidatedShardSpec, String> {
+    if spec.shard_total < 2 {
+        return Err(format!(
+            "invalid ShardSpec shard_total={} (must be >= 2)",
+            spec.shard_total
+        ));
+    }
+    if spec.shard_index >= spec.shard_total {
+        return Err(format!(
+            "invalid ShardSpec shard_index={} >= shard_total={}",
+            spec.shard_index, spec.shard_total
+        ));
+    }
+    let role = match ShardRole::try_from(spec.role) {
+        Ok(ShardRole::Shard) => {
+            if spec.shard_index == 0 {
+                return Err("invalid ShardSpec: SHARD role requires shard_index >= 1".to_string());
+            }
+            ValidatedShardRole::Shard
+        }
+        Ok(ShardRole::Assemble) => {
+            if spec.shard_index != 0 {
+                return Err(format!(
+                    "invalid ShardSpec: ASSEMBLE role requires shard_index == 0, got {}",
+                    spec.shard_index
+                ));
+            }
+            if spec.parent_job_id != job_id {
+                return Err(format!(
+                    "invalid ShardSpec: ASSEMBLE parent_job_id {:?} != job_id {:?}",
+                    spec.parent_job_id, job_id
+                ));
+            }
+            if !has_mailbox {
+                return Err("internal error: ASSEMBLE role missing AssembleMailbox".to_string());
+            }
+            ValidatedShardRole::Assemble
+        }
+        Ok(ShardRole::Unspecified) | Err(_) => {
+            return Err(format!("invalid ShardSpec role={}", spec.role));
+        }
+    };
+    Ok(ValidatedShardSpec {
+        shard_index: spec.shard_index,
+        shard_total: spec.shard_total,
+        role,
+        inject_lto_off: spec.inject_lto_off,
+    })
+}
+
+fn send_barrier_decision(
+    slot: &Mutex<Option<oneshot::Sender<BarrierDecision>>>,
+    decision: BarrierDecision,
+) {
+    if let Some(tx) = slot.lock().expect("decision_tx mutex poisoned").take() {
+        let _ = tx.send(decision);
+    }
+}
+
+fn stage_cas_blob(
+    cas: &CasStore,
+    digest: &str,
+    dest: &Path,
+    copy_mode: bool,
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let key = CasBlobKey::new(digest, false);
+    let blob_path = cas.blob_path(&key)?;
+    if copy_mode {
+        std::fs::copy(&blob_path, dest).with_context(|| {
+            format!(
+                "failed copying shard blob {} to {}",
+                blob_path.display(),
+                dest.display()
+            )
+        })?;
+    } else {
+        std::fs::hard_link(&blob_path, dest).with_context(|| {
+            format!(
+                "failed hardlinking shard blob {} to {}",
+                blob_path.display(),
+                dest.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn try_pin_or_queue_shard_blob(
+    digest: &str,
+    cas: &Arc<CasStore>,
+    pinned_digests: &mut HashSet<String>,
+    shard_blob_pins: &mut Vec<PinGuard>,
+    missing_seen: &mut HashSet<String>,
+    missing_keys: &mut Vec<CasBlobKey>,
+) -> Result<(), String> {
+    if let Err(err) = CasStore::validate_digest(digest) {
+        return Err(format!("invalid shard artifact digest {digest:?}: {err}"));
+    }
+    if !pinned_digests.contains(digest) && !missing_seen.contains(digest) {
+        let key = CasBlobKey::new(digest, false);
+        match cas.pin(&key, CAS_PIN_GRACE) {
+            Ok(pin) => {
+                shard_blob_pins.push(pin);
+                pinned_digests.insert(digest.to_string());
+            }
+            Err(_) => {
+                missing_seen.insert(digest.to_string());
+                missing_keys.push(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_assemble_mailbox_collector(
+    mut mb_rx: mpsc::UnboundedReceiver<DeliverShardObjects>,
+    shard_total: u32,
+    shard_dir: Arc<tempfile::TempDir>,
+    cas_client: CasServiceClient<Channel>,
+    sandbox_mgr: Arc<SandboxManager>,
+    decision_slot: Arc<Mutex<Option<oneshot::Sender<BarrierDecision>>>>,
+) {
+    struct StagedArtifactSpec {
+        cgu_name: String,
+        object_digest: String,
+        asm_digest: Option<String>,
+        dwo_digest: Option<String>,
+    }
+
+    let expected_shards = (shard_total - 1) as usize;
+    let mut received_shards: HashSet<u32> = HashSet::with_capacity(expected_shards);
+    let mut seen_cgu_names: HashSet<String> = HashSet::new();
+    let mut modules: Vec<ShardManifestModule> = Vec::new();
+    let mut shard_blob_pins: Vec<PinGuard> = Vec::new();
+    let mut pinned_digests: HashSet<String> = HashSet::new();
+
+    while received_shards.len() < expected_shards {
+        let Some(msg) = mb_rx.recv().await else {
+            send_barrier_decision(
+                &decision_slot,
+                BarrierDecision::Abort("coordinator disconnected".to_string()),
+            );
+            return;
+        };
+
+        if msg.abort {
+            let reason = if msg.abort_reason.is_empty() {
+                "shard aborted".to_string()
+            } else {
+                msg.abort_reason
+            };
+            send_barrier_decision(&decision_slot, BarrierDecision::Abort(reason));
+            return;
+        }
+
+        if msg.shard_index == 0 || msg.shard_index >= shard_total {
+            send_barrier_decision(
+                &decision_slot,
+                BarrierDecision::Abort(format!(
+                    "invalid shard_index {} (expected 1..{})",
+                    msg.shard_index, shard_total
+                )),
+            );
+            return;
+        }
+        if !received_shards.insert(msg.shard_index) {
+            send_barrier_decision(
+                &decision_slot,
+                BarrierDecision::Abort(format!("duplicate shard_index {}", msg.shard_index)),
+            );
+            return;
+        }
+
+        if !msg.inline_outputs.is_empty() {
+            let cas_c = Arc::clone(&sandbox_mgr.cas);
+            let inline_owned = msg.inline_outputs;
+            let ingest_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                for blob in inline_owned {
+                    let (digest, raw) =
+                        decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES)?;
+                    let key = CasBlobKey::new(&digest, false);
+                    if cas_c.pin(&key, CAS_PIN_GRACE).is_err() {
+                        cas_c.put_bytes(Some(&digest), false, &raw, CAS_PIN_GRACE)?;
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            match ingest_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    send_barrier_decision(
+                        &decision_slot,
+                        BarrierDecision::Abort(format!(
+                            "failed ingesting inline shard output: {err:#}"
+                        )),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    send_barrier_decision(
+                        &decision_slot,
+                        BarrierDecision::Abort(format!("inline shard output task failed: {err}")),
+                    );
+                    return;
+                }
+            }
+        }
+
+        let mut to_stage = Vec::with_capacity(msg.artifacts.len());
+        let mut missing_keys: Vec<CasBlobKey> = Vec::new();
+        let mut missing_seen: HashSet<String> = HashSet::new();
+
+        for art in msg.artifacts {
+            if !is_safe_filename(&art.cgu_name) {
+                send_barrier_decision(
+                    &decision_slot,
+                    BarrierDecision::Abort(format!("unsafe CGU name {:?}", art.cgu_name)),
+                );
+                return;
+            }
+            if !seen_cgu_names.insert(art.cgu_name.clone()) {
+                send_barrier_decision(
+                    &decision_slot,
+                    BarrierDecision::Abort(format!("duplicate CGU name {:?}", art.cgu_name)),
+                );
+                return;
+            }
+            let Some(obj) = art.object else {
+                send_barrier_decision(
+                    &decision_slot,
+                    BarrierDecision::Abort(format!(
+                        "missing object in artifact {:?}",
+                        art.cgu_name
+                    )),
+                );
+                return;
+            };
+            if let Err(reason) = try_pin_or_queue_shard_blob(
+                &obj.digest,
+                &sandbox_mgr.cas,
+                &mut pinned_digests,
+                &mut shard_blob_pins,
+                &mut missing_seen,
+                &mut missing_keys,
+            ) {
+                send_barrier_decision(&decision_slot, BarrierDecision::Abort(reason));
+                return;
+            }
+            let asm_digest = if let Some(asm) = art.global_asm_object {
+                if let Err(reason) = try_pin_or_queue_shard_blob(
+                    &asm.digest,
+                    &sandbox_mgr.cas,
+                    &mut pinned_digests,
+                    &mut shard_blob_pins,
+                    &mut missing_seen,
+                    &mut missing_keys,
+                ) {
+                    send_barrier_decision(&decision_slot, BarrierDecision::Abort(reason));
+                    return;
+                }
+                Some(asm.digest)
+            } else {
+                None
+            };
+            let dwo_digest = if let Some(dwo) = art.dwarf_object {
+                if let Err(reason) = try_pin_or_queue_shard_blob(
+                    &dwo.digest,
+                    &sandbox_mgr.cas,
+                    &mut pinned_digests,
+                    &mut shard_blob_pins,
+                    &mut missing_seen,
+                    &mut missing_keys,
+                ) {
+                    send_barrier_decision(&decision_slot, BarrierDecision::Abort(reason));
+                    return;
+                }
+                Some(dwo.digest)
+            } else {
+                None
+            };
+
+            to_stage.push(StagedArtifactSpec {
+                cgu_name: art.cgu_name,
+                object_digest: obj.digest,
+                asm_digest,
+                dwo_digest,
+            });
+        }
+
+        let mut join_set: JoinSet<anyhow::Result<(String, PinGuard)>> = JoinSet::new();
+        for key in missing_keys {
+            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+                let joined = join_set.join_next().await.expect("join_set non-empty");
+                match joined {
+                    Ok(Ok((digest, pin))) => {
+                        pinned_digests.insert(digest);
+                        shard_blob_pins.push(pin);
+                    }
+                    Ok(Err(err)) => {
+                        send_barrier_decision(
+                            &decision_slot,
+                            BarrierDecision::Abort(format!(
+                                "failed downloading shard blob: {err:#}"
+                            )),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        send_barrier_decision(
+                            &decision_slot,
+                            BarrierDecision::Abort(format!(
+                                "shard blob download task failed: {err}"
+                            )),
+                        );
+                        return;
+                    }
+                }
+            }
+            let client = cas_client.clone();
+            let cas_clone = Arc::clone(&sandbox_mgr.cas);
+            join_set.spawn(async move {
+                download_blob_into_cas(client, &cas_clone, &key).await?;
+                let pin = cas_clone.pin(&key, CAS_PIN_GRACE)?;
+                Ok((key.digest, pin))
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok((digest, pin))) => {
+                    pinned_digests.insert(digest);
+                    shard_blob_pins.push(pin);
+                }
+                Ok(Err(err)) => {
+                    send_barrier_decision(
+                        &decision_slot,
+                        BarrierDecision::Abort(format!("failed downloading shard blob: {err:#}")),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    send_barrier_decision(
+                        &decision_slot,
+                        BarrierDecision::Abort(format!("shard blob download task failed: {err}")),
+                    );
+                    return;
+                }
+            }
+        }
+
+        if !to_stage.is_empty() {
+            let cas_c = Arc::clone(&sandbox_mgr.cas);
+            let copy_mode = sandbox_mgr.copy_mode;
+            let shard_dir_c = Arc::clone(&shard_dir);
+            let stage_res = tokio::task::spawn_blocking(
+                move || -> anyhow::Result<Vec<ShardManifestModule>> {
+                    let mut staged_modules = Vec::with_capacity(to_stage.len());
+                    for spec in to_stage {
+                        let obj_filename = format!("{}.o", spec.cgu_name);
+                        stage_cas_blob(
+                            &cas_c,
+                            &spec.object_digest,
+                            &shard_dir_c.path().join(&obj_filename),
+                            copy_mode,
+                        )?;
+                        let global_asm_filename = if let Some(asm_digest) = spec.asm_digest {
+                            let name = format!("{}.asm.o", spec.cgu_name);
+                            stage_cas_blob(
+                                &cas_c,
+                                &asm_digest,
+                                &shard_dir_c.path().join(&name),
+                                copy_mode,
+                            )?;
+                            Some(name)
+                        } else {
+                            None
+                        };
+                        let dwarf_filename = if let Some(dwo_digest) = spec.dwo_digest {
+                            let name = format!("{}.dwo", spec.cgu_name);
+                            stage_cas_blob(
+                                &cas_c,
+                                &dwo_digest,
+                                &shard_dir_c.path().join(&name),
+                                copy_mode,
+                            )?;
+                            Some(name)
+                        } else {
+                            None
+                        };
+                        staged_modules.push(ShardManifestModule {
+                            cgu_name: spec.cgu_name,
+                            object_filename: obj_filename,
+                            global_asm_filename,
+                            dwarf_filename,
+                        });
+                    }
+                    Ok(staged_modules)
+                },
+            )
+            .await;
+
+            match stage_res {
+                Ok(Ok(mut staged)) => modules.append(&mut staged),
+                Ok(Err(err)) => {
+                    send_barrier_decision(
+                        &decision_slot,
+                        BarrierDecision::Abort(format!("failed staging shard blobs: {err:#}")),
+                    );
+                    return;
+                }
+                Err(err) => {
+                    send_barrier_decision(
+                        &decision_slot,
+                        BarrierDecision::Abort(format!("shard blob staging task failed: {err}")),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    modules.sort_by(|a, b| a.cgu_name.cmp(&b.cgu_name));
+    let manifest_body = format_imported_manifest(&modules);
+    let shard_dir_c = Arc::clone(&shard_dir);
+    let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let tmp_path = shard_dir_c
+            .path()
+            .join(format!(".{IMPORTED_MANIFEST_FILENAME}.tmp"));
+        let final_path = shard_dir_c.path().join(IMPORTED_MANIFEST_FILENAME);
+        std::fs::write(&tmp_path, manifest_body.as_bytes())?;
+        std::fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })
+    .await;
+
+    match write_res {
+        Ok(Ok(())) => {
+            send_barrier_decision(&decision_slot, BarrierDecision::Ready);
+        }
+        Ok(Err(err)) => {
+            send_barrier_decision(
+                &decision_slot,
+                BarrierDecision::Abort(format!(
+                    "failed writing {IMPORTED_MANIFEST_FILENAME}: {err}"
+                )),
+            );
+        }
+        Err(err) => {
+            send_barrier_decision(
+                &decision_slot,
+                BarrierDecision::Abort(format!("manifest write task failed: {err}")),
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_assigned_job(
     job_id: String,
     req: ExecuteRequest,
     disable_pipelining: bool,
+    shard_spec: Option<ShardSpec>,
+    mut assemble_mailbox: Option<(mpsc::UnboundedReceiver<DeliverShardObjects>, AssembleMailboxGuard)>,
     mut cancel_rx: oneshot::Receiver<()>,
     cas_client: CasServiceClient<Channel>,
     sandbox_mgr: Arc<SandboxManager>,
@@ -1003,6 +1533,18 @@ async fn run_assigned_job(
     speed_score: Arc<AtomicU64>,
     base_score: f64,
 ) {
+    let validated_shard = match shard_spec {
+        Some(spec) => match validate_shard_spec(&job_id, spec, assemble_mailbox.is_some()) {
+            Ok(v) => Some(v),
+            Err(reason) => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(&out_tx, job_id, reason).await;
+                return;
+            }
+        },
+        None => None,
+    };
+
     let permit = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => {
@@ -1022,26 +1564,45 @@ async fn run_assigned_job(
     let _permit = permit;
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
+    let require_cgu_plugin = validated_shard.is_some();
     let matched = {
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
-        find_matching_toolchain(&guard, &req)
+        find_matching_toolchain(&guard, &req, require_cgu_plugin)
     };
-    let Some((rustc_bin, tc_host_triple)) = matched else {
+    let Some((rustc_bin, tc_host_triple, cgu_plugin_path)) = matched else {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
             &out_tx,
             job_id,
             format!(
-                "no matching toolchain for {} ({}) host={} target={} llvm={}",
+                "no matching toolchain for {} ({}) host={} target={} llvm={} (cgu_plugin_required={})",
                 req.rustc_release,
                 req.rustc_commit_hash,
                 req.host_triple,
                 req.target_triple,
-                req.llvm_version
+                req.llvm_version,
+                require_cgu_plugin
             ),
         )
         .await;
         return;
+    };
+    let plugin_path = if require_cgu_plugin {
+        match cgu_plugin_path {
+            Some(p) => Some(p),
+            None => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    "matched toolchain missing CGU codegen plugin".to_string(),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
     };
 
     let pull_res = tokio::select! {
@@ -1137,8 +1698,16 @@ async fn run_assigned_job(
         Some(Ok(lease)) => lease,
     };
 
-    let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader { cas_client });
-    let (pipelined_tx, forwarder_task) = if disable_pipelining {
+    let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader {
+        cas_client: cas_client.clone(),
+    });
+    let is_sharded = validated_shard.is_some();
+    let shard_role_index = validated_shard.as_ref().and_then(|s| match s.role {
+        ValidatedShardRole::Shard => Some(s.shard_index),
+        ValidatedShardRole::Assemble => None,
+    });
+
+    let (pipelined_tx, forwarder_task) = if disable_pipelining || is_sharded {
         (None, None)
     } else {
         let (tx, mut rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
@@ -1164,6 +1733,123 @@ async fn run_assigned_job(
         (Some(tx), Some(handle))
     };
 
+    let mut shard_dir_guard: Option<Arc<tempfile::TempDir>> = None;
+    let mut assemble_tasks = None;
+    let mut _assemble_mb_guard: Option<AssembleMailboxGuard> = None;
+
+    let (shard_execution, exec_cancel_rx) = if let Some(spec) = validated_shard {
+        let dir = match tempfile::Builder::new()
+            .prefix("cgu-shard-")
+            .tempdir_in(&sandbox_mgr.work_dir)
+        {
+            Ok(d) => Arc::new(d),
+            Err(err) => {
+                lease.release_abnormal();
+                if let Some(handle) = forwarder_task {
+                    handle.abort();
+                }
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("failed creating CGU shard directory: {err}"),
+                )
+                .await;
+                return;
+            }
+        };
+        let shard_dir_path = dir.path().to_path_buf();
+        shard_dir_guard = Some(Arc::clone(&dir));
+        let sentinel_path = sandbox.job_dir.join("cgu_plugin.sentinel");
+        let plugin = plugin_path.expect("validated plugin_path when sharded");
+
+        match spec.role {
+            ValidatedShardRole::Shard => (
+                Some(ShardExecutionConfig {
+                    plugin_path: plugin,
+                    shard_index: spec.shard_index,
+                    shard_total: spec.shard_total,
+                    inject_lto_off: spec.inject_lto_off,
+                    sentinel_path,
+                    role: ShardExecutionRole::Shard {
+                        shard_dir: shard_dir_path,
+                    },
+                }),
+                cancel_rx,
+            ),
+            ValidatedShardRole::Assemble => {
+                let ipc_socket_path = std::env::temp_dir().join(format!(
+                    "mr-{}.sock",
+                    &Uuid::new_v4().simple().to_string()[..16]
+                ));
+                let barrier = match AssembleIpcBarrier::bind(ipc_socket_path.clone()) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        lease.release_abnormal();
+                        if let Some(handle) = forwarder_task {
+                            handle.abort();
+                        }
+                        remove_cancel(&active_cancels, &job_id);
+                        send_job_error(
+                            &out_tx,
+                            job_id,
+                            format!("failed binding assemble IPC barrier: {err:#}"),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let (decision_tx, decision_rx) = oneshot::channel::<BarrierDecision>();
+                let barrier_task = tokio::spawn(barrier.wait_and_respond(decision_rx));
+                let decision_slot = Arc::new(Mutex::new(Some(decision_tx)));
+
+                let (mb_rx, mb_guard) = assemble_mailbox
+                    .take()
+                    .expect("validated assemble_mailbox presence");
+                _assemble_mb_guard = Some(mb_guard);
+                let mailbox_collector = tokio::spawn(run_assemble_mailbox_collector(
+                    mb_rx,
+                    spec.shard_total,
+                    dir,
+                    cas_client,
+                    Arc::clone(&sandbox_mgr),
+                    Arc::clone(&decision_slot),
+                ));
+
+                let (exec_cancel_tx, exec_cancel_rx) = oneshot::channel::<()>();
+                let decision_slot_cancel = Arc::clone(&decision_slot);
+                let cancel_bridge = tokio::spawn(async move {
+                    if cancel_rx.await.is_ok() {
+                        send_barrier_decision(
+                            &decision_slot_cancel,
+                            BarrierDecision::Abort("job cancelled".to_string()),
+                        );
+                        let _ = exec_cancel_tx.send(());
+                    }
+                });
+
+                assemble_tasks = Some((cancel_bridge, mailbox_collector, barrier_task));
+
+                (
+                    Some(ShardExecutionConfig {
+                        plugin_path: plugin,
+                        shard_index: spec.shard_index,
+                        shard_total: spec.shard_total,
+                        inject_lto_off: spec.inject_lto_off,
+                        sentinel_path,
+                        role: ShardExecutionRole::Assemble {
+                            shard_dir: shard_dir_path,
+                            ipc_socket_path,
+                        },
+                    }),
+                    exec_cancel_rx,
+                )
+            }
+        }
+    } else {
+        (None, cancel_rx)
+    };
+
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
     let start = Instant::now();
@@ -1178,15 +1864,27 @@ async fn run_assigned_job(
                 timeout: job_timeout,
                 jobserver_fifo: Some(lease.fifo_path().to_path_buf()),
                 pipelined_tx,
+                shard_execution,
             },
-            cancel_rx,
+            exec_cancel_rx,
             uploader,
         )
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
+    if let Some((cancel_bridge, mailbox_collector, barrier_task)) = assemble_tasks {
+        cancel_bridge.abort();
+        mailbox_collector.abort();
+        barrier_task.abort();
+        let _ = cancel_bridge.await;
+        let _ = mailbox_collector.await;
+        let _ = barrier_task.await;
+    }
+    drop(shard_dir_guard);
+    drop(_assemble_mb_guard);
+
     match &outcome {
-        ExecutionOutcome::Completed { .. } => {
+        ExecutionOutcome::Completed { .. } | ExecutionOutcome::ShardCompleted { .. } => {
             lease.release_normal();
             if let Some(handle) = forwarder_task {
                 let _ = handle.await;
@@ -1202,34 +1900,93 @@ async fn run_assigned_job(
 
     let removed_cancel = remove_cancel(&active_cancels, &job_id);
 
-    let msg = match outcome {
-        ExecutionOutcome::Completed {
-            result,
-            inline_outputs,
-        } => {
-            update_speed_score_completed(&speed_score, base_score);
-            WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+    if let Some(shard_index) = shard_role_index {
+        match outcome {
+            ExecutionOutcome::ShardCompleted {
+                all_cgu_names,
+                artifacts,
+                inline_outputs,
+            } => {
+                let _ = out_tx
+                    .send(WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::ShardCompleted(ShardCompleted {
+                            job_id,
+                            shard_index,
+                            all_cgu_names,
+                            artifacts,
+                            inline_outputs,
+                            duration_ms,
+                        })),
+                    })
+                    .await;
+            }
+            ExecutionOutcome::Completed { result, .. } => {
+                if result.exit_code != 0 {
+                    let _ = out_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::ShardCompileError(
+                                ShardCompileError {
+                                    job_id,
+                                    shard_index,
+                                    exit_code: result.exit_code,
+                                    stdout: result.stdout,
+                                    stderr: result.stderr,
+                                },
+                            )),
+                        })
+                        .await;
+                } else {
+                    send_job_error(
+                        &out_tx,
+                        job_id,
+                        "SHARD role unexpectedly returned Completed with exit_code 0".to_string(),
+                    )
+                    .await;
+                }
+            }
+            ExecutionOutcome::ExecutionError(reason) => {
+                send_job_error(&out_tx, job_id, reason).await;
+            }
+        }
+    } else {
+        match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => {
+                if !is_sharded {
+                    update_speed_score_completed(&speed_score, base_score);
+                }
+                let _ = out_tx
+                    .send(WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                            job_id,
+                            result: Some(result),
+                            duration_ms,
+                            inline_outputs,
+                        })),
+                    })
+                    .await;
+            }
+            ExecutionOutcome::ExecutionError(reason) => {
+                if !is_sharded {
+                    let was_cancelled = !removed_cancel || reason.contains("cancelled");
+                    if !was_cancelled {
+                        update_speed_score_error(&speed_score);
+                    }
+                }
+                send_job_error(&out_tx, job_id, reason).await;
+            }
+            ExecutionOutcome::ShardCompleted { .. } => {
+                send_job_error(
+                    &out_tx,
                     job_id,
-                    result: Some(result),
-                    duration_ms,
-                    inline_outputs,
-                })),
+                    "unexpected ShardCompleted outcome for non-SHARD job".to_string(),
+                )
+                .await;
             }
         }
-        ExecutionOutcome::ExecutionError(reason) => {
-            let was_cancelled = !removed_cancel || reason.contains("cancelled");
-            if !was_cancelled {
-                update_speed_score_error(&speed_score);
-            }
-            WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobError(
-                    JobExecutionError { job_id, reason },
-                )),
-            }
-        }
-    };
-    let _ = out_tx.send(msg).await;
+    }
 }
 
 fn remove_cancel(
@@ -1260,7 +2017,8 @@ async fn send_job_error(
 fn find_matching_toolchain(
     toolchains: &[DiscoveredToolchain],
     req: &ExecuteRequest,
-) -> Option<(PathBuf, String)> {
+    require_cgu_plugin: bool,
+) -> Option<(PathBuf, String, Option<PathBuf>)> {
     if req.rustc_commit_hash == "unknown" {
         return None;
     }
@@ -1275,6 +2033,7 @@ fn find_matching_toolchain(
                 .target_triples
                 .iter()
                 .any(|t| t == &req.target_triple)
+            && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
     };
     // Prefer exact host match when present; fall back to cross-host match when !requires_host_abi.
     toolchains
@@ -1287,7 +2046,13 @@ fn find_matching_toolchain(
                 toolchains.iter().find(|tc| matches(tc, false))
             }
         })
-        .map(|tc| (tc.rustc_bin.clone(), tc.info.host_triple.clone()))
+        .map(|tc| {
+            (
+                tc.rustc_bin.clone(),
+                tc.info.host_triple.clone(),
+                tc.cgu_plugin_path.clone(),
+            )
+        })
 }
 
 fn ensure_worker_target_arg(
@@ -1633,10 +2398,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            find_matching_toolchain(&toolchains, &cross_req),
+            find_matching_toolchain(&toolchains, &cross_req, false),
             Some((
                 PathBuf::from("/opt/sysroot-cross/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string()
+                "x86_64-unknown-linux-gnu".to_string(),
+                None
             ))
         );
 
@@ -1645,10 +2411,11 @@ mod tests {
             ..cross_req
         };
         assert_eq!(
-            find_matching_toolchain(&toolchains, &host_req),
+            find_matching_toolchain(&toolchains, &host_req, false),
             Some((
                 PathBuf::from("/opt/sysroot-host/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string()
+                "x86_64-unknown-linux-gnu".to_string(),
+                None
             ))
         );
 
@@ -1712,10 +2479,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            find_matching_toolchain(&linux_only, &pure_mac_req),
+            find_matching_toolchain(&linux_only, &pure_mac_req, false),
             Some((
                 PathBuf::from("/opt/linux/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string()
+                "x86_64-unknown-linux-gnu".to_string(),
+                None
             ))
         );
 
@@ -1727,7 +2495,7 @@ mod tests {
             digest: "a".repeat(64),
             symlink_target: String::new(),
         });
-        assert_eq!(find_matching_toolchain(&linux_only, &dylib_req), None);
+        assert_eq!(find_matching_toolchain(&linux_only, &dylib_req, false), None);
 
         let mut so_req = pure_mac_req.clone();
         so_req.input_manifest.push(InputFile {
@@ -1737,7 +2505,7 @@ mod tests {
             digest: "b".repeat(64),
             symlink_target: String::new(),
         });
-        assert_eq!(find_matching_toolchain(&linux_only, &so_req), None);
+        assert_eq!(find_matching_toolchain(&linux_only, &so_req, false), None);
 
         // When both cross-host and exact-host toolchains exist, prefer exact host match.
         let both = vec![
@@ -1753,10 +2521,11 @@ mod tests {
             ),
         ];
         assert_eq!(
-            find_matching_toolchain(&both, &pure_mac_req),
+            find_matching_toolchain(&both, &pure_mac_req, false),
             Some((
                 PathBuf::from("/opt/macos/bin/rustc"),
-                "aarch64-apple-darwin".to_string()
+                "aarch64-apple-darwin".to_string(),
+                None
             ))
         );
 
@@ -2053,5 +2822,125 @@ mod tests {
 
         assert!(toolchains[2].cgu_plugin_path.is_none());
         assert!(!toolchains[2].info.cgu_sharding_supported);
+    }
+
+    #[test]
+    fn worker_find_matching_toolchain_requires_ready_cgu_plugin_when_sharded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_plugin = dir.path().join("missing.so");
+        let ready_plugin = dir.path().join("ready.so");
+        std::fs::write(&ready_plugin, b"plugin").expect("write ready plugin");
+
+        let make_tc = |bin: &str, plugin: Option<PathBuf>| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.101.0-nightly".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-11-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: plugin.is_some(),
+            },
+            rustc_bin: PathBuf::from(bin),
+            cgu_plugin_path: plugin,
+            rustup_toolchain_name: None,
+        };
+
+        let toolchains = vec![
+            make_tc("/opt/no-plugin/bin/rustc", None),
+            make_tc("/opt/missing-plugin/bin/rustc", Some(missing_plugin)),
+            make_tc("/opt/ready-plugin/bin/rustc", Some(ready_plugin.clone())),
+        ];
+
+        let req = ExecuteRequest {
+            rustc_release: "1.101.0-nightly".to_string(),
+            rustc_commit_hash: "deadbeef12345678".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "22.0.0".to_string(),
+            ..Default::default()
+        };
+
+        // Unsharded matches the first sysroot even without plugin.
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &req, false),
+            Some((
+                PathBuf::from("/opt/no-plugin/bin/rustc"),
+                "x86_64-unknown-linux-gnu".to_string(),
+                None
+            ))
+        );
+
+        // Sharded skips both `None` and non-existent file, selecting the ready sysroot.
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &req, true),
+            Some((
+                PathBuf::from("/opt/ready-plugin/bin/rustc"),
+                "x86_64-unknown-linux-gnu".to_string(),
+                Some(ready_plugin)
+            ))
+        );
+
+        // If no sysroot has an existing plugin file, sharded lookup returns None.
+        assert_eq!(
+            find_matching_toolchain(&toolchains[..2], &req, true),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_assemble_mailbox_buffers_early_delivery_and_clears_on_drop() {
+        let mailboxes: AssembleMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let (mb_tx, mut mb_rx) = mpsc::unbounded_channel();
+        mailboxes
+            .lock()
+            .expect("lock")
+            .insert("job-assemble".to_string(), mb_tx);
+
+        let guard = AssembleMailboxGuard {
+            mailboxes: Arc::clone(&mailboxes),
+            parent_job_id: "job-assemble".to_string(),
+        };
+
+        // Early DeliverShardObjects sent before consumer polls are buffered in order.
+        for idx in [1u32, 2u32] {
+            let tx = mailboxes
+                .lock()
+                .expect("lock")
+                .get("job-assemble")
+                .cloned()
+                .expect("mailbox registered");
+            tx.send(DeliverShardObjects {
+                parent_job_id: "job-assemble".to_string(),
+                shard_index: idx,
+                ..Default::default()
+            })
+            .expect("send buffered");
+        }
+
+        let first = mb_rx.recv().await.expect("first message");
+        let second = mb_rx.recv().await.expect("second message");
+        assert_eq!(first.shard_index, 1);
+        assert_eq!(second.shard_index, 2);
+
+        // Clearing the map on session disconnect/shutdown wakes the receiver with None.
+        mailboxes.lock().expect("lock").clear();
+        assert!(mb_rx.recv().await.is_none());
+        drop(guard);
+
+        // Dropping AssembleMailboxGuard removes the entry from the map.
+        let (mb_tx2, mut mb_rx2) = mpsc::unbounded_channel();
+        mailboxes
+            .lock()
+            .expect("lock")
+            .insert("job-assemble-2".to_string(), mb_tx2);
+        let guard2 = AssembleMailboxGuard {
+            mailboxes: Arc::clone(&mailboxes),
+            parent_job_id: "job-assemble-2".to_string(),
+        };
+        assert!(mailboxes.lock().expect("lock").contains_key("job-assemble-2"));
+        drop(guard2);
+        assert!(!mailboxes.lock().expect("lock").contains_key("job-assemble-2"));
+        assert!(mb_rx2.recv().await.is_none());
     }
 }
