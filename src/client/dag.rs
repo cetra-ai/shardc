@@ -10,6 +10,7 @@ use tempfile::NamedTempFile;
 
 use crate::cas::CasStore;
 use crate::client::classify::{DirectExtern, SearchDir};
+use crate::client::daemon::DaemonClient;
 use crate::proto::CANONICAL_PREFIX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -246,6 +247,211 @@ impl DagStore {
                     queue.push_back(entry.digest);
                 }
             }
+        }
+
+        Some(ResolvedDeps {
+            files,
+            direct_dep_entries,
+            direct_extern_canonical,
+            extra_dep_dirs,
+            has_so_inputs,
+        })
+    }
+
+    async fn batch_hash_paths(
+        memo: &mut HashMap<PathBuf, String>,
+        paths: &[PathBuf],
+        daemon: &DaemonClient,
+    ) {
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
+        for p in paths {
+            if !memo.contains_key(p) && seen.insert(p.clone()) {
+                pending.push(p.clone());
+            }
+        }
+        if pending.is_empty() {
+            return;
+        }
+
+        match daemon.hash_files(&pending).await {
+            Ok(digests) if digests.len() == pending.len() => {
+                for (path, maybe_digest) in pending.into_iter().zip(digests) {
+                    if let Some(digest) = maybe_digest {
+                        memo.insert(path, digest);
+                    }
+                }
+            }
+            _ => {
+                let hashed = tokio::task::spawn_blocking(move || {
+                    pending
+                        .into_iter()
+                        .filter_map(|path| {
+                            let digest = Self::hash_file(&path).ok()?;
+                            Some((path, digest))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                for (path, digest) in hashed {
+                    memo.insert(path, digest);
+                }
+            }
+        }
+    }
+
+    /// Resolves the transitive dependency closure using level-by-level BFS batch
+    /// hashing via `daemon.hash_files`, never scanning `target/deps`.
+    pub async fn resolve_transitive_closure_with_daemon(
+        &self,
+        direct_externs: &[DirectExtern],
+        dep_search_dirs: &[SearchDir],
+        daemon: &DaemonClient,
+    ) -> Option<ResolvedDeps> {
+        let mut hash_memo: HashMap<PathBuf, String> = HashMap::new();
+        let mut seen_canonical: HashSet<String> = HashSet::new();
+        let mut visited_digests: HashSet<String> = HashSet::new();
+        let mut frontier: Vec<String> = Vec::new();
+
+        let mut dir_list: Vec<SearchDir> = dep_search_dirs.to_vec();
+        let mut extra_dep_dirs: Vec<SearchDir> = Vec::new();
+        let mut files: Vec<ResolvedDepFile> = Vec::new();
+        let mut direct_dep_entries: Vec<DepEntry> = Vec::new();
+        let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
+        let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
+        let mut has_so_inputs = false;
+
+        let direct_paths: Vec<PathBuf> = direct_externs.iter().map(|e| e.path.clone()).collect();
+        Self::batch_hash_paths(&mut hash_memo, &direct_paths, daemon).await;
+
+        for ext in direct_externs {
+            let filename = ext.path.file_name()?.to_str()?.to_string();
+            if filename.is_empty() || filename.contains('\0') {
+                return None;
+            }
+            let parent = ext.path.parent()?.to_path_buf();
+            let dir_idx = if let Some(existing) = dir_list.iter().find(|d| d.path == parent) {
+                existing.idx
+            } else {
+                let next_idx = dir_list.iter().map(|d| d.idx + 1).max().unwrap_or(0);
+                let new_dir = SearchDir {
+                    path: parent,
+                    idx: next_idx,
+                };
+                dir_list.push(new_dir.clone());
+                extra_dep_dirs.push(new_dir);
+                next_idx
+            };
+
+            let digest = hash_memo.get(&ext.path)?.clone();
+            let kind = ArtifactKind::from_path(&ext.path);
+            let is_so = matches!(kind, ArtifactKind::So);
+            let is_executable =
+                is_so || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
+            if is_so {
+                has_so_inputs = true;
+            }
+
+            if seen_direct_entries.insert((filename.clone(), digest.clone())) {
+                direct_dep_entries.push(DepEntry {
+                    filename: filename.clone(),
+                    digest: digest.clone(),
+                    artifact_kind: kind,
+                });
+            }
+
+            direct_extern_canonical.insert(
+                ext.path.clone(),
+                format!("{CANONICAL_PREFIX}/deps/{dir_idx}/{filename}"),
+            );
+
+            let canonical_path = format!("deps/{dir_idx}/{filename}");
+            if seen_canonical.insert(canonical_path.clone()) {
+                files.push(ResolvedDepFile {
+                    local_path: ext.path.clone(),
+                    canonical_path,
+                    digest: digest.clone(),
+                    is_executable,
+                    is_so,
+                });
+            }
+
+            if visited_digests.insert(digest.clone()) {
+                frontier.push(digest);
+            }
+        }
+
+        while !frontier.is_empty() {
+            let mut level_entries: Vec<DepEntry> = Vec::new();
+            let mut candidate_batch: Vec<PathBuf> = Vec::new();
+            let mut seen_candidates: HashSet<PathBuf> = HashSet::new();
+
+            for digest in frontier {
+                let entries = self.load(&digest).ok()??;
+                for entry in entries {
+                    if entry.filename.is_empty()
+                        || entry.filename == "."
+                        || entry.filename == ".."
+                        || entry.filename.contains('/')
+                        || entry.filename.contains('\0')
+                    {
+                        return None;
+                    }
+                    for dir in &dir_list {
+                        let candidate = dir.path.join(&entry.filename);
+                        if !hash_memo.contains_key(&candidate)
+                            && candidate.is_file()
+                            && seen_candidates.insert(candidate.clone())
+                        {
+                            candidate_batch.push(candidate);
+                        }
+                    }
+                    level_entries.push(entry);
+                }
+            }
+
+            Self::batch_hash_paths(&mut hash_memo, &candidate_batch, daemon).await;
+
+            let mut next_frontier = Vec::new();
+            for entry in level_entries {
+                let mut matched: Option<(usize, PathBuf)> = None;
+                for dir in &dir_list {
+                    let candidate = dir.path.join(&entry.filename);
+                    if hash_memo
+                        .get(&candidate)
+                        .is_some_and(|candidate_digest| *candidate_digest == entry.digest)
+                    {
+                        matched = Some((dir.idx, candidate));
+                        break;
+                    }
+                }
+                let (dir_idx, matched_path) = matched?;
+
+                let is_so = matches!(entry.artifact_kind, ArtifactKind::So);
+                let is_executable = is_so
+                    || ((fs::metadata(&matched_path).ok()?.permissions().mode() & 0o111) != 0);
+                if is_so {
+                    has_so_inputs = true;
+                }
+
+                let canonical_path = format!("deps/{dir_idx}/{}", entry.filename);
+                if seen_canonical.insert(canonical_path.clone()) {
+                    files.push(ResolvedDepFile {
+                        local_path: matched_path,
+                        canonical_path,
+                        digest: entry.digest.clone(),
+                        is_executable,
+                        is_so,
+                    });
+                }
+
+                if visited_digests.insert(entry.digest.clone()) {
+                    next_frontier.push(entry.digest);
+                }
+            }
+
+            frontier = next_frontier;
         }
 
         Some(ResolvedDeps {

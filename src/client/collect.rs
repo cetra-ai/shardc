@@ -6,16 +6,24 @@ use std::path::{Component, Path, PathBuf};
 use walkdir::{DirEntry, WalkDir};
 
 use crate::client::classify::{ClassifiedRemote, lexical_normalize};
-use crate::client::dag::ResolvedDeps;
+use crate::client::daemon::DaemonClient;
+use crate::client::dag::{DagStore, ResolvedDeps};
 use crate::proto::{InputFile, InputKind};
 
 #[derive(Debug)]
 pub struct CollectedCargoInputs {
     pub input_manifest: Vec<InputFile>,
     pub blob_bytes: HashMap<String, Vec<u8>>,
+    pub blob_paths: HashMap<String, PathBuf>,
     pub client_src_root: PathBuf,
     pub rel_rs_canonical: String,
     pub has_so_inputs: bool,
+}
+
+struct PendingRegularFile {
+    path: PathBuf,
+    canonical_path: String,
+    is_executable: bool,
 }
 
 fn all_normal_components(path: &Path) -> Option<String> {
@@ -222,6 +230,40 @@ fn collect_symlink_entry(
     true
 }
 
+fn manifest_dir_filter_allows(
+    e: &DirEntry,
+    classified: &ClassifiedRemote,
+    out_dir_env_norm: Option<&PathBuf>,
+    excluded_member_dirs: &[PathBuf],
+) -> bool {
+    if e.depth() > 0 && e.file_type().is_dir() {
+        let name = e.file_name();
+        if name == ".git"
+            || name == "node_modules"
+            || name == ".venv"
+            || (e.depth() == 1 && name == "target")
+        {
+            return false;
+        }
+        let dir_norm = lexical_normalize(e.path());
+        if classified
+            .derived_target_root
+            .as_ref()
+            .is_some_and(|p| *p == dir_norm)
+            || classified
+                .cargo_target_dir
+                .as_ref()
+                .is_some_and(|p| *p == dir_norm)
+            || classified.client_out_dir == dir_norm
+            || out_dir_env_norm.is_some_and(|p| *p == dir_norm)
+            || excluded_member_dirs.contains(&dir_norm)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_source_tree<F>(
     root_norm: &Path,
@@ -232,6 +274,7 @@ fn walk_source_tree<F>(
     max_source_bytes: u64,
     input_manifest: &mut Vec<InputFile>,
     blob_bytes: &mut HashMap<String, Vec<u8>>,
+    blob_paths: &mut HashMap<String, PathBuf>,
 ) -> Option<bool>
 where
     F: FnMut(&DirEntry) -> bool,
@@ -274,12 +317,86 @@ where
             let digest = blake3::hash(&data).to_hex().to_string();
             let is_executable = (meta.permissions().mode() & 0o111) != 0;
             blob_bytes.entry(digest.clone()).or_insert(data);
+            blob_paths
+                .entry(digest.clone())
+                .or_insert_with(|| entry.path().to_path_buf());
             input_manifest.push(InputFile {
                 canonical_path,
                 kind: InputKind::Regular as i32,
                 is_executable,
                 digest,
                 symlink_target: String::new(),
+            });
+            if track_rel_rs == Some(rel_str.as_str()) {
+                saw_target_rs = true;
+            }
+        } else if ft.is_symlink()
+            && collect_symlink_entry(
+                entry.path(),
+                root_norm,
+                rel_path,
+                canonical_path,
+                input_manifest,
+            )
+            && track_rel_rs == Some(rel_str.as_str())
+        {
+            saw_target_rs = true;
+        }
+    }
+
+    Some(saw_target_rs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_source_tree_pending<F>(
+    root_norm: &Path,
+    canonical_prefix: &str,
+    filter_fn: F,
+    track_rel_rs: Option<&str>,
+    source_bytes: &mut u64,
+    max_source_bytes: u64,
+    input_manifest: &mut Vec<InputFile>,
+    pending_files: &mut Vec<PendingRegularFile>,
+) -> Option<bool>
+where
+    F: FnMut(&DirEntry) -> bool,
+{
+    let mut saw_target_rs = false;
+    let walker = WalkDir::new(root_norm)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(filter_fn);
+
+    for entry_res in walker {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(error = %err, root = %root_norm.display(), "failed walking input root; falling back");
+                return None;
+            }
+        };
+        let ft = entry.file_type();
+        if ft.is_dir() || (!ft.is_file() && !ft.is_symlink()) {
+            continue;
+        }
+
+        let rel_path = entry.path().strip_prefix(root_norm).ok()?;
+        let Some(rel_str) = all_normal_components(rel_path) else {
+            continue;
+        };
+        let canonical_path = format!("{canonical_prefix}/{rel_str}");
+
+        if ft.is_file() {
+            let meta = entry.metadata().ok()?;
+            *source_bytes = source_bytes.checked_add(meta.len())?;
+            if *source_bytes > max_source_bytes {
+                return None;
+            }
+            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            pending_files.push(PendingRegularFile {
+                path: entry.path().to_path_buf(),
+                canonical_path,
+                is_executable,
             });
             if track_rel_rs == Some(rel_str.as_str()) {
                 saw_target_rs = true;
@@ -311,6 +428,7 @@ pub fn collect_cargo_inputs(
     let out_dir_env_norm = out_dir_env.map(lexical_normalize);
     let mut input_manifest = Vec::new();
     let mut blob_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut blob_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut source_bytes: u64 = 0;
 
     let (client_src_root, rel_rs_canonical) = if let Some(mdir) = manifest_dir {
@@ -323,38 +441,19 @@ pub fn collect_cargo_inputs(
             &mdir_norm,
             "src",
             |e| {
-                if e.depth() > 0 && e.file_type().is_dir() {
-                    let name = e.file_name();
-                    if name == ".git"
-                        || name == "node_modules"
-                        || name == ".venv"
-                        || (e.depth() == 1 && name == "target")
-                    {
-                        return false;
-                    }
-                    let dir_norm = lexical_normalize(e.path());
-                    if classified
-                        .derived_target_root
-                        .as_ref()
-                        .is_some_and(|p| *p == dir_norm)
-                        || classified
-                            .cargo_target_dir
-                            .as_ref()
-                            .is_some_and(|p| *p == dir_norm)
-                        || classified.client_out_dir == dir_norm
-                        || out_dir_env_norm.as_ref().is_some_and(|p| *p == dir_norm)
-                        || excluded_member_dirs.contains(&dir_norm)
-                    {
-                        return false;
-                    }
-                }
-                true
+                manifest_dir_filter_allows(
+                    e,
+                    classified,
+                    out_dir_env_norm.as_ref(),
+                    &excluded_member_dirs,
+                )
             },
             Some(&rel_rs_canonical),
             &mut source_bytes,
             max_source_bytes,
             &mut input_manifest,
             &mut blob_bytes,
+            &mut blob_paths,
         )?;
 
         if !saw_input_rs {
@@ -386,6 +485,9 @@ pub fn collect_cargo_inputs(
         let digest = blake3::hash(&data).to_hex().to_string();
         let is_executable = (meta.permissions().mode() & 0o111) != 0;
         blob_bytes.insert(digest.clone(), data);
+        blob_paths
+            .entry(digest.clone())
+            .or_insert_with(|| classified.input_rs_abs.clone());
         input_manifest.push(InputFile {
             canonical_path: format!("src/{filename}"),
             kind: InputKind::Regular as i32,
@@ -409,6 +511,7 @@ pub fn collect_cargo_inputs(
                     max_source_bytes,
                     &mut input_manifest,
                     &mut blob_bytes,
+                    &mut blob_paths,
                 )?;
             }
             Ok(_) => {}
@@ -425,6 +528,9 @@ pub fn collect_cargo_inputs(
             }
             blob_bytes.insert(dep.digest.clone(), bytes);
         }
+        blob_paths
+            .entry(dep.digest.clone())
+            .or_insert_with(|| dep.local_path.clone());
         input_manifest.push(InputFile {
             canonical_path: dep.canonical_path.clone(),
             kind: InputKind::Regular as i32,
@@ -471,6 +577,7 @@ pub fn collect_cargo_inputs(
             let digest = blake3::hash(&bytes).to_hex().to_string();
             let is_executable = (meta.permissions().mode() & 0o111) != 0;
             blob_bytes.entry(digest.clone()).or_insert(bytes);
+            blob_paths.entry(digest.clone()).or_insert(path);
             input_manifest.push(InputFile {
                 canonical_path: format!("native/{}/{filename}", dir.idx),
                 kind: InputKind::Regular as i32,
@@ -486,6 +593,193 @@ pub fn collect_cargo_inputs(
     Some(CollectedCargoInputs {
         input_manifest,
         blob_bytes,
+        blob_paths,
+        client_src_root,
+        rel_rs_canonical,
+        has_so_inputs: resolved_deps.has_so_inputs,
+    })
+}
+
+/// Collects Cargo inputs without loading file bytes into shim memory, batch-hashing
+/// pending regular files via the local daemon's `FileHashCache`.
+pub async fn collect_cargo_inputs_with_daemon(
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    max_source_bytes: u64,
+    daemon: &DaemonClient,
+) -> Option<CollectedCargoInputs> {
+    let out_dir_env_norm = out_dir_env.map(lexical_normalize);
+    let mut input_manifest = Vec::new();
+    let mut pending_files: Vec<PendingRegularFile> = Vec::new();
+    let mut blob_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut source_bytes: u64 = 0;
+
+    let (client_src_root, rel_rs_canonical) = if let Some(mdir) = manifest_dir {
+        let mdir_norm = lexical_normalize(mdir);
+        let rel_rs = classified.input_rs_abs.strip_prefix(&mdir_norm).ok()?;
+        let rel_rs_canonical = all_normal_components(rel_rs)?;
+        let excluded_member_dirs = workspace_excluded_member_dirs(&mdir_norm);
+
+        let saw_input_rs = walk_source_tree_pending(
+            &mdir_norm,
+            "src",
+            |e| {
+                manifest_dir_filter_allows(
+                    e,
+                    classified,
+                    out_dir_env_norm.as_ref(),
+                    &excluded_member_dirs,
+                )
+            },
+            Some(&rel_rs_canonical),
+            &mut source_bytes,
+            max_source_bytes,
+            &mut input_manifest,
+            &mut pending_files,
+        )?;
+
+        if !saw_input_rs {
+            return None;
+        }
+        (mdir_norm, rel_rs_canonical)
+    } else {
+        let meta = fs::metadata(&classified.input_rs_abs).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        source_bytes = source_bytes.checked_add(meta.len())?;
+        if source_bytes > max_source_bytes {
+            return None;
+        }
+        let filename = classified.input_rs_abs.file_name()?.to_str()?;
+        if filename.contains('\0') {
+            return None;
+        }
+        let client_src_root = classified
+            .input_rs_abs
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf();
+        let is_executable = (meta.permissions().mode() & 0o111) != 0;
+        pending_files.push(PendingRegularFile {
+            path: classified.input_rs_abs.clone(),
+            canonical_path: format!("src/{filename}"),
+            is_executable,
+        });
+        (client_src_root, filename.to_string())
+    };
+
+    if let Some(odir) = out_dir_env_norm.as_deref() {
+        match fs::symlink_metadata(odir) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(meta) if meta.is_dir() => {
+                walk_source_tree_pending(
+                    odir,
+                    "out",
+                    |_| true,
+                    None,
+                    &mut source_bytes,
+                    max_source_bytes,
+                    &mut input_manifest,
+                    &mut pending_files,
+                )?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+
+    for dir in &classified.native_search_dirs {
+        let entries = match fs::read_dir(&dir.path) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry_res in entries {
+            let entry = entry_res.ok()?;
+            let path = entry.path();
+            let meta = match fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(filename) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if filename.contains('\0') {
+                continue;
+            }
+            let ext = path.extension().and_then(|e| e.to_str());
+            let is_archive_ext = matches!(ext, Some("a" | "o" | "lib"));
+            let is_verbatim = classified
+                .verbatim_static_files
+                .iter()
+                .any(|v| v == &filename);
+            if !is_archive_ext && !is_verbatim {
+                continue;
+            }
+
+            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            pending_files.push(PendingRegularFile {
+                path,
+                canonical_path: format!("native/{}/{filename}", dir.idx),
+                is_executable,
+            });
+        }
+    }
+
+    if !pending_files.is_empty() {
+        let pending_paths: Vec<PathBuf> = pending_files.iter().map(|f| f.path.clone()).collect();
+        let digests: Vec<Option<String>> = match daemon.hash_files(&pending_paths).await {
+            Ok(d) if d.len() == pending_files.len() => d,
+            _ => tokio::task::spawn_blocking(move || {
+                pending_paths
+                    .into_iter()
+                    .map(|p| DagStore::hash_file(&p).ok())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .ok()?,
+        };
+
+        for (pending, maybe_digest) in pending_files.into_iter().zip(digests) {
+            let digest = maybe_digest?;
+            blob_paths.entry(digest.clone()).or_insert(pending.path);
+            input_manifest.push(InputFile {
+                canonical_path: pending.canonical_path,
+                kind: InputKind::Regular as i32,
+                is_executable: pending.is_executable,
+                digest,
+                symlink_target: String::new(),
+            });
+        }
+    }
+
+    for dep in &resolved_deps.files {
+        blob_paths
+            .entry(dep.digest.clone())
+            .or_insert_with(|| dep.local_path.clone());
+        input_manifest.push(InputFile {
+            canonical_path: dep.canonical_path.clone(),
+            kind: InputKind::Regular as i32,
+            is_executable: dep.is_executable,
+            digest: dep.digest.clone(),
+            symlink_target: String::new(),
+        });
+    }
+
+    input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+
+    Some(CollectedCargoInputs {
+        input_manifest,
+        blob_bytes: HashMap::new(),
+        blob_paths,
         client_src_root,
         rel_rs_canonical,
         has_so_inputs: resolved_deps.has_so_inputs,

@@ -2,6 +2,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use many_rusts::cli::{Cli, Command, Invocation, parse_invocation};
+use many_rusts::client::cargo_cmd::run_cargo;
+use many_rusts::client::daemon::run_daemon;
 use many_rusts::client::wrap::{run_status, run_wrap};
 use many_rusts::config::Config;
 use many_rusts::coordinator::run_coordinator;
@@ -31,7 +33,7 @@ fn run() -> anyhow::Result<i32> {
         invocation,
         Invocation::Wrapper { .. }
             | Invocation::Command(Cli {
-                command: Command::Wrap { .. },
+                command: Command::Wrap { .. } | Command::Cargo { .. },
                 ..
             })
     );
@@ -101,9 +103,15 @@ fn run() -> anyhow::Result<i32> {
                     rt.block_on(run_status(&config))?;
                     Ok(0)
                 }
-                Command::Cargo { .. } | Command::Daemon { .. } => {
-                    eprintln!("many-rusts: cargo/daemon subcommands will be implemented in Milestone 2b");
-                    Ok(2)
+                Command::Cargo { args } => {
+                    rt.block_on(run_cargo(&config, cli.config.as_deref(), cli.no_cache, &args, &cwd))
+                }
+                Command::Daemon {
+                    socket,
+                    idle_timeout,
+                } => {
+                    rt.block_on(run_daemon(&config, socket.as_deref(), idle_timeout))?;
+                    Ok(0)
                 }
             }
         }

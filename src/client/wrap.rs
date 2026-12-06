@@ -17,7 +17,8 @@ use crate::cas::{CasStore, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
     Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, lexical_normalize,
 };
-use crate::client::collect::collect_cargo_inputs;
+use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
+use crate::client::daemon::{DaemonClient, RemoteDaemonOutcome};
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
 use crate::client::rewrite::{
@@ -53,6 +54,45 @@ impl From<anyhow::Error> for MaterializeError {
     }
 }
 
+/// Returns `true` when `args` (up to `--`) is a fast compiler probe/help/stdin
+/// invocation that should bypass the local daemon and jobserver permit.
+pub fn is_fast_probe(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-vV"
+                | "-Vv"
+                | "-V"
+                | "--version"
+                | "--print"
+                | "--explain"
+                | "-h"
+                | "--help"
+                | "-Chelp"
+                | "--codegen=help"
+                | "-Whelp"
+                | "-Zhelp"
+                | "-"
+        ) || arg.starts_with("--print=")
+            || arg.starts_with("--explain=")
+        {
+            return true;
+        }
+        if matches!(arg, "-C" | "--codegen" | "-W" | "-Z")
+            && args.get(i + 1).map(String::as_str) == Some("help")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub async fn run_wrap(
     config: &Config,
     rustc_path: &Path,
@@ -65,10 +105,7 @@ pub async fn run_wrap(
     let client_env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    let out = if has_non_utf8_critical_env {
-        tracing::debug!(
-            "non-UTF-8 CARGO_MANIFEST_DIR, OUT_DIR, or CARGO_TARGET_DIR; forcing local rustc"
-        );
+    let out = if config.client.disable || is_fast_probe(args) {
         let dag_store = DagStore::new(config.client_dag_dir());
         run_local_with_dag(
             config,
@@ -80,10 +117,42 @@ pub async fn run_wrap(
             true,
             &dag_store,
             None,
+            None,
         )
         .await?
     } else {
-        run_wrap_inner(config, rustc_path, args, cwd, &client_env, true, true).await?
+        let daemon = DaemonClient::connect_or_spawn(config).await.ok();
+        if has_non_utf8_critical_env {
+            tracing::debug!(
+                "non-UTF-8 CARGO_MANIFEST_DIR, OUT_DIR, or CARGO_TARGET_DIR; forcing local rustc"
+            );
+            let dag_store = DagStore::new(config.client_dag_dir());
+            run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                &client_env,
+                true,
+                true,
+                &dag_store,
+                None,
+                daemon.as_ref(),
+            )
+            .await?
+        } else {
+            run_wrap_inner(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                &client_env,
+                true,
+                true,
+                daemon.as_ref(),
+            )
+            .await?
+        }
     };
 
     if !out.stdout.is_empty() {
@@ -138,7 +207,28 @@ pub async fn run_wrap_with_env(
     cwd: &Path,
     client_env: &HashMap<String, String>,
 ) -> anyhow::Result<WrapOutput> {
-    run_wrap_inner(config, rustc_path, args, cwd, client_env, false, false).await
+    run_wrap_inner(config, rustc_path, args, cwd, client_env, false, false, None).await
+}
+
+pub async fn run_wrap_with_daemon(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<WrapOutput> {
+    run_wrap_inner(
+        config,
+        rustc_path,
+        args,
+        cwd,
+        client_env,
+        false,
+        false,
+        daemon,
+    )
+    .await
 }
 
 fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext {
@@ -155,6 +245,7 @@ fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_wrap_inner(
     config: &Config,
     rustc_path: &Path,
@@ -163,10 +254,11 @@ async fn run_wrap_inner(
     client_env: &HashMap<String, String>,
     inherit_os_env: bool,
     stream_stdio: bool,
+    daemon: Option<&DaemonClient>,
 ) -> anyhow::Result<WrapOutput> {
     let dag_store = DagStore::new(config.client_dag_dir());
 
-    if config.client.disable {
+    if config.client.disable || is_fast_probe(args) {
         return run_local_with_dag(
             config,
             rustc_path,
@@ -176,6 +268,7 @@ async fn run_wrap_inner(
             inherit_os_env,
             stream_stdio,
             &dag_store,
+            None,
             None,
         )
         .await;
@@ -227,6 +320,7 @@ async fn run_wrap_inner(
                 stream_stdio,
                 &dag_store,
                 dag_ctx_opt,
+                daemon,
             )
             .await;
         }
@@ -234,26 +328,87 @@ async fn run_wrap_inner(
 
     let fallback_dag_ctx = dag_context_from_classified(&classified);
 
-    let Some(toolchain) =
-        verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
-    else {
-        return run_local_with_dag(
-            config,
-            rustc_path,
-            args,
-            cwd,
-            client_env,
-            inherit_os_env,
-            stream_stdio,
-            &dag_store,
-            Some(&fallback_dag_ctx),
-        )
-        .await;
+    let (toolchain, daemon_glibc) = if let Some(dc) = daemon {
+        match dc.probe_driver(rustc_path, cwd, client_env).await {
+            Ok((Some(tc), glibc)) => (
+                ProbedToolchain {
+                    release: tc.release,
+                    commit_hash: tc.commit_hash,
+                    host_triple: tc.host_triple,
+                    llvm_version: tc.llvm_version,
+                },
+                Some(glibc),
+            ),
+            Ok((None, _)) => {
+                return run_local_with_dag(
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    Some(&fallback_dag_ctx),
+                    daemon,
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "daemon ProbeDriver failed; falling back to local probe");
+                let Some(tc) =
+                    verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
+                else {
+                    return run_local_with_dag(
+                        config,
+                        rustc_path,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        stream_stdio,
+                        &dag_store,
+                        Some(&fallback_dag_ctx),
+                        daemon,
+                    )
+                    .await;
+                };
+                (tc, None)
+            }
+        }
+    } else {
+        let Some(tc) = verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
+        else {
+            return run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                Some(&fallback_dag_ctx),
+                daemon,
+            )
+            .await;
+        };
+        (tc, None)
     };
 
-    let Some(resolved_deps) = dag_store
-        .resolve_transitive_closure(&classified.direct_externs, &classified.dep_search_dirs)
-    else {
+    let resolved_deps_opt = if let Some(dc) = daemon {
+        dag_store
+            .resolve_transitive_closure_with_daemon(
+                &classified.direct_externs,
+                &classified.dep_search_dirs,
+                dc,
+            )
+            .await
+    } else {
+        dag_store
+            .resolve_transitive_closure(&classified.direct_externs, &classified.dep_search_dirs)
+    };
+    let Some(resolved_deps) = resolved_deps_opt else {
         tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
         return run_local_with_dag(
             config,
@@ -265,11 +420,15 @@ async fn run_wrap_inner(
             stream_stdio,
             &dag_store,
             Some(&fallback_dag_ctx),
+            daemon,
         )
         .await;
     };
 
-    let client_glibc = detect_glibc_version();
+    let client_glibc = match daemon_glibc {
+        Some(g) => g,
+        None => detect_glibc_version(),
+    };
     if resolved_deps.has_so_inputs && client_glibc.is_none() {
         tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
         return run_local_with_dag(
@@ -282,17 +441,31 @@ async fn run_wrap_inner(
             stream_stdio,
             &dag_store,
             Some(&fallback_dag_ctx),
+            daemon,
         )
         .await;
     }
 
-    let Some(collected) = collect_cargo_inputs(
-        &classified,
-        &resolved_deps,
-        manifest_dir,
-        out_dir_env,
-        config.client.max_source_bytes,
-    ) else {
+    let collected_opt = if let Some(dc) = daemon {
+        collect_cargo_inputs_with_daemon(
+            &classified,
+            &resolved_deps,
+            manifest_dir,
+            out_dir_env,
+            config.client.max_source_bytes,
+            dc,
+        )
+        .await
+    } else {
+        collect_cargo_inputs(
+            &classified,
+            &resolved_deps,
+            manifest_dir,
+            out_dir_env,
+            config.client.max_source_bytes,
+        )
+    };
+    let Some(collected) = collected_opt else {
         tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
         return run_local_with_dag(
             config,
@@ -304,6 +477,7 @@ async fn run_wrap_inner(
             stream_stdio,
             &dag_store,
             Some(&fallback_dag_ctx),
+            daemon,
         )
         .await;
     };
@@ -324,6 +498,7 @@ async fn run_wrap_inner(
                 stream_stdio,
                 &dag_store,
                 Some(&fallback_dag_ctx),
+                daemon,
             )
             .await;
         };
@@ -403,6 +578,92 @@ async fn run_wrap_inner(
         native_dirs,
     };
 
+    if let Some(dc) = daemon {
+        match dc
+            .execute_remote(
+                &config.client.coordinator_url,
+                &req,
+                &collected.blob_paths,
+                config.client.colocated_worker,
+            )
+            .await
+        {
+            Ok(RemoteDaemonOutcome::Completed {
+                result,
+                output_blobs,
+                ..
+            }) => {
+                if result.exit_code == 0 {
+                    match materialize_remote_outputs(
+                        &result,
+                        &output_blobs,
+                        &mapping,
+                        client_env,
+                        &dag_store,
+                        &resolved_deps.direct_dep_entries,
+                    ) {
+                        Ok(out) => return Ok(out),
+                        Err(MaterializeError::EnvDepMismatch(mismatch)) => {
+                            tracing::warn!(
+                                key = %mismatch.key,
+                                "remote output failed # env-dep verification; falling back locally"
+                            );
+                        }
+                        Err(MaterializeError::NotFound(digest)) => {
+                            tracing::warn!(
+                                %digest,
+                                "remote output missing from daemon payload; falling back locally"
+                            );
+                        }
+                        Err(MaterializeError::Other(err)) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to materialize remote outputs; falling back locally"
+                            );
+                        }
+                    }
+                } else {
+                    let stderr = rewrite_stderr(&result.stderr, &mapping);
+                    if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
+                        tracing::debug!(
+                            exit_code = result.exit_code,
+                            "remote compile error matched local fallback heuristic; falling back"
+                        );
+                    } else {
+                        return Ok(WrapOutput {
+                            exit_code: result.exit_code,
+                            stdout: result.stdout,
+                            stderr,
+                        });
+                    }
+                }
+            }
+            Ok(RemoteDaemonOutcome::Fallback { reason }) => {
+                tracing::debug!(%reason, "daemon remote execution advised local fallback");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "daemon ExecuteRemote failed; falling back to local rustc"
+                );
+            }
+        }
+
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+            daemon,
+        )
+        .await;
+    }
+
     let action_key = compute_action_key(&req);
 
     match try_remote_execute(
@@ -431,6 +692,7 @@ async fn run_wrap_inner(
                 stream_stdio,
                 &dag_store,
                 Some(&fallback_dag_ctx),
+                daemon,
             )
             .await
         }
@@ -446,6 +708,7 @@ async fn run_wrap_inner(
                 stream_stdio,
                 &dag_store,
                 Some(&fallback_dag_ctx),
+                daemon,
             )
             .await
         }
@@ -615,7 +878,17 @@ async fn run_local_with_dag(
     stream_stdio: bool,
     dag_store: &DagStore,
     dag_ctx: Option<&DagLocalContext>,
+    daemon: Option<&DaemonClient>,
 ) -> anyhow::Result<WrapOutput> {
+    let permit = if !config.client.disable && !is_fast_probe(args) {
+        match daemon {
+            Some(dc) => dc.acquire_local_permit().await.ok(),
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let program = if !inherit_os_env {
         resolve_driver_path(rustc_path, cwd, client_env, false).unwrap_or_else(|| {
             if has_path_separator(rustc_path) && rustc_path.is_relative() {
@@ -635,6 +908,15 @@ async fn run_local_with_dag(
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
+    if let Some(ref p) = permit {
+        cmd.env_remove("MAKEFLAGS")
+            .env_remove("CARGO_MAKEFLAGS")
+            .env_remove("MFLAGS")
+            .env(
+                "CARGO_MAKEFLAGS",
+                format!("--jobserver-auth=fifo:{}", p.fifo_path().display()),
+            );
+    }
 
     let intercept_json =
         !config.client.disable && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested);
@@ -644,27 +926,50 @@ async fn run_local_with_dag(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
-            let status = cmd
-                .status()
-                .await
-                .with_context(|| format!("failed to execute local rustc {}", program.display()))?;
-            return Ok(WrapOutput {
-                exit_code: exit_code_from_status(status),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            });
+            let status_res = cmd.status().await;
+            return match status_res {
+                Ok(status) => {
+                    if let Some(p) = permit {
+                        p.release(status.signal().is_some()).await;
+                    }
+                    Ok(WrapOutput {
+                        exit_code: exit_code_from_status(status),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    })
+                }
+                Err(err) => {
+                    if let Some(p) = permit {
+                        p.release(false).await;
+                    }
+                    Err(err).with_context(|| {
+                        format!("failed to execute local rustc {}", program.display())
+                    })
+                }
+            };
         }
 
         cmd.stdin(Stdio::null());
-        let output = cmd
-            .output()
-            .await
-            .with_context(|| format!("failed to execute local rustc {}", program.display()))?;
-        return Ok(WrapOutput {
-            exit_code: exit_code_from_status(output.status),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        });
+        let output_res = cmd.output().await;
+        return match output_res {
+            Ok(output) => {
+                if let Some(p) = permit {
+                    p.release(output.status.signal().is_some()).await;
+                }
+                Ok(WrapOutput {
+                    exit_code: exit_code_from_status(output.status),
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                })
+            }
+            Err(err) => {
+                if let Some(p) = permit {
+                    p.release(false).await;
+                }
+                Err(err)
+                    .with_context(|| format!("failed to execute local rustc {}", program.display()))
+            }
+        };
     }
 
     let dep_entries = dag_ctx.and_then(pre_hash_direct_externs);
@@ -679,9 +984,16 @@ async fn run_local_with_dag(
             .stderr(Stdio::piped());
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to execute local rustc {}", program.display()))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(p) = permit {
+                p.release(false).await;
+            }
+            return Err(err)
+                .with_context(|| format!("failed to execute local rustc {}", program.display()));
+        }
+    };
 
     let mut stdout_guard = AbortTaskGuard(if !stream_stdio {
         let mut stdout_pipe = child.stdout.take().expect("stdout piped");
@@ -716,12 +1028,24 @@ async fn run_local_with_dag(
         }
     }
 
-    let status = child.wait().await?;
+    let status = match child.wait().await {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(p) = permit {
+                p.release(false).await;
+            }
+            return Err(err.into());
+        }
+    };
     let captured_stdout = match stdout_guard.0.as_mut() {
         Some(task) => task.await??,
         None => Vec::new(),
     };
     stdout_guard.0 = None;
+
+    if let Some(p) = permit {
+        p.release(status.signal().is_some()).await;
+    }
 
     Ok(WrapOutput {
         exit_code: exit_code_from_status(status),
@@ -1158,9 +1482,9 @@ fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-async fn finalize_remote_success(
-    cas_client: &CasServiceClient<Channel>,
+fn materialize_remote_outputs(
     result: &ActionResult,
+    output_blobs: &HashMap<String, Vec<u8>>,
     mapping: &PathMapping,
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
@@ -1169,15 +1493,26 @@ async fn finalize_remote_success(
     let mut staged: Vec<(PathBuf, Vec<u8>, bool, String, ArtifactKind)> =
         Vec::with_capacity(result.outputs.len());
 
-    // Download all outputs and verify every `.d` `# env-dep:` BEFORE persisting any file.
+    // Validate and rewrite every `.d` `# env-dep:` BEFORE persisting any file.
     for output in &result.outputs {
         let rel_path = validate_output_rel_path(&output.rel_path)?;
-        let mut data =
-            download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
-        if output.rel_path.ends_with(".d") {
-            data = rewrite_dep_info_and_verify_env(&data, mapping, client_env)
-                .map_err(MaterializeError::EnvDepMismatch)?;
+        let raw = output_blobs
+            .get(&output.digest)
+            .ok_or_else(|| MaterializeError::NotFound(output.digest.clone()))?;
+        if raw.len() as u64 != output.size_bytes {
+            return Err(MaterializeError::Other(anyhow::anyhow!(
+                "output blob {} size mismatch: expected {}, got {}",
+                output.digest,
+                output.size_bytes,
+                raw.len()
+            )));
         }
+        let data = if output.rel_path.ends_with(".d") {
+            rewrite_dep_info_and_verify_env(raw, mapping, client_env)
+                .map_err(MaterializeError::EnvDepMismatch)?
+        } else {
+            raw.clone()
+        };
         let kind = ArtifactKind::from_path(&rel_path);
         staged.push((
             rel_path,
@@ -1230,6 +1565,41 @@ async fn finalize_remote_success(
         stdout: result.stdout.clone(),
         stderr,
     })
+}
+
+async fn finalize_remote_success(
+    cas_client: &CasServiceClient<Channel>,
+    result: &ActionResult,
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+    dag_store: &DagStore,
+    direct_dep_entries: &[DepEntry],
+) -> Result<WrapOutput, MaterializeError> {
+    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    for output in &result.outputs {
+        if let Some(existing) = output_blobs.get(&output.digest) {
+            if existing.len() as u64 != output.size_bytes {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "duplicate output digest {} size mismatch: cached {} vs {}",
+                    output.digest,
+                    existing.len(),
+                    output.size_bytes
+                )));
+            }
+            continue;
+        }
+        let data = download_verified_blob(cas_client, &output.digest, output.size_bytes).await?;
+        output_blobs.insert(output.digest.clone(), data);
+    }
+
+    materialize_remote_outputs(
+        result,
+        &output_blobs,
+        mapping,
+        client_env,
+        dag_store,
+        direct_dep_entries,
+    )
 }
 
 #[cfg(test)]
@@ -1586,6 +1956,7 @@ mod tests {
             false,
             &dag_store,
             Some(&dag_ctx),
+            None,
         )
         .await
         .expect("run_local_with_dag should succeed");
@@ -1851,5 +2222,33 @@ mod tests {
         let _ = shutdown_tx.send(());
         let _ = worker_task.await;
         coord_task.abort();
+    }
+
+    #[test]
+    fn wrap_is_fast_probe_excludes_bare_verbose() {
+        assert!(is_fast_probe(&vec_args(&["-vV"])));
+        assert!(is_fast_probe(&vec_args(&["-Vv"])));
+        assert!(is_fast_probe(&vec_args(&["-V"])));
+        assert!(is_fast_probe(&vec_args(&["--version"])));
+        assert!(is_fast_probe(&vec_args(&["--print", "cfg"])));
+        assert!(is_fast_probe(&vec_args(&["--print=cfg"])));
+        assert!(is_fast_probe(&vec_args(&["--explain", "E0001"])));
+        assert!(is_fast_probe(&vec_args(&["--explain=E0001"])));
+        assert!(is_fast_probe(&vec_args(&["-h"])));
+        assert!(is_fast_probe(&vec_args(&["--help"])));
+        assert!(is_fast_probe(&vec_args(&["-C", "help"])));
+        assert!(is_fast_probe(&vec_args(&["-Chelp"])));
+        assert!(is_fast_probe(&vec_args(&["--codegen", "help"])));
+        assert!(is_fast_probe(&vec_args(&["--codegen=help"])));
+        assert!(is_fast_probe(&vec_args(&["-W", "help"])));
+        assert!(is_fast_probe(&vec_args(&["-Whelp"])));
+        assert!(is_fast_probe(&vec_args(&["-Z", "help"])));
+        assert!(is_fast_probe(&vec_args(&["-Zhelp"])));
+        assert!(is_fast_probe(&vec_args(&["-"])));
+
+        assert!(!is_fast_probe(&vec_args(&["-v", "lib.rs"])));
+        assert!(!is_fast_probe(&vec_args(&["--verbose", "lib.rs"])));
+        assert!(!is_fast_probe(&vec_args(&["--crate-type=rlib", "lib.rs"])));
+        assert!(!is_fast_probe(&vec_args(&["--", "-V"])));
     }
 }

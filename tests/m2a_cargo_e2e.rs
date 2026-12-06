@@ -1,9 +1,11 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::config::Config;
 use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
 use many_rusts::proto::execution_service_client::ExecutionServiceClient;
@@ -29,6 +31,9 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "MANY_RUSTS_NO_CACHE",
     "MANY_RUSTS_CONFIG",
     "MANY_RUSTS_WRAPPER_MODE",
+    "MANY_RUSTS_COLOCATED_WORKER",
+    "MANY_RUSTS_MAX_LOCAL_JOBS",
+    "MANY_RUSTS_MAX_CARGO_JOBS",
     "RUSTC_WORKSPACE_WRAPPER",
 ];
 
@@ -37,6 +42,7 @@ struct TestCluster {
     _worker_dir: TempDir,
     _client_dir: TempDir,
     client_data_dir: PathBuf,
+    daemon_socket: PathBuf,
     xdg_config_home: PathBuf,
     cargo_home: PathBuf,
     pin_stable_toolchain: bool,
@@ -47,8 +53,32 @@ struct TestCluster {
     worker_task: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
+fn send_sync_daemon_shutdown(socket_path: &Path) {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket_path) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let Ok(payload) = serde_json::to_vec(&DaemonRequest::Shutdown) else {
+        return;
+    };
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return;
+    };
+    if stream.write_all(&len.to_be_bytes()).is_err() {
+        return;
+    }
+    if stream.write_all(&payload).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+    let mut ack = [0u8; 64];
+    let _ = stream.read(&mut ack);
+}
+
 impl Drop for TestCluster {
     fn drop(&mut self) {
+        send_sync_daemon_shutdown(&self.daemon_socket);
         if let Some(tx) = self.worker_shutdown.take() {
             let _ = tx.send(());
         }
@@ -60,6 +90,11 @@ impl Drop for TestCluster {
 }
 
 impl TestCluster {
+    async fn shutdown(&self) {
+        let _ = DaemonClient::for_socket(&self.daemon_socket)
+            .shutdown()
+            .await;
+    }
     async fn status(&mut self) -> ClusterStatus {
         self.exec_client
             .get_cluster_status(GetClusterStatusRequest { host_triple: None })
@@ -98,6 +133,7 @@ impl TestCluster {
             .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_many-rusts"))
             .env("MANY_RUSTS_COORDINATOR", &self.coord_url)
             .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
+            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -135,6 +171,7 @@ async fn start_test_cluster() -> TestCluster {
     let client_dir = TempDir::new().unwrap();
 
     let client_data_dir = client_dir.path().join("data");
+    let daemon_socket = client_dir.path().join("daemon.sock");
     let xdg_config_home = client_dir.path().join("xdg_config");
     let cargo_home = client_dir.path().join("cargo_home");
     fs::create_dir_all(&client_data_dir).unwrap();
@@ -205,6 +242,7 @@ async fn start_test_cluster() -> TestCluster {
         _worker_dir: worker_dir,
         _client_dir: client_dir,
         client_data_dir,
+        daemon_socket,
         xdg_config_home,
         cargo_home,
         pin_stable_toolchain,
@@ -321,6 +359,7 @@ async fn e2e_cargo_workspace_release_build_and_cache_hit() {
         "expected action_cache_hits >= 2, got {}",
         st2.action_cache_hits
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -385,6 +424,7 @@ pub fn build_tag() -> &'static str {
 
     let app_bin = ws.path().join("target/release/app");
     assert_eq!(run_binary_stdout(&app_bin).await, "from-build-rs:1337");
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -442,6 +482,7 @@ pub fn answer(_input: TokenStream) -> TokenStream {
 
     let app_bin = ws.path().join("target/release/app");
     assert_eq!(run_binary_stdout(&app_bin).await, "macro:99");
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -463,6 +504,7 @@ async fn e2e_cargo_incremental_dev_preserves_freshness() {
         !stderr2.contains("Compiling "),
         "expected 0 recompiles on second dev build, got stderr:\n{stderr2}"
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -482,6 +524,7 @@ async fn e2e_cargo_check_remote_on_bin() {
         "expected action_cache_entries >= 3 (core_lib, mid_lib, app check), got {}",
         st.action_cache_entries
     );
+    cluster.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -538,4 +581,5 @@ async fn e2e_cargo_option_env_mismatch_falls_back_cleanly() {
         !stderr2.contains("Compiling "),
         "expected second build to stay fresh (no dirty loop), got stderr:\n{stderr2}"
     );
+    cluster.shutdown().await;
 }
