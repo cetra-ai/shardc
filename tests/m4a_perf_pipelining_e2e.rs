@@ -623,6 +623,7 @@ async fn e2e_m4a_inline_small_blobs_and_hot_cache_hit() {
         )
         .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
         .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
         .output()
         .await
         .unwrap();
@@ -661,6 +662,7 @@ async fn e2e_m4a_inline_small_blobs_and_hot_cache_hit() {
         )
         .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
         .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
         .output()
         .await
         .unwrap();
@@ -955,6 +957,7 @@ async fn e2e_m4a_pipelined_metadata_arrives_before_completed_and_cancels_hedge()
         .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .unwrap();
 

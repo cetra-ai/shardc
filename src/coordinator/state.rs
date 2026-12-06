@@ -659,6 +659,9 @@ fn recompute_throughput_factors(inner: &mut RegistryInner) {
         .values()
         .filter(|w| w.job_ms_ewma.is_some())
         .count();
+    if sampled_count == 0 {
+        inner.cluster_job_ms_ewma = None;
+    }
     let cluster_ewma = inner
         .cluster_job_ms_ewma
         .filter(|v| v.is_finite() && *v > 0.0);

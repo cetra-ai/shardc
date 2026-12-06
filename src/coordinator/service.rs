@@ -251,18 +251,16 @@ impl CasService for CasServiceImpl {
         let digest = request.into_inner().digest;
         CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
 
-        let cached_chunks = self.state.hot_cache.get(&digest).and_then(|chunks| {
-            if self
-                .state
-                .cas
-                .touch_if_present(&CasBlobKey::new(digest.clone(), false))
-            {
-                Some(chunks)
-            } else {
-                self.state.hot_cache.remove(&digest);
-                None
-            }
-        });
+        let cached_chunks = if self
+            .state
+            .cas
+            .touch_if_present(&CasBlobKey::new(digest.clone(), false))
+        {
+            self.state.hot_cache.get(&digest)
+        } else {
+            self.state.hot_cache.remove(&digest);
+            None
+        };
 
         let chunks = match cached_chunks {
             Some(chunks) => chunks,
@@ -2604,12 +2602,15 @@ mod tests {
             .unwrap();
         assert!(!coord.state.cas.contains_and_touch(&CasBlobKey::new(&da, false)));
 
-        // DownloadBlob for evicted da must detect stale hot_cache, remove it, and return NotFound.
+        // DownloadBlob for evicted da must detect stale hot_cache, remove it, and return NotFound
+        // without incrementing hot_cache hits.
+        let hits_before_evicted = coord.state.hot_cache.stats().hits;
         let err = cas
             .download_blob(DownloadBlobRequest { digest: da.clone() })
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::NotFound);
+        assert_eq!(coord.state.hot_cache.stats().hits, hits_before_evicted);
         assert!(coord.state.hot_cache.get(&da).is_none());
 
         // 2. Inline inputs & inline outputs end-to-end on Execute + GetActionResult.
