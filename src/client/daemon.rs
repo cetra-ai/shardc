@@ -20,7 +20,8 @@ use tonic::transport::{Channel, Endpoint};
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks, encode_inline_blob};
 use crate::client::cache::{
-    CachedToolchainProbe, FileHashCache, ProbeCache, prune_expired_dag_files,
+    CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, FileHashCache, ProbeCache,
+    prune_expired_dag_files,
 };
 use crate::config::Config;
 use crate::jobserver::{EpochJobserver, JobserverLease};
@@ -65,6 +66,12 @@ pub enum DaemonRequest {
         request: SerializedExecuteRequest,
         input_blob_paths: HashMap<String, PathBuf>,
         colocated_worker: bool,
+        #[serde(default)]
+        crate_time_key: Option<String>,
+    },
+    RecordCrateTime {
+        key: String,
+        duration_ms: u64,
     },
     GetClusterStatus {
         coordinator_url: String,
@@ -112,7 +119,9 @@ pub enum DaemonResponse {
         json_artifact_line: Vec<u8>,
     },
     ExecuteRemoteSpillover,
+    ExecuteRemoteEstimate { estimated_duration_ms: u64 },
     ExecuteRemoteResult { outcome: RemoteDaemonOutcomeWire },
+    CrateTimeRecorded,
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
     ShutdownAck,
     Error { message: String },
@@ -130,6 +139,7 @@ pub struct PipelinedMetadataDelivery {
 pub enum ExecuteRemoteStreamEvent {
     PipelinedMetadata(PipelinedMetadataDelivery),
     SlowSpillover,
+    EstimatedDuration(u64),
 }
 
 #[derive(Debug)]
@@ -378,6 +388,7 @@ struct DaemonState {
     normal_permit_waiters: Arc<AtomicUsize>,
     speculative_notify: Arc<Notify>,
     known_remote_digests: std::sync::Mutex<HashMap<String, HashSet<String>>>,
+    crate_times: Arc<CrateTimeStore>,
 }
 
 impl DaemonState {
@@ -711,6 +722,7 @@ pub async fn run_daemon_with_shutdown(
         normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
         speculative_notify: Arc::new(Notify::new()),
         known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+        crate_times: CrateTimeStore::open(config.client_crate_times_path()),
     });
 
     let tick_interval = idle_timeout
@@ -718,6 +730,10 @@ pub async fn run_daemon_with_shutdown(
         .max(Duration::from_millis(25));
     let mut idle_tick = tokio::time::interval(tick_interval);
     idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut flush_tick = tokio::time::interval(Duration::from_secs(5));
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    flush_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -762,8 +778,15 @@ pub async fn run_daemon_with_shutdown(
                     }
                 }
             }
+            _ = flush_tick.tick() => {
+                let ct = Arc::clone(&state.crate_times);
+                let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
+            }
         }
     }
+
+    let ct = Arc::clone(&state.crate_times);
+    let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
 
     Ok(())
 }
@@ -947,6 +970,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             request,
             input_blob_paths,
             colocated_worker,
+            crate_time_key,
         } => {
             let mut exec_req = match ExecuteRequest::decode(request.prost_bytes.as_slice()) {
                 Ok(r) => r,
@@ -961,6 +985,23 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     return Ok(());
                 }
             };
+            let estimated_duration_ms = crate_time_key
+                .as_deref()
+                .and_then(|k| state.crate_times.estimate_ms(k))
+                .unwrap_or(0);
+            exec_req.estimated_duration_ms = estimated_duration_ms;
+            if estimated_duration_ms > 0
+                && write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::ExecuteRemoteEstimate {
+                        estimated_duration_ms,
+                    },
+                )
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
             let local_claim = if colocated_worker {
                 exec_req.local_idle_slots = 0;
                 exec_req.local_speed_score = 0.0;
@@ -1024,6 +1065,19 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                                 return Ok(());
                             }
                         }
+                        Some(ExecuteRemoteStreamEvent::EstimatedDuration(estimated_duration_ms)) => {
+                            if write_json_frame(
+                                &mut write_half,
+                                &DaemonResponse::ExecuteRemoteEstimate {
+                                    estimated_duration_ms,
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return Ok(());
+                            }
+                        }
                         None => {
                             event_closed = true;
                         }
@@ -1040,7 +1094,15 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     result,
                     output_blobs,
                     from_action_cache,
+                    remote_duration_ms,
                 }) => {
+                    if !from_action_cache
+                        && result.exit_code == 0
+                        && remote_duration_ms >= CRATE_TIME_MIN_SAMPLE_MS
+                        && let Some(ref key) = crate_time_key
+                    {
+                        state.crate_times.record(key, remote_duration_ms);
+                    }
                     let output_blob_count = u32::try_from(output_blobs.len())
                         .context("output blob count exceeds u32::MAX")?;
                     let resp = DaemonResponse::ExecuteRemoteResult {
@@ -1064,6 +1126,11 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     write_json_frame(&mut write_half, &resp).await?;
                 }
             }
+        }
+
+        DaemonRequest::RecordCrateTime { key, duration_ms } => {
+            state.crate_times.record(&key, duration_ms);
+            write_json_frame(&mut write_half, &DaemonResponse::CrateTimeRecorded).await?;
         }
 
         DaemonRequest::GetClusterStatus {
@@ -1119,6 +1186,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
         }
 
         DaemonRequest::Shutdown => {
+            let ct = Arc::clone(&state.crate_times);
+            let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
             let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
             let _ = state.rpc_shutdown_tx.send(true);
         }
@@ -1132,6 +1201,7 @@ enum RemotePipelineOutcome {
         result: ActionResult,
         output_blobs: HashMap<String, Vec<u8>>,
         from_action_cache: bool,
+        remote_duration_ms: u64,
     },
     Fallback {
         reason: String,
@@ -1348,6 +1418,7 @@ async fn execute_remote_pipeline(
                                     result,
                                     output_blobs,
                                     from_action_cache: true,
+                                    remote_duration_ms: 0,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -1605,6 +1676,7 @@ async fn execute_remote_pipeline(
                                     result,
                                     output_blobs,
                                     from_action_cache: false,
+                                    remote_duration_ms: ev.remote_duration_ms,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -1635,6 +1707,7 @@ async fn execute_remote_pipeline(
                             result,
                             output_blobs: HashMap::new(),
                             from_action_cache: false,
+                            remote_duration_ms: ev.remote_duration_ms,
                         };
                     }
                 }
@@ -2243,6 +2316,7 @@ impl DaemonClient {
             input_blob_paths,
             colocated_worker,
             None,
+            None,
         )
         .await
     }
@@ -2253,6 +2327,7 @@ impl DaemonClient {
         req: &ExecuteRequest,
         input_blob_paths: &HashMap<String, PathBuf>,
         colocated_worker: bool,
+        crate_time_key: Option<&str>,
         on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
@@ -2272,6 +2347,7 @@ impl DaemonClient {
                 },
                 input_blob_paths: input_blob_paths.clone(),
                 colocated_worker,
+                crate_time_key: crate_time_key.map(ToOwned::to_owned),
             },
         )
         .await?;
@@ -2306,6 +2382,17 @@ impl DaemonClient {
                         let _ = tx.send(ExecuteRemoteStreamEvent::SlowSpillover).await;
                     }
                 }
+                DaemonResponse::ExecuteRemoteEstimate {
+                    estimated_duration_ms,
+                } => {
+                    if let Some(ref tx) = on_event {
+                        let _ = tx
+                            .send(ExecuteRemoteStreamEvent::EstimatedDuration(
+                                estimated_duration_ms,
+                            ))
+                            .await;
+                    }
+                }
                 DaemonResponse::ExecuteRemoteResult { outcome } => match outcome {
                     RemoteDaemonOutcomeWire::Completed {
                         result,
@@ -2332,6 +2419,30 @@ impl DaemonClient {
                 DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
                 other => anyhow::bail!("unexpected daemon response: {other:?}"),
             }
+        }
+    }
+
+    pub async fn record_crate_time(&self, key: &str, duration_ms: u64) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::RecordCrateTime {
+                key: key.to_string(),
+                duration_ms,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::CrateTimeRecorded => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
     }
 
@@ -2868,6 +2979,7 @@ esac
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -2934,6 +3046,7 @@ esac
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -3074,6 +3187,7 @@ esac
             normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
+            crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -3250,6 +3364,7 @@ esac
             rustup_toolchain_hint: None,
             local_speed_score: 0.0,
             inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -3268,6 +3383,7 @@ esac
                 result,
                 output_blobs,
                 from_action_cache,
+                ..
             } => {
                 assert_eq!(result.exit_code, 0);
                 assert!(!from_action_cache);

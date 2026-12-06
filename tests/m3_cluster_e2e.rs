@@ -515,6 +515,7 @@ fn make_rs_request(
         rustup_toolchain_hint: rustup_toolchain_hint.map(ToString::to_string),
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
+        estimated_duration_ms: 0,
     }
 }
 

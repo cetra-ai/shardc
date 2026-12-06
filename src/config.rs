@@ -244,6 +244,12 @@ impl Config {
         self.resolved_data_dir().join("client").join("dag")
     }
 
+    pub fn client_crate_times_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join("crate_times.json")
+    }
+
     pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf> {
         let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         self.resolved_daemon_socket_with_env(xdg_runtime_dir.as_deref(), Path::new("/tmp"))
@@ -387,6 +393,10 @@ mod tests {
         assert_eq!(
             cfg.client_dag_dir(),
             PathBuf::from("/var/lib/many-rusts/client/dag")
+        );
+        assert_eq!(
+            cfg.client_crate_times_path(),
+            PathBuf::from("/var/lib/many-rusts/client/crate_times.json")
         );
 
         cfg.worker.work_dir = Some(PathBuf::from("/nvme/work"));

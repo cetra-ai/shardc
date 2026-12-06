@@ -400,13 +400,34 @@ impl CoordinatorState {
                 let fast_enough: Vec<&WorkerSessionEntry> = free_candidates
                     .iter()
                     .copied()
-                    .filter(|w| !w.has_calibrated_speed || worker_effective_speed(w) >= threshold)
+                    .filter(|w| {
+                        (!w.has_calibrated_speed || worker_effective_speed(w) >= threshold)
+                            && (req.estimated_duration_ms == 0
+                                || !w.has_calibrated_speed
+                                || w.last_rtt_ms <= 0.0
+                                || (req.estimated_duration_ms as f64) >= 2.0 * w.last_rtt_ms)
+                    })
                     .collect();
                 if !fast_enough.is_empty() {
                     pick_best(&fast_enough).expect("fast_enough non-empty")
                 } else {
                     let best_id = pick_best(&free_candidates).expect("free_candidates non-empty");
                     let chosen = inner.workers.get(&best_id).expect("chosen worker exists");
+                    let speed_ok = !chosen.has_calibrated_speed
+                        || worker_effective_speed(chosen) >= threshold;
+                    if speed_ok
+                        && req.estimated_duration_ms > 0
+                        && chosen.has_calibrated_speed
+                        && chosen.last_rtt_ms > 0.0
+                        && (req.estimated_duration_ms as f64) < 2.0 * chosen.last_rtt_ms
+                    {
+                        return AssignDecision::PreferLocal(format!(
+                            "local cores idle and short crate (est_ms={} < 2 * rtt_ms={:.1}ms on {})",
+                            req.estimated_duration_ms,
+                            chosen.last_rtt_ms,
+                            chosen.worker_id,
+                        ));
+                    }
                     return AssignDecision::PreferLocal(format!(
                         "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
                         req.local_speed_score,

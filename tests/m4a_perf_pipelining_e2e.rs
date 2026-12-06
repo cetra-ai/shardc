@@ -528,6 +528,7 @@ fn make_rs_request(coord: &TestCoordinator, src: &[u8], no_cache: bool) -> Execu
         rustup_toolchain_hint: None,
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
+        estimated_duration_ms: 0,
     }
 }
 

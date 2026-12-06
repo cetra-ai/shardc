@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -17,8 +17,8 @@ use tonic::transport::{Channel, Endpoint};
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
-    Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, expand_response_files,
-    lexical_normalize,
+    Classification, ClassifiedRemote, DagLocalContext, classify_rustc_args, crate_time_key,
+    expand_response_files, lexical_normalize,
 };
 use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
 use crate::client::daemon::{
@@ -169,6 +169,7 @@ pub async fn run_wrap(
             None,
             None,
             None,
+            None,
         )
         .await?
     } else {
@@ -189,6 +190,7 @@ pub async fn run_wrap(
                 &dag_store,
                 None,
                 daemon.as_ref(),
+                None,
                 None,
             )
             .await?
@@ -323,6 +325,7 @@ async fn run_wrap_inner(
             None,
             None,
             None,
+            None,
         )
         .await;
     }
@@ -375,6 +378,7 @@ async fn run_wrap_inner(
                 dag_ctx_opt,
                 daemon,
                 None,
+                None,
             )
             .await;
         }
@@ -407,6 +411,7 @@ async fn run_wrap_inner(
                     Some(&fallback_dag_ctx),
                     daemon,
                     None,
+                    None,
                 )
                 .await;
             }
@@ -426,6 +431,7 @@ async fn run_wrap_inner(
                         &dag_store,
                         Some(&fallback_dag_ctx),
                         daemon,
+                        None,
                         None,
                     )
                     .await;
@@ -447,6 +453,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 Some(&fallback_dag_ctx),
                 daemon,
+                None,
                 None,
             )
             .await;
@@ -480,6 +487,7 @@ async fn run_wrap_inner(
             Some(&fallback_dag_ctx),
             daemon,
             None,
+            None,
         )
         .await;
     };
@@ -501,6 +509,7 @@ async fn run_wrap_inner(
             &dag_store,
             Some(&fallback_dag_ctx),
             daemon,
+            None,
             None,
         )
         .await;
@@ -539,6 +548,7 @@ async fn run_wrap_inner(
             Some(&fallback_dag_ctx),
             daemon,
             None,
+            None,
         )
         .await;
     };
@@ -560,6 +570,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 Some(&fallback_dag_ctx),
                 daemon,
+                None,
                 None,
             )
             .await;
@@ -595,6 +606,14 @@ async fn run_wrap_inner(
         .target_triple
         .clone()
         .unwrap_or_else(|| toolchain.host_triple.clone());
+    let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
+        crate_time_key(
+            name,
+            &classified.opt_level,
+            &target_triple,
+            classified.is_metadata_only,
+        )
+    });
 
     let req = ExecuteRequest {
         protocol_version: PROTOCOL_VERSION,
@@ -616,6 +635,7 @@ async fn run_wrap_inner(
             .cloned(),
         local_speed_score: 0.0,
         inline_inputs: Vec::new(),
+        estimated_duration_ms: 0,
     };
 
     let mut dep_dirs: Vec<(usize, PathBuf)> = classified
@@ -663,6 +683,7 @@ async fn run_wrap_inner(
                 &req,
                 &collected.blob_paths,
                 config.client.colocated_worker,
+                crate_time_key.as_deref(),
                 Some(stream_tx),
             ));
             let mut hedge_fut = Box::pin(run_speculative_local(
@@ -709,6 +730,7 @@ async fn run_wrap_inner(
                                     }
                                 }
                             }
+                            Some(ExecuteRemoteStreamEvent::EstimatedDuration(_)) => {}
                             None => {
                                 stream_closed = true;
                             }
@@ -740,21 +762,33 @@ async fn run_wrap_inner(
                                 && hedge_started.load(Ordering::Acquire)
                             {
                                 match (&mut hedge_fut).await {
-                                    Ok(spec_res) => match promote_speculative_result(
-                                        spec_res,
-                                        &mapping.emit_root,
-                                        &dag_store,
-                                        &resolved_deps.direct_dep_entries,
-                                    ) {
-                                        Ok(out) => break Some(out),
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                error = %err,
-                                                "failed to promote speculative local outputs; falling back locally"
-                                            );
-                                            break None;
+                                    Ok(spec_res) => {
+                                        let spec_duration_ms = spec_res.duration_ms;
+                                        match promote_speculative_result(
+                                            spec_res,
+                                            &mapping.emit_root,
+                                            &dag_store,
+                                            &resolved_deps.direct_dep_entries,
+                                        ) {
+                                            Ok(out) => {
+                                                if out.exit_code == 0
+                                                    && let Some(ref key) = crate_time_key
+                                                {
+                                                    let _ = dc
+                                                        .record_crate_time(key, spec_duration_ms)
+                                                        .await;
+                                                }
+                                                break Some(out);
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "failed to promote speculative local outputs; falling back locally"
+                                                );
+                                                break None;
+                                            }
                                         }
-                                    },
+                                    }
                                     Err(err) => {
                                         tracing::debug!(
                                             error = %err,
@@ -779,13 +813,22 @@ async fn run_wrap_inner(
                         match hedge_res {
                             Ok(spec_res) => {
                                 drop(remote_fut);
+                                let spec_duration_ms = spec_res.duration_ms;
                                 match promote_speculative_result(
                                     spec_res,
                                     &mapping.emit_root,
                                     &dag_store,
                                     &resolved_deps.direct_dep_entries,
                                 ) {
-                                    Ok(out) => break Some(out),
+                                    Ok(out) => {
+                                        if out.exit_code == 0
+                                            && let Some(ref key) = crate_time_key
+                                        {
+                                            let _ =
+                                                dc.record_crate_time(key, spec_duration_ms).await;
+                                        }
+                                        break Some(out);
+                                    }
                                     Err(err) => {
                                         tracing::warn!(
                                             error = %err,
@@ -811,6 +854,7 @@ async fn run_wrap_inner(
                 &req,
                 &collected.blob_paths,
                 config.client.colocated_worker,
+                crate_time_key.as_deref(),
                 Some(stream_tx),
             ));
             loop {
@@ -832,6 +876,7 @@ async fn run_wrap_inner(
                                     pipelined_emitted = Some(emitted);
                                 }
                             }
+                            Some(ExecuteRemoteStreamEvent::EstimatedDuration(_)) => {}
                             None => {
                                 stream_closed = true;
                             }
@@ -877,6 +922,7 @@ async fn run_wrap_inner(
             Some(&fallback_dag_ctx),
             daemon,
             suppress_emitted_metadata_path,
+            crate_time_key.as_deref(),
         )
         .await;
     }
@@ -911,6 +957,7 @@ async fn run_wrap_inner(
                 Some(&fallback_dag_ctx),
                 daemon,
                 None,
+                None,
             )
             .await
         }
@@ -927,6 +974,7 @@ async fn run_wrap_inner(
                 &dag_store,
                 Some(&fallback_dag_ctx),
                 daemon,
+                None,
                 None,
             )
             .await
@@ -1292,6 +1340,7 @@ struct SpeculativeCompileResult {
     exit_code: i32,
     stdout: Vec<u8>,
     stderr_raw: Vec<u8>,
+    duration_ms: u64,
 }
 
 fn promote_speculative_result(
@@ -1486,6 +1535,7 @@ async fn run_speculative_local(
         });
     }
 
+    let compile_started = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -1529,7 +1579,7 @@ async fn run_speculative_local(
         res = child.wait() => SpeculativeWaitBranch::Exited(res),
     };
 
-    let status = match wait_branch {
+    let (status, duration_ms) = match wait_branch {
         SpeculativeWaitBranch::Cancelled => {
             if let Some(p) = pid
                 && p > 0
@@ -1552,6 +1602,8 @@ async fn run_speculative_local(
             return Err(err.into());
         }
         SpeculativeWaitBranch::Exited(Ok(status)) => {
+            let duration_ms =
+                u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             pg_guard.disarm_process();
             let signal_killed = status.signal().is_some();
             permit.release(signal_killed).await;
@@ -1560,7 +1612,7 @@ async fn run_speculative_local(
                 drop(staging_dir);
                 anyhow::bail!("speculative local rustc terminated by signal");
             }
-            status
+            (status, duration_ms)
         }
     };
 
@@ -1600,6 +1652,7 @@ async fn run_speculative_local(
         exit_code: exit_code_from_status(status),
         stdout,
         stderr_raw,
+        duration_ms,
     })
 }
 
@@ -1806,6 +1859,7 @@ async fn run_local_with_dag(
     dag_ctx: Option<&DagLocalContext>,
     daemon: Option<&DaemonClient>,
     suppress_emitted_metadata_path: Option<&str>,
+    crate_time_key: Option<&str>,
 ) -> anyhow::Result<WrapOutput> {
     let intercept_json = (!config.client.disable
         && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested))
@@ -1848,6 +1902,7 @@ async fn run_local_with_dag(
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
+            let compile_started = Instant::now();
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
@@ -1861,11 +1916,19 @@ async fn run_local_with_dag(
             };
             return match child.wait().await {
                 Ok(status) => {
+                    let compile_ms =
+                        u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if let Some(p) = permit {
                         p.release(status.signal().is_some()).await;
                     }
+                    let exit_code = exit_code_from_status(status);
+                    if exit_code == 0
+                        && let (Some(dc), Some(key)) = (daemon, crate_time_key)
+                    {
+                        let _ = dc.record_crate_time(key, compile_ms).await;
+                    }
                     Ok(WrapOutput {
-                        exit_code: exit_code_from_status(status),
+                        exit_code,
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                     })
@@ -1884,6 +1947,7 @@ async fn run_local_with_dag(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let compile_started = Instant::now();
         let child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
@@ -1897,11 +1961,19 @@ async fn run_local_with_dag(
         };
         return match child.wait_with_output().await {
             Ok(output) => {
+                let compile_ms =
+                    u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Some(p) = permit {
                     p.release(output.status.signal().is_some()).await;
                 }
+                let exit_code = exit_code_from_status(output.status);
+                if exit_code == 0
+                    && let (Some(dc), Some(key)) = (daemon, crate_time_key)
+                {
+                    let _ = dc.record_crate_time(key, compile_ms).await;
+                }
                 Ok(WrapOutput {
-                    exit_code: exit_code_from_status(output.status),
+                    exit_code,
                     stdout: output.stdout,
                     stderr: output.stderr,
                 })
@@ -1926,6 +1998,7 @@ async fn run_local_with_dag(
             .stderr(Stdio::piped());
     }
 
+    let compile_started = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -1975,12 +2048,14 @@ async fn run_local_with_dag(
         }
     }
 
-    let status = match child.wait().await {
+    let (status, compile_ms) = match child.wait().await {
         Ok(s) => {
+            let compile_ms =
+                u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if let Some(p) = permit {
                 p.release(s.signal().is_some()).await;
             }
-            s
+            (s, compile_ms)
         }
         Err(err) => {
             if let Some(p) = permit {
@@ -1995,8 +2070,15 @@ async fn run_local_with_dag(
     };
     stdout_guard.0 = None;
 
+    let exit_code = exit_code_from_status(status);
+    if exit_code == 0
+        && let (Some(dc), Some(key)) = (daemon, crate_time_key)
+    {
+        let _ = dc.record_crate_time(key, compile_ms).await;
+    }
+
     Ok(WrapOutput {
-        exit_code: exit_code_from_status(status),
+        exit_code,
         stdout: captured_stdout,
         stderr: captured_stderr,
     })
@@ -2962,6 +3044,7 @@ mod tests {
             false,
             &dag_store,
             Some(&dag_ctx),
+            None,
             None,
             None,
         )

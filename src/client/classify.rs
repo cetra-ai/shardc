@@ -39,6 +39,7 @@ pub struct ClassifiedRemote {
     pub cargo_target_dir: Option<PathBuf>,
     pub target_triple: Option<String>,
     pub crate_name: Option<String>,
+    pub opt_level: String,
     pub is_metadata_only: bool,
     pub is_proc_macro_crate: bool,
     pub json_artifacts_requested: bool,
@@ -284,6 +285,26 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
     )
 }
 
+pub fn crate_time_key(
+    crate_name: &str,
+    opt_level: &str,
+    target_triple: &str,
+    is_metadata_only: bool,
+) -> String {
+    let mode = if is_metadata_only { "check" } else { "build" };
+    format!("{crate_name}|{opt_level}|{target_triple}|{mode}")
+}
+
+fn maybe_update_opt_level(val: &str, opt_level: &mut String) {
+    if let Some(lvl) = val
+        .strip_prefix("opt-level=")
+        .or_else(|| val.strip_prefix("opt_level="))
+        && !lvl.is_empty()
+    {
+        *opt_level = lvl.to_string();
+    }
+}
+
 fn check_codegen_value(val: &str) -> bool {
     let (key, opt_rhs) = val
         .split_once('=')
@@ -396,6 +417,7 @@ pub fn classify_rustc_args(
     let mut emit_kinds: Vec<String> = Vec::new();
     let mut target_triple: Option<String> = None;
     let mut crate_name: Option<String> = None;
+    let mut opt_level = "0".to_string();
     let mut saw_out_dir = false;
     let mut input_rs_abs: Option<PathBuf> = None;
     let mut input_rs_arg_idx: Option<usize> = None;
@@ -569,6 +591,7 @@ pub fn classify_rustc_args(
             if !check_codegen_value(val) {
                 local_only!("unsupported codegen flag");
             }
+            maybe_update_opt_level(val, &mut opt_level);
             normalized_args.push(arg.clone());
             normalized_args.push(val.clone());
             i += 2;
@@ -578,6 +601,7 @@ pub fn classify_rustc_args(
             if val.is_empty() || !check_codegen_value(val) {
                 local_only!("unsupported codegen flag");
             }
+            maybe_update_opt_level(val, &mut opt_level);
             normalized_args.push(arg.clone());
             i += 1;
             continue;
@@ -586,6 +610,7 @@ pub fn classify_rustc_args(
             if val.is_empty() || !check_codegen_value(val) {
                 local_only!("unsupported codegen flag");
             }
+            maybe_update_opt_level(val, &mut opt_level);
             normalized_args.push(arg.clone());
             i += 1;
             continue;
@@ -936,6 +961,9 @@ pub fn classify_rustc_args(
         }
 
         if arg.starts_with('-') {
+            if arg == "-O" {
+                opt_level = "2".to_string();
+            }
             normalized_args.push(arg.clone());
             i += 1;
             continue;
@@ -1017,6 +1045,7 @@ pub fn classify_rustc_args(
         cargo_target_dir: cargo_target_dir_norm,
         target_triple,
         crate_name,
+        opt_level,
         is_metadata_only,
         is_proc_macro_crate: dag_ctx.is_proc_macro_crate,
         json_artifacts_requested: dag_ctx.json_artifacts_requested,
@@ -1441,5 +1470,54 @@ mod tests {
             }
             Classification::RemoteEligible(_) => panic!("expected LocalOnly"),
         }
+    }
+
+    #[test]
+    fn classify_extracts_opt_level_variants() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        fs::write(cwd.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let cases: &[(&[&str], &str)] = &[
+            (&["--crate-name", "c", "--crate-type", "rlib", "lib.rs"], "0"),
+            (&["--crate-name", "c", "--crate-type", "rlib", "-O", "lib.rs"], "2"),
+            (
+                &["--crate-name", "c", "--crate-type", "rlib", "-C", "opt-level=3", "lib.rs"],
+                "3",
+            ),
+            (
+                &["--crate-name", "c", "--crate-type", "rlib", "-Copt-level=s", "lib.rs"],
+                "s",
+            ),
+            (
+                &["--crate-name", "c", "--crate-type", "rlib", "--codegen=opt_level=z", "lib.rs"],
+                "z",
+            ),
+            (
+                &["--crate-name", "c", "--crate-type", "rlib", "-O", "--codegen", "opt-level=1", "lib.rs"],
+                "1",
+            ),
+        ];
+
+        for (raw_args, expected_opt) in cases {
+            let args = s(raw_args);
+            match classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(c) => {
+                    assert_eq!(c.opt_level, *expected_opt, "args={raw_args:?}");
+                }
+                Classification::LocalOnly { reason, .. } => {
+                    panic!("expected RemoteEligible for {raw_args:?}, got LocalOnly: {reason}");
+                }
+            }
+        }
+
+        assert_eq!(
+            crate_time_key("serde", "3", "x86_64-unknown-linux-gnu", false),
+            "serde|3|x86_64-unknown-linux-gnu|build"
+        );
+        assert_eq!(
+            crate_time_key("serde", "0", "x86_64-unknown-linux-gnu", true),
+            "serde|0|x86_64-unknown-linux-gnu|check"
+        );
     }
 }

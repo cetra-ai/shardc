@@ -120,6 +120,7 @@ mod tests {
             rustc_commit_date: "2025-02-17".to_string(),
             local_speed_score: 0.0,
             inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
         }
     }
 
@@ -155,6 +156,7 @@ mod tests {
             is_zstd: false,
             raw_len: 0,
         }];
+        req2.estimated_duration_ms = 12_345;
 
         assert_eq!(compute_action_key(&req1), compute_action_key(&req2));
     }

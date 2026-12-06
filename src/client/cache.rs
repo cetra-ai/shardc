@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
@@ -561,6 +561,174 @@ pub fn prune_expired_dag_files(dag_dir: &Path, max_age: Duration) -> usize {
     deleted
 }
 
+pub const CRATE_TIME_MAX_ENTRIES: usize = 4096;
+pub const CRATE_TIME_MIN_SAMPLE_MS: u64 = 10;
+pub const CRATE_TIME_MAX_SAMPLE_MS: u64 = 600_000;
+const CRATE_TIME_ALPHA: f64 = 0.35;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CrateTimeEntry {
+    pub ewma_ms: f64,
+    pub samples: u32,
+    pub last_updated_unix_secs: u64,
+}
+
+struct CrateTimeInner {
+    entries: BTreeMap<String, CrateTimeEntry>,
+    write_gen: u64,
+    flushed_gen: u64,
+}
+
+pub struct CrateTimeStore {
+    path: PathBuf,
+    inner: Mutex<CrateTimeInner>,
+    flush_lock: Mutex<()>,
+}
+
+fn evict_oldest_crate_time_entries(
+    entries: &mut BTreeMap<String, CrateTimeEntry>,
+    max_entries: usize,
+) {
+    while entries.len() > max_entries {
+        let Some(oldest_key) = entries
+            .iter()
+            .min_by(|(ka, va), (kb, vb)| {
+                va.last_updated_unix_secs
+                    .cmp(&vb.last_updated_unix_secs)
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        entries.remove(&oldest_key);
+    }
+}
+
+impl CrateTimeStore {
+    pub fn open(path: PathBuf) -> Arc<Self> {
+        let entries = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, CrateTimeEntry>>(&bytes) {
+                Ok(mut parsed) => {
+                    parsed.retain(|k, v| !k.is_empty() && v.ewma_ms.is_finite() && v.ewma_ms > 0.0);
+                    evict_oldest_crate_time_entries(&mut parsed, CRATE_TIME_MAX_ENTRIES);
+                    parsed
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring corrupt crate_times.json"
+                    );
+                    BTreeMap::new()
+                }
+            },
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read crate_times.json"
+                    );
+                }
+                BTreeMap::new()
+            }
+        };
+
+        Arc::new(Self {
+            path,
+            inner: Mutex::new(CrateTimeInner {
+                entries,
+                write_gen: 0,
+                flushed_gen: 0,
+            }),
+            flush_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn estimate_ms(&self, key: &str) -> Option<u64> {
+        let inner = self.inner.lock().expect("crate_times inner mutex poisoned");
+        let entry = inner.entries.get(key)?;
+        if !entry.ewma_ms.is_finite() || entry.ewma_ms <= 0.0 {
+            return None;
+        }
+        Some(
+            entry
+                .ewma_ms
+                .round()
+                .clamp(1.0, CRATE_TIME_MAX_SAMPLE_MS as f64) as u64,
+        )
+    }
+
+    pub fn record(&self, key: &str, duration_ms: u64) {
+        if key.is_empty() || duration_ms < CRATE_TIME_MIN_SAMPLE_MS {
+            return;
+        }
+        let sample = duration_ms.min(CRATE_TIME_MAX_SAMPLE_MS) as f64;
+        let now_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut inner = self.inner.lock().expect("crate_times inner mutex poisoned");
+        match inner.entries.get_mut(key) {
+            Some(entry) => {
+                entry.ewma_ms =
+                    entry.ewma_ms * (1.0 - CRATE_TIME_ALPHA) + sample * CRATE_TIME_ALPHA;
+                entry.samples = entry.samples.saturating_add(1);
+                entry.last_updated_unix_secs = now_secs;
+            }
+            None => {
+                inner.entries.insert(
+                    key.to_string(),
+                    CrateTimeEntry {
+                        ewma_ms: sample,
+                        samples: 1,
+                        last_updated_unix_secs: now_secs,
+                    },
+                );
+            }
+        }
+        inner.write_gen = inner.write_gen.saturating_add(1);
+        evict_oldest_crate_time_entries(&mut inner.entries, CRATE_TIME_MAX_ENTRIES);
+    }
+
+    pub fn flush_if_dirty(&self) -> anyhow::Result<bool> {
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .expect("crate_times flush_lock poisoned");
+        let (snapshot_gen, snapshot) = {
+            let inner = self.inner.lock().expect("crate_times inner mutex poisoned");
+            if inner.flushed_gen == inner.write_gen {
+                return Ok(false);
+            }
+            (inner.write_gen, inner.entries.clone())
+        };
+
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create crate_times parent directory {}",
+                parent.display()
+            )
+        })?;
+        let bytes = serde_json::to_vec(&snapshot)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().flush()?;
+        tmp.persist(&self.path).map_err(|e| e.error)?;
+
+        let mut inner = self.inner.lock().expect("crate_times inner mutex poisoned");
+        inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,5 +894,84 @@ esac
         assert_eq!(deleted, 1);
         assert!(dag_store.load(&digest_old).unwrap().is_none());
         assert!(dag_store.load(&digest_new).unwrap().is_some());
+    }
+
+    #[test]
+    fn crate_time_store_ewma_eviction_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client").join("crate_times.json");
+
+        let store = CrateTimeStore::open(path.clone());
+        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), None);
+        assert!(!store.flush_if_dirty().unwrap());
+
+        // Ignores empty keys and sub-minimum samples.
+        store.record("", 100);
+        store.record("serde|0|x86_64|build", CRATE_TIME_MIN_SAMPLE_MS - 1);
+        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), None);
+        assert!(!store.flush_if_dirty().unwrap());
+
+        // First sample sets EWMA directly; second sample blends with ALPHA=0.35.
+        store.record("serde|0|x86_64|build", 100);
+        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), Some(100));
+        store.record("serde|0|x86_64|build", 200);
+        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), Some(135));
+
+        // Clamps oversized samples to CRATE_TIME_MAX_SAMPLE_MS.
+        store.record("huge|0|x86_64|build", CRATE_TIME_MAX_SAMPLE_MS + 50_000);
+        assert_eq!(
+            store.estimate_ms("huge|0|x86_64|build"),
+            Some(CRATE_TIME_MAX_SAMPLE_MS)
+        );
+
+        assert!(store.flush_if_dirty().unwrap());
+        assert!(!store.flush_if_dirty().unwrap());
+
+        // Reload from disk.
+        let reloaded = CrateTimeStore::open(path.clone());
+        assert_eq!(reloaded.estimate_ms("serde|0|x86_64|build"), Some(135));
+        assert_eq!(
+            reloaded.estimate_ms("huge|0|x86_64|build"),
+            Some(CRATE_TIME_MAX_SAMPLE_MS)
+        );
+
+        // Corrupt JSON is ignored cleanly.
+        let corrupt_path = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+        let corrupt_store = CrateTimeStore::open(corrupt_path);
+        assert_eq!(corrupt_store.estimate_ms("serde|0|x86_64|build"), None);
+
+        // Invalid entries (non-positive / non-finite) and excess entries are evicted on open.
+        let mut raw_map = BTreeMap::new();
+        raw_map.insert(
+            "invalid_zero".to_string(),
+            CrateTimeEntry {
+                ewma_ms: 0.0,
+                samples: 1,
+                last_updated_unix_secs: 999_999,
+            },
+        );
+        for i in 0..(CRATE_TIME_MAX_ENTRIES + 5) {
+            raw_map.insert(
+                format!("k{i:04}"),
+                CrateTimeEntry {
+                    ewma_ms: 50.0,
+                    samples: 1,
+                    last_updated_unix_secs: i as u64,
+                },
+            );
+        }
+        let capped_path = dir.path().join("capped.json");
+        std::fs::write(&capped_path, serde_json::to_vec(&raw_map).unwrap()).unwrap();
+        let capped = CrateTimeStore::open(capped_path);
+        assert_eq!(capped.estimate_ms("invalid_zero"), None);
+        // Oldest 5 entries (k0000..k0004) should have been evicted; newest retained.
+        for i in 0..5 {
+            assert_eq!(capped.estimate_ms(&format!("k{i:04}")), None);
+        }
+        assert_eq!(
+            capped.estimate_ms(&format!("k{:04}", CRATE_TIME_MAX_ENTRIES + 4)),
+            Some(50)
+        );
     }
 }

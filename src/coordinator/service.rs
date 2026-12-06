@@ -20,7 +20,8 @@ use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
-    AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent,
+    ActionResult, AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DownloadBlobRequest,
+    ExecuteEvent,
     ExecuteRequest, FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputKind, InstallToolchain,
@@ -174,6 +175,23 @@ async fn send_execute_event_with_blobs(
         event: Some(event),
         inline_blobs,
         slow_spillover: false,
+        remote_duration_ms: 0,
+    }))
+    .await
+    .is_ok()
+}
+
+async fn send_completed_event(
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    result: ActionResult,
+    inline_blobs: Vec<InlineBlob>,
+    remote_duration_ms: u64,
+) -> bool {
+    tx.send(Ok(ExecuteEvent {
+        event: Some(execute_event::Event::Completed(result)),
+        inline_blobs,
+        slow_spillover: false,
+        remote_duration_ms,
     }))
     .await
     .is_ok()
@@ -188,6 +206,7 @@ async fn send_accepted_event(
         event: Some(execute_event::Event::AcceptedJobId(job_id)),
         inline_blobs: Vec::new(),
         slow_spillover,
+        remote_duration_ms: 0,
     }))
     .await
     .is_ok()
@@ -561,12 +580,7 @@ async fn run_execute_task(
                     })
                     .await
                     .unwrap_or_default();
-                    let _ = send_execute_event_with_blobs(
-                        &tx,
-                        execute_event::Event::Completed(cached),
-                        inline_blobs,
-                    )
-                    .await;
+                    let _ = send_completed_event(&tx, cached, inline_blobs, 0).await;
                     return;
                 }
                 Err(_) => {
@@ -923,7 +937,7 @@ async fn run_execute_task(
                 Some(JobEvent::Completed {
                     result,
                     inline_outputs,
-                    ..
+                    duration_ms,
                 }) => {
                     if result.exit_code == 0 {
                         let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
@@ -995,10 +1009,11 @@ async fn run_execute_task(
                                 })
                                 .await
                                 .unwrap_or_default();
-                                let _ = send_execute_event_with_blobs(
+                                let _ = send_completed_event(
                                     &tx,
-                                    execute_event::Event::Completed(result),
+                                    result,
                                     out_inline_blobs,
+                                    duration_ms,
                                 )
                                 .await;
                                 return;
@@ -1022,7 +1037,7 @@ async fn run_execute_task(
                             }
                         }
                     } else {
-                        let _ = send_execute_event(&tx, execute_event::Event::Completed(result)).await;
+                        let _ = send_completed_event(&tx, result, Vec::new(), duration_ms).await;
                         return;
                     }
                 }
@@ -1362,6 +1377,7 @@ mod tests {
             rustup_toolchain_hint: None,
             local_speed_score: 0.0,
             inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
         }
     }
 
@@ -3530,5 +3546,146 @@ mod tests {
         let stats_after_warm = coord.state.hot_cache.stats();
         assert_eq!(stats_after_warm.hits, 1);
         assert_eq!(stats_after_warm.misses, 1);
+    }
+
+    #[tokio::test]
+    async fn coordinator_prefers_local_for_short_crate_under_high_rtt_and_offloads_heavy_crate() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // Fast WAN worker: speed=10.0, rtt_ms=50.0 -> effective = 10.0 / 1.5 ~= 6.67 >= 4.0 * 0.75 = 3.0.
+        let (wan_tx, mut wan_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-wan-short",
+            2,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+        wan_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
+                    active_jobs: 0,
+                    speed_score: 10.0,
+                    rtt_ms: 50.0,
+                    ping_seq: 0,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let mut wan_visible = false;
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status
+                .workers
+                .iter()
+                .any(|w| w.worker_id == "w-wan-short" && (w.rtt_ms - 50.0).abs() < f64::EPSILON)
+            {
+                wan_visible = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(wan_visible, "w-wan-short rtt_ms did not appear in cluster status");
+
+        // 1. Short crate (80ms < 2 * 50ms = 100ms) with idle local cores -> PreferLocal mentioning est_ms & rtt_ms.
+        let mut req_short = make_rs_request(&coord, b"pub fn short_crate() {}", false);
+        req_short.local_idle_slots = 4;
+        req_short.local_speed_score = 4.0;
+        req_short.estimated_duration_ms = 80;
+        let mut s_short = exec.execute(req_short).await.unwrap().into_inner();
+        match recv_terminal_event(&mut s_short).await {
+            execute_event::Event::TryLocalReason(reason) => {
+                assert!(
+                    reason.contains("est_ms=80") && reason.contains("rtt_ms=50.0ms"),
+                    "unexpected TryLocalReason: {reason}"
+                );
+            }
+            other => panic!("expected TryLocalReason for short crate, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wan_rx.message())
+                .await
+                .is_err(),
+            "short crate must not be dispatched to WAN worker when local cores are idle"
+        );
+
+        // 2. Heavy crate (150ms >= 2 * 50ms = 100ms) with idle local cores -> offloaded to w-wan-short
+        //    and Completed ExecuteEvent carries remote_duration_ms.
+        let mut req_heavy = make_rs_request(&coord, b"pub fn heavy_crate() {}", false);
+        req_heavy.local_idle_slots = 4;
+        req_heavy.local_speed_score = 4.0;
+        req_heavy.estimated_duration_ms = 150;
+        let mut s_heavy = exec.execute(req_heavy.clone()).await.unwrap().into_inner();
+        let j_heavy = match tokio::time::timeout(Duration::from_secs(2), wan_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob for heavy crate, got {other:?}"),
+        };
+        send_success_completion_with_duration(&coord, &wan_tx, j_heavy, 245).await;
+
+        let mut completed_remote_ms = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), s_heavy.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if let Some(execute_event::Event::Completed(res)) = ev.event {
+                assert_eq!(res.exit_code, 0);
+                completed_remote_ms = Some(ev.remote_duration_ms);
+                break;
+            }
+        }
+        assert_eq!(completed_remote_ms, Some(245));
+
+        // 3. Action Cache hit on Execute returns remote_duration_ms = 0.
+        let mut s_cached = exec.execute(req_heavy).await.unwrap().into_inner();
+        let mut cached_remote_ms = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), s_cached.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if let Some(execute_event::Event::Completed(res)) = ev.event {
+                assert_eq!(res.exit_code, 0);
+                cached_remote_ms = Some(ev.remote_duration_ms);
+                break;
+            }
+        }
+        assert_eq!(cached_remote_ms, Some(0));
+
+        // 4. Short crate when local cores are saturated (local_idle_slots = 0) still spills to remote.
+        let mut req_spill = make_rs_request(&coord, b"pub fn short_spill() {}", true);
+        req_spill.local_idle_slots = 0;
+        req_spill.local_speed_score = 4.0;
+        req_spill.estimated_duration_ms = 80;
+        let mut s_spill = exec.execute(req_spill).await.unwrap().into_inner();
+        let j_spill = match tokio::time::timeout(Duration::from_secs(2), wan_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob when local_idle_slots=0, got {other:?}"),
+        };
+        send_success_completion_with_duration(&coord, &wan_tx, j_spill, 42).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_spill).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
     }
 }

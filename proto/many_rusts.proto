@@ -146,6 +146,7 @@ message ExecuteRequest {
   string rustc_commit_date = 14;
   double local_speed_score = 15;
   repeated InlineBlob inline_inputs = 16; // non-keyed; verified against BLAKE3
+  uint64 estimated_duration_ms = 17;      // non-keyed; 0 = unknown
 }
 
 message MissingBlobsEvent {
@@ -168,6 +169,7 @@ message ExecuteEvent {
   }
   repeated InlineBlob inline_blobs = 7;
   bool slow_spillover = 8;
+  uint64 remote_duration_ms = 9; // worker compile duration on non-cached Completed (0 on cache hit)
 }
 
 service ExecutionService {
