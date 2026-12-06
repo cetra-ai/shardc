@@ -29,9 +29,9 @@ use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, CANONICAL_PREFIX, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
-    GetActionResultRequest, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION,
-    execute_event,
+    ActionResult, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
+    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
+    MAX_GRPC_MESSAGE_BYTES, PROTOCOL_VERSION, execute_event,
 };
 use crate::worker::toolchain::{detect_glibc_version, parse_rustc_vv};
 
@@ -761,6 +761,98 @@ async fn run_wrap_inner(
     }
 }
 
+pub fn format_human_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        format!("{:.2} KiB", (bytes as f64) / (KIB as f64))
+    } else if bytes < GIB {
+        format!("{:.2} MiB", (bytes as f64) / (MIB as f64))
+    } else {
+        format!("{:.2} GiB", (bytes as f64) / (GIB as f64))
+    }
+}
+
+pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> String {
+    use std::fmt::Write;
+
+    let total_lookups = status
+        .action_cache_hits
+        .saturating_add(status.action_cache_misses);
+    let hit_rate = if total_lookups == 0 {
+        0.0
+    } else {
+        (status.action_cache_hits as f64) * 100.0 / (total_lookups as f64)
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Coordinator: {coordinator_url}");
+    let _ = writeln!(out, "Online workers: {}", status.workers.len());
+    let _ = writeln!(out, "Cluster cores: {}", status.cluster_cores);
+    let _ = writeln!(out, "Active jobs: {}", status.total_active_jobs);
+    let _ = writeln!(
+        out,
+        "CAS: {} blobs ({})",
+        status.cas_blob_count,
+        format_human_bytes(status.cas_total_bytes)
+    );
+    let _ = writeln!(
+        out,
+        "Action Cache: {} entries (hits: {}, misses: {}, hit rate: {:.1}%)",
+        status.action_cache_entries,
+        status.action_cache_hits,
+        status.action_cache_misses,
+        hit_rate
+    );
+
+    if !status.workers.is_empty() {
+        let _ = writeln!(out, "Workers:");
+        for w in &status.workers {
+            let glibc = match w.glibc_version {
+                Some(g) => format!("{}.{}", g.major, g.minor),
+                None => "n/a".to_string(),
+            };
+            let auto_install = if w.auto_install_toolchains {
+                "on"
+            } else {
+                "off"
+            };
+            let hb = if w.last_heartbeat_ms_ago < 1000 {
+                format!("{}ms", w.last_heartbeat_ms_ago)
+            } else {
+                format!("{:.1}s", (w.last_heartbeat_ms_ago as f64) / 1000.0)
+            };
+            let toolchains = if w.toolchains.is_empty() {
+                "none".to_string()
+            } else {
+                w.toolchains
+                    .iter()
+                    .map(|tc| format!("{} ({})", tc.rustc_release, tc.host_triple))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let _ = writeln!(
+                out,
+                "  - {}: {}/{} jobs, {} cores, speed={:.2}, glibc={}, auto-install={}, hb={}, toolchains=[{}]",
+                w.worker_id,
+                w.active_jobs,
+                w.max_concurrent_jobs,
+                w.cpu_cores,
+                w.speed_score,
+                glibc,
+                auto_install,
+                hb,
+                toolchains
+            );
+        }
+    }
+
+    out
+}
+
 pub async fn run_status(config: &Config) -> anyhow::Result<()> {
     let endpoint = Endpoint::from_shared(config.client.coordinator_url.clone())?
         .connect_timeout(Duration::from_secs(5));
@@ -777,32 +869,10 @@ pub async fn run_status(config: &Config) -> anyhow::Result<()> {
         .await?
         .into_inner();
 
-    println!("Coordinator: {}", config.client.coordinator_url);
-    println!("Online workers: {}", status.workers.len());
-    println!("Cluster cores: {}", status.cluster_cores);
-    println!("Active jobs: {}", status.total_active_jobs);
-    println!(
-        "CAS: {} blobs ({} bytes)",
-        status.cas_blob_count, status.cas_total_bytes
+    print!(
+        "{}",
+        format_cluster_status(&config.client.coordinator_url, &status)
     );
-    println!(
-        "Action Cache: {} entries (hits: {}, misses: {})",
-        status.action_cache_entries, status.action_cache_hits, status.action_cache_misses
-    );
-
-    if !status.workers.is_empty() {
-        println!("Workers:");
-        for w in &status.workers {
-            println!(
-                "  - {}: {}/{} active jobs, {} cores, {} toolchains",
-                w.worker_id,
-                w.active_jobs,
-                w.max_concurrent_jobs,
-                w.cpu_cores,
-                w.toolchains.len()
-            );
-        }
-    }
 
     Ok(())
 }
@@ -2335,5 +2405,95 @@ mod tests {
         assert!(!is_fast_probe(&vec_args(&["--crate-type=rlib", "-o", "-", "lib.rs"])));
         assert!(!is_fast_probe(&vec_args(&["-o", "-"])));
         assert!(!is_fast_probe(&vec_args(&["--", "-V"])));
+    }
+
+    #[test]
+    fn status_formatting_includes_metrics_and_workers() {
+        use crate::proto::{GlibcVersion, ToolchainInfo, WorkerSummary};
+
+        assert_eq!(format_human_bytes(0), "0 B");
+        assert_eq!(format_human_bytes(1023), "1023 B");
+        assert_eq!(format_human_bytes(1024), "1.00 KiB");
+        assert_eq!(format_human_bytes(1536), "1.50 KiB");
+        assert_eq!(format_human_bytes(1024 * 1024), "1.00 MiB");
+        assert_eq!(format_human_bytes(1024 * 1024 * 1024), "1.00 GiB");
+        assert_eq!(
+            format_human_bytes(3 * 1024 * 1024 * 1024 / 2),
+            "1.50 GiB"
+        );
+
+        let empty_status = ClusterStatus {
+            workers: Vec::new(),
+            cluster_cores: 0,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+        };
+        let empty_text = format_cluster_status("http://127.0.0.1:9876", &empty_status);
+        assert!(empty_text.contains("Coordinator: http://127.0.0.1:9876\n"));
+        assert!(empty_text.contains("Online workers: 0\n"));
+        assert!(empty_text.contains("Cluster cores: 0\n"));
+        assert!(empty_text.contains("Active jobs: 0\n"));
+        assert!(empty_text.contains("CAS: 0 blobs (0 B)\n"));
+        assert!(empty_text.contains("Action Cache: 0 entries (hits: 0, misses: 0, hit rate: 0.0%)\n"));
+        assert!(!empty_text.contains("Workers:"));
+
+        let populated_status = ClusterStatus {
+            workers: vec![
+                WorkerSummary {
+                    worker_id: "w-fast".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 2,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.88.0".to_string(),
+                        commit_hash: "abc".to_string(),
+                        commit_date: "2025-06-26".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "20.1".to_string(),
+                        target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 39,
+                    }),
+                    speed_score: 4.25,
+                    auto_install_toolchains: true,
+                    last_heartbeat_ms_ago: 250,
+                },
+                WorkerSummary {
+                    worker_id: "w-slow".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    active_jobs: 1,
+                    toolchains: Vec::new(),
+                    glibc_version: None,
+                    speed_score: 0.75,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 1500,
+                },
+            ],
+            cluster_cores: 12,
+            total_active_jobs: 3,
+            cas_blob_count: 10,
+            cas_total_bytes: 2 * 1024 * 1024,
+            action_cache_entries: 5,
+            action_cache_hits: 3,
+            action_cache_misses: 1,
+        };
+        let text = format_cluster_status("http://10.0.0.1:9876", &populated_status);
+        assert!(text.contains("Coordinator: http://10.0.0.1:9876\n"));
+        assert!(text.contains("Online workers: 2\n"));
+        assert!(text.contains("Cluster cores: 12\n"));
+        assert!(text.contains("Active jobs: 3\n"));
+        assert!(text.contains("CAS: 10 blobs (2.00 MiB)\n"));
+        assert!(text.contains("Action Cache: 5 entries (hits: 3, misses: 1, hit rate: 75.0%)\n"));
+        assert!(text.contains("Workers:\n"));
+        assert!(text.contains("w-fast: 2/8 jobs, 8 cores, speed=4.25, glibc=2.39, auto-install=on, hb=250ms"));
+        assert!(text.contains("1.88.0 (x86_64-unknown-linux-gnu)"));
+        assert!(text.contains("w-slow: 1/4 jobs, 4 cores, speed=0.75, glibc=n/a, auto-install=off, hb=1.5s"));
     }
 }
