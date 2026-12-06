@@ -62,6 +62,69 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> 
     out
 }
 
+fn split_line_and_ending(line: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(without_lf) = line.strip_suffix(b"\n") {
+        if let Some(without_crlf) = without_lf.strip_suffix(b"\r") {
+            (without_crlf, b"\r\n")
+        } else {
+            (without_lf, b"\n")
+        }
+    } else {
+        (line, b"")
+    }
+}
+
+fn normalize_json_value(val: &mut serde_json::Value, sandbox_root_str: &str) {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.contains(sandbox_root_str) {
+                *s = s.replace(sandbox_root_str, CANONICAL_PREFIX);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                normalize_json_value(item, sandbox_root_str);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                normalize_json_value(v, sandbox_root_str);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+pub(crate) fn normalize_worker_stderr(stderr_raw: &[u8], sandbox_root_str: &str) -> Vec<u8> {
+    if sandbox_root_str.is_empty() {
+        return stderr_raw.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(stderr_raw.len());
+    for line in stderr_raw.split_inclusive(|&b| b == b'\n') {
+        let (body, ending) = split_line_and_ending(line);
+        let trimmed = body.trim_ascii();
+        if trimmed.starts_with(b"{")
+            && let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(trimmed)
+        {
+            normalize_json_value(&mut val, sandbox_root_str);
+            if let Ok(serialized) = serde_json::to_vec(&val) {
+                out.extend_from_slice(&serialized);
+                out.extend_from_slice(ending);
+                continue;
+            }
+        }
+        let replaced = replace_bytes(
+            body,
+            sandbox_root_str.as_bytes(),
+            CANONICAL_PREFIX.as_bytes(),
+        );
+        out.extend_from_slice(&replaced);
+        out.extend_from_slice(ending);
+    }
+    out
+}
+
 async fn recv_cancel(cancel: tokio::sync::oneshot::Receiver<()>) {
     if cancel.await.is_err() {
         std::future::pending::<()>().await;
@@ -309,11 +372,7 @@ impl Executor for LocalProcessExecutor {
             );
         };
 
-        let stderr = replace_bytes(
-            &stderr_raw,
-            sandbox_root_str.as_bytes(),
-            CANONICAL_PREFIX.as_bytes(),
-        );
+        let stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
 
         if exit_code != 0 {
             return ExecutionOutcome::Completed(ActionResult {
@@ -659,5 +718,63 @@ mod tests {
             matches!(outcome, ExecutionOutcome::ExecutionError(ref msg) if msg.contains("timed out")),
             "expected ExecutionError(timed out), got {outcome:?}"
         );
+    }
+
+    #[test]
+    fn executor_normalize_worker_stderr_handles_json_and_plain() {
+        let sandbox_root = "/var/tmp/many-rusts/work/job-42";
+        let json_diag = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": format!("error in {sandbox_root}/src/lib.rs"),
+            "spans": [
+                {"file_name": format!("{sandbox_root}/src/lib.rs"), "line_start": 3}
+            ],
+            "children": [
+                {
+                    "message": format!("see {sandbox_root}/out/gen.rs"),
+                    "spans": [{"file_name": format!("{sandbox_root}/deps/0/libfoo.rlib")}]
+                }
+            ],
+            "rendered": format!("error: bad\n --> {sandbox_root}/src/lib.rs:3:1\n")
+        });
+
+        let mut raw = serde_json::to_vec(&json_diag).unwrap();
+        raw.extend_from_slice(b"\r\n");
+        raw.extend_from_slice(
+            format!("plain note: {sandbox_root}/emit/libdemo.rlib\n").as_bytes(),
+        );
+        raw.extend_from_slice(format!("tail {sandbox_root}/src/main.rs").as_bytes());
+
+        let normalized = normalize_worker_stderr(&raw, sandbox_root);
+        let text = String::from_utf8(normalized).unwrap();
+        assert!(!text.contains(sandbox_root));
+
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with("\r\n"));
+        assert!(lines[1].ends_with('\n') && !lines[1].ends_with("\r\n"));
+        assert!(!lines[2].ends_with('\n'));
+
+        let parsed: serde_json::Value = serde_json::from_str(lines[0].trim_end()).unwrap();
+        assert_eq!(
+            parsed["spans"][0]["file_name"].as_str(),
+            Some("/__many_rusts__/src/lib.rs")
+        );
+        assert_eq!(
+            parsed["children"][0]["message"].as_str(),
+            Some("see /__many_rusts__/out/gen.rs")
+        );
+        assert_eq!(
+            parsed["children"][0]["spans"][0]["file_name"].as_str(),
+            Some("/__many_rusts__/deps/0/libfoo.rlib")
+        );
+        assert!(
+            parsed["rendered"]
+                .as_str()
+                .unwrap()
+                .contains("/__many_rusts__/src/lib.rs:3:1")
+        );
+        assert_eq!(lines[1], "plain note: /__many_rusts__/emit/libdemo.rlib\n");
+        assert_eq!(lines[2], "tail /__many_rusts__/src/main.rs");
     }
 }

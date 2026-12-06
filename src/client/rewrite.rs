@@ -1,0 +1,870 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::client::classify::lexical_normalize;
+use crate::proto::CANONICAL_PREFIX;
+
+#[derive(Debug, Clone)]
+pub struct PathMapping {
+    pub src_root: PathBuf,
+    pub out_dir_root: Option<PathBuf>,
+    pub emit_root: PathBuf,
+    pub dep_dirs: Vec<(usize, PathBuf)>,
+    pub native_dirs: Vec<(usize, PathBuf)>,
+}
+
+impl PathMapping {
+    /// Builds canonical prefix replacement pairs sorted longest-prefix-first
+    /// so `deps/10` is always matched before `deps/1`.
+    pub fn replacement_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pairs = Vec::with_capacity(
+            2 + usize::from(self.out_dir_root.is_some())
+                + self.dep_dirs.len()
+                + self.native_dirs.len(),
+        );
+        pairs.push((
+            format!("{CANONICAL_PREFIX}/src").into_bytes(),
+            self.src_root.as_os_str().as_encoded_bytes().to_vec(),
+        ));
+        if let Some(out_root) = &self.out_dir_root {
+            pairs.push((
+                format!("{CANONICAL_PREFIX}/out").into_bytes(),
+                out_root.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+        }
+        pairs.push((
+            format!("{CANONICAL_PREFIX}/emit").into_bytes(),
+            self.emit_root.as_os_str().as_encoded_bytes().to_vec(),
+        ));
+        for (idx, dir) in &self.dep_dirs {
+            pairs.push((
+                format!("{CANONICAL_PREFIX}/deps/{idx}").into_bytes(),
+                dir.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+        }
+        for (idx, dir) in &self.native_dirs {
+            pairs.push((
+                format!("{CANONICAL_PREFIX}/native/{idx}").into_bytes(),
+                dir.as_os_str().as_encoded_bytes().to_vec(),
+            ));
+        }
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        pairs
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvDepMismatch {
+    pub key: String,
+    pub expected_local: Option<String>,
+    pub observed_remote: Option<String>,
+}
+
+fn is_path_segment_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn ends_with_ansi_csi(bytes: &[u8]) -> bool {
+    let Some((&final_byte, rest)) = bytes.split_last() else {
+        return false;
+    };
+    if !(0x40..=0x7e).contains(&final_byte) {
+        return false;
+    }
+    let mut idx = rest.len();
+    while idx > 0 && (0x20..=0x2f).contains(&rest[idx - 1]) {
+        idx -= 1;
+    }
+    while idx > 0 && (0x30..=0x3f).contains(&rest[idx - 1]) {
+        idx -= 1;
+    }
+    idx >= 2 && rest[idx - 2] == 0x1b && rest[idx - 1] == b'['
+}
+
+/// Rewrites canonical path prefixes on path-segment boundaries, recognizing
+/// ANSI CSI sequences (e.g. `\x1b[0m`) as valid left boundaries.
+pub fn rewrite_prefixes_boundary_safe(input: &[u8], replacements: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut sorted: Vec<(&[u8], &[u8])> = replacements.to_vec();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let before_ok =
+            i == 0 || !is_path_segment_char(input[i - 1]) || ends_with_ansi_csi(&input[..i]);
+        let mut matched = None;
+        if before_ok {
+            for &(prefix, replacement) in &sorted {
+                if prefix.is_empty() || !input[i..].starts_with(prefix) {
+                    continue;
+                }
+                let after = i + prefix.len();
+                let after_ok = after == input.len() || !is_path_segment_char(input[after]);
+                if after_ok {
+                    matched = Some((prefix.len(), replacement, after));
+                    break;
+                }
+            }
+        }
+        if let Some((plen, replacement, after)) = matched {
+            if !(replacement == b"/" && input.get(after) == Some(&b'/')) {
+                out.extend_from_slice(replacement);
+            }
+            i += plen;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn split_line_and_ending(line: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(without_lf) = line.strip_suffix(b"\n") {
+        if let Some(without_crlf) = without_lf.strip_suffix(b"\r") {
+            (without_crlf, b"\r\n")
+        } else {
+            (without_lf, b"\n")
+        }
+    } else {
+        (line, b"")
+    }
+}
+
+fn rewrite_json_value(val: &mut serde_json::Value, rules: &[(&[u8], &[u8])]) {
+    match val {
+        serde_json::Value::String(s) => {
+            let rewritten = rewrite_prefixes_boundary_safe(s.as_bytes(), rules);
+            *s = String::from_utf8_lossy(&rewritten).into_owned();
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                rewrite_json_value(item, rules);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                rewrite_json_value(v, rules);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Rewrites `stderr` line-by-line (preserving exact line endings), recursively
+/// rewriting every `Value::String` leaf in JSON diagnostic lines and falling
+/// back to boundary-safe plain-text rewriting otherwise.
+pub fn rewrite_stderr(stderr: &[u8], mapping: &PathMapping) -> Vec<u8> {
+    let owned_pairs = mapping.replacement_pairs();
+    let rules: Vec<(&[u8], &[u8])> = owned_pairs
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+
+    let mut out = Vec::with_capacity(stderr.len());
+    for line in stderr.split_inclusive(|&b| b == b'\n') {
+        let (body, ending) = split_line_and_ending(line);
+        let trimmed = body.trim_ascii();
+        if trimmed.starts_with(b"{")
+            && let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(trimmed)
+        {
+            rewrite_json_value(&mut val, &rules);
+            if let Ok(serialized) = serde_json::to_vec(&val) {
+                out.extend_from_slice(&serialized);
+                out.extend_from_slice(ending);
+                continue;
+            }
+        }
+        let rewritten = rewrite_prefixes_boundary_safe(body, &rules);
+        out.extend_from_slice(&rewritten);
+        out.extend_from_slice(ending);
+    }
+    out
+}
+
+fn escape_makefile_spaces(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if b == b' ' {
+            out.extend_from_slice(b"\\ ");
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn unescape_env_dep(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn escape_env_dep(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for c in val.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Rewrites `.d` dep-info files line-by-line (applying Makefile `\ ` escaping
+/// on non-comment lines and unescaped replacements on `#` comments) and guards
+/// against silent `option_env!` miscompiles by verifying every `# env-dep:` line
+/// against `client_env`.
+pub fn rewrite_dep_info_and_verify_env(
+    dep_info: &[u8],
+    mapping: &PathMapping,
+    client_env: &HashMap<String, String>,
+) -> Result<Vec<u8>, EnvDepMismatch> {
+    let unescaped_pairs = mapping.replacement_pairs();
+    let escaped_pairs: Vec<(Vec<u8>, Vec<u8>)> = unescaped_pairs
+        .iter()
+        .map(|(k, v)| (k.clone(), escape_makefile_spaces(v)))
+        .collect();
+
+    let unescaped_rules: Vec<(&[u8], &[u8])> = unescaped_pairs
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let escaped_rules: Vec<(&[u8], &[u8])> = escaped_pairs
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+
+    let mut out = Vec::with_capacity(dep_info.len());
+    for line in dep_info.split_inclusive(|&b| b == b'\n') {
+        let (body, ending) = split_line_and_ending(line);
+
+        if let Some(rest) = body.strip_prefix(b"# env-dep:") {
+            let rest_str = String::from_utf8_lossy(rest);
+            let (key, remote_val) = match rest_str.split_once('=') {
+                Some((k, raw_val)) => (k, Some(unescape_env_dep(raw_val))),
+                None => (rest_str.as_ref(), None),
+            };
+            let rewritten_remote_val = remote_val.map(|v| {
+                let rewritten = rewrite_prefixes_boundary_safe(v.as_bytes(), &unescaped_rules);
+                String::from_utf8_lossy(&rewritten).into_owned()
+            });
+
+            let expected_local = client_env.get(key);
+            if expected_local.map(String::as_str) != rewritten_remote_val.as_deref() {
+                return Err(EnvDepMismatch {
+                    key: key.to_string(),
+                    expected_local: expected_local.cloned(),
+                    observed_remote: rewritten_remote_val,
+                });
+            }
+
+            out.extend_from_slice(b"# env-dep:");
+            out.extend_from_slice(key.as_bytes());
+            if let Some(val) = rewritten_remote_val {
+                out.push(b'=');
+                out.extend_from_slice(escape_env_dep(&val).as_bytes());
+            }
+            out.extend_from_slice(ending);
+        } else if body.starts_with(b"#") {
+            let rewritten = rewrite_prefixes_boundary_safe(body, &unescaped_rules);
+            out.extend_from_slice(&rewritten);
+            out.extend_from_slice(ending);
+        } else {
+            let rewritten = rewrite_prefixes_boundary_safe(body, &escaped_rules);
+            out.extend_from_slice(&rewritten);
+            out.extend_from_slice(ending);
+        }
+    }
+
+    Ok(out)
+}
+
+fn strip_ansi_csi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn collect_diagnostic_texts_from_json(val: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(serde_json::Value::String(msg)) = obj.get("message") {
+        out.push(strip_ansi_csi(msg));
+    }
+    if let Some(serde_json::Value::String(rendered)) = obj.get("rendered") {
+        out.push(strip_ansi_csi(rendered));
+    }
+    if let Some(serde_json::Value::Array(children)) = obj.get("children") {
+        for child in children {
+            collect_diagnostic_texts_from_json(child, out);
+        }
+    }
+}
+
+fn extract_diagnostic_texts(rewritten_stderr: &[u8]) -> Vec<String> {
+    let mut texts = Vec::new();
+    for line in rewritten_stderr.split_inclusive(|&b| b == b'\n') {
+        let (body, _) = split_line_and_ending(line);
+        let trimmed = body.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with(b"{")
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed)
+        {
+            collect_diagnostic_texts_from_json(&val, &mut texts);
+            continue;
+        }
+        texts.push(strip_ansi_csi(&String::from_utf8_lossy(body)));
+    }
+    texts
+}
+
+fn clean_extracted_path(s: &str) -> &str {
+    let mut s = s.trim();
+    s = s.trim_end_matches(':');
+    if (s.starts_with('`') && s.ends_with('`') && s.len() >= 2)
+        || (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        s = &s[1..s.len() - 1];
+    }
+    s.trim_end_matches(':')
+}
+
+fn extract_one_path_token(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    let first = trimmed.chars().next()?;
+    if matches!(first, '`' | '"' | '\'') {
+        let rest = &trimmed[first.len_utf8()..];
+        let close = rest.find(first)?;
+        let path = &rest[..close];
+        let after = &rest[close + first.len_utf8()..];
+        Some((clean_extracted_path(path), after))
+    } else {
+        let end = trimmed
+            .find(char::is_whitespace)
+            .unwrap_or(trimmed.len());
+        let token = &trimmed[..end];
+        let after = &trimmed[end..];
+        Some((clean_extracted_path(token), after))
+    }
+}
+
+fn is_source_snippet_or_span_line(trimmed_line: &str) -> bool {
+    if trimmed_line.starts_with("-->") || trimmed_line.starts_with('|') {
+        return true;
+    }
+    if let Some((num_part, _)) = trimmed_line.split_once(" | ") {
+        return !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn extract_missing_file_candidates(text: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+
+    // 1. `couldn't read <path>`
+    let mut offset = 0;
+    let needle = "couldn't read ";
+    while let Some(pos) = text[offset..].find(needle) {
+        let start = offset + pos + needle.len();
+        if let Some((path, _)) = extract_one_path_token(&text[start..])
+            && !path.is_empty()
+        {
+            candidates.push(path.to_string());
+        }
+        offset = start;
+    }
+
+    // 2. `create file "<path>"` (optionally `or "<path2>"`)
+    offset = 0;
+    let create_needle = "create file ";
+    while let Some(pos) = text[offset..].find(create_needle) {
+        let start = offset + pos + create_needle.len();
+        if let Some((path1, after1)) = extract_one_path_token(&text[start..]) {
+            if !path1.is_empty() {
+                candidates.push(path1.to_string());
+            }
+            if let Some(after_or) = after1.trim_start().strip_prefix("or ")
+                && let Some((path2, _)) = extract_one_path_token(after_or)
+                && !path2.is_empty()
+            {
+                candidates.push(path2.to_string());
+            }
+        }
+        offset = start;
+    }
+
+    // 3. Generic lines containing `No such file or directory`
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !line.contains("No such file or directory") || is_source_snippet_or_span_line(trimmed) {
+            continue;
+        }
+        let mut scan = line;
+        while let Some(q_idx) = scan.find(['`', '"', '\'']) {
+            let q = scan[q_idx..].chars().next().unwrap();
+            let rest = &scan[q_idx + q.len_utf8()..];
+            if let Some(close) = rest.find(q) {
+                let inner = clean_extracted_path(&rest[..close]);
+                if !inner.is_empty() && (inner.contains('/') || inner.contains('.')) {
+                    candidates.push(inner.to_string());
+                }
+                scan = &rest[close + q.len_utf8()..];
+            } else {
+                break;
+            }
+        }
+        for tok in line.split_whitespace() {
+            let cleaned = clean_extracted_path(tok);
+            if cleaned.contains('/') {
+                candidates.push(cleaned.to_string());
+            }
+        }
+    }
+
+    candidates
+}
+
+fn path_triggers_fallback(
+    raw_path: &str,
+    manifest_dir_norm: Option<&Path>,
+    client_cwd_norm: &Path,
+) -> bool {
+    let cleaned = clean_extracted_path(raw_path);
+    if cleaned.is_empty() {
+        return false;
+    }
+    let p = Path::new(cleaned);
+    if p.is_absolute() {
+        let resolved = lexical_normalize(p);
+        if resolved.exists() {
+            return true;
+        }
+        if let Some(mdir) = manifest_dir_norm
+            && !resolved.starts_with(mdir)
+        {
+            return true;
+        }
+        false
+    } else if let Some(mdir) = manifest_dir_norm {
+        let resolved_mdir = lexical_normalize(&mdir.join(p));
+        if resolved_mdir.exists() {
+            return true;
+        }
+        let resolved_cwd = lexical_normalize(&client_cwd_norm.join(p));
+        if resolved_cwd.exists() {
+            return true;
+        }
+        !resolved_mdir.starts_with(mdir)
+    } else {
+        let resolved_cwd = lexical_normalize(&client_cwd_norm.join(p));
+        resolved_cwd.exists()
+    }
+}
+
+/// Inspects rewritten `stderr` diagnostics to decide whether a non-zero remote
+/// compilation failure warrants transparent local `rustc` fallback.
+pub fn should_fallback_on_compile_error(
+    rewritten_stderr: &[u8],
+    manifest_dir: Option<&Path>,
+    client_cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    let client_cwd_norm = lexical_normalize(client_cwd);
+    let manifest_dir_norm = manifest_dir.map(|m| lexical_normalize(&client_cwd_norm.join(m)));
+
+    let texts = extract_diagnostic_texts(rewritten_stderr);
+    let mut has_missing_file_indicator = false;
+
+    for text in &texts {
+        // 1. Loader / ABI errors
+        if text.contains("dlopen")
+            || text.contains("GLIBC_")
+            || text.contains("GLIBCXX_")
+            || text.contains("cannot open shared object file")
+            || text
+                .lines()
+                .any(|line| line.contains("version ") && line.contains(" not found"))
+        {
+            return true;
+        }
+
+        // 2. Missing static library
+        if text.contains("could not find native static library") {
+            return true;
+        }
+
+        // 3. Missing compile-time env var that is set locally
+        let mut search_from = 0;
+        while let Some(rel_start) = text[search_from..].find('`') {
+            let key_start = search_from + rel_start + 1;
+            let Some(rel_end) = text[key_start..].find('`') else {
+                break;
+            };
+            let key = &text[key_start..key_start + rel_end];
+            let after = &text[key_start + rel_end + 1..];
+            if !key.is_empty()
+                && !key.contains(char::is_whitespace)
+                && after.starts_with(" not defined")
+                && client_env.contains_key(key)
+            {
+                return true;
+            }
+            search_from = key_start + rel_end + 1;
+        }
+
+        if text.contains("couldn't read ")
+            || text.contains("file not found for module")
+            || text.contains("E0583")
+            || text.contains("No such file or directory")
+        {
+            has_missing_file_indicator = true;
+        }
+    }
+
+    // 4. Missing out-of-tree or locally-existing file
+    if has_missing_file_indicator {
+        for text in &texts {
+            for candidate in extract_missing_file_candidates(text) {
+                if path_triggers_fallback(
+                    &candidate,
+                    manifest_dir_norm.as_deref(),
+                    &client_cwd_norm,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_mapping() -> PathMapping {
+        PathMapping {
+            src_root: PathBuf::from("/client/my proj"),
+            out_dir_root: Some(PathBuf::from("/client/my proj/target/debug/build/foo-1/out")),
+            emit_root: PathBuf::from("/client/my proj/target/debug/deps"),
+            dep_dirs: vec![
+                (1, PathBuf::from("/client/deps/one")),
+                (10, PathBuf::from("/client/deps/ten")),
+            ],
+            native_dirs: vec![(0, PathBuf::from("/client/native/zero"))],
+        }
+    }
+
+    #[test]
+    fn rewrite_stderr_recursive_json_and_ansi_plain_text() {
+        let mapping = sample_mapping();
+
+        let json_line = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "mismatched types in /__many_rusts__/src/src/lib.rs",
+            "artifact": "/__many_rusts__/emit/libfoo.rlib",
+            "spans": [
+                {"file_name": "/__many_rusts__/src/src/lib.rs", "line_start": 4}
+            ],
+            "expansion": {
+                "span": {"file_name": "/__many_rusts__/out/generated.rs"}
+            },
+            "children": [
+                {
+                    "message": "check /__many_rusts__/deps/10/libbar.rlib and /__many_rusts__/deps/1/libbaz.rlib",
+                    "spans": [
+                        {"file_name": "/__many_rusts__/deps/10/libbar.rlib"}
+                    ]
+                }
+            ],
+            "rendered": "error: /__many_rusts__/src/src/lib.rs:4\n  note: /__many_rusts__/deps/10/libbar.rlib /__many_rusts__/deps/1/libbaz.rlib /__many_rusts__/src2/keep.rs\n"
+        });
+        let json_bytes = serde_json::to_vec(&json_line).unwrap();
+
+        let mut stderr_in = Vec::new();
+        stderr_in.extend_from_slice(&json_bytes);
+        stderr_in.extend_from_slice(b"\r\n");
+        stderr_in.extend_from_slice(
+            b"\x1b[0m/__many_rusts__/deps/10/liba.rlib and \x1b[31m/__many_rusts__/deps/1/libb.rlib\n",
+        );
+        stderr_in.extend_from_slice(b"tail /__many_rusts__/native/0/libn.a");
+
+        let out = rewrite_stderr(&stderr_in, &mapping);
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.split_inclusive('\n').collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ends_with("\r\n"), "must preserve CRLF");
+        assert!(lines[1].ends_with('\n') && !lines[1].ends_with("\r\n"));
+        assert!(!lines[2].ends_with('\n'), "must preserve missing trailing LF");
+
+        let parsed: serde_json::Value = serde_json::from_str(lines[0].trim_end()).unwrap();
+        assert_eq!(
+            parsed["spans"][0]["file_name"].as_str(),
+            Some("/client/my proj/src/lib.rs")
+        );
+        assert_eq!(
+            parsed["artifact"].as_str(),
+            Some("/client/my proj/target/debug/deps/libfoo.rlib")
+        );
+        assert_eq!(
+            parsed["expansion"]["span"]["file_name"].as_str(),
+            Some("/client/my proj/target/debug/build/foo-1/out/generated.rs")
+        );
+        assert_eq!(
+            parsed["children"][0]["spans"][0]["file_name"].as_str(),
+            Some("/client/deps/ten/libbar.rlib")
+        );
+        let rendered = parsed["rendered"].as_str().unwrap();
+        assert!(rendered.contains("/client/my proj/src/lib.rs:4"));
+        assert!(rendered.contains("/client/deps/ten/libbar.rlib"));
+        assert!(rendered.contains("/client/deps/one/libbaz.rlib"));
+        assert!(rendered.contains("/__many_rusts__/src2/keep.rs"));
+
+        assert_eq!(
+            lines[1],
+            "\x1b[0m/client/deps/ten/liba.rlib and \x1b[31m/client/deps/one/libb.rlib\n"
+        );
+        assert_eq!(lines[2], "tail /client/native/zero/libn.a");
+    }
+
+    #[test]
+    fn rewrite_dep_info_verifies_env_dep_and_detects_option_env_mismatch() {
+        let mapping = sample_mapping();
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            "/client/my proj".to_string(),
+        );
+        env.insert(
+            "OUT_DIR".to_string(),
+            "/client/my proj/target/debug/build/foo-1/out".to_string(),
+        );
+        // Literal `\n` in value (two chars: `\` + `n`) plus an actual newline and CR.
+        env.insert(
+            "COMPLEX_VAR".to_string(),
+            "a\\nb\nc\rd".to_string(),
+        );
+
+        let dep_ok = b"/__many_rusts__/emit/libfoo.rlib: /__many_rusts__/src/src/lib.rs /__many_rusts__/out/gen.rs\r\n# comment /__many_rusts__/src/src/lib.rs\n# env-dep:CARGO_MANIFEST_DIR=/__many_rusts__/src\n# env-dep:OUT_DIR=/__many_rusts__/out\r\n# env-dep:COMPLEX_VAR=a\\\\nb\\nc\\rd\n# env-dep:UNSET_VAR\n";
+        let rewritten = rewrite_dep_info_and_verify_env(dep_ok, &mapping, &env)
+            .expect("matching env-deps must pass");
+        let rewritten_str = String::from_utf8(rewritten).unwrap();
+
+        assert!(rewritten_str.contains(
+            "/client/my\\ proj/target/debug/deps/libfoo.rlib: /client/my\\ proj/src/lib.rs /client/my\\ proj/target/debug/build/foo-1/out/gen.rs\r\n"
+        ));
+        assert!(rewritten_str.contains("# comment /client/my proj/src/lib.rs\n"));
+        assert!(rewritten_str.contains("# env-dep:CARGO_MANIFEST_DIR=/client/my proj\n"));
+        assert!(
+            rewritten_str
+                .contains("# env-dep:OUT_DIR=/client/my proj/target/debug/build/foo-1/out\r\n")
+        );
+        assert!(rewritten_str.contains("# env-dep:COMPLEX_VAR=a\\\\nb\\nc\\rd\n"));
+        assert!(rewritten_str.contains("# env-dep:UNSET_VAR\n"));
+
+        // Mismatch when remote saw `# env-dep:MY_FLAG` (unset) while client_env has MY_FLAG=1
+        env.insert("MY_FLAG".to_string(), "1".to_string());
+        let dep_mismatch = b"/__many_rusts__/emit/libfoo.rlib: /__many_rusts__/src/lib.rs\n# env-dep:MY_FLAG\n";
+        let err = rewrite_dep_info_and_verify_env(dep_mismatch, &mapping, &env)
+            .expect_err("unset remote env-dep with local MY_FLAG=1 must fail");
+        assert_eq!(
+            err,
+            EnvDepMismatch {
+                key: "MY_FLAG".to_string(),
+                expected_local: Some("1".to_string()),
+                observed_remote: None,
+            }
+        );
+
+        // Ensure `\\n` does NOT falsely match an actual newline in client_env
+        let mut env_nl = HashMap::new();
+        env_nl.insert("K".to_string(), "a\nb".to_string());
+        let dep_escaped_bs = b"# env-dep:K=a\\\\nb\n";
+        assert!(rewrite_dep_info_and_verify_env(dep_escaped_bs, &mapping, &env_nl).is_err());
+    }
+
+    #[test]
+    fn fallback_error_detection_triggers_on_env_loader_and_out_of_tree_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace_dir = tmp.path();
+        let readme = workspace_dir.join("README.md");
+        std::fs::write(&readme, "hello\n").unwrap();
+
+        let crate_dir = workspace_dir.join("crates/sub");
+        let src_dir = crate_dir.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let lib_rs = src_dir.join("lib.rs");
+        std::fs::write(&lib_rs, "// existing source file\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("FOO".to_string(), "bar".to_string());
+
+        // 1. Loader / ABI error
+        assert!(should_fallback_on_compile_error(
+            b"error: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found",
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+        assert!(should_fallback_on_compile_error(
+            b"error: cannot open shared object file: No such file or directory",
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // 2. Missing static library
+        assert!(should_fallback_on_compile_error(
+            b"error: could not find native static library `foo`, perhaps an -L flag is missing?",
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // 3. Missing compile-time env var set locally vs unset locally
+        assert!(should_fallback_on_compile_error(
+            b"error: environment variable `FOO` not defined at compile time",
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+        assert!(!should_fallback_on_compile_error(
+            b"error: environment variable `MISSING_EVERYWHERE` not defined at compile time",
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // 4. Out-of-tree existing file (`include_str!("../../README.md")`) -> true
+        let out_of_tree_json = serde_json::json!({
+            "message": format!("couldn't read `{}/src/../../README.md`: No such file or directory (os error 2)", crate_dir.display()),
+            "rendered": format!(
+                "error: couldn't read `{}/src/../../README.md`: No such file or directory (os error 2)\n --> {}:1:1\n",
+                crate_dir.display(),
+                lib_rs.display()
+            )
+        });
+        assert!(should_fallback_on_compile_error(
+            &serde_json::to_vec(&out_of_tree_json).unwrap(),
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // 5. Genuine typo inside manifest_dir (`include_str!("src/nope.rs")`) -> false
+        //    (even though `rendered` mentions existing `src/lib.rs` in the ` --> ` span!)
+        let typo_json = serde_json::json!({
+            "message": format!("couldn't read `{}/src/nope.rs`: No such file or directory (os error 2)", crate_dir.display()),
+            "rendered": format!(
+                "error: couldn't read `{}/src/nope.rs`: No such file or directory (os error 2)\n --> {}:1:20\n  |\n1 | const S: &str = include_str!(\"nope.rs\");\n  |                 ^^^^^^^^^^^^^^^^^^^^^^^\n",
+                crate_dir.display(),
+                lib_rs.display()
+            )
+        });
+        assert!(!should_fallback_on_compile_error(
+            &serde_json::to_vec(&typo_json).unwrap(),
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // 6. E0583 (`file not found for module` + `create file`)
+        let e0583_typo = serde_json::json!({
+            "message": "file not found for module `missing_mod`",
+            "children": [{
+                "message": format!(
+                    "to create the module `missing_mod`, create file \"{}/src/missing_mod.rs\" or \"{}/src/missing_mod/mod.rs\"",
+                    crate_dir.display(),
+                    crate_dir.display()
+                )
+            }]
+        });
+        assert!(!should_fallback_on_compile_error(
+            &serde_json::to_vec(&e0583_typo).unwrap(),
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+        let e0583_outside = serde_json::json!({
+            "message": "file not found for module `readme`",
+            "children": [{
+                "message": format!("create file \"{}/README.md\"", workspace_dir.display())
+            }]
+        });
+        assert!(should_fallback_on_compile_error(
+            &serde_json::to_vec(&e0583_outside).unwrap(),
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // 7. `manifest_dir == None` (standalone): triggers only when file exists locally
+        assert!(should_fallback_on_compile_error(
+            format!("error: couldn't read `{}`: No such file or directory", readme.display()).as_bytes(),
+            None,
+            workspace_dir,
+            &env,
+        ));
+        assert!(!should_fallback_on_compile_error(
+            b"error: couldn't read `does_not_exist.txt`: No such file or directory",
+            None,
+            workspace_dir,
+            &env,
+        ));
+
+        // 8. Genuine syntax / type error -> false
+        let type_err_json = serde_json::json!({
+            "message": "mismatched types",
+            "rendered": format!("error[E0308]: mismatched types\n --> {}:1:1\n", lib_rs.display()),
+            "children": [{"message": "expected `i32`, found `&str`"}]
+        });
+        assert!(!should_fallback_on_compile_error(
+            &serde_json::to_vec(&type_err_json).unwrap(),
+            Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+    }
+}
