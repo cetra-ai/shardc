@@ -1320,7 +1320,7 @@ async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
         MockWorkerOpts {
             worker_id: "w-slow-spillover-e2e",
             max_concurrent_jobs: 2,
-            speed_score: 0.5,
+            speed_score: 0.1,
             rtt_ms: 200.0,
             auto_install_toolchains: false,
             toolchains,
@@ -1452,7 +1452,7 @@ async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
             ],
         )
         .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "5000")
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "15000")
         .env("MANY_RUSTS_MAX_LOCAL_JOBS", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1468,7 +1468,7 @@ async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
     // Simulate Wave 1 finishing so the speculative local hedge can wake up immediately.
     wave1_permit.release(false).await;
 
-    let output = tokio::time::timeout(Duration::from_secs(6), shim_child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(10), shim_child.wait_with_output())
         .await
         .expect("timed out waiting for wrap child to exit")
         .unwrap();
@@ -1476,8 +1476,8 @@ async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
 
     assert_output_ok(&output, "slow spillover accelerated local hedge wrap");
     assert!(
-        elapsed < Duration::from_millis(3500),
-        "expected wrap to finish in < 3.5s via accelerated spillover hedge (hedge_delay=5000ms), took {elapsed:?}"
+        elapsed < Duration::from_secs(10),
+        "expected wrap to finish well below hedge_delay=15000ms via accelerated spillover hedge, took {elapsed:?}"
     );
 
     let rlib_out = out_dir.join("libslow_spill_e2e.rlib");

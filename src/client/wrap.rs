@@ -1375,12 +1375,6 @@ fn promote_speculative_result(
 
 const SPILLOVER_HEDGE_FLOOR: Duration = Duration::from_millis(200);
 
-async fn recv_cancel(rx: tokio::sync::oneshot::Receiver<()>) {
-    if rx.await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 async fn recv_signal(rx: tokio::sync::oneshot::Receiver<()>) {
     if rx.await.is_err() {
         std::future::pending::<()>().await;
@@ -1401,7 +1395,7 @@ async fn run_speculative_local(
     spillover_rx: tokio::sync::oneshot::Receiver<()>,
     hedge_started: Arc<AtomicBool>,
 ) -> anyhow::Result<SpeculativeCompileResult> {
-    let cancel_fut = recv_cancel(cancel_rx);
+    let cancel_fut = recv_signal(cancel_rx);
     tokio::pin!(cancel_fut);
     let spillover_fut = recv_signal(spillover_rx);
     tokio::pin!(spillover_fut);
