@@ -321,14 +321,30 @@ pub fn merge_toolchain_into(list: &mut Vec<DiscoveredToolchain>, tc: DiscoveredT
     }
 }
 
+fn strip_host_triple_suffix<'a>(hint: &'a str, host_triple: &str) -> &'a str {
+    if host_triple.is_empty() {
+        return hint;
+    }
+    if let Some(prefix) = hint
+        .strip_suffix(host_triple)
+        .and_then(|s| s.strip_suffix('-'))
+        && !prefix.is_empty()
+    {
+        return prefix;
+    }
+    hint
+}
+
 /// Blocking background installation via `rustup` (called from `spawn_blocking`).
 /// 1. Validates untrusted fields up front: returns `Ok(None)` immediately if `req.commit_hash.is_empty()
 ///    || req.commit_hash == "unknown"`, `!validate_toolchain_spec(&req.host_triple)`, or
 ///    `!validate_toolchain_spec(&req.target_triple)`.
-/// 2. Iterates `candidate_toolchain_specs(&req.rustc_release, &req.commit_date, req.rustup_toolchain_hint.as_deref())`:
+/// 2. Iterates `candidate_toolchain_specs(&req.rustc_release, &req.commit_date, hint)` where `hint`
+///    strips any `-<req.host_triple>` suffix when `!req.requires_host_abi`:
 ///    - Runs `rustup toolchain install <spec> --profile minimal --no-self-update`; skips candidate on non-zero exit.
 ///    - Resolves `rustup which --toolchain <spec> rustc`, probes with `probe_rustc_binary`.
-///    - Verifies `tc.info.commit_hash == req.commit_hash && tc.info.host_triple == req.host_triple`; skips candidate on mismatch.
+///    - Verifies `tc.info.commit_hash == req.commit_hash` and (when `req.requires_host_abi` is true)
+///      `tc.info.host_triple == req.host_triple`; skips candidate on mismatch.
 ///    - If `req.target_triple != tc.info.host_triple`: runs `rustup target add --toolchain <spec> <req.target_triple>`
 ///      and requires success (skips candidate on non-zero exit).
 ///    - Refreshes `tc.info.target_triples` via `rustup target list --installed --toolchain <spec>` (ensuring
@@ -346,11 +362,14 @@ pub fn install_toolchain_blocking(
         return Ok(None);
     }
 
-    let candidates = candidate_toolchain_specs(
-        &req.rustc_release,
-        &req.commit_date,
-        req.rustup_toolchain_hint.as_deref(),
-    );
+    let hint = if req.requires_host_abi {
+        req.rustup_toolchain_hint.as_deref()
+    } else {
+        req.rustup_toolchain_hint
+            .as_deref()
+            .map(|h| strip_host_triple_suffix(h, &req.host_triple))
+    };
+    let candidates = candidate_toolchain_specs(&req.rustc_release, &req.commit_date, hint);
 
     for spec in candidates {
         let install_out = Command::new("rustup")
@@ -385,7 +404,9 @@ pub fn install_toolchain_blocking(
         let Ok(Some(mut tc)) = probe_rustc_binary(Path::new(&bin_path_str)) else {
             continue;
         };
-        if tc.info.commit_hash != req.commit_hash || tc.info.host_triple != req.host_triple {
+        if tc.info.commit_hash != req.commit_hash
+            || (req.requires_host_abi && tc.info.host_triple != req.host_triple)
+        {
             continue;
         }
 
@@ -793,6 +814,7 @@ release: 1.88.0
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             rustup_toolchain_hint: None,
+            requires_host_abi: false,
         };
         assert!(install_toolchain_blocking(&bad_commit).unwrap().is_none());
 
@@ -803,7 +825,35 @@ release: 1.88.0
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
             target_triple: "--bad-flag".to_string(),
             rustup_toolchain_hint: None,
+            requires_host_abi: false,
         };
         assert!(install_toolchain_blocking(&bad_target).unwrap().is_none());
+    }
+
+    #[test]
+    fn toolchain_strip_host_triple_suffix_rewrites_foreign_hints() {
+        assert_eq!(
+            strip_host_triple_suffix("1.99.1-aarch64-apple-darwin", "aarch64-apple-darwin"),
+            "1.99.1"
+        );
+        assert_eq!(
+            strip_host_triple_suffix("stable-aarch64-apple-darwin", "aarch64-apple-darwin"),
+            "stable"
+        );
+        assert_eq!(
+            strip_host_triple_suffix(
+                "nightly-2026-11-03-aarch64-apple-darwin",
+                "aarch64-apple-darwin"
+            ),
+            "nightly-2026-11-03"
+        );
+        assert_eq!(
+            strip_host_triple_suffix("1.99.1", "aarch64-apple-darwin"),
+            "1.99.1"
+        );
+        assert_eq!(
+            strip_host_triple_suffix("-aarch64-apple-darwin", "aarch64-apple-darwin"),
+            "-aarch64-apple-darwin"
+        );
     }
 }

@@ -21,14 +21,33 @@ fn write_str(h: &mut blake3::Hasher, s: &str) {
     h.update(s.as_bytes());
 }
 
+/// Returns `true` when any manifest input is a host-loaded dynamic library
+/// (`.so` or `.dylib`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
+pub fn request_requires_host_abi(req: &ExecuteRequest) -> bool {
+    req.input_manifest.iter().any(|f| {
+        f.canonical_path.ends_with(".so") || f.canonical_path.ends_with(".dylib")
+    })
+}
+
+/// Returns `true` when any manifest input is a Linux `.so` requiring glibc version matching.
+pub fn request_needs_glibc(req: &ExecuteRequest) -> bool {
+    req.input_manifest
+        .iter()
+        .any(|f| f.canonical_path.ends_with(".so"))
+}
+
 pub fn compute_action_key(req: &ExecuteRequest) -> String {
     let mut h = blake3::Hasher::new();
+    let requires_host_abi = request_requires_host_abi(req);
 
-    write_str(&mut h, "many-rusts-action-key-v1");
+    write_str(&mut h, "many-rusts-action-key-v2");
     write_u32(&mut h, req.protocol_version);
     write_str(&mut h, &req.rustc_release);
     write_str(&mut h, &req.rustc_commit_hash);
-    write_str(&mut h, &req.host_triple);
+    write_bool(&mut h, requires_host_abi);
+    if requires_host_abi {
+        write_str(&mut h, &req.host_triple);
+    }
     write_str(&mut h, &req.target_triple);
     write_str(&mut h, &req.llvm_version);
 
@@ -188,5 +207,55 @@ mod tests {
         let mut req_kind = sample_request();
         req_kind.input_manifest[0].kind = InputKind::Symlink as i32;
         assert_ne!(compute_action_key(&sample_request()), compute_action_key(&req_kind));
+    }
+
+    #[test]
+    fn action_key_v2_cross_host_pure_rust_matches_and_host_abi_differs() {
+        let mut mac_req = sample_request();
+        mac_req.host_triple = "aarch64-apple-darwin".to_string();
+        mac_req.target_triple = "aarch64-apple-darwin".to_string();
+        assert!(!request_requires_host_abi(&mac_req));
+        assert!(!request_needs_glibc(&mac_req));
+
+        let mut linux_req = sample_request();
+        linux_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        linux_req.target_triple = "aarch64-apple-darwin".to_string();
+        assert!(!request_requires_host_abi(&linux_req));
+        assert!(!request_needs_glibc(&linux_req));
+
+        // Pure-Rust cross-host requests for the same target share an ActionKey.
+        assert_eq!(compute_action_key(&mac_req), compute_action_key(&linux_req));
+
+        // Adding a .dylib input requires host ABI (without glibc matching).
+        let dylib_input = InputFile {
+            canonical_path: "deps/0/libpm.dylib".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: "c".repeat(64),
+            symlink_target: String::new(),
+        };
+        let mut mac_dylib = mac_req.clone();
+        mac_dylib.input_manifest.push(dylib_input.clone());
+        let mut linux_dylib = linux_req.clone();
+        linux_dylib.input_manifest.push(dylib_input);
+        assert!(request_requires_host_abi(&mac_dylib));
+        assert!(!request_needs_glibc(&mac_dylib));
+        assert_ne!(compute_action_key(&mac_dylib), compute_action_key(&linux_dylib));
+
+        // Adding a .so input requires both host ABI and glibc matching.
+        let so_input = InputFile {
+            canonical_path: "deps/0/libpm.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: "d".repeat(64),
+            symlink_target: String::new(),
+        };
+        let mut mac_so = mac_req;
+        mac_so.input_manifest.push(so_input.clone());
+        let mut linux_so = linux_req;
+        linux_so.input_manifest.push(so_input);
+        assert!(request_requires_host_abi(&mac_so));
+        assert!(request_needs_glibc(&mac_so));
+        assert_ne!(compute_action_key(&mac_so), compute_action_key(&linux_so));
     }
 }

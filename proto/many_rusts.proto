@@ -221,6 +221,7 @@ message InstallToolchain {
   string host_triple = 4;
   string target_triple = 5;
   optional string rustup_toolchain_hint = 6;
+  bool requires_host_abi = 7;
 }
 
 message JobPipelinedMetadata {

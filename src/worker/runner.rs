@@ -10,6 +10,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
+use crate::action_key::request_requires_host_abi;
 use crate::cas::{
     CasBlobKey, CasStore, PinGuard, decode_inline_blob, decompress_chunk, encode_blob_chunks,
 };
@@ -605,7 +606,8 @@ pub async fn run_worker_with_shutdown(
                                     let guard = toolchains.read().expect("toolchains rwlock poisoned");
                                     let already_installed = guard.iter().any(|tc| {
                                         tc.info.commit_hash == req.commit_hash
-                                            && tc.info.host_triple == req.host_triple
+                                            && (!req.requires_host_abi
+                                                || tc.info.host_triple == req.host_triple)
                                             && tc
                                                 .info
                                                 .target_triples
@@ -798,11 +800,11 @@ async fn run_assigned_job(
     let _permit = permit;
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
-    let rustc_bin = {
+    let matched = {
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
         find_matching_toolchain(&guard, &req)
     };
-    let Some(rustc_bin) = rustc_bin else {
+    let Some((rustc_bin, tc_host_triple)) = matched else {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
             &out_tx,
@@ -940,6 +942,8 @@ async fn run_assigned_job(
         (Some(tx), Some(handle))
     };
 
+    let normalized_args =
+        ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
     let start = Instant::now();
     let outcome = executor
         .execute(
@@ -947,7 +951,7 @@ async fn run_assigned_job(
                 job_id: job_id.clone(),
                 rustc_bin,
                 sandbox,
-                normalized_args: req.normalized_args,
+                normalized_args,
                 normalized_env: req.normalized_env,
                 timeout: job_timeout,
                 jobserver_fifo: Some(lease.fifo_path().to_path_buf()),
@@ -1034,24 +1038,56 @@ async fn send_job_error(
 fn find_matching_toolchain(
     toolchains: &[DiscoveredToolchain],
     req: &ExecuteRequest,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, String)> {
     if req.rustc_commit_hash == "unknown" {
         return None;
     }
+    let requires_host_abi = request_requires_host_abi(req);
+    let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
+        tc.info.rustc_release == req.rustc_release
+            && tc.info.commit_hash == req.rustc_commit_hash
+            && (!require_host || tc.info.host_triple == req.host_triple)
+            && tc.info.llvm_version == req.llvm_version
+            && tc
+                .info
+                .target_triples
+                .iter()
+                .any(|t| t == &req.target_triple)
+    };
+    // Prefer exact host match when present; fall back to cross-host match when !requires_host_abi.
     toolchains
         .iter()
-        .find(|tc| {
-            tc.info.rustc_release == req.rustc_release
-                && tc.info.commit_hash == req.rustc_commit_hash
-                && tc.info.host_triple == req.host_triple
-                && tc.info.llvm_version == req.llvm_version
-                && tc
-                    .info
-                    .target_triples
-                    .iter()
-                    .any(|t| t == &req.target_triple)
+        .find(|tc| matches(tc, true))
+        .or_else(|| {
+            if requires_host_abi {
+                None
+            } else {
+                toolchains.iter().find(|tc| matches(tc, false))
+            }
         })
-        .map(|tc| tc.rustc_bin.clone())
+        .map(|tc| (tc.rustc_bin.clone(), tc.info.host_triple.clone()))
+}
+
+fn ensure_worker_target_arg(
+    normalized_args: Vec<String>,
+    worker_host_triple: &str,
+    target_triple: &str,
+) -> Vec<String> {
+    if worker_host_triple == target_triple || target_triple.is_empty() {
+        return normalized_args;
+    }
+    let has_target_arg = normalized_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--target" || arg.starts_with("--target="));
+    if has_target_arg {
+        return normalized_args;
+    }
+    let mut out = Vec::with_capacity(normalized_args.len() + 2);
+    out.push("--target".to_string());
+    out.push(target_triple.to_string());
+    out.extend(normalized_args);
+    out
 }
 
 const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
@@ -1371,7 +1407,10 @@ mod tests {
         };
         assert_eq!(
             find_matching_toolchain(&toolchains, &cross_req),
-            Some(PathBuf::from("/opt/sysroot-cross/bin/rustc"))
+            Some((
+                PathBuf::from("/opt/sysroot-cross/bin/rustc"),
+                "x86_64-unknown-linux-gnu".to_string()
+            ))
         );
 
         let host_req = ExecuteRequest {
@@ -1380,7 +1419,10 @@ mod tests {
         };
         assert_eq!(
             find_matching_toolchain(&toolchains, &host_req),
-            Some(PathBuf::from("/opt/sysroot-host/bin/rustc"))
+            Some((
+                PathBuf::from("/opt/sysroot-host/bin/rustc"),
+                "x86_64-unknown-linux-gnu".to_string()
+            ))
         );
 
         let lock = RwLock::new(toolchains);
@@ -1409,6 +1451,151 @@ mod tests {
 
         // Non-existent directory must be ignored cleanly.
         cleanup_stale_jobserver_fifos(&dir.path().join("missing"));
+    }
+
+    #[test]
+    fn worker_find_matching_toolchain_cross_host_and_target_arg_injection() {
+        let make_tc = |host: &str, targets: Vec<&str>, bin: &str| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: targets.into_iter().map(ToString::to_string).collect(),
+            },
+            rustc_bin: PathBuf::from(bin),
+        };
+
+        let linux_only = vec![make_tc(
+            "x86_64-unknown-linux-gnu",
+            vec!["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+            "/opt/linux/bin/rustc",
+        )];
+
+        let pure_mac_req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            find_matching_toolchain(&linux_only, &pure_mac_req),
+            Some((
+                PathBuf::from("/opt/linux/bin/rustc"),
+                "x86_64-unknown-linux-gnu".to_string()
+            ))
+        );
+
+        let mut dylib_req = pure_mac_req.clone();
+        dylib_req.input_manifest.push(InputFile {
+            canonical_path: "deps/0/libpm.dylib".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert_eq!(find_matching_toolchain(&linux_only, &dylib_req), None);
+
+        let mut so_req = pure_mac_req.clone();
+        so_req.input_manifest.push(InputFile {
+            canonical_path: "deps/0/libpm.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: "b".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert_eq!(find_matching_toolchain(&linux_only, &so_req), None);
+
+        // When both cross-host and exact-host toolchains exist, prefer exact host match.
+        let both = vec![
+            make_tc(
+                "x86_64-unknown-linux-gnu",
+                vec!["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"],
+                "/opt/linux/bin/rustc",
+            ),
+            make_tc(
+                "aarch64-apple-darwin",
+                vec!["aarch64-apple-darwin"],
+                "/opt/macos/bin/rustc",
+            ),
+        ];
+        assert_eq!(
+            find_matching_toolchain(&both, &pure_mac_req),
+            Some((
+                PathBuf::from("/opt/macos/bin/rustc"),
+                "aarch64-apple-darwin".to_string()
+            ))
+        );
+
+        // Target arg injection tests.
+        assert_eq!(
+            ensure_worker_target_arg(
+                vec!["--crate-type".into(), "rlib".into()],
+                "x86_64-unknown-linux-gnu",
+                "aarch64-apple-darwin",
+            ),
+            vec![
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+            ]
+        );
+        assert_eq!(
+            ensure_worker_target_arg(
+                vec!["--".into(), "/__many_rusts__/src/lib.rs".into()],
+                "x86_64-unknown-linux-gnu",
+                "aarch64-apple-darwin",
+            ),
+            vec![
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+                "--".to_string(),
+                "/__many_rusts__/src/lib.rs".to_string(),
+            ]
+        );
+        // No-op when worker_host == target.
+        assert_eq!(
+            ensure_worker_target_arg(
+                vec!["--crate-type".into(), "rlib".into()],
+                "aarch64-apple-darwin",
+                "aarch64-apple-darwin",
+            ),
+            vec!["--crate-type".to_string(), "rlib".to_string()]
+        );
+        // Does not duplicate existing --target or --target= before `--`.
+        assert_eq!(
+            ensure_worker_target_arg(
+                vec![
+                    "--crate-type".into(),
+                    "rlib".into(),
+                    "--target".into(),
+                    "aarch64-apple-darwin".into(),
+                ],
+                "x86_64-unknown-linux-gnu",
+                "aarch64-apple-darwin",
+            ),
+            vec![
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "--target".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ]
+        );
+        assert_eq!(
+            ensure_worker_target_arg(
+                vec!["--target=aarch64-apple-darwin".into(), "src/lib.rs".into()],
+                "x86_64-unknown-linux-gnu",
+                "aarch64-apple-darwin",
+            ),
+            vec![
+                "--target=aarch64-apple-darwin".to_string(),
+                "src/lib.rs".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

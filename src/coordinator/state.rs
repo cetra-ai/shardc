@@ -9,6 +9,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::action_cache::ActionCache;
+use crate::action_key::{request_needs_glibc, request_requires_host_abi};
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::proto::{
@@ -93,6 +94,7 @@ struct QueuedWaiter {
     target_triple: String,
     client_glibc: Option<GlibcVersion>,
     needs_glibc: bool,
+    requires_host_abi: bool,
     exclude_worker_id: Option<String>,
     notify: Arc<Notify>,
     woken: bool,
@@ -210,10 +212,8 @@ impl CoordinatorState {
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
     ) -> QueueWaiterGuard {
-        let needs_glibc = req
-            .input_manifest
-            .iter()
-            .any(|f| f.canonical_path.ends_with(".so"));
+        let needs_glibc = request_needs_glibc(req);
+        let requires_host_abi = request_requires_host_abi(req);
         let notify = Arc::new(Notify::new());
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         let seq = inner.next_waiter_seq;
@@ -232,6 +232,7 @@ impl CoordinatorState {
                 target_triple: req.target_triple.clone(),
                 client_glibc: req.client_glibc,
                 needs_glibc,
+                requires_host_abi,
                 exclude_worker_id: exclude_worker_id.map(str::to_string),
                 notify: Arc::clone(&notify),
                 woken: false,
@@ -444,10 +445,8 @@ impl CoordinatorState {
                 auto_install_targets: Vec::new(),
             };
         }
-        let needs_glibc = req
-            .input_manifest
-            .iter()
-            .any(|f| f.canonical_path.ends_with(".so"));
+        let needs_glibc = request_needs_glibc(req);
+        let requires_host_abi = request_requires_host_abi(req);
 
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         let mut has_busy_match = false;
@@ -456,7 +455,7 @@ impl CoordinatorState {
             .values()
             .filter(|w| {
                 exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
-                    && matches_requirements(w, req, needs_glibc)
+                    && matches_requirements(w, req, needs_glibc, requires_host_abi)
             })
             .filter(|w| {
                 has_busy_match = true;
@@ -643,7 +642,8 @@ impl CoordinatorState {
                 if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), req.client_glibc.as_ref()) {
                     continue;
                 }
-                if !w.toolchains.is_empty()
+                if requires_host_abi
+                    && !w.toolchains.is_empty()
                     && !w.toolchains.iter().any(|tc| tc.host_triple == req.host_triple)
                 {
                     continue;
@@ -902,6 +902,7 @@ fn worker_matches_spec(
     target_triple: &str,
     client_glibc: Option<&GlibcVersion>,
     needs_glibc: bool,
+    requires_host_abi: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -916,7 +917,7 @@ fn worker_matches_spec(
         tc.commit_hash != "unknown"
             && tc.rustc_release == rustc_release
             && tc.commit_hash == rustc_commit_hash
-            && tc.host_triple == host_triple
+            && (!requires_host_abi || tc.host_triple == host_triple)
             && tc.llvm_version == llvm_version
             && tc.target_triples.iter().any(|t| t == target_triple)
     })
@@ -926,6 +927,7 @@ fn matches_requirements(
     worker: &WorkerSessionEntry,
     req: &ExecuteRequest,
     needs_glibc: bool,
+    requires_host_abi: bool,
 ) -> bool {
     worker_matches_spec(
         worker,
@@ -936,6 +938,7 @@ fn matches_requirements(
         &req.target_triple,
         req.client_glibc.as_ref(),
         needs_glibc,
+        requires_host_abi,
     )
 }
 
@@ -953,6 +956,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             &waiter.target_triple,
             waiter.client_glibc.as_ref(),
             waiter.needs_glibc,
+            waiter.requires_host_abi,
         )
 }
 

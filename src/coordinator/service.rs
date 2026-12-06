@@ -760,6 +760,9 @@ async fn run_execute_task(
                                     host_triple: req.host_triple.clone(),
                                     target_triple: req.target_triple.clone(),
                                     rustup_toolchain_hint: req.rustup_toolchain_hint.clone(),
+                                    requires_host_abi: crate::action_key::request_requires_host_abi(
+                                        &req,
+                                    ),
                                 },
                             )),
                         };
@@ -3909,5 +3912,216 @@ mod tests {
             .expect("queued waiter B did not wake immediately on worker disconnect");
         assert!(matches!(ev_b, execute_event::Event::UnavailableReason(_)));
         wait_for_queued_count(&coord.state, 0).await;
+    }
+
+    #[tokio::test]
+    async fn coordinator_routes_cross_host_pure_rust_and_isolates_dylib_and_so() {
+        async fn recv_assign_job(w_rx: &mut tonic::Streaming<CoordinatorToWorker>) -> AssignJob {
+            match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+                other => panic!("expected AssignJob, got {other:?}"),
+            }
+        }
+
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let linux_cross_tc = ToolchainInfo {
+            rustc_release: "1.85.0".to_string(),
+            commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+            commit_date: "2025-02-17".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "19.1".to_string(),
+            target_triples: vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-apple-darwin".to_string(),
+            ],
+        };
+        let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-linux",
+            1,
+            2.0,
+            true,
+            vec![linux_cross_tc],
+            Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+        )
+        .await;
+
+        let dylib_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, b"macho-dylib", Duration::from_secs(60))
+            .unwrap();
+        let so_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, b"\x7fELF-so", Duration::from_secs(60))
+            .unwrap();
+
+        // 1. Pure-Rust request from macOS client (target=aarch64-apple-darwin) runs on Linux worker.
+        let mut pure_mac_req = make_rs_request(&coord, b"pub fn pure_mac() {}", false);
+        pure_mac_req.host_triple = "aarch64-apple-darwin".to_string();
+        pure_mac_req.target_triple = "aarch64-apple-darwin".to_string();
+        pure_mac_req.client_glibc = None;
+
+        let mut s_pure = exec.execute(pure_mac_req.clone()).await.unwrap().into_inner();
+        let aj_pure = recv_assign_job(&mut linux_rx).await;
+        send_success_completion(&coord, &linux_tx, aj_pure.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_pure).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // 2. Request with deps/0/libpm.dylib is rejected on Linux worker (NoEligibleWorker, no InstallToolchain).
+        let mut dylib_req = pure_mac_req.clone();
+        dylib_req.no_cache = true;
+        dylib_req.input_manifest.push(InputFile {
+            canonical_path: "deps/0/libpm.dylib".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: dylib_digest,
+            symlink_target: String::new(),
+        });
+        assert!(matches!(
+            coord.state.try_assign_job(&dylib_req, None),
+            AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
+        ));
+        let mut s_dylib_miss = exec.execute(dylib_req.clone()).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_dylib_miss).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), linux_rx.message())
+                .await
+                .is_err(),
+            "Linux worker must not receive InstallToolchain for .dylib host-ABI request"
+        );
+
+        // 3. Connecting a matching macOS worker (client_glibc = None) accepts the .dylib request.
+        let mac_tc = ToolchainInfo {
+            rustc_release: "1.85.0".to_string(),
+            commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+            commit_date: "2025-02-17".to_string(),
+            host_triple: "aarch64-apple-darwin".to_string(),
+            llvm_version: "19.1".to_string(),
+            target_triples: vec!["aarch64-apple-darwin".to_string()],
+        };
+        let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-mac",
+            1,
+            2.0,
+            false,
+            vec![mac_tc],
+            None,
+        )
+        .await;
+        let mut s_dylib_ok = exec.execute(dylib_req).await.unwrap().into_inner();
+        let aj_dylib = recv_assign_job(&mut mac_rx).await;
+        send_success_completion(&coord, &mac_tx, aj_dylib.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_dylib_ok).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // 4. Request with deps/0/libpm.so from Linux host requires both host_triple and glibc >= client_glibc.
+        let mut so_req = make_rs_request(&coord, b"pub fn linux_so() {}", true);
+        so_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        so_req.target_triple = "aarch64-apple-darwin".to_string();
+        so_req.client_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 39,
+        });
+        so_req.input_manifest.push(InputFile {
+            canonical_path: "deps/0/libpm.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: so_digest,
+            symlink_target: String::new(),
+        });
+        assert!(matches!(
+            coord.state.try_assign_job(&so_req, None),
+            AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
+        ));
+
+        // 5. Pure-Rust request targeting a missing target_triple emits InstallToolchain { requires_host_abi: false, target_triple }.
+        // Remove w-mac and switch w-linux to only host target so w-linux lacks wasm32-unknown-unknown.
+        drop(mac_tx);
+        drop(mac_rx);
+        let linux_host_only_tc = ToolchainInfo {
+            rustc_release: "1.85.0".to_string(),
+            commit_hash: "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string(),
+            commit_date: "2025-02-17".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "19.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+        };
+        linux_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
+                    UpdateToolchains {
+                        toolchains: vec![linux_host_only_tc],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        // Wait until w-linux update is reflected.
+        for _ in 0..40 {
+            let status = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap()
+                .into_inner();
+            if status
+                .workers
+                .iter()
+                .find(|w| w.worker_id == "w-linux")
+                .is_some_and(|w| {
+                    w.toolchains.len() == 1 && w.toolchains[0].target_triples.len() == 1
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut install_req = make_rs_request(&coord, b"pub fn cross_install() {}", true);
+        install_req.host_triple = "aarch64-apple-darwin".to_string();
+        install_req.target_triple = "aarch64-apple-darwin".to_string();
+        install_req.rustup_toolchain_hint = Some("1.85.0-aarch64-apple-darwin".to_string());
+        let mut s_inst = exec.execute(install_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_inst).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        let install_msg = tokio::time::timeout(Duration::from_secs(2), linux_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match install_msg.msg {
+            Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
+                assert!(!inst.requires_host_abi);
+                assert_eq!(inst.host_triple, "aarch64-apple-darwin");
+                assert_eq!(inst.target_triple, "aarch64-apple-darwin");
+                assert_eq!(
+                    inst.rustup_toolchain_hint.as_deref(),
+                    Some("1.85.0-aarch64-apple-darwin")
+                );
+            }
+            other => panic!("expected InstallToolchain, got {other:?}"),
+        }
     }
 }
