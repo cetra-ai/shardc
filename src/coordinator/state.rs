@@ -21,6 +21,8 @@ use crate::proto::{
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
 const LOCAL_FIRST_RATIO: f64 = 0.75;
+const DEFAULT_JOB_DURATION_REF_MS: f64 = 1_500.0;
+const SHARDED_JOB_DURATION_REF_MS: f64 = 2_000.0;
 
 #[derive(Debug)]
 pub enum JobEvent {
@@ -544,12 +546,18 @@ impl CoordinatorState {
             }
         }
 
+        let job_ref_ms = if req.estimated_duration_ms > 0 {
+            req.estimated_duration_ms as f64
+        } else {
+            DEFAULT_JOB_DURATION_REF_MS
+        };
+
         let pick_best = |list: &[&WorkerSessionEntry]| -> Option<String> {
             list.iter()
                 .copied()
                 .max_by(|a, b| {
-                    let (wa, fa) = worker_weight(a);
-                    let (wb, fb) = worker_weight(b);
+                    let (wa, fa) = worker_weight_for(a, job_ref_ms);
+                    let (wb, fb) = worker_weight_for(b, job_ref_ms);
                     wa.total_cmp(&wb)
                         .then_with(|| fa.cmp(&fb))
                         .then_with(|| b.worker_id.cmp(&a.worker_id))
@@ -572,7 +580,8 @@ impl CoordinatorState {
                     .iter()
                     .copied()
                     .filter(|w| {
-                        (!w.has_calibrated_speed || worker_effective_speed(w) >= threshold)
+                        (!w.has_calibrated_speed
+                            || worker_effective_speed_for(w, job_ref_ms) >= threshold)
                             && (req.estimated_duration_ms == 0
                                 || !w.has_calibrated_speed
                                 || w.last_rtt_ms <= 0.0
@@ -585,7 +594,7 @@ impl CoordinatorState {
                     let best_id = pick_best(&free_candidates).expect("free_candidates non-empty");
                     let chosen = inner.workers.get(&best_id).expect("chosen worker exists");
                     let speed_ok = !chosen.has_calibrated_speed
-                        || worker_effective_speed(chosen) >= threshold;
+                        || worker_effective_speed_for(chosen, job_ref_ms) >= threshold;
                     if speed_ok
                         && req.estimated_duration_ms > 0
                         && chosen.has_calibrated_speed
@@ -603,7 +612,7 @@ impl CoordinatorState {
                             "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
                             req.local_speed_score,
                             chosen.worker_id,
-                            worker_effective_speed(chosen),
+                            worker_effective_speed_for(chosen, job_ref_ms),
                             chosen.last_rtt_ms,
                         ))
                     }
@@ -626,7 +635,8 @@ impl CoordinatorState {
             let is_slow_spillover = req.local_speed_score.is_finite()
                 && req.local_speed_score > 0.0
                 && worker.has_calibrated_speed
-                && worker_effective_speed(worker) < req.local_speed_score * LOCAL_FIRST_RATIO;
+                && worker_effective_speed_for(worker, job_ref_ms)
+                    < req.local_speed_score * LOCAL_FIRST_RATIO;
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
@@ -733,9 +743,10 @@ impl CoordinatorState {
             })
             .collect();
 
+        let shard_ref_ms = (req.estimated_duration_ms as f64).max(SHARDED_JOB_DURATION_REF_MS);
         candidates.sort_by(|a, b| {
-            let sa = worker_effective_speed(a);
-            let sb = worker_effective_speed(b);
+            let sa = worker_effective_speed_for(a, shard_ref_ms);
+            let sb = worker_effective_speed_for(b, shard_ref_ms);
             let fa = (a.max_concurrent_jobs.min(a.cpu_cores) as usize)
                 .saturating_sub(a.active_jobs.len());
             let fb = (b.max_concurrent_jobs.min(b.cpu_cores) as usize)
@@ -755,14 +766,14 @@ impl CoordinatorState {
             return None;
         }
 
-        let speed_w0 = worker_effective_speed(candidates[0]);
+        let speed_w0 = worker_effective_speed_for(candidates[0], shard_ref_ms);
         if !speed_w0.is_finite() || speed_w0 <= 0.0 {
             return None;
         }
 
         let mut best: Option<(usize, f64)> = None;
         for k in 2..=max_k {
-            let speed_k = worker_effective_speed(candidates[k - 1]);
+            let speed_k = worker_effective_speed_for(candidates[k - 1], shard_ref_ms);
             if !speed_k.is_finite() || speed_k <= 0.0 {
                 continue;
             }
@@ -871,9 +882,10 @@ impl CoordinatorState {
         } else {
             1.0
         };
+        let shard_ref_ms = (req.estimated_duration_ms as f64).max(SHARDED_JOB_DURATION_REF_MS);
         let candidate_speed = |w: &WorkerSessionEntry| -> f64 {
             if w.has_calibrated_speed {
-                worker_effective_speed(w)
+                worker_effective_speed_for(w, shard_ref_ms)
             } else {
                 local_speed
             }
@@ -1168,7 +1180,7 @@ fn recompute_throughput_factors(inner: &mut RegistryInner) {
     }
 }
 
-fn worker_effective_speed(w: &WorkerSessionEntry) -> f64 {
+fn worker_effective_speed_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> f64 {
     let base = if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
         w.last_speed_score
     } else {
@@ -1184,14 +1196,22 @@ fn worker_effective_speed(w: &WorkerSessionEntry) -> f64 {
     } else {
         0.0
     };
-    (base * tf) / (1.0 + rtt_ms / 100.0)
+    let denom_ms = ref_duration_ms.max(200.0);
+    (base * tf) / (1.0 + (2.0 * rtt_ms) / denom_ms)
 }
 
-fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {
+fn worker_weight_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> (f64, usize) {
     let max_jobs = w.max_concurrent_jobs.max(1) as usize;
     let free = max_jobs.saturating_sub(w.active_jobs.len());
     let ratio = (free as f64) / (max_jobs as f64);
-    (worker_effective_speed(w) * (0.5 + 0.5 * ratio), free)
+    (
+        worker_effective_speed_for(w, ref_duration_ms) * (0.5 + 0.5 * ratio),
+        free,
+    )
+}
+
+fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {
+    worker_weight_for(w, DEFAULT_JOB_DURATION_REF_MS)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1749,5 +1769,93 @@ mod tests {
         let inner = state.inner.lock().unwrap();
         assert!(inner.workers.contains_key("w-live"));
         assert!(!inner.workers.contains_key("w-stale"));
+    }
+
+    #[test]
+    fn coordinator_wan_worker_not_penalized_as_slow_for_multi_second_crates() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        // Fast WAN worker (speed=6.4, rtt=135ms) vs local (speed=5.5).
+        // For ref=1500ms: eff = 6.4 / (1 + 270/1500) = 5.42 >= 5.5 * 0.75 = 4.125.
+        let (s_wan, _rx_wan) = register_test_worker(&state, "w-fast-wan", 20, 20, 6.4, true);
+        state.update_heartbeat(
+            "w-fast-wan",
+            s_wan,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 6.4,
+                rtt_ms: 135.0,
+                ping_seq: 0,
+            },
+        );
+
+        // 1. Cold crate (estimated_duration_ms = 0) with idle local cores dispatches remotely, NOT slow spillover.
+        let mut req_cold = sharding_request();
+        req_cold.estimated_duration_ms = 0;
+        req_cold.local_idle_slots = 4;
+        req_cold.local_speed_score = 5.5;
+        match state.try_assign_job(&req_cold, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-fast-wan");
+                assert!(!a.is_slow_spillover, "fast WAN worker must not be slow spillover");
+                state.finish_job(s_wan, &a.job_id, JobEvent::Failed("cleanup".to_string()));
+            }
+            other => panic!("expected Assigned on w-fast-wan for cold crate, got {other:?}"),
+        }
+
+        // 2. Multi-second crate (4000ms) dispatches remotely, NOT slow spillover.
+        let mut req_heavy = sharding_request();
+        req_heavy.estimated_duration_ms = 4_000;
+        req_heavy.local_idle_slots = 4;
+        req_heavy.local_speed_score = 5.5;
+        match state.try_assign_job(&req_heavy, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-fast-wan");
+                assert!(!a.is_slow_spillover);
+                state.finish_job(s_wan, &a.job_id, JobEvent::Failed("cleanup".to_string()));
+            }
+            other => panic!("expected Assigned on w-fast-wan for heavy crate, got {other:?}"),
+        }
+
+        // 3. Short crate (150ms < 2 * 135ms = 270ms) with idle local cores stays local.
+        let mut req_short = sharding_request();
+        req_short.estimated_duration_ms = 150;
+        req_short.local_idle_slots = 4;
+        req_short.local_speed_score = 5.5;
+        assert!(matches!(
+            state.try_assign_job(&req_short, None),
+            AssignDecision::PreferLocal(_)
+        ));
+
+        // 4. Genuinely slow WAN worker (speed=1.0, rtt=200ms) spilling when local is full IS slow spillover.
+        state.unregister_worker_session("w-fast-wan", s_wan);
+        let (s_slow, _rx_slow) = register_test_worker(&state, "w-slow-wan", 4, 4, 1.0, true);
+        state.update_heartbeat(
+            "w-slow-wan",
+            s_slow,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 1.0,
+                rtt_ms: 200.0,
+                ping_seq: 0,
+            },
+        );
+        let mut req_spill = sharding_request();
+        req_spill.estimated_duration_ms = 0;
+        req_spill.local_idle_slots = 0;
+        req_spill.local_speed_score = 4.0;
+        match state.try_assign_job(&req_spill, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-slow-wan");
+                assert!(a.is_slow_spillover, "genuinely slow worker must stay slow spillover");
+                state.finish_job(s_slow, &a.job_id, JobEvent::Failed("cleanup".to_string()));
+            }
+            other => panic!("expected Assigned on w-slow-wan when local full, got {other:?}"),
+        }
     }
 }
