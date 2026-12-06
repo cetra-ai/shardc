@@ -136,6 +136,27 @@ fn merge_discovered_toolchain(
     }
 }
 
+fn populate_installed_targets(tc: &mut DiscoveredToolchain, tc_name: &str) {
+    if let Ok(targets_out) = Command::new("rustup")
+        .args(["target", "list", "--installed", "--toolchain", tc_name])
+        .output()
+        && targets_out.status.success()
+    {
+        let installed: Vec<String> = String::from_utf8_lossy(&targets_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !installed.is_empty() {
+            tc.info.target_triples = installed;
+            if !tc.info.target_triples.contains(&tc.info.host_triple) {
+                tc.info.target_triples.push(tc.info.host_triple.clone());
+            }
+        }
+    }
+}
+
 /// Discovers installed `rustup` toolchains (direct `<sysroot>/bin/rustc`, never the rustup proxy)
 /// plus `rustc` on `PATH`, deduplicating by `(rustc_release, commit_hash, host_triple, llvm_version)`.
 pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
@@ -169,24 +190,7 @@ pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
             let Ok(Some(mut tc)) = probe_rustc_binary(Path::new(&bin_path_str)) else {
                 continue;
             };
-            if let Ok(targets_out) = Command::new("rustup")
-                .args(["target", "list", "--installed", "--toolchain", tc_name])
-                .output()
-                && targets_out.status.success()
-            {
-                let installed: Vec<String> = String::from_utf8_lossy(&targets_out.stdout)
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-                if !installed.is_empty() {
-                    tc.info.target_triples = installed;
-                    if !tc.info.target_triples.contains(&tc.info.host_triple) {
-                        tc.info.target_triples.push(tc.info.host_triple.clone());
-                    }
-                }
-            }
+            populate_installed_targets(&mut tc, tc_name);
             merge_discovered_toolchain(&mut toolchains, &mut index, tc);
         }
     }
@@ -196,6 +200,221 @@ pub fn discover_toolchains() -> Vec<DiscoveredToolchain> {
     }
 
     toolchains
+}
+
+/// Strict allowlist for untrusted rustup toolchain specs / hints / target triples:
+/// 1..=128 ASCII chars, `[A-Za-z0-9._-]`, must not start with `-`, must not contain `..`.
+pub fn validate_toolchain_spec(spec: &str) -> bool {
+    !spec.is_empty()
+        && spec.len() <= 128
+        && !spec.starts_with('-')
+        && !spec.contains("..")
+        && spec
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Pure calendar increment of an ISO date `YYYY-MM-DD` by +1 day (handling month lengths and leap years).
+pub fn next_day_iso(date: &str) -> Option<String> {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+
+    let year: u32 = date[0..4].parse().ok()?;
+    let month: u32 = date[5..7].parse().ok()?;
+    let day: u32 = date[8..10].parse().ok()?;
+
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+
+    if day == 0 || day > days_in_month {
+        return None;
+    }
+
+    let (new_year, new_month, new_day) = if day < days_in_month {
+        (year, month, day + 1)
+    } else if month < 12 {
+        (year, month + 1, 1)
+    } else {
+        (year + 1, 1, 1)
+    };
+
+    Some(format!("{new_year:04}-{new_month:02}-{new_day:02}"))
+}
+
+/// Builds deduplicated ordered candidate `rustup` toolchain specs for background auto-install:
+/// 1. Validated `rustup_toolchain_hint` (if provided and passes `validate_toolchain_spec`)
+/// 2. For `rustc_release.contains("-nightly")`: only when `next_day_iso(commit_date)` succeeds (confirming a valid `YYYY-MM-DD`),
+///    emit `nightly-<next_day>` then `nightly-<commit_date>`
+/// 3. For `rustc_release.contains("-beta")`: only when `next_day_iso(commit_date)` succeeds, emit `beta-<next_day>` then
+///    `beta-<commit_date>`; also emit `rustc_release` if it passes `validate_toolchain_spec`
+/// 4. Otherwise (stable): emit `rustc_release` if it passes `validate_toolchain_spec`
+///
+/// Every emitted candidate is filtered through `validate_toolchain_spec` and deduplicated preserving order.
+pub fn candidate_toolchain_specs(
+    rustc_release: &str,
+    commit_date: &str,
+    hint: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_valid = |spec: String| {
+        if validate_toolchain_spec(&spec) && !out.contains(&spec) {
+            out.push(spec);
+        }
+    };
+
+    if let Some(h) = hint {
+        push_valid(h.to_string());
+    }
+
+    if rustc_release.contains("-nightly") {
+        if let Some(next_day) = next_day_iso(commit_date) {
+            push_valid(format!("nightly-{next_day}"));
+            push_valid(format!("nightly-{commit_date}"));
+        }
+    } else if rustc_release.contains("-beta") {
+        if let Some(next_day) = next_day_iso(commit_date) {
+            push_valid(format!("beta-{next_day}"));
+            push_valid(format!("beta-{commit_date}"));
+        }
+        push_valid(rustc_release.to_string());
+    } else {
+        push_valid(rustc_release.to_string());
+    }
+
+    out
+}
+
+/// Merges `tc` into `list` in place, deduplicating by `(rustc_release, commit_hash, host_triple, llvm_version)`
+/// and unioning `target_triples`.
+pub fn merge_toolchain_into(list: &mut Vec<DiscoveredToolchain>, tc: DiscoveredToolchain) {
+    if let Some(existing) = list.iter_mut().find(|item| {
+        item.info.rustc_release == tc.info.rustc_release
+            && item.info.commit_hash == tc.info.commit_hash
+            && item.info.host_triple == tc.info.host_triple
+            && item.info.llvm_version == tc.info.llvm_version
+    }) {
+        for triple in tc.info.target_triples {
+            if !existing.info.target_triples.contains(&triple) {
+                existing.info.target_triples.push(triple);
+            }
+        }
+    } else {
+        list.push(tc);
+    }
+}
+
+/// Blocking background installation via `rustup` (called from `spawn_blocking`).
+/// 1. Validates untrusted fields up front: returns `Ok(None)` immediately if `req.commit_hash.is_empty()
+///    || req.commit_hash == "unknown"`, `!validate_toolchain_spec(&req.host_triple)`, or
+///    `!validate_toolchain_spec(&req.target_triple)`.
+/// 2. Iterates `candidate_toolchain_specs(&req.rustc_release, &req.commit_date, req.rustup_toolchain_hint.as_deref())`:
+///    - Runs `rustup toolchain install <spec> --profile minimal --no-self-update`; skips candidate on non-zero exit.
+///    - Resolves `rustup which --toolchain <spec> rustc`, probes with `probe_rustc_binary`.
+///    - Verifies `tc.info.commit_hash == req.commit_hash && tc.info.host_triple == req.host_triple`; skips candidate on mismatch.
+///    - If `req.target_triple != tc.info.host_triple`: runs `rustup target add --toolchain <spec> <req.target_triple>`
+///      and requires success (skips candidate on non-zero exit).
+///    - Refreshes `tc.info.target_triples` via `rustup target list --installed --toolchain <spec>` (ensuring
+///      `tc.info.host_triple` is included, matching `discover_toolchains`) and verifies
+///      `tc.info.target_triples.contains(&req.target_triple)` before returning `Ok(Some(tc))`.
+/// 3. Returns `Ok(None)` if no candidate matched.
+pub fn install_toolchain_blocking(
+    req: &crate::proto::InstallToolchain,
+) -> anyhow::Result<Option<DiscoveredToolchain>> {
+    if req.commit_hash.is_empty()
+        || req.commit_hash == "unknown"
+        || !validate_toolchain_spec(&req.host_triple)
+        || !validate_toolchain_spec(&req.target_triple)
+    {
+        return Ok(None);
+    }
+
+    let candidates = candidate_toolchain_specs(
+        &req.rustc_release,
+        &req.commit_date,
+        req.rustup_toolchain_hint.as_deref(),
+    );
+
+    for spec in candidates {
+        let install_out = Command::new("rustup")
+            .args([
+                "toolchain",
+                "install",
+                &spec,
+                "--profile",
+                "minimal",
+                "--no-self-update",
+            ])
+            .output()
+            .with_context(|| format!("failed to execute rustup toolchain install {spec}"))?;
+        if !install_out.status.success() {
+            continue;
+        }
+
+        let which_out = Command::new("rustup")
+            .args(["which", "--toolchain", &spec, "rustc"])
+            .output()
+            .with_context(|| format!("failed to execute rustup which --toolchain {spec} rustc"))?;
+        if !which_out.status.success() {
+            continue;
+        }
+        let bin_path_str = String::from_utf8_lossy(&which_out.stdout)
+            .trim()
+            .to_string();
+        if bin_path_str.is_empty() {
+            continue;
+        }
+
+        let Ok(Some(mut tc)) = probe_rustc_binary(Path::new(&bin_path_str)) else {
+            continue;
+        };
+        if tc.info.commit_hash != req.commit_hash || tc.info.host_triple != req.host_triple {
+            continue;
+        }
+
+        if req.target_triple != tc.info.host_triple {
+            let target_out = Command::new("rustup")
+                .args([
+                    "target",
+                    "add",
+                    "--toolchain",
+                    &spec,
+                    &req.target_triple,
+                ])
+                .output()
+                .with_context(|| {
+                    format!(
+                        "failed to execute rustup target add --toolchain {spec} {}",
+                        req.target_triple
+                    )
+                })?;
+            if !target_out.status.success() {
+                continue;
+            }
+        }
+
+        populate_installed_targets(&mut tc, &spec);
+        if tc.info.target_triples.contains(&req.target_triple) {
+            return Ok(Some(tc));
+        }
+    }
+
+    Ok(None)
 }
 
 fn parse_major_minor(token: &str) -> Option<GlibcVersion> {
@@ -366,5 +585,147 @@ release: 1.88.0
             glibc.is_some(),
             "expected glibc detection on Linux glibc host"
         );
+    }
+
+    #[test]
+    fn toolchain_validate_spec_allowlist() {
+        assert!(validate_toolchain_spec("stable"));
+        assert!(validate_toolchain_spec("1.88.0"));
+        assert!(validate_toolchain_spec("nightly-2026-11-03"));
+        assert!(validate_toolchain_spec("x86_64-unknown-linux-gnu"));
+        assert!(validate_toolchain_spec(&"a".repeat(128)));
+
+        assert!(!validate_toolchain_spec(""));
+        assert!(!validate_toolchain_spec("-flag"));
+        assert!(!validate_toolchain_spec("--foo"));
+        assert!(!validate_toolchain_spec("a/b"));
+        assert!(!validate_toolchain_spec("a..b"));
+        assert!(!validate_toolchain_spec("foo bar"));
+        assert!(!validate_toolchain_spec(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn toolchain_next_day_iso_handles_month_year_and_leap_year() {
+        assert_eq!(next_day_iso("2025-02-28").as_deref(), Some("2025-03-01"));
+        assert_eq!(next_day_iso("2024-02-28").as_deref(), Some("2024-02-29"));
+        assert_eq!(next_day_iso("2024-02-29").as_deref(), Some("2024-03-01"));
+        assert_eq!(next_day_iso("2025-12-31").as_deref(), Some("2026-01-01"));
+        assert_eq!(next_day_iso("1900-02-28").as_deref(), Some("1900-03-01"));
+        assert_eq!(next_day_iso("2000-02-28").as_deref(), Some("2000-02-29"));
+
+        assert_eq!(next_day_iso(""), None);
+        assert_eq!(next_day_iso("2025-2-28"), None);
+        assert_eq!(next_day_iso("2025-02-29"), None);
+        assert_eq!(next_day_iso("2025-13-01"), None);
+        assert_eq!(next_day_iso("2025-00-10"), None);
+        assert_eq!(next_day_iso("2025-01-00"), None);
+        assert_eq!(next_day_iso("abcd-01-01"), None);
+    }
+
+    #[test]
+    fn toolchain_candidate_specs_order_and_dedup() {
+        assert_eq!(
+            candidate_toolchain_specs(
+                "1.101.0-nightly",
+                "2026-11-02",
+                Some("nightly-2026-11-03"),
+            ),
+            vec![
+                "nightly-2026-11-03".to_string(),
+                "nightly-2026-11-02".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            candidate_toolchain_specs(
+                "1.101.0-nightly",
+                "2026-11-02",
+                Some("--profile=complete"),
+            ),
+            vec![
+                "nightly-2026-11-03".to_string(),
+                "nightly-2026-11-02".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            candidate_toolchain_specs("1.88.0", "2025-06-23", Some("stable")),
+            vec!["stable".to_string(), "1.88.0".to_string()]
+        );
+
+        assert_eq!(
+            candidate_toolchain_specs("1.89.0-beta.1", "2025-07-01", None),
+            vec![
+                "beta-2025-07-02".to_string(),
+                "beta-2025-07-01".to_string(),
+                "1.89.0-beta.1".to_string(),
+            ]
+        );
+
+        assert!(
+            candidate_toolchain_specs("1.101.0-nightly", "not-a-date", Some("../evil"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn toolchain_merge_into_dedups_and_unions_targets() {
+        let base_info = ToolchainInfo {
+            rustc_release: "1.88.0".to_string(),
+            commit_hash: "abc123".to_string(),
+            commit_date: "2025-06-23".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: PathBuf::from("/usr/bin/rustc"),
+        }];
+
+        let mut second_info = base_info;
+        second_info.target_triples = vec![
+            "x86_64-unknown-linux-gnu".to_string(),
+            "aarch64-unknown-linux-gnu".to_string(),
+        ];
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: second_info,
+                rustc_bin: PathBuf::from("/usr/bin/rustc"),
+            },
+        );
+
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].info.target_triples,
+            vec![
+                "x86_64-unknown-linux-gnu".to_string(),
+                "aarch64-unknown-linux-gnu".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn toolchain_install_blocking_rejects_untrusted_inputs() {
+        let bad_commit = crate::proto::InstallToolchain {
+            rustc_release: "1.88.0".to_string(),
+            commit_hash: "unknown".to_string(),
+            commit_date: "2025-06-23".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            rustup_toolchain_hint: None,
+        };
+        assert!(install_toolchain_blocking(&bad_commit).unwrap().is_none());
+
+        let bad_target = crate::proto::InstallToolchain {
+            rustc_release: "1.88.0".to_string(),
+            commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            commit_date: "2025-06-23".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "--bad-flag".to_string(),
+            rustup_toolchain_hint: None,
+        };
+        assert!(install_toolchain_blocking(&bad_target).unwrap().is_none());
     }
 }

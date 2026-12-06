@@ -30,6 +30,7 @@ pub struct ExecutionContext {
     pub normalized_args: Vec<String>,
     pub normalized_env: Vec<EnvVar>,
     pub timeout: Duration,
+    pub jobserver_fifo: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]
@@ -233,7 +234,15 @@ impl Executor for LocalProcessExecutor {
         }
         cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
             .env("PATH", "/usr/bin:/bin")
-            .stdin(Stdio::null())
+            .env_remove("MAKEFLAGS")
+            .env_remove("MFLAGS")
+            .env_remove("CARGO_MAKEFLAGS");
+        if let Some(fifo) = &ctx.jobserver_fifo {
+            let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
+            makeflags.push(fifo);
+            cmd.env("CARGO_MAKEFLAGS", makeflags);
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -572,6 +581,7 @@ mod tests {
                     ],
                     normalized_env: Vec::new(),
                     timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -650,6 +660,7 @@ mod tests {
                     ],
                     normalized_env: Vec::new(),
                     timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -703,6 +714,7 @@ mod tests {
                     normalized_args: Vec::new(),
                     normalized_env: Vec::new(),
                     timeout: Duration::from_millis(150),
+                    jobserver_fifo: None,
                 },
                 cancel_rx,
                 uploader,
@@ -717,6 +729,74 @@ mod tests {
         assert!(
             matches!(outcome, ExecutionOutcome::ExecutionError(ref msg) if msg.contains("timed out")),
             "expected ExecutionError(timed out), got {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn executor_injects_jobserver_makeflags() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("print_env.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nprintf 'CARGO_MAKEFLAGS=%s\\nMAKEFLAGS=%s\\nMFLAGS=%s\\n' \"${CARGO_MAKEFLAGS:-unset}\" \"${MAKEFLAGS:-unset}\" \"${MFLAGS:-unset}\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_makeflags", &[]).unwrap();
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let fifo_path = dir.path().join("worker-epoch-0.fifo");
+
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_makeflags".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb,
+                    normalized_args: Vec::new(),
+                    normalized_env: vec![
+                        EnvVar {
+                            key: "MAKEFLAGS".to_string(),
+                            value: "-j99".to_string(),
+                        },
+                        EnvVar {
+                            key: "MFLAGS".to_string(),
+                            value: "-j99".to_string(),
+                        },
+                        EnvVar {
+                            key: "CARGO_MAKEFLAGS".to_string(),
+                            value: "--jobserver-auth=3,4".to_string(),
+                        },
+                    ],
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: Some(fifo_path.clone()),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let res = match outcome {
+            ExecutionOutcome::Completed(r) => r,
+            ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        let stdout = String::from_utf8(res.stdout).unwrap();
+        assert_eq!(
+            stdout,
+            format!(
+                "CARGO_MAKEFLAGS=--jobserver-auth=fifo:{}\nMAKEFLAGS=unset\nMFLAGS=unset\n",
+                fifo_path.display()
+            )
         );
     }
 

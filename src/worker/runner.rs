@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -12,18 +12,23 @@ use uuid::Uuid;
 
 use crate::cas::{CasBlobKey, CasStore, PinGuard, decompress_chunk, encode_blob_chunks};
 use crate::config::Config;
+use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
     DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest, InputFile, InputKind,
-    JobCompleted, JobExecutionError, MAX_GRPC_MESSAGE_BYTES, WorkerHeartbeat, WorkerRegister,
-    WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
+    JobCompleted, JobExecutionError, MAX_GRPC_MESSAGE_BYTES, ToolchainInfo, UpdateToolchains,
+    WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker,
+    worker_to_coordinator,
 };
 use crate::worker::executor::{
     ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploader,
 };
 use crate::worker::sandbox::SandboxManager;
-use crate::worker::toolchain::{DiscoveredToolchain, detect_glibc_version, discover_toolchains};
+use crate::worker::toolchain::{
+    DiscoveredToolchain, detect_glibc_version, discover_toolchains, install_toolchain_blocking,
+    merge_toolchain_into,
+};
 
 struct ActiveJobGuard {
     counter: Arc<AtomicU32>,
@@ -65,6 +70,72 @@ impl OutputUploader for GrpcOutputUploader {
     }
 }
 
+struct InFlightInstallGuard {
+    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for InFlightInstallGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+pub fn measure_cpu_speed_score() -> f64 {
+    let buf = vec![0x5Au8; 4 * 1024 * 1024];
+    let start = Instant::now();
+    let digest = blake3::hash(&buf);
+    std::hint::black_box(digest);
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return 1.0;
+    }
+    let score = (4.0 / elapsed_secs) / 1000.0;
+    if !score.is_finite() {
+        return 1.0;
+    }
+    score.clamp(0.2, 20.0)
+}
+
+fn load_speed_score(score: &AtomicU64) -> f64 {
+    f64::from_bits(score.load(Ordering::Relaxed))
+}
+
+fn update_speed_score_completed(score: &AtomicU64, base_score: f64) {
+    let _ = score.try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+        let current = f64::from_bits(bits);
+        let next = if current.is_finite() {
+            (current * 0.7 + base_score * 0.3).clamp(0.1, 20.0)
+        } else {
+            base_score.clamp(0.1, 20.0)
+        };
+        Some(next.to_bits())
+    });
+}
+
+fn update_speed_score_error(score: &AtomicU64) {
+    let _ = score.try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+        let current = f64::from_bits(bits);
+        let next = if current.is_finite() {
+            (current * 0.85).clamp(0.1, 20.0)
+        } else {
+            1.0
+        };
+        Some(next.to_bits())
+    });
+}
+
+fn snapshot_toolchain_infos(toolchains: &RwLock<Vec<DiscoveredToolchain>>) -> Vec<ToolchainInfo> {
+    toolchains
+        .read()
+        .expect("toolchains rwlock poisoned")
+        .iter()
+        .map(|tc| tc.info.clone())
+        .collect()
+}
+
 pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
     let (_tx, rx) = oneshot::channel();
     run_worker_with_shutdown(config, rx).await
@@ -74,14 +145,24 @@ pub async fn run_worker_with_shutdown(
     config: &Config,
     mut shutdown: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
-    let worker_id = Uuid::new_v4().to_string();
+    let worker_id = config
+        .worker
+        .worker_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let discovered = discover_toolchains();
     if discovered.is_empty() {
         tracing::warn!("no rustc toolchains discovered on worker");
     }
-    let toolchain_infos: Vec<_> = discovered.iter().map(|tc| tc.info.clone()).collect();
-    let toolchains = Arc::new(discovered);
+    let toolchains = Arc::new(RwLock::new(discovered));
+    let toolchain_gen = Arc::new(AtomicU64::new(0));
     let glibc_version = detect_glibc_version();
+
+    let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
+        .await
+        .unwrap_or(1.0);
+    let speed_score = Arc::new(AtomicU64::new(base_score.to_bits()));
 
     let sandbox_mgr = Arc::new(SandboxManager::new(
         config.worker_cas_dir(),
@@ -94,10 +175,22 @@ pub async fn run_worker_with_shutdown(
         .map(|n| n.get() as u32)
         .unwrap_or(1);
     let max_concurrent_jobs = config.worker.max_concurrent_jobs.max(1);
+    let jobserver_budget = (max_concurrent_jobs.min(cpu_cores)).max(1) as usize;
+    let jobserver = EpochJobserver::new(
+        config.resolved_data_dir().join("worker").join("jobserver"),
+        jobserver_budget,
+    )?;
+
     let semaphore = Arc::new(Semaphore::new(max_concurrent_jobs as usize));
     let active_jobs = Arc::new(AtomicU32::new(0));
     let job_timeout = Duration::from_secs(config.worker.job_timeout_secs.max(1));
     let executor: Arc<dyn Executor> = Arc::new(LocalProcessExecutor);
+
+    let active_out_tx: Arc<Mutex<Option<mpsc::Sender<WorkerToCoordinator>>>> =
+        Arc::new(Mutex::new(None));
+    let install_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let in_flight_installs: Arc<Mutex<HashSet<(String, String)>>> =
+        Arc::new(Mutex::new(HashSet::new()));
 
     let endpoint = Endpoint::from_shared(config.worker.coordinator_url.clone())?
         .connect_timeout(Duration::from_secs(5));
@@ -140,16 +233,24 @@ pub async fn run_worker_with_shutdown(
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
+        let (reg_gen, toolchain_infos) = {
+            let guard = toolchains.read().expect("toolchains rwlock poisoned");
+            let gen_val = toolchain_gen.load(Ordering::SeqCst);
+            let infos: Vec<_> = guard.iter().map(|tc| tc.info.clone()).collect();
+            (gen_val, infos)
+        };
+        let toolchain_count = toolchain_infos.len();
+
         let (out_tx, out_rx) = mpsc::channel::<WorkerToCoordinator>(128);
         let reg_msg = WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
                 worker_id: worker_id.clone(),
                 cpu_cores,
                 max_concurrent_jobs,
-                toolchains: toolchain_infos.clone(),
+                toolchains: toolchain_infos,
                 glibc_version,
                 auto_install_toolchains: config.worker.auto_install_toolchains,
-                speed_score: 0.0,
+                speed_score: load_speed_score(&speed_score),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -216,10 +317,35 @@ pub async fn run_worker_with_shutdown(
         };
 
         backoff = Duration::from_millis(500);
+        *active_out_tx.lock().expect("active_out_tx mutex poisoned") = Some(out_tx.clone());
+        if toolchain_gen.load(Ordering::SeqCst) != reg_gen {
+            let infos = snapshot_toolchain_infos(&toolchains);
+            if out_tx
+                .send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
+                        UpdateToolchains { toolchains: infos },
+                    )),
+                })
+                .await
+                .is_err()
+            {
+                *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = &mut shutdown => return Ok(()),
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            }
+        }
+
         tracing::info!(
             worker_id = %registered.worker_id,
-            toolchains = toolchain_infos.len(),
+            toolchains = toolchain_count,
             max_concurrent_jobs,
+            jobserver_budget,
+            speed_score = load_speed_score(&speed_score),
+            auto_install_toolchains = config.worker.auto_install_toolchains,
             "worker registered with coordinator"
         );
 
@@ -245,7 +371,7 @@ pub async fn run_worker_with_shutdown(
                     let hb = WorkerToCoordinator {
                         msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                             active_jobs: active_jobs.load(Ordering::Relaxed),
-                            speed_score: 1.0,
+                            speed_score: load_speed_score(&speed_score),
                         })),
                     };
                     if out_tx.send(hb).await.is_err() {
@@ -279,10 +405,12 @@ pub async fn run_worker_with_shutdown(
                                 let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
                                 let toolchains_c = Arc::clone(&toolchains);
                                 let semaphore_c = Arc::clone(&semaphore);
+                                let jobserver_c = jobserver.clone();
                                 let active_jobs_c = Arc::clone(&active_jobs);
                                 let active_cancels_c = Arc::clone(&active_cancels);
                                 let executor_c = Arc::clone(&executor);
                                 let out_tx_c = out_tx.clone();
+                                let speed_score_c = Arc::clone(&speed_score);
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -293,11 +421,14 @@ pub async fn run_worker_with_shutdown(
                                         sandbox_mgr_c,
                                         toolchains_c,
                                         semaphore_c,
+                                        jobserver_c,
                                         active_jobs_c,
                                         active_cancels_c,
                                         executor_c,
                                         out_tx_c,
                                         job_timeout,
+                                        speed_score_c,
+                                        base_score,
                                     )
                                     .await;
                                 });
@@ -311,9 +442,131 @@ pub async fn run_worker_with_shutdown(
                                     let _ = tx.send(());
                                 }
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_))
-                            | Some(coordinator_to_worker::Msg::InstallToolchain(_))
-                            | None => {}
+                            Some(coordinator_to_worker::Msg::InstallToolchain(req)) => {
+                                if !config.worker.auto_install_toolchains {
+                                    tracing::debug!(
+                                        commit_hash = %req.commit_hash,
+                                        target = %req.target_triple,
+                                        "ignoring InstallToolchain because auto_install_toolchains is disabled"
+                                    );
+                                    continue;
+                                }
+
+                                let existing_infos = {
+                                    let guard = toolchains.read().expect("toolchains rwlock poisoned");
+                                    let already_installed = guard.iter().any(|tc| {
+                                        tc.info.commit_hash == req.commit_hash
+                                            && tc.info.host_triple == req.host_triple
+                                            && tc
+                                                .info
+                                                .target_triples
+                                                .iter()
+                                                .any(|t| t == &req.target_triple)
+                                    });
+                                    if already_installed {
+                                        Some(
+                                            guard
+                                                .iter()
+                                                .map(|tc| tc.info.clone())
+                                                .collect::<Vec<_>>(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(infos) = existing_infos {
+                                    if out_tx
+                                        .send(WorkerToCoordinator {
+                                            msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
+                                                UpdateToolchains { toolchains: infos },
+                                            )),
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+
+                                let key = (req.commit_hash.clone(), req.target_triple.clone());
+                                let inserted = in_flight_installs
+                                    .lock()
+                                    .expect("in_flight_installs mutex poisoned")
+                                    .insert(key.clone());
+                                if !inserted {
+                                    continue;
+                                }
+
+                                let in_flight_c = Arc::clone(&in_flight_installs);
+                                let install_lock_c = Arc::clone(&install_lock);
+                                let toolchains_c = Arc::clone(&toolchains);
+                                let toolchain_gen_c = Arc::clone(&toolchain_gen);
+                                let active_out_tx_c = Arc::clone(&active_out_tx);
+
+                                tokio::spawn(async move {
+                                    let _guard = InFlightInstallGuard {
+                                        in_flight: in_flight_c,
+                                        key,
+                                    };
+                                    let _lock = install_lock_c.lock().await;
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        install_toolchain_blocking(&req)
+                                    })
+                                    .await;
+
+                                    match res {
+                                        Ok(Ok(Some(tc))) => {
+                                            let infos = {
+                                                let mut guard = toolchains_c
+                                                    .write()
+                                                    .expect("toolchains rwlock poisoned");
+                                                merge_toolchain_into(&mut guard, tc);
+                                                toolchain_gen_c.fetch_add(1, Ordering::SeqCst);
+                                                guard
+                                                    .iter()
+                                                    .map(|item| item.info.clone())
+                                                    .collect::<Vec<_>>()
+                                            };
+                                            let maybe_tx = active_out_tx_c
+                                                .lock()
+                                                .expect("active_out_tx mutex poisoned")
+                                                .clone();
+                                            if let Some(tx) = maybe_tx {
+                                                let _ = tx
+                                                    .send(WorkerToCoordinator {
+                                                        msg: Some(
+                                                            worker_to_coordinator::Msg::UpdateToolchains(
+                                                                UpdateToolchains {
+                                                                    toolchains: infos,
+                                                                },
+                                                            ),
+                                                        ),
+                                                    })
+                                                    .await;
+                                            }
+                                        }
+                                        Ok(Ok(None)) => {
+                                            tracing::warn!(
+                                                "background toolchain auto-install found no matching candidate"
+                                            );
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "background toolchain auto-install failed"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "background toolchain auto-install task panicked"
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");
@@ -327,6 +580,8 @@ pub async fn run_worker_with_shutdown(
                 }
             }
         }
+
+        *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
 
         // Drain and fire all active cancellations immediately so no orphaned rustc processes survive.
         let pending_cancels: Vec<_> = {
@@ -365,13 +620,16 @@ async fn run_assigned_job(
     mut cancel_rx: oneshot::Receiver<()>,
     cas_client: CasServiceClient<Channel>,
     sandbox_mgr: Arc<SandboxManager>,
-    toolchains: Arc<Vec<DiscoveredToolchain>>,
+    toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
     semaphore: Arc<Semaphore>,
+    jobserver: EpochJobserver,
     active_jobs: Arc<AtomicU32>,
     active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     executor: Arc<dyn Executor>,
     out_tx: mpsc::Sender<WorkerToCoordinator>,
     job_timeout: Duration,
+    speed_score: Arc<AtomicU64>,
+    base_score: f64,
 ) {
     let permit = tokio::select! {
         biased;
@@ -392,7 +650,11 @@ async fn run_assigned_job(
     let _permit = permit;
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
-    let Some(rustc_bin) = find_matching_toolchain(&toolchains, &req) else {
+    let rustc_bin = {
+        let guard = toolchains.read().expect("toolchains rwlock poisoned");
+        find_matching_toolchain(&guard, &req)
+    };
+    let Some(rustc_bin) = rustc_bin else {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
             &out_tx,
@@ -474,6 +736,35 @@ async fn run_assigned_job(
         }
     };
 
+    let lease_res = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => None,
+        res = jobserver.acquire() => Some(res),
+    };
+    let lease = match lease_res {
+        None => {
+            remove_cancel(&active_cancels, &job_id);
+            send_job_error(
+                &out_tx,
+                job_id,
+                "job cancelled while waiting for jobserver token".to_string(),
+            )
+            .await;
+            return;
+        }
+        Some(Err(err)) => {
+            remove_cancel(&active_cancels, &job_id);
+            send_job_error(
+                &out_tx,
+                job_id,
+                format!("failed acquiring jobserver token: {err:#}"),
+            )
+            .await;
+            return;
+        }
+        Some(Ok(lease)) => lease,
+    };
+
     let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader { cas_client });
     let start = Instant::now();
     let outcome = executor
@@ -485,6 +776,7 @@ async fn run_assigned_job(
                 normalized_args: req.normalized_args,
                 normalized_env: req.normalized_env,
                 timeout: job_timeout,
+                jobserver_fifo: Some(lease.fifo_path().to_path_buf()),
             },
             cancel_rx,
             uploader,
@@ -492,21 +784,35 @@ async fn run_assigned_job(
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    remove_cancel(&active_cancels, &job_id);
+    match &outcome {
+        ExecutionOutcome::Completed(_) => lease.release_normal(),
+        ExecutionOutcome::ExecutionError(_) => lease.release_abnormal(),
+    }
+
+    let removed_cancel = remove_cancel(&active_cancels, &job_id);
 
     let msg = match outcome {
-        ExecutionOutcome::Completed(result) => WorkerToCoordinator {
-            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
-                job_id,
-                result: Some(result),
-                duration_ms,
-            })),
-        },
-        ExecutionOutcome::ExecutionError(reason) => WorkerToCoordinator {
-            msg: Some(worker_to_coordinator::Msg::JobError(
-                JobExecutionError { job_id, reason },
-            )),
-        },
+        ExecutionOutcome::Completed(result) => {
+            update_speed_score_completed(&speed_score, base_score);
+            WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id,
+                    result: Some(result),
+                    duration_ms,
+                })),
+            }
+        }
+        ExecutionOutcome::ExecutionError(reason) => {
+            let was_cancelled = !removed_cancel || reason.contains("cancelled");
+            if !was_cancelled {
+                update_speed_score_error(&speed_score);
+            }
+            WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobError(
+                    JobExecutionError { job_id, reason },
+                )),
+            }
+        }
     };
     let _ = out_tx.send(msg).await;
 }
@@ -514,11 +820,12 @@ async fn run_assigned_job(
 fn remove_cancel(
     active_cancels: &Mutex<HashMap<String, oneshot::Sender<()>>>,
     job_id: &str,
-) {
-    let _ = active_cancels
+) -> bool {
+    active_cancels
         .lock()
         .expect("active_cancels mutex poisoned")
-        .remove(job_id);
+        .remove(job_id)
+        .is_some()
 }
 
 async fn send_job_error(
@@ -692,4 +999,31 @@ async fn download_blob_into_cas(
 
     writer.commit(CAS_PIN_GRACE)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_measure_cpu_speed_score_is_bounded_and_finite() {
+        let score = measure_cpu_speed_score();
+        assert!(score.is_finite(), "score must be finite: {score}");
+        assert!(
+            (0.2..=20.0).contains(&score),
+            "score must be within [0.2, 20.0], got {score}"
+        );
+    }
+
+    #[test]
+    fn worker_rolling_speed_score_updates() {
+        let score = AtomicU64::new(4.0f64.to_bits());
+        update_speed_score_completed(&score, 2.0);
+        let after_ok = load_speed_score(&score);
+        assert!((after_ok - 3.4).abs() < 1e-9, "got {after_ok}");
+
+        update_speed_score_error(&score);
+        let after_err = load_speed_score(&score);
+        assert!((after_err - (3.4 * 0.85)).abs() < 1e-9, "got {after_err}");
+    }
 }
