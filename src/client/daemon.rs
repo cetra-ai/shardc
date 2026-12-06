@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::unix::OwnedReadHalf;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, Notify, oneshot, watch};
 use tokio::task::JoinSet;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
@@ -23,7 +23,7 @@ use crate::client::cache::{
     CachedToolchainProbe, FileHashCache, ProbeCache, prune_expired_dag_files,
 };
 use crate::config::Config;
-use crate::jobserver::EpochJobserver;
+use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
@@ -46,6 +46,7 @@ const SPAWN_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum DaemonRequest {
     AcquireLocalPermit,
+    AcquireSpeculativePermit,
     ReleaseLocalPermit {
         signal_killed: bool,
     },
@@ -283,11 +284,59 @@ impl Drop for SocketFileGuard {
 
 struct LocalSlotClaim {
     counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
 }
 
 impl Drop for LocalSlotClaim {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+}
+
+struct NormalWaiterGuard {
+    counter: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl NormalWaiterGuard {
+    fn new(counter: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter, notify }
+    }
+}
+
+impl Drop for NormalWaiterGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct SpeculativeNotifyOnDrop {
+    notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl SpeculativeNotifyOnDrop {
+    fn new(notify: Arc<Notify>) -> Self {
+        Self {
+            notify,
+            armed: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        self.armed = true;
+    }
+}
+
+impl Drop for SpeculativeNotifyOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.notify.notify_waiters();
+        }
     }
 }
 
@@ -303,6 +352,8 @@ struct DaemonState {
     local_speed_score: f64,
     pending_local_claims: Arc<AtomicUsize>,
     handoff_claims: Arc<std::sync::Mutex<VecDeque<(Instant, LocalSlotClaim)>>>,
+    normal_permit_waiters: Arc<AtomicUsize>,
+    speculative_notify: Arc<Notify>,
 }
 
 impl DaemonState {
@@ -370,6 +421,7 @@ impl DaemonState {
         Some((
             LocalSlotClaim {
                 counter: Arc::clone(&self.pending_local_claims),
+                notify: Arc::clone(&self.speculative_notify),
             },
             (free - prev) as u32,
         ))
@@ -568,6 +620,8 @@ pub async fn run_daemon_with_shutdown(
         local_speed_score,
         pending_local_claims: Arc::new(AtomicUsize::new(0)),
         handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+        speculative_notify: Arc::new(Notify::new()),
     });
 
     let tick_interval = idle_timeout
@@ -625,6 +679,46 @@ pub async fn run_daemon_with_shutdown(
     Ok(())
 }
 
+async fn serve_granted_local_permit(
+    lease: JobserverLease,
+    read_half: &mut OwnedReadHalf,
+    write_half: &mut OwnedWriteHalf,
+) -> anyhow::Result<()> {
+    let fifo_path = lease.fifo_path().to_path_buf();
+    if write_json_frame(write_half, &DaemonResponse::LocalPermitGranted { fifo_path })
+        .await
+        .is_err()
+    {
+        // Dropping `lease` calls `release_abnormal` if UDS write fails.
+        return Ok(());
+    }
+
+    match read_json_frame_opt::<_, DaemonRequest>(read_half).await {
+        Ok(Some(DaemonRequest::ReleaseLocalPermit { signal_killed })) => {
+            if signal_killed {
+                lease.release_abnormal();
+            } else {
+                lease.release_normal();
+            }
+            let _ = write_json_frame(write_half, &DaemonResponse::LocalPermitReleased).await;
+        }
+        Ok(Some(other)) => {
+            lease.release_abnormal();
+            let _ = write_json_frame(
+                write_half,
+                &DaemonResponse::Error {
+                    message: format!("unexpected request while holding local permit: {other:?}"),
+                },
+            )
+            .await;
+        }
+        Ok(None) | Err(_) => {
+            lease.release_abnormal();
+        }
+    }
+    Ok(())
+}
+
 async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyhow::Result<()> {
     let (mut read_half, mut write_half) = stream.into_split();
     let Some(req) = read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await? else {
@@ -633,22 +727,64 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
 
     match req {
         DaemonRequest::AcquireLocalPermit => {
-            let lease = tokio::select! {
-                biased;
-                () = wait_for_uds_eof(&mut read_half) => {
-                    return Ok(());
-                }
-                res = state.jobserver.acquire() => {
-                    match res {
-                        Ok(lease) => {
-                            state.consume_handoff_claim();
-                            lease
+            let mut notify_on_release =
+                SpeculativeNotifyOnDrop::new(Arc::clone(&state.speculative_notify));
+            let lease = {
+                let _waiter_guard = NormalWaiterGuard::new(
+                    Arc::clone(&state.normal_permit_waiters),
+                    Arc::clone(&state.speculative_notify),
+                );
+                tokio::select! {
+                    biased;
+                    () = wait_for_uds_eof(&mut read_half) => {
+                        return Ok(());
+                    }
+                    res = state.jobserver.acquire() => {
+                        match res {
+                            Ok(lease) => {
+                                state.consume_handoff_claim();
+                                lease
+                            }
+                            Err(err) => {
+                                let _ = write_json_frame(
+                                    &mut write_half,
+                                    &DaemonResponse::Error {
+                                        message: format!("failed to acquire local jobserver permit: {err:#}"),
+                                    },
+                                )
+                                .await;
+                                return Ok(());
+                            }
                         }
+                    }
+                }
+            };
+            notify_on_release.arm();
+            serve_granted_local_permit(lease, &mut read_half, &mut write_half).await?;
+        }
+
+        DaemonRequest::AcquireSpeculativePermit => {
+            let mut notify_on_release =
+                SpeculativeNotifyOnDrop::new(Arc::clone(&state.speculative_notify));
+            let lease = loop {
+                let notified = state.speculative_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                state.expire_stale_handoff_claims();
+
+                if state.normal_permit_waiters.load(Ordering::Acquire) == 0 {
+                    let reserve = state.pending_local_claims.load(Ordering::Acquire);
+                    match state.jobserver.try_acquire(reserve) {
+                        Ok(Some(lease)) => break lease,
+                        Ok(None) => {}
                         Err(err) => {
                             let _ = write_json_frame(
                                 &mut write_half,
                                 &DaemonResponse::Error {
-                                    message: format!("failed to acquire local jobserver permit: {err:#}"),
+                                    message: format!(
+                                        "failed to acquire speculative jobserver permit: {err:#}"
+                                    ),
                                 },
                             )
                             .await;
@@ -656,46 +792,16 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                         }
                     }
                 }
+
+                tokio::select! {
+                    biased;
+                    () = wait_for_uds_eof(&mut read_half) => return Ok(()),
+                    () = &mut notified => continue,
+                    () = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
             };
-
-            let fifo_path = lease.fifo_path().to_path_buf();
-            if write_json_frame(
-                &mut write_half,
-                &DaemonResponse::LocalPermitGranted { fifo_path },
-            )
-            .await
-            .is_err()
-            {
-                // Dropping `lease` calls `release_abnormal` if UDS write fails.
-                return Ok(());
-            }
-
-            match read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await {
-                Ok(Some(DaemonRequest::ReleaseLocalPermit { signal_killed })) => {
-                    if signal_killed {
-                        lease.release_abnormal();
-                    } else {
-                        lease.release_normal();
-                    }
-                    let _ = write_json_frame(&mut write_half, &DaemonResponse::LocalPermitReleased)
-                        .await;
-                }
-                Ok(Some(other)) => {
-                    lease.release_abnormal();
-                    let _ = write_json_frame(
-                        &mut write_half,
-                        &DaemonResponse::Error {
-                            message: format!(
-                                "unexpected request while holding local permit: {other:?}"
-                            ),
-                        },
-                    )
-                    .await;
-                }
-                Ok(None) | Err(_) => {
-                    lease.release_abnormal();
-                }
-            }
+            notify_on_release.arm();
+            serve_granted_local_permit(lease, &mut read_half, &mut write_half).await?;
         }
 
         DaemonRequest::ReleaseLocalPermit { .. } => {
@@ -1621,6 +1727,16 @@ impl DaemonClient {
     }
 
     pub async fn acquire_local_permit(&self) -> anyhow::Result<LocalPermitHandle> {
+        self.acquire_permit_with(&DaemonRequest::AcquireLocalPermit)
+            .await
+    }
+
+    pub async fn acquire_speculative_permit(&self) -> anyhow::Result<LocalPermitHandle> {
+        self.acquire_permit_with(&DaemonRequest::AcquireSpeculativePermit)
+            .await
+    }
+
+    async fn acquire_permit_with(&self, req: &DaemonRequest) -> anyhow::Result<LocalPermitHandle> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -1629,7 +1745,7 @@ impl DaemonClient {
                     self.socket_path.display()
                 )
             })?;
-        write_json_frame(&mut stream, &DaemonRequest::AcquireLocalPermit).await?;
+        write_json_frame(&mut stream, req).await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::LocalPermitGranted { fifo_path } => Ok(LocalPermitHandle {
                 fifo_path,
@@ -2281,6 +2397,8 @@ esac
             local_speed_score: 4.0,
             pending_local_claims: Arc::new(AtomicUsize::new(0)),
             handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+            speculative_notify: Arc::new(Notify::new()),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -2302,5 +2420,156 @@ esac
 
         drop(c3);
         assert_eq!(state.pending_local_claims.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn daemon_speculative_permit_yields_to_normal_waiters_and_wakes_on_release() {
+        async fn open_permit_stream(state: &Arc<DaemonState>, req: DaemonRequest) -> UnixStream {
+            let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
+            let conn_state = Arc::clone(state);
+            tokio::spawn(async move {
+                let _ = handle_connection(conn_state, server_stream).await;
+            });
+            write_json_frame(&mut client_stream, &req).await.unwrap();
+            client_stream
+        }
+
+        async fn recv_permit(mut stream: UnixStream) -> LocalPermitHandle {
+            match read_json_frame::<_, DaemonResponse>(&mut stream)
+                .await
+                .unwrap()
+            {
+                DaemonResponse::LocalPermitGranted { fifo_path } => LocalPermitHandle {
+                    fifo_path,
+                    stream: Some(stream),
+                },
+                other => panic!("unexpected daemon response: {other:?}"),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobserver = EpochJobserver::new(dir.path().to_path_buf(), 1).unwrap();
+        let (rpc_shutdown_tx, _rx) = watch::channel(false);
+        let state = Arc::new(DaemonState {
+            jobserver,
+            hash_cache: Arc::new(FileHashCache::new(16)),
+            probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            channels: Mutex::new(HashMap::new()),
+            next_channel_gen: AtomicU64::new(1),
+            active_conns: AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(Instant::now()),
+            rpc_shutdown_tx,
+            local_speed_score: 4.0,
+            pending_local_claims: Arc::new(AtomicUsize::new(0)),
+            handoff_claims: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            normal_permit_waiters: Arc::new(AtomicUsize::new(0)),
+            speculative_notify: Arc::new(Notify::new()),
+        });
+
+        // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
+        let p1 = recv_permit(open_permit_stream(&state, DaemonRequest::AcquireLocalPermit).await).await;
+        let mut spec_task1 = tokio::spawn({
+            let s = Arc::clone(&state);
+            async move {
+                let stream = open_permit_stream(&s, DaemonRequest::AcquireSpeculativePermit).await;
+                recv_permit(stream).await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut spec_task1)
+                .await
+                .is_err()
+        );
+        p1.release(false).await;
+        let s1 = tokio::time::timeout(Duration::from_millis(500), spec_task1)
+            .await
+            .expect("speculative permit should wake on normal release")
+            .unwrap();
+        s1.release(false).await;
+
+        // 2. Speculative permit does not cut ahead of a queued normal waiter.
+        let p2 = recv_permit(open_permit_stream(&state, DaemonRequest::AcquireLocalPermit).await).await;
+        let mut normal_waiter = tokio::spawn({
+            let s = Arc::clone(&state);
+            async move {
+                let stream = open_permit_stream(&s, DaemonRequest::AcquireLocalPermit).await;
+                recv_permit(stream).await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while state.normal_permit_waiters.load(Ordering::Acquire) == 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let mut spec_task2 = tokio::spawn({
+            let s = Arc::clone(&state);
+            async move {
+                let stream = open_permit_stream(&s, DaemonRequest::AcquireSpeculativePermit).await;
+                recv_permit(stream).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        p2.release(false).await;
+        let p3 = tokio::time::timeout(Duration::from_millis(500), &mut normal_waiter)
+            .await
+            .expect("normal waiter must receive permit before speculative waiter")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut spec_task2)
+                .await
+                .is_err(),
+            "speculative waiter must still be blocked while normal waiter holds permit"
+        );
+        p3.release(false).await;
+        let s2 = tokio::time::timeout(Duration::from_millis(500), spec_task2)
+            .await
+            .expect("speculative waiter should wake once normal waiter releases")
+            .unwrap();
+        s2.release(false).await;
+
+        // 3. Speculative permit respects pending_local_claims and wakes on LocalSlotClaim drop.
+        let (claim, _) = state.try_claim_local_slot().expect("claim 1 slot");
+        let mut spec_task3 = tokio::spawn({
+            let s = Arc::clone(&state);
+            async move {
+                let stream = open_permit_stream(&s, DaemonRequest::AcquireSpeculativePermit).await;
+                recv_permit(stream).await
+            }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(70), &mut spec_task3)
+                .await
+                .is_err()
+        );
+        drop(claim);
+        let s3 = tokio::time::timeout(Duration::from_millis(500), spec_task3)
+            .await
+            .expect("speculative waiter should wake when LocalSlotClaim drops")
+            .unwrap();
+        s3.release(false).await;
+
+        // 4. Speculative waiter cancels cleanly on UDS drop without leaking slots.
+        let p4 = recv_permit(open_permit_stream(&state, DaemonRequest::AcquireLocalPermit).await).await;
+        let cancelled_stream = open_permit_stream(&state, DaemonRequest::AcquireSpeculativePermit).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(cancelled_stream);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(state.jobserver.free_slots_estimate(), 0);
+        p4.release(false).await;
+        assert_eq!(state.jobserver.free_slots_estimate(), 1);
+
+        // Dropping an already-granted speculative permit rotates/frees without leaking.
+        let s4 = recv_permit(open_permit_stream(&state, DaemonRequest::AcquireSpeculativePermit).await).await;
+        assert_eq!(state.jobserver.free_slots_estimate(), 0);
+        drop(s4);
+        let free_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while state.jobserver.free_slots_estimate() != 1 {
+            assert!(tokio::time::Instant::now() < free_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let p5 = recv_permit(open_permit_stream(&state, DaemonRequest::AcquireLocalPermit).await).await;
+        p5.release(false).await;
+        assert_eq!(state.jobserver.free_slots_estimate(), 1);
     }
 }

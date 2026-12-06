@@ -22,6 +22,7 @@ pub struct ClientConfig {
     pub max_source_bytes: u64,
     pub max_cargo_jobs: u32,
     pub max_local_jobs: Option<u32>,
+    pub speculative_hedge_delay_ms: u64,
     pub daemon_idle_timeout_secs: u64,
     pub daemon_socket: Option<PathBuf>,
     pub exclude_crates: Vec<String>,
@@ -38,6 +39,7 @@ impl Default for ClientConfig {
             max_source_bytes: 64 * 1024 * 1024,
             max_cargo_jobs: 64,
             max_local_jobs: None,
+            speculative_hedge_delay_ms: 1000,
             daemon_idle_timeout_secs: 600,
             daemon_socket: None,
             exclude_crates: Vec::new(),
@@ -192,6 +194,10 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_MAX_CARGO_JOBS") {
             config.client.max_cargo_jobs = parse_env_int("MANY_RUSTS_MAX_CARGO_JOBS", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_HEDGE_DELAY_MS") {
+            config.client.speculative_hedge_delay_ms =
+                parse_env_int("MANY_RUSTS_HEDGE_DELAY_MS", &val)?;
+        }
         if let Some(sock) = env("MANY_RUSTS_DAEMON_SOCKET").filter(|s| !s.is_empty()) {
             config.client.daemon_socket = Some(PathBuf::from(sock));
         }
@@ -341,6 +347,7 @@ mod tests {
     fn config_defaults_and_role_partitioning() {
         let mut cfg = Config::default();
         assert_eq!(cfg.client.coordinator_url, "http://127.0.0.1:9876");
+        assert_eq!(cfg.client.speculative_hedge_delay_ms, 1000);
         assert_eq!(cfg.worker.coordinator_url, "http://127.0.0.1:9876");
         assert_eq!(cfg.coordinator.listen_addr, "0.0.0.0:9876");
         assert_eq!(cfg.coordinator.cas_max_bytes, 50 * 1024 * 1024 * 1024);
@@ -391,6 +398,7 @@ data_dir = "/toml/data"
 coordinator_url = "http://toml-coord:9876"
 no_cache = false
 max_cargo_jobs = 16
+speculative_hedge_delay_ms = 2500
 
 [worker]
 coordinator_url = "http://toml-worker-coord:9876"
@@ -418,6 +426,7 @@ queue_wait_ms = 5000
         vars.insert("MANY_RUSTS_WORKER_ID", "env-worker-01");
         vars.insert("MANY_RUSTS_MAX_LOCAL_JOBS", "8");
         vars.insert("MANY_RUSTS_MAX_CARGO_JOBS", "32");
+        vars.insert("MANY_RUSTS_HEDGE_DELAY_MS", "500");
         vars.insert("MANY_RUSTS_WORK_DIR", "/env/work");
 
         let cfg = Config::load_with_env(Some(tmp.path()), &|k| {
@@ -439,6 +448,7 @@ queue_wait_ms = 5000
         assert_eq!(cfg.worker.worker_id.as_deref(), Some("env-worker-01"));
         assert_eq!(cfg.client.max_local_jobs, Some(8));
         assert_eq!(cfg.client.max_cargo_jobs, 32);
+        assert_eq!(cfg.client.speculative_hedge_delay_ms, 500);
         assert_eq!(cfg.worker_work_dir(), PathBuf::from("/env/work"));
 
         let mut bad_bool = HashMap::new();

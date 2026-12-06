@@ -183,6 +183,42 @@ impl EpochJobserver {
         }
     }
 
+    /// Non-blocking token acquisition for low-priority callers (e.g. speculative hedges).
+    /// Atomically checks under the state lock that:
+    ///   1. `state.total_draining_children < self.inner.budget`
+    ///   2. free slots (`budget - active_children - total_draining_children`) > `reserve_slots`
+    ///
+    /// Returns `Ok(None)` immediately when unavailable without queuing on the FIFO fd.
+    pub fn try_acquire(&self, reserve_slots: usize) -> anyhow::Result<Option<JobserverLease>> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .expect("jobserver state mutex poisoned");
+        let used = state
+            .current_epoch
+            .active_children
+            .saturating_add(state.total_draining_children);
+        let free = self.inner.budget.saturating_sub(used);
+        if state.total_draining_children >= self.inner.budget || free <= reserve_slots {
+            return Ok(None);
+        }
+
+        match read_one_token_nonblocking(state.current_epoch.async_fd.as_raw_fd()) {
+            Ok(()) => {
+                state.current_epoch.active_children += 1;
+                Ok(Some(JobserverLease {
+                    inner: self.inner.clone(),
+                    epoch_id: state.current_epoch.id,
+                    fifo_path: state.current_epoch.fifo_path.clone(),
+                    released: false,
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn budget(&self) -> usize {
         self.inner.budget
     }
@@ -582,5 +618,62 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert_eq!(after_drop.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn jobserver_try_acquire_nonblocking_and_respects_draining() {
+        let dir = tempfile::tempdir().unwrap();
+        let js = EpochJobserver::new(dir.path().to_path_buf(), 3).unwrap();
+
+        // Reserve enforcement on a fresh budget of 3.
+        assert!(js.try_acquire(3).unwrap().is_none());
+        let l1 = js.try_acquire(2).unwrap().expect("free=3 > reserve=2");
+        assert_eq!(js.free_slots_estimate(), 2);
+
+        assert!(js.try_acquire(2).unwrap().is_none());
+        let l2 = js.try_acquire(1).unwrap().expect("free=2 > reserve=1");
+        assert_eq!(js.free_slots_estimate(), 1);
+
+        assert!(js.try_acquire(1).unwrap().is_none());
+        let l3 = js.try_acquire(0).unwrap().expect("free=1 > reserve=0");
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        // When full, try_acquire returns Ok(None) immediately without blocking.
+        assert!(js.try_acquire(0).unwrap().is_none());
+
+        // Normal release restores a slot for try_acquire.
+        l3.release_normal();
+        assert_eq!(js.free_slots_estimate(), 1);
+        let l3_again = js.try_acquire(0).unwrap().expect("free=1 > reserve=0");
+        assert_eq!(js.free_slots_estimate(), 0);
+
+        // Abnormal release rotates epoch while l1 and l2 remain draining (total_draining_children = 2).
+        l3_again.release_abnormal();
+        assert_eq!(js.free_slots_estimate(), 1);
+        assert!(js.try_acquire(1).unwrap().is_none());
+
+        let l4 = js.try_acquire(0).unwrap().expect("1 slot free despite 2 draining");
+        assert_eq!(js.free_slots_estimate(), 0);
+        assert!(js.try_acquire(0).unwrap().is_none());
+
+        // Even if active_children < budget, draining + reserve prevents acquisition,
+        // and WouldBlock on an empty FIFO returns Ok(None) rather than blocking.
+        l4.release_normal();
+        assert_eq!(js.free_slots_estimate(), 1);
+        {
+            let state = js.inner.state.lock().unwrap();
+            read_one_token_nonblocking(state.current_epoch.async_fd.as_raw_fd()).unwrap();
+        }
+        assert!(js.try_acquire(0).unwrap().is_none());
+        {
+            let state = js.inner.state.lock().unwrap();
+            write_tokens(state.current_epoch.async_fd.as_raw_fd(), 1).unwrap();
+        }
+
+        let l5 = js.try_acquire(0).unwrap().unwrap();
+        l1.release_normal();
+        l2.release_normal();
+        l5.release_normal();
+        assert_eq!(js.free_slots_estimate(), 3);
     }
 }
