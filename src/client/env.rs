@@ -108,8 +108,16 @@ pub fn collect_normalized_env(
 
     let build_script_keys: HashSet<String> = out_dir_norm
         .as_deref()
-        .and_then(|od| od.parent().map(|p| p.join("output")))
-        .map(|output_file| parse_build_script_env_keys(&output_file))
+        .and_then(Path::parent)
+        .map(|parent| {
+            // Legacy Cargo (< 1.100) writes build script stdout to `<OUT_DIR>/../output`;
+            // Cargo >= 1.100 (new build-dir layout) writes it to `<OUT_DIR>/../run/stdout`.
+            let mut keys = parse_build_script_env_keys(&parent.join("output"));
+            keys.extend(parse_build_script_env_keys(
+                &parent.join("run").join("stdout"),
+            ));
+            keys
+        })
         .unwrap_or_default()
         .into_iter()
         .collect();
@@ -268,5 +276,34 @@ mod tests {
             Some("live_override")
         );
         assert!(!map.contains_key("LD_LIBRARY_PATH"));
+    }
+
+    #[test]
+    fn env_build_script_rustc_env_supports_cargo_1100_run_stdout_layout() {
+        let dir = TempDir::new().unwrap();
+        let manifest_dir = dir.path();
+        let build_dir = manifest_dir.join("target/release/build/pkg/54af73fc62869424");
+        let out_dir = build_dir.join("out");
+        let run_dir = build_dir.join("run");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+
+        fs::write(
+            run_dir.join("stdout"),
+            "cargo::rustc-env=MY_BUILD_TAG=from_cargo_1100\n",
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("OUT_DIR".into(), out_dir.to_string_lossy().into_owned());
+        client_env.insert("MY_BUILD_TAG".into(), "from_cargo_1100".into());
+
+        let env = collect_normalized_env(&client_env, Some(manifest_dir), Some(&out_dir), &[]);
+        let map: HashMap<String, String> = env.into_iter().map(|e| (e.key, e.value)).collect();
+
+        assert_eq!(
+            map.get("MY_BUILD_TAG").map(String::as_str),
+            Some("from_cargo_1100")
+        );
     }
 }
