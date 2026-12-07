@@ -20,7 +20,9 @@ use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
     classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
 };
-use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon_mode};
+use crate::client::collect::{
+    collect_cargo_inputs, collect_cargo_inputs_with_daemon_mode, detect_crates_io_hint,
+};
 use crate::client::daemon::{
     ClientShardsEvent, DaemonClient, ExecuteRemoteStreamEvent, LocalPermitHandle,
     PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
@@ -36,10 +38,11 @@ use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
-    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, execute_event,
+    ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, CratesIoHint, DownloadBlobRequest,
+    ExecuteRequest, FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
+    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
+    InputKind, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION,
+    execute_event,
 };
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL,
@@ -327,6 +330,31 @@ fn is_split_debuginfo_remote_supported(
         None | Some("off") => true,
         Some("packed" | "unpacked") => is_metadata_only || target_triple.contains("-apple-"),
         Some(_) => false,
+    }
+}
+
+fn collect_crates_io_hints(
+    manifest_dir: Option<&Path>,
+    input_manifest: &[InputFile],
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+    enabled: bool,
+) -> Vec<CratesIoHint> {
+    if !enabled {
+        return Vec::new();
+    }
+    let Some(mdir) = manifest_dir else {
+        return Vec::new();
+    };
+    let Some(entry) = input_manifest
+        .iter()
+        .find(|f| f.kind == InputKind::TreeBundle as i32 && f.canonical_path == "src")
+    else {
+        return Vec::new();
+    };
+    match detect_crates_io_hint(mdir, &entry.digest, client_env, max_source_bytes) {
+        Some(hint) => vec![hint],
+        None => Vec::new(),
     }
 }
 
@@ -853,14 +881,14 @@ async fn run_wrap_inner(
             Fallback,
         }
 
-        let supports_tree_bundles = dc
-            .has_tree_bundle_worker(&config.client.coordinator_url)
+        let caps = dc
+            .cluster_capabilities(&config.client.coordinator_url)
             .await
-            .unwrap_or(false);
+            .unwrap_or_default();
         let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
 
         for bundle_attempt in 0..2 {
-            let use_bundles_this_attempt = supports_tree_bundles && bundle_attempt == 0;
+            let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
             let Some(collected) = collect_cargo_inputs_with_daemon_mode(
                 &classified,
                 &resolved_deps,
@@ -875,6 +903,14 @@ async fn run_wrap_inner(
                 tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
                 break;
             };
+
+            let crates_io_hints = collect_crates_io_hints(
+                manifest_dir,
+                &collected.input_manifest,
+                client_env,
+                config.client.max_source_bytes,
+                use_bundles_this_attempt && caps.supports_crates_io_fetch,
+            );
 
             let mut normalized_args = base_normalized_args.clone();
             // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
@@ -907,7 +943,7 @@ async fn run_wrap_inner(
                 inline_inputs: Vec::new(),
                 estimated_duration_ms: 0,
                 allow_cgu_sharding,
-                crates_io_hints: Vec::new(),
+                crates_io_hints,
             };
 
             let mapping = PathMapping {
@@ -2779,10 +2815,10 @@ async fn try_client_assembler_sharding(
 
     // 4-8. Collect cargo inputs (with TreeBundle if supported), pre-flight plugin, open ExecuteShards,
     //      and retry once without TreeBundles if legacy Coordinator/worker rejects them before Shard 0 starts.
-    let supports_tree_bundles = dc
-        .has_tree_bundle_worker(&config.client.coordinator_url)
+    let caps = dc
+        .cluster_capabilities(&config.client.coordinator_url)
         .await
-        .unwrap_or(false);
+        .unwrap_or_default();
     let cwd_norm = lexical_normalize(cwd);
     let mut base_normalized_args = local_link.remote_shard.normalized_args.clone();
     for ext in &local_link.remote_shard.direct_externs {
@@ -2840,7 +2876,7 @@ async fn try_client_assembler_sharding(
         None;
 
     for bundle_attempt in 0..2 {
-        let use_bundles_this_attempt = supports_tree_bundles && bundle_attempt == 0;
+        let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
         let Some(collected) = collect_cargo_inputs_with_daemon_mode(
             &local_link.remote_shard,
             &resolved_deps,
@@ -2933,6 +2969,14 @@ async fn try_client_assembler_sharding(
             &config.client.forward_env,
         );
 
+        let crates_io_hints = collect_crates_io_hints(
+            manifest_dir,
+            &collected.input_manifest,
+            client_env,
+            config.client.max_source_bytes,
+            use_bundles_this_attempt && caps.supports_crates_io_fetch,
+        );
+
         let req = ExecuteRequest {
             protocol_version: PROTOCOL_VERSION,
             rustc_release: toolchain.release.clone(),
@@ -2955,7 +2999,7 @@ async fn try_client_assembler_sharding(
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
             allow_cgu_sharding: true,
-            crates_io_hints: Vec::new(),
+            crates_io_hints,
         };
 
         let mapping = PathMapping {
@@ -3757,7 +3801,7 @@ async fn try_remote_execute(
         let missing = cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: all_digests,
-                crates_io_hints: Vec::new(),
+                crates_io_hints: req.crates_io_hints.clone(),
             })
             .await?
             .into_inner()
@@ -5882,5 +5926,62 @@ mod tests {
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn collect_crates_io_hints_gate_and_lookup() {
+        let tmp = TempDir::new().unwrap();
+        let reg = "index.crates.io-6f17d22bba15001f";
+        let dir_name = "my-dep-1.2.3";
+        let mdir = tmp.path().join("registry/src").join(reg).join(dir_name);
+        let cache = tmp
+            .path()
+            .join("registry/cache")
+            .join(reg)
+            .join(format!("{dir_name}.crate"));
+        fs::create_dir_all(mdir.join("src")).unwrap();
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(mdir.join(".cargo-ok"), "").unwrap();
+        fs::write(&cache, b"crate-tarball-bytes").unwrap();
+
+        let digest = blake3::hash(b"tree-bundle-bytes").to_hex().to_string();
+        let mut env = HashMap::new();
+        env.insert("CARGO_PKG_NAME".to_string(), "my-dep".to_string());
+        env.insert("CARGO_PKG_VERSION".to_string(), "1.2.3".to_string());
+
+        let bundle_manifest = vec![InputFile {
+            canonical_path: "src".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: digest.clone(),
+            symlink_target: String::new(),
+        }];
+        let regular_manifest = vec![InputFile {
+            canonical_path: "src/lib.rs".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: digest.clone(),
+            symlink_target: String::new(),
+        }];
+
+        // Disabled gate returns empty even with valid layout & TreeBundle.
+        assert!(
+            collect_crates_io_hints(Some(&mdir), &bundle_manifest, &env, 64 * 1024, false)
+                .is_empty()
+        );
+
+        // Enabled gate with non-TreeBundle `"src"` returns empty.
+        assert!(
+            collect_crates_io_hints(Some(&mdir), &regular_manifest, &env, 64 * 1024, true)
+                .is_empty()
+        );
+
+        // Enabled gate with valid layout & TreeBundle returns the detected hint.
+        let hints = collect_crates_io_hints(Some(&mdir), &bundle_manifest, &env, 64 * 1024, true);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].bundle_digest, digest);
+        assert_eq!(hints[0].crate_name, "my-dep");
+        assert_eq!(hints[0].crate_version, "1.2.3");
+        assert_eq!(hints[0].package_sha256.len(), 64);
     }
 }

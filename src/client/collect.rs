@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+use sha2::Digest;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::client::classify::{ClassifiedRemote, lexical_normalize};
@@ -1018,6 +1021,126 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
     })
 }
 
+/// Emits a `CratesIoHint` ONLY when ALL strict `crates.io`-only invariants hold:
+/// 1. `manifest_dir` contains `.cargo-ok` as a regular file (Cargo's unpacked-registry
+///    marker; real Cargo never writes `.cargo-checksum.json` inside `registry/src/`).
+/// 2. `manifest_dir`'s parent directory chain matches Cargo's `crates.io` unpacked registry
+///    layout: `.../registry/src/index.crates.io-<hex>` OR
+///    `.../registry/src/github.com-1ecc6299db9ec823` (strictly excluding `cargo vendor`
+///    and all private/alternate Cargo registries).
+/// 3. `CARGO_PKG_NAME` and `CARGO_PKG_VERSION` are present and non-empty in `client_env`,
+///    and `manifest_dir`'s basename equals `<CARGO_PKG_NAME>-<CARGO_PKG_VERSION>`.
+/// 4. Cargo's sibling cached tarball `<registry_dir>/cache/<reg_name>/<name>-<version>.crate`
+///    exists as a regular file with length `<= max_source_bytes`; `package_sha256` is
+///    stream-hashed from that `.crate` file using `sha2::Sha256`.
+pub fn detect_crates_io_hint(
+    manifest_dir: &Path,
+    bundle_digest: &str,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<crate::proto::CratesIoHint> {
+    if crate::cas::CasStore::validate_digest(bundle_digest).is_err() {
+        return None;
+    }
+
+    let crate_name = client_env.get("CARGO_PKG_NAME").filter(|s| !s.is_empty())?;
+    let crate_version = client_env
+        .get("CARGO_PKG_VERSION")
+        .filter(|s| !s.is_empty())?;
+
+    if crate_name.len() > 128
+        || !crate_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+
+    if crate_version.len() > 128
+        || crate_version.starts_with('.')
+        || crate_version.ends_with('.')
+        || crate_version.contains("..")
+        || !crate_version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return None;
+    }
+
+    let mdir_norm = lexical_normalize(manifest_dir);
+    let expected_dir_name = format!("{crate_name}-{crate_version}");
+    if mdir_norm.file_name().and_then(|n| n.to_str()) != Some(expected_dir_name.as_str()) {
+        return None;
+    }
+
+    let reg_dir = mdir_norm.parent()?;
+    let reg_name = reg_dir.file_name()?.to_str()?;
+    let is_crates_io_reg = reg_name
+        .strip_prefix("index.crates.io-")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+        || reg_name == "github.com-1ecc6299db9ec823";
+    if !is_crates_io_reg {
+        return None;
+    }
+
+    let src_dir = reg_dir.parent()?;
+    if src_dir.file_name()?.to_str()? != "src" {
+        return None;
+    }
+
+    let registry_dir = src_dir.parent()?;
+    if registry_dir.file_name()?.to_str()? != "registry" {
+        return None;
+    }
+
+    if !fs::symlink_metadata(mdir_norm.join(".cargo-ok"))
+        .ok()?
+        .file_type()
+        .is_file()
+    {
+        return None;
+    }
+
+    let crate_path = registry_dir
+        .join("cache")
+        .join(reg_name)
+        .join(format!("{expected_dir_name}.crate"));
+    let meta = fs::symlink_metadata(&crate_path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_source_bytes {
+        return None;
+    }
+
+    let file = fs::File::open(&crate_path).ok()?;
+    let mut reader = file.take(max_source_bytes.saturating_add(1));
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total_read = 0u64;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > max_source_bytes {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let digest = hasher.finalize();
+    let mut package_sha256 = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(package_sha256, "{byte:02x}");
+    }
+
+    Some(crate::proto::CratesIoHint {
+        bundle_digest: bundle_digest.to_string(),
+        crate_name: crate_name.clone(),
+        crate_version: crate_version.clone(),
+        package_sha256,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1472,5 +1595,182 @@ exclude = ["crates"]
                 .all(|e| e.kind == InputKind::Regular as i32)
         );
         assert!(single_collected.tree_bundle_specs.is_empty());
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let digest = sha2::Sha256::digest(bytes);
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    #[test]
+    fn detect_crates_io_hint_accepts_sparse_and_legacy_registry_layouts() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+
+        // 1. Sparse registry layout with hyphenated name and semver build metadata, `.cargo-ok` only.
+        let sparse_reg = "index.crates.io-6f17d22bba15001f";
+        let sparse_dir_name = "my-crate-1.2.3+build.1";
+        let sparse_mdir = cargo_home
+            .join("registry/src")
+            .join(sparse_reg)
+            .join(sparse_dir_name);
+        let sparse_cache = cargo_home
+            .join("registry/cache")
+            .join(sparse_reg)
+            .join(format!("{sparse_dir_name}.crate"));
+        fs::create_dir_all(sparse_mdir.join("src")).unwrap();
+        fs::create_dir_all(sparse_cache.parent().unwrap()).unwrap();
+        fs::write(sparse_mdir.join(".cargo-ok"), "").unwrap();
+        let sparse_crate_bytes = b"fake-sparse-tar-gz-bytes";
+        fs::write(&sparse_cache, sparse_crate_bytes).unwrap();
+
+        let bundle_digest = blake3::hash(b"sparse-tree-bundle").to_hex().to_string();
+        let mut env = HashMap::new();
+        env.insert("CARGO_PKG_NAME".to_string(), "my-crate".to_string());
+        env.insert("CARGO_PKG_VERSION".to_string(), "1.2.3+build.1".to_string());
+
+        let hint = detect_crates_io_hint(&sparse_mdir, &bundle_digest, &env, 64 * 1024)
+            .expect("sparse crates.io layout should emit hint");
+        assert_eq!(hint.bundle_digest, bundle_digest);
+        assert_eq!(hint.crate_name, "my-crate");
+        assert_eq!(hint.crate_version, "1.2.3+build.1");
+        assert_eq!(hint.package_sha256, sha256_hex(sparse_crate_bytes));
+
+        // 2. Legacy github.com-1ecc6299db9ec823 registry layout.
+        let legacy_reg = "github.com-1ecc6299db9ec823";
+        let legacy_dir_name = "my-crate-1.0.0";
+        let legacy_mdir = cargo_home
+            .join("registry/src")
+            .join(legacy_reg)
+            .join(legacy_dir_name);
+        let legacy_cache = cargo_home
+            .join("registry/cache")
+            .join(legacy_reg)
+            .join(format!("{legacy_dir_name}.crate"));
+        fs::create_dir_all(legacy_mdir.join("src")).unwrap();
+        fs::create_dir_all(legacy_cache.parent().unwrap()).unwrap();
+        fs::write(legacy_mdir.join(".cargo-ok"), "").unwrap();
+        let legacy_crate_bytes = b"fake-legacy-tar-gz-bytes";
+        fs::write(&legacy_cache, legacy_crate_bytes).unwrap();
+
+        env.insert("CARGO_PKG_VERSION".to_string(), "1.0.0".to_string());
+        let legacy_hint = detect_crates_io_hint(&legacy_mdir, &bundle_digest, &env, 64 * 1024)
+            .expect("legacy crates.io layout should emit hint");
+        assert_eq!(legacy_hint.crate_name, "my-crate");
+        assert_eq!(legacy_hint.crate_version, "1.0.0");
+        assert_eq!(legacy_hint.package_sha256, sha256_hex(legacy_crate_bytes));
+    }
+
+    #[test]
+    fn detect_crates_io_hint_rejects_vendor_private_registry_and_invalid_markers() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let bundle_digest = blake3::hash(b"some-bundle").to_hex().to_string();
+
+        let mut env = HashMap::new();
+        env.insert("CARGO_PKG_NAME".to_string(), "my-crate".to_string());
+        env.insert("CARGO_PKG_VERSION".to_string(), "1.0.0".to_string());
+
+        // 1. Cargo vendor layouts (unversioned and versioned), even with .cargo-checksum.json and .cargo-ok.
+        for vendor_dir in [
+            tmp.path().join("vendor/my-crate"),
+            tmp.path().join("vendor/my-crate-1.0.0"),
+        ] {
+            fs::create_dir_all(&vendor_dir).unwrap();
+            fs::write(vendor_dir.join(".cargo-ok"), "").unwrap();
+            fs::write(vendor_dir.join(".cargo-checksum.json"), "{}").unwrap();
+            assert!(detect_crates_io_hint(&vendor_dir, &bundle_digest, &env, 64 * 1024).is_none());
+        }
+
+        // 2. Private registry, spoofed index.crates.io- prefix with non-hex suffix, and empty suffix.
+        for bad_reg in [
+            "my-private-registry.internal-abcdef",
+            "index.crates.io-mirror.internal-abcdef",
+            "index.crates.io-",
+        ] {
+            let mdir = cargo_home
+                .join("registry/src")
+                .join(bad_reg)
+                .join("my-crate-1.0.0");
+            let cache = cargo_home
+                .join("registry/cache")
+                .join(bad_reg)
+                .join("my-crate-1.0.0.crate");
+            fs::create_dir_all(&mdir).unwrap();
+            fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            fs::write(mdir.join(".cargo-ok"), "").unwrap();
+            fs::write(&cache, b"private-bytes").unwrap();
+            assert!(
+                detect_crates_io_hint(&mdir, &bundle_digest, &env, 64 * 1024).is_none(),
+                "registry {bad_reg} must be rejected"
+            );
+        }
+
+        // Valid baseline directory setup for marker/cache/env negative checks.
+        let valid_reg = "index.crates.io-6f17d22bba15001f";
+        let valid_mdir = cargo_home
+            .join("registry/src")
+            .join(valid_reg)
+            .join("my-crate-1.0.0");
+        let valid_cache = cargo_home
+            .join("registry/cache")
+            .join(valid_reg)
+            .join("my-crate-1.0.0.crate");
+        fs::create_dir_all(&valid_mdir).unwrap();
+        fs::create_dir_all(valid_cache.parent().unwrap()).unwrap();
+
+        // 3. Missing .cargo-ok.
+        fs::write(&valid_cache, b"crate-bytes").unwrap();
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &env, 64 * 1024).is_none());
+
+        // Add .cargo-ok -> now valid.
+        fs::write(valid_mdir.join(".cargo-ok"), "").unwrap();
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &env, 64 * 1024).is_some());
+
+        // 4. Missing sibling .crate.
+        fs::remove_file(&valid_cache).unwrap();
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &env, 64 * 1024).is_none());
+
+        // 5. Symlinked .crate.
+        let real_target = tmp.path().join("real.crate");
+        fs::write(&real_target, b"crate-bytes").unwrap();
+        std::os::unix::fs::symlink(&real_target, &valid_cache).unwrap();
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &env, 64 * 1024).is_none());
+        fs::remove_file(&valid_cache).unwrap();
+
+        // 6. .crate larger than max_source_bytes.
+        fs::write(&valid_cache, vec![b'z'; 1025]).unwrap();
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &env, 1024).is_none());
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &env, 1025).is_some());
+
+        // 7. Directory basename mismatch (underscored dir vs hyphenated CARGO_PKG_NAME).
+        let mismatch_mdir = cargo_home
+            .join("registry/src")
+            .join(valid_reg)
+            .join("my_crate-1.0.0");
+        let mismatch_cache = cargo_home
+            .join("registry/cache")
+            .join(valid_reg)
+            .join("my_crate-1.0.0.crate");
+        fs::create_dir_all(&mismatch_mdir).unwrap();
+        fs::write(mismatch_mdir.join(".cargo-ok"), "").unwrap();
+        fs::write(&mismatch_cache, b"crate-bytes").unwrap();
+        assert!(detect_crates_io_hint(&mismatch_mdir, &bundle_digest, &env, 64 * 1024).is_none());
+
+        // 8. Missing CARGO_PKG_NAME or CARGO_PKG_VERSION.
+        let mut no_name = env.clone();
+        no_name.remove("CARGO_PKG_NAME");
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &no_name, 64 * 1024).is_none());
+
+        let mut no_ver = env.clone();
+        no_ver.remove("CARGO_PKG_VERSION");
+        assert!(detect_crates_io_hint(&valid_mdir, &bundle_digest, &no_ver, 64 * 1024).is_none());
+
+        // 9. Invalid bundle_digest.
+        assert!(detect_crates_io_hint(&valid_mdir, "not-a-digest", &env, 64 * 1024).is_none());
     }
 }
