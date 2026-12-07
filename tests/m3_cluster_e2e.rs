@@ -521,6 +521,7 @@ fn make_rs_request(
         estimated_duration_ms: 0,
         allow_cgu_sharding: false,
         crates_io_hints: Vec::new(),
+        omit_output_blobs: false,
     }
 }
 

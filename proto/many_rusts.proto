@@ -151,6 +151,7 @@ message ClusterStatus {
 message GetActionResultRequest {
   string action_key = 1;
   optional string secondary_action_key = 2;
+  bool omit_output_blobs = 3;
 }
 
 message GetActionResultResponse {
@@ -179,6 +180,7 @@ message ExecuteRequest {
   uint64 estimated_duration_ms = 17;      // non-keyed; 0 = unknown
   bool allow_cgu_sharding = 18;
   repeated CratesIoHint crates_io_hints = 19; // non-keyed; never hashed into ActionKey
+  bool omit_output_blobs = 20; // non-keyed; never hashed into ActionKey
 }
 
 message MissingBlobsEvent {

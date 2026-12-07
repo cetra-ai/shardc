@@ -754,6 +754,7 @@ fn make_nightly_rlib_request(
         estimated_duration_ms: 0,
         allow_cgu_sharding,
         crates_io_hints: Vec::new(),
+        omit_output_blobs: false,
     }
 }
 
@@ -969,6 +970,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
         .get_action_result(GetActionResultRequest {
             action_key: k_normal.clone(),
             secondary_action_key: None,
+            omit_output_blobs: false,
         })
         .await
         .unwrap()
@@ -982,6 +984,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
         .get_action_result(GetActionResultRequest {
             action_key: k_normal.clone(),
             secondary_action_key: Some(k_sharded.clone()),
+            omit_output_blobs: false,
         })
         .await
         .unwrap()
@@ -1013,6 +1016,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
         .get_action_result(GetActionResultRequest {
             action_key: k_normal,
             secondary_action_key: None,
+            omit_output_blobs: false,
         })
         .await
         .unwrap()
@@ -1126,6 +1130,7 @@ async fn e2e_m5a2_opt_level_zero_sharded_rlib_writes_k_normal_directly() {
         .get_action_result(GetActionResultRequest {
             action_key: k_normal,
             secondary_action_key: None,
+            omit_output_blobs: false,
         })
         .await
         .unwrap()
@@ -1273,6 +1278,7 @@ async fn e2e_m5a2_shard_worker_failure_falls_back_cleanly_to_unsharded() {
         .get_action_result(GetActionResultRequest {
             action_key: k_normal,
             secondary_action_key: None,
+            omit_output_blobs: false,
         })
         .await
         .unwrap()
@@ -1426,6 +1432,7 @@ async fn e2e_m5a2_shard_compile_error_fast_fails_without_unsharded_retry() {
         .get_action_result(GetActionResultRequest {
             action_key: k_normal,
             secondary_action_key: k_sharded,
+            omit_output_blobs: false,
         })
         .await
         .unwrap()

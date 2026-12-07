@@ -944,6 +944,7 @@ async fn run_wrap_inner(
                 estimated_duration_ms: 0,
                 allow_cgu_sharding,
                 crates_io_hints,
+                omit_output_blobs: false,
             };
 
             let mapping = PathMapping {
@@ -1363,6 +1364,7 @@ async fn run_wrap_inner(
         estimated_duration_ms: 0,
         allow_cgu_sharding,
         crates_io_hints: Vec::new(),
+        omit_output_blobs: false,
     };
 
     let mapping = PathMapping {
@@ -3000,6 +3002,7 @@ async fn try_client_assembler_sharding(
             estimated_duration_ms: 0,
             allow_cgu_sharding: true,
             crates_io_hints,
+            omit_output_blobs: false,
         };
 
         let mapping = PathMapping {
@@ -3759,6 +3762,7 @@ async fn try_remote_execute(
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.to_string(),
                 secondary_action_key,
+                omit_output_blobs: false,
             })
             .await?
             .into_inner();
