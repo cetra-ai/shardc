@@ -189,10 +189,12 @@ fn expand_args_recursive(
     depth: usize,
     total_bytes: &mut usize,
     active_files: &mut HashSet<PathBuf>,
+    prev_is_xlinker: &mut bool,
     out: &mut Vec<String>,
 ) -> Result<(), LldDriverError> {
     for arg in args {
-        if let Some(rsp_path_str) = arg.strip_prefix('@')
+        if !*prev_is_xlinker
+            && let Some(rsp_path_str) = arg.strip_prefix('@')
             && !rsp_path_str.is_empty()
         {
             if depth >= MAX_RSP_DEPTH {
@@ -247,12 +249,19 @@ fn expand_args_recursive(
                     return Err(e);
                 }
             };
-            let expand_res =
-                expand_args_recursive(&nested, depth + 1, total_bytes, active_files, out);
+            let expand_res = expand_args_recursive(
+                &nested,
+                depth + 1,
+                total_bytes,
+                active_files,
+                prev_is_xlinker,
+                out,
+            );
             active_files.remove(&canon);
             expand_res?;
         } else {
-            *total_bytes = total_bytes.saturating_add(arg.len());
+            *prev_is_xlinker = !*prev_is_xlinker && arg == "-Xlinker";
+            *total_bytes = total_bytes.saturating_add(arg.len().max(1));
             if *total_bytes > MAX_RSP_EXPANDED_BYTES {
                 return Err(LldDriverError::ResponseFile {
                     path: "<expanded>".to_string(),
@@ -268,28 +277,32 @@ fn expand_args_recursive(
 }
 
 fn is_disallowed_raw_ld_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-static"
-            | "--static"
-            | "-dn"
-            | "-non_shared"
-            | "-static-pie"
-            | "-r"
-            | "-relocatable"
-            | "--relocatable"
-            | "-T"
-            | "-script"
-            | "--script"
-            | "-default-script"
-            | "--default-script"
-            | "-dT"
-            | "-dynamic-linker"
-            | "--dynamic-linker"
-            | "-I"
-            | "-sysroot"
-            | "--sysroot"
-    ) || arg.starts_with("-T")
+    arg.starts_with('@')
+        || matches!(
+            arg,
+            "-static"
+                | "--static"
+                | "-dn"
+                | "-non_shared"
+                | "-static-pie"
+                | "-r"
+                | "-relocatable"
+                | "--relocatable"
+                | "-T"
+                | "-script"
+                | "--script"
+                | "-default-script"
+                | "--default-script"
+                | "-dT"
+                | "-dynamic-linker"
+                | "--dynamic-linker"
+                | "-no-dynamic-linker"
+                | "--no-dynamic-linker"
+                | "-I"
+                | "-sysroot"
+                | "--sysroot"
+        )
+        || arg.starts_with("-T")
         || arg.starts_with("-script=")
         || arg.starts_with("--script=")
         || arg.starts_with("-default-script=")
@@ -312,11 +325,11 @@ fn push_raw_ld_arg(
     translated_args: &mut Vec<String>,
 ) -> Result<(), LldDriverError> {
     match arg {
-        "-shared" => {
+        "-shared" | "--shared" | "-Bshareable" => {
             *flavor = LinkFlavor::Shared;
             Ok(())
         }
-        "-pie" => {
+        "-pie" | "--pie" | "--pic-executable" => {
             if *flavor != LinkFlavor::Shared {
                 *flavor = LinkFlavor::Pie;
             }
@@ -399,7 +412,15 @@ pub fn translate_cc_args_to_lld(
     let mut expanded = Vec::with_capacity(args.len());
     let mut total_bytes = 0usize;
     let mut active_files = HashSet::new();
-    expand_args_recursive(args, 0, &mut total_bytes, &mut active_files, &mut expanded)?;
+    let mut prev_is_xlinker = false;
+    expand_args_recursive(
+        args,
+        0,
+        &mut total_bytes,
+        &mut active_files,
+        &mut prev_is_xlinker,
+        &mut expanded,
+    )?;
 
     let mut flavor = LinkFlavor::NonPie;
     let mut translated_args = Vec::with_capacity(expanded.len());
@@ -425,7 +446,7 @@ pub fn translate_cc_args_to_lld(
             }
             continue;
         }
-        if arg.starts_with("-B") {
+        if arg.starts_with("-B") && arg != "-Bshareable" {
             i += 1;
             continue;
         }
@@ -442,12 +463,12 @@ pub fn translate_cc_args_to_lld(
                 i += 1;
                 continue;
             }
-            "-shared" => {
+            "-shared" | "--shared" | "-Bshareable" => {
                 flavor = LinkFlavor::Shared;
                 i += 1;
                 continue;
             }
-            "-pie" => {
+            "-pie" | "--pie" | "--pic-executable" => {
                 if flavor != LinkFlavor::Shared {
                     flavor = LinkFlavor::Pie;
                 }
@@ -988,6 +1009,10 @@ mod tests {
             vec!["-Wl,--sysroot=/tmp".into()],
             vec!["--dynamic-linker=/lib/ld.so".into()],
             vec!["-Wl,-I/lib/ld.so".into()],
+            vec!["-Wl,@evil.rsp".into()],
+            vec!["-Xlinker".into(), "@evil.rsp".into()],
+            vec!["-Wl,--no-dynamic-linker".into()],
+            vec!["--no-dynamic-linker".into()],
         ];
         for bad in bad_cases {
             let err = translate_cc_args_to_lld(
@@ -1020,5 +1045,110 @@ mod tests {
         )
         .unwrap();
         assert!(xlinker_ok.contains(&deps_dir.to_string_lossy().into_owned()));
+
+        // 6. ld.lld mode aliases (--shared, -Bshareable, --pie, --pic-executable) via -Wl, and top-level
+        //    must select the corresponding CRT prelude/epilogue without emitting duplicate mode flags.
+        for shared_flag in [
+            vec!["-Wl,--shared".into(), "pm.o".into()],
+            vec!["-Wl,-Bshareable".into(), "pm.o".into()],
+            vec!["--shared".into(), "pm.o".into()],
+            vec!["-Bshareable".into(), "pm.o".into()],
+        ] {
+            let (_, args_out) = translate_cc_args_to_lld(
+                &shared_flag,
+                &ld_lld,
+                &sysroot_dir,
+                &rustc_sysroot,
+                &meta,
+            )
+            .unwrap();
+            assert_eq!(args_out[1], "-shared", "for {shared_flag:?}");
+            assert_eq!(
+                args_out
+                    .iter()
+                    .filter(|a| matches!(a.as_str(), "-shared" | "--shared" | "-Bshareable"))
+                    .count(),
+                1,
+                "duplicate shared flag for {shared_flag:?}: {args_out:?}"
+            );
+            assert_eq!(
+                args_out[2],
+                sysroot_dir.join("crt/crti.o").to_string_lossy()
+            );
+            assert_eq!(
+                args_out[3],
+                sysroot_dir.join("crt/crtbeginS.o").to_string_lossy()
+            );
+            assert_eq!(
+                args_out[args_out.len() - 2],
+                sysroot_dir.join("crt/crtendS.o").to_string_lossy()
+            );
+            assert_eq!(
+                args_out[args_out.len() - 1],
+                sysroot_dir.join("crt/crtn.o").to_string_lossy()
+            );
+        }
+
+        for pie_flag in [
+            vec!["-Wl,--pie".into(), "main.o".into()],
+            vec!["-Wl,--pic-executable".into(), "main.o".into()],
+            vec!["--pie".into(), "main.o".into()],
+            vec!["--pic-executable".into(), "main.o".into()],
+        ] {
+            let (_, args_out) = translate_cc_args_to_lld(
+                &pie_flag,
+                &ld_lld,
+                &sysroot_dir,
+                &rustc_sysroot,
+                &meta,
+            )
+            .unwrap();
+            assert_eq!(args_out[1], "-pie", "for {pie_flag:?}");
+            assert_eq!(
+                args_out
+                    .iter()
+                    .filter(|a| matches!(a.as_str(), "-pie" | "--pie" | "--pic-executable"))
+                    .count(),
+                1,
+                "duplicate pie flag for {pie_flag:?}: {args_out:?}"
+            );
+            assert_eq!(args_out[2], "--dynamic-linker=/lib64/ld-linux-x86-64.so.2");
+            assert_eq!(
+                args_out[3],
+                sysroot_dir.join("crt/Scrt1.o").to_string_lossy()
+            );
+            assert_eq!(
+                args_out[4],
+                sysroot_dir.join("crt/crti.o").to_string_lossy()
+            );
+            assert_eq!(
+                args_out[5],
+                sysroot_dir.join("crt/crtbeginS.o").to_string_lossy()
+            );
+            assert_eq!(
+                args_out[args_out.len() - 2],
+                sysroot_dir.join("crt/crtendS.o").to_string_lossy()
+            );
+            assert_eq!(
+                args_out[args_out.len() - 1],
+                sysroot_dir.join("crt/crtn.o").to_string_lossy()
+            );
+        }
+
+        // 7. Empty-token expansion accounting charges at least 1 byte per token.
+        let mut total_bytes = MAX_RSP_EXPANDED_BYTES;
+        let mut active_files = HashSet::new();
+        let mut prev_is_xlinker = false;
+        let mut out = Vec::new();
+        let empty_err = expand_args_recursive(
+            &[String::new()],
+            0,
+            &mut total_bytes,
+            &mut active_files,
+            &mut prev_is_xlinker,
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(matches!(empty_err, LldDriverError::ResponseFile { .. }));
     }
 }
