@@ -439,6 +439,51 @@ fn is_native_linux_glibc_link_eligible(
         && !target_triple.contains("musl")
 }
 
+fn is_native_worker_glibc_compatible(
+    client_glibc: GlibcVersion,
+    caps: ClusterCapabilities,
+) -> bool {
+    let client_ver = (client_glibc.major, client_glibc.minor);
+    caps.has_native_linking_worker
+        && caps.min_native_linking_glibc.is_some_and(|w| w <= client_ver)
+}
+
+fn should_prepare_base_sysroot(
+    is_proc_macro: bool,
+    client_glibc: GlibcVersion,
+    caps: ClusterCapabilities,
+) -> bool {
+    caps.has_tree_bundle_worker
+        && caps.has_sysroot_lld_worker
+        && (!is_proc_macro || !is_native_worker_glibc_compatible(client_glibc, caps))
+}
+
+fn select_remote_link_mode(
+    is_proc_macro: bool,
+    client_glibc: GlibcVersion,
+    caps: ClusterCapabilities,
+    has_base_sysroot: bool,
+) -> Option<LinkMode> {
+    let native_compatible = is_native_worker_glibc_compatible(client_glibc, caps);
+    let sysroot_compatible =
+        caps.has_tree_bundle_worker && caps.has_sysroot_lld_worker && has_base_sysroot;
+    if is_proc_macro {
+        if native_compatible {
+            Some(LinkMode::WorkerNativeLibc)
+        } else if sysroot_compatible {
+            Some(LinkMode::ClientVirtualSysroot)
+        } else {
+            None
+        }
+    } else if sysroot_compatible {
+        Some(LinkMode::ClientVirtualSysroot)
+    } else if native_compatible {
+        Some(LinkMode::WorkerNativeLibc)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_shardable_or_local_fallback(
     shardable_fallback: Option<ClassifiedLocalLink>,
@@ -901,16 +946,32 @@ async fn run_wrap_inner(
         .await;
     }
 
-    let daemon_caps: Option<ClusterCapabilities> = if is_remote_link
+    let (daemon_caps, base_sysroot_meta, selected_link_mode) = if is_remote_link
         && let Some(dc) = daemon
     {
         let caps = dc
             .cluster_capabilities(&config.client.coordinator_url)
             .await
             .unwrap_or_default();
-        if !caps.has_native_linking_worker {
+        let cg = client_glibc.expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
+        let sysroot_meta = if should_prepare_base_sysroot(classified.is_proc_macro_crate, cg, caps)
+        {
+            dc.get_base_sysroot(&target_triple).await.ok().flatten()
+        } else {
+            None
+        };
+        let selected = select_remote_link_mode(
+            classified.is_proc_macro_crate,
+            cg,
+            caps,
+            sysroot_meta.is_some(),
+        );
+        let Some(mode) = selected else {
             tracing::debug!(
-                "cluster has no online worker supporting native linking; falling back"
+                is_proc_macro = classified.is_proc_macro_crate,
+                ?caps,
+                has_base_sysroot = sysroot_meta.is_some(),
+                "cluster has no compatible remote link worker for target; falling back"
             );
             return run_shardable_or_local_fallback(
                 shardable_fallback,
@@ -930,10 +991,10 @@ async fn run_wrap_inner(
                 None,
             )
             .await;
-        }
-        Some(caps)
+        };
+        (Some(caps), sysroot_meta, Some(mode))
     } else {
-        None
+        (None, None, None)
     };
 
     let prefer_rmeta = !is_remote_link;
@@ -1131,12 +1192,16 @@ async fn run_wrap_inner(
     } else {
         config.client.no_cache
     };
-    let link_mode = if is_remote_link {
-        LinkMode::WorkerNativeLibc as i32
-    } else {
-        LinkMode::None as i32
+    let link_mode = match selected_link_mode {
+        Some(mode) => mode as i32,
+        None if is_remote_link => LinkMode::WorkerNativeLibc as i32,
+        None => LinkMode::None as i32,
     };
-    let max_worker_glibc = if is_remote_link { client_glibc } else { None };
+    let max_worker_glibc = if selected_link_mode == Some(LinkMode::WorkerNativeLibc) {
+        client_glibc
+    } else {
+        None
+    };
     let stub_bytes_to_hydrate = resolved_deps.stub_bytes_to_hydrate;
     let prefer_remote_queue = should_prefer_remote_queue(
         bwob_enabled,
@@ -1163,7 +1228,7 @@ async fn run_wrap_inner(
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
-            let Some(collected) = collect_cargo_inputs_with_daemon_mode(
+            let Some(mut collected) = collect_cargo_inputs_with_daemon_mode(
                 &classified,
                 &resolved_deps,
                 manifest_dir,
@@ -1177,6 +1242,18 @@ async fn run_wrap_inner(
                 tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
                 break;
             };
+
+            if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
+                && let Some(ref sysroot_meta) = base_sysroot_meta
+            {
+                collected.input_manifest.push(InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: sysroot_meta.digest.clone(),
+                    symlink_target: String::new(),
+                });
+            }
 
             let crates_io_hints = collect_crates_io_hints(
                 manifest_dir,
@@ -1366,6 +1443,7 @@ async fn run_wrap_inner(
                                 }
                                 FinalizeRemoteOutcome::RetryWithoutTreeBundles
                                     if use_bundles_this_attempt
+                                        && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
                                         && pipelined_emitted.is_none()
                                         && !hedge_started.load(Ordering::Acquire) =>
                                 {
@@ -1542,7 +1620,9 @@ async fn run_wrap_inner(
                                     break AttemptOutcome::Completed(out);
                                 }
                                 FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                    if use_bundles_this_attempt && pipelined_emitted.is_none() =>
+                                    if use_bundles_this_attempt
+                                        && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+                                        && pipelined_emitted.is_none() =>
                                 {
                                     break AttemptOutcome::RetryWithoutTreeBundles;
                                 }
@@ -1608,7 +1688,7 @@ async fn run_wrap_inner(
         .await;
     }
 
-    let Some(collected) = collect_cargo_inputs(
+    let Some(mut collected) = collect_cargo_inputs(
         &classified,
         &resolved_deps,
         manifest_dir,
@@ -1684,15 +1764,13 @@ async fn run_wrap_inner(
         native_dirs,
     };
 
-    let action_key = compute_action_key(&req);
-
     match try_remote_execute(
         config,
-        &req,
-        &action_key,
-        &collected.blob_bytes,
+        req,
+        &mut collected.blob_bytes,
         &collected.stub_input_paths,
-        req.omit_output_blobs,
+        omit_output_blobs,
+        is_remote_link,
         is_proc_macro_crate,
         &mapping,
         manifest_dir,
@@ -4211,11 +4289,11 @@ fn find_missing_stubs_direct(
 #[allow(clippy::too_many_arguments)]
 async fn try_remote_execute(
     config: &Config,
-    req: &ExecuteRequest,
-    action_key: &str,
-    blobs: &HashMap<String, Vec<u8>>,
+    mut req: ExecuteRequest,
+    blobs: &mut HashMap<String, Vec<u8>>,
     stub_input_paths: &HashMap<String, PathBuf>,
     emit_stubs: bool,
+    is_remote_link: bool,
     is_proc_macro_crate: bool,
     mapping: &PathMapping,
     manifest_dir: Option<&Path>,
@@ -4238,43 +4316,82 @@ async fn try_remote_execute(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
-    if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
-        let has_native_linking_worker = match tokio::time::timeout(
+    if is_remote_link {
+        let caps = match tokio::time::timeout(
             Duration::from_secs(2),
             exec_client.get_cluster_status(GetClusterStatusRequest { host_triple: None }),
         )
         .await
         {
-            Ok(Ok(resp)) => resp
-                .into_inner()
-                .workers
-                .iter()
-                .any(|w| w.supports_native_linking),
+            Ok(Ok(resp)) => ClusterCapabilities::from_status(&resp.into_inner()),
             Ok(Err(err)) => {
                 tracing::debug!(
                     error = %err,
-                    "GetClusterStatus failed for native-link capability check; falling back"
+                    "GetClusterStatus failed for remote-link capability check; falling back"
                 );
-                false
+                return Ok(RemoteExecuteOutcome::Fallback);
             }
             Err(_) => {
                 tracing::debug!(
-                    "GetClusterStatus timed out for native-link capability check; falling back"
+                    "GetClusterStatus timed out for remote-link capability check; falling back"
                 );
-                false
+                return Ok(RemoteExecuteOutcome::Fallback);
             }
         };
-        if !has_native_linking_worker {
-            tracing::debug!("cluster has no native-linking worker; falling back locally");
+        let client_glibc = req
+            .client_glibc
+            .expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
+        let base_sysroot = if should_prepare_base_sysroot(is_proc_macro_crate, client_glibc, caps) {
+            let target = req.target_triple.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::client::sysroot::build_client_base_sysroot(&target)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        let Some(selected) = select_remote_link_mode(
+            is_proc_macro_crate,
+            client_glibc,
+            caps,
+            base_sysroot.is_some(),
+        ) else {
+            tracing::debug!(
+                is_proc_macro = is_proc_macro_crate,
+                ?caps,
+                has_base_sysroot = base_sysroot.is_some(),
+                "cluster has no compatible remote link worker for target; falling back"
+            );
             return Ok(RemoteExecuteOutcome::Fallback);
+        };
+        req.link_mode = selected as i32;
+        req.max_worker_glibc = if selected == LinkMode::WorkerNativeLibc {
+            req.client_glibc
+        } else {
+            None
+        };
+        if selected == LinkMode::ClientVirtualSysroot
+            && let Some(bundle) = base_sysroot
+        {
+            req.input_manifest.push(InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: bundle.digest.clone(),
+                symlink_target: String::new(),
+            });
+            blobs.insert(bundle.digest, bundle.bytes);
         }
     }
 
+    let action_key = compute_action_key(&req);
     if !req.no_cache {
-        let secondary_action_key = crate::action_key::compute_sharded_action_key(req);
+        let secondary_action_key = crate::action_key::compute_sharded_action_key(&req);
         let resp = exec_client
             .get_action_result(GetActionResultRequest {
-                action_key: action_key.to_string(),
+                action_key,
                 secondary_action_key,
                 omit_output_blobs: emit_stubs,
                 session_id: String::new(),
@@ -4289,7 +4406,7 @@ async fn try_remote_execute(
         if resp.hit
             && let Some(result) = resp.result
             && result.exit_code == 0
-            && crate::client::daemon::linked_glibc_compatible_for_request(req, &result)
+            && crate::client::daemon::linked_glibc_compatible_for_request(&req, &result)
         {
             match finalize_remote_success(
                 &cas_client,
@@ -4372,9 +4489,9 @@ async fn try_remote_execute(
                 }
                 Some(execute_event::Event::Completed(result)) => {
                     if result.exit_code == 0 {
-                        if !crate::client::daemon::linked_glibc_compatible_for_request(req, &result) {
+                        if !crate::client::daemon::linked_glibc_compatible_for_request(&req, &result) {
                             tracing::warn!(
-                                "remote linked_glibc incompatible with client max_worker_glibc; falling back locally"
+                                "remote linked_glibc incompatible with client glibc; falling back locally"
                             );
                             return Ok(RemoteExecuteOutcome::Fallback);
                         }
@@ -7160,5 +7277,182 @@ mod tests {
             fs::metadata(&bin_path).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    #[test]
+    fn select_remote_link_mode_artifact_aware_precedence() {
+        let client_glibc = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let older_or_equal_caps = ClusterCapabilities {
+            has_tree_bundle_worker: true,
+            supports_crates_io_fetch: false,
+            has_native_linking_worker: true,
+            has_sysroot_lld_worker: true,
+            min_native_linking_glibc: Some((2, 35)),
+        };
+        let newer_worker_caps = ClusterCapabilities {
+            min_native_linking_glibc: Some((2, 39)),
+            ..older_or_equal_caps
+        };
+        let no_lld_caps = ClusterCapabilities {
+            has_sysroot_lld_worker: false,
+            ..older_or_equal_caps
+        };
+        let no_bundle_caps = ClusterCapabilities {
+            has_tree_bundle_worker: false,
+            ..older_or_equal_caps
+        };
+        let no_native_caps = ClusterCapabilities {
+            has_native_linking_worker: false,
+            min_native_linking_glibc: None,
+            ..older_or_equal_caps
+        };
+
+        // 1. bin / --test (`is_proc_macro == false`): prefers CLIENT_VIRTUAL_SYSROOT whenever
+        //    sysroot_compatible, even if an equal/older-glibc WORKER_NATIVE_LIBC worker exists.
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, newer_worker_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, no_native_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+
+        // Falls back from CLIENT_VIRTUAL_SYSROOT to WORKER_NATIVE_LIBC for bin/--test when
+        // sysroot is unavailable or lld/bundles are unsupported, iff worker_glibc <= client_glibc.
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, no_lld_caps, true),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, no_bundle_caps, true),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        // Newer worker + no sysroot/lld -> None (local fallback).
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, newer_worker_caps, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(
+                false,
+                client_glibc,
+                ClusterCapabilities {
+                    has_sysroot_lld_worker: false,
+                    ..newer_worker_caps
+                },
+                true,
+            ),
+            None
+        );
+
+        // 2. proc-macro (`is_proc_macro == true`): prefers WORKER_NATIVE_LIBC when
+        //    min_native_linking_glibc <= client_glibc, even if sysroot_lld + base_sysroot exist.
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, no_lld_caps, false),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+
+        // proc-macro falls back to CLIENT_VIRTUAL_SYSROOT when only newer-glibc workers exist
+        // (or no native-linking workers exist) and sysroot_compatible is true.
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, newer_worker_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, no_native_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+
+        // proc-macro returns None when neither native_compatible nor sysroot_compatible holds.
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, newer_worker_caps, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, no_native_caps, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(
+                true,
+                client_glibc,
+                ClusterCapabilities {
+                    has_sysroot_lld_worker: false,
+                    ..newer_worker_caps
+                },
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, ClusterCapabilities::default(), true),
+            None
+        );
+
+        // 3. Lazy base sysroot preparation gate: zero synthesis cost for proc-macros when
+        //    native linking is already compatible, or when sysroot_lld/tree_bundles are missing.
+        assert!(should_prepare_base_sysroot(
+            false,
+            client_glibc,
+            older_or_equal_caps
+        ));
+        assert!(should_prepare_base_sysroot(
+            false,
+            client_glibc,
+            newer_worker_caps
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            client_glibc,
+            no_lld_caps
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            client_glibc,
+            no_bundle_caps
+        ));
+        assert!(!should_prepare_base_sysroot(
+            true,
+            client_glibc,
+            older_or_equal_caps
+        ));
+        assert!(should_prepare_base_sysroot(
+            true,
+            client_glibc,
+            newer_worker_caps
+        ));
+        assert!(should_prepare_base_sysroot(
+            true,
+            client_glibc,
+            no_native_caps
+        ));
+        assert!(!should_prepare_base_sysroot(
+            true,
+            client_glibc,
+            ClusterCapabilities {
+                has_sysroot_lld_worker: false,
+                ..newer_worker_caps
+            },
+        ));
     }
 }

@@ -389,6 +389,7 @@ struct CountingGrpcProxy {
     recorded_executes: Arc<Mutex<Vec<RecordedExecuteRequest>>>,
     execute_shards_calls: Arc<AtomicUsize>,
     strip_supports_native_linking: Arc<AtomicBool>,
+    strip_sysroot_lld_linking: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -409,6 +410,7 @@ impl CountingGrpcProxy {
         let recorded_executes = Arc::new(Mutex::new(Vec::new()));
         let execute_shards_calls = Arc::new(AtomicUsize::new(0));
         let strip_supports_native_linking = Arc::new(AtomicBool::new(false));
+        let strip_sysroot_lld_linking = Arc::new(AtomicBool::new(false));
 
         let cas_svc = CasServiceServer::new(ProxyCasService {
             upstream: upstream_channel.clone(),
@@ -423,6 +425,7 @@ impl CountingGrpcProxy {
             recorded_executes: Arc::clone(&recorded_executes),
             execute_shards_calls: Arc::clone(&execute_shards_calls),
             strip_supports_native_linking: Arc::clone(&strip_supports_native_linking),
+            strip_sysroot_lld_linking: Arc::clone(&strip_sysroot_lld_linking),
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -443,12 +446,18 @@ impl CountingGrpcProxy {
             recorded_executes,
             execute_shards_calls,
             strip_supports_native_linking,
+            strip_sysroot_lld_linking,
             task,
         }
     }
 
     fn set_strip_supports_native_linking(&self, strip: bool) {
         self.strip_supports_native_linking
+            .store(strip, Ordering::SeqCst);
+    }
+
+    fn set_strip_sysroot_lld_linking(&self, strip: bool) {
+        self.strip_sysroot_lld_linking
             .store(strip, Ordering::SeqCst);
     }
 
@@ -621,6 +630,7 @@ struct ProxyExecutionService {
     recorded_executes: Arc<Mutex<Vec<RecordedExecuteRequest>>>,
     execute_shards_calls: Arc<AtomicUsize>,
     strip_supports_native_linking: Arc<AtomicBool>,
+    strip_sysroot_lld_linking: Arc<AtomicBool>,
 }
 
 impl ProxyExecutionService {
@@ -642,9 +652,16 @@ impl ExecutionService for ProxyExecutionService {
             .get_cluster_status(request.into_inner())
             .await?
             .into_inner();
-        if self.strip_supports_native_linking.load(Ordering::SeqCst) {
+        let strip_native = self.strip_supports_native_linking.load(Ordering::SeqCst);
+        let strip_sysroot_lld = self.strip_sysroot_lld_linking.load(Ordering::SeqCst);
+        if strip_native || strip_sysroot_lld {
             for w in &mut resp.workers {
-                w.supports_native_linking = false;
+                if strip_native {
+                    w.supports_native_linking = false;
+                }
+                for tc in &mut w.toolchains {
+                    tc.supports_sysroot_lld_linking = false;
+                }
             }
         }
         Ok(Response::new(resp))
@@ -1272,6 +1289,7 @@ async fn e2e_m6c_bwob_remote_bin_and_test_linking_zero_rlib_downloads_and_uncach
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6c-t2"), 2);
     coord.wait_for_worker_count(1).await;
     let proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
+    proxy.set_strip_sysroot_lld_linking(true);
 
     let env = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
@@ -1558,6 +1576,7 @@ async fn e2e_m6c_heterogeneous_dual_glibc_newer_laptop_older_worker_and_reverse_
         assert_eq!(status_a.workers[0].glibc_version, Some(older_glibc));
 
         let client_proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
+        client_proxy.set_strip_sysroot_lld_linking(true);
         let env = ClientTestEnv::new().await;
         let ws = TempDir::new().unwrap();
         write_macro_lib_app_workspace(ws.path());
@@ -1640,6 +1659,7 @@ async fn e2e_m6c_heterogeneous_dual_glibc_newer_laptop_older_worker_and_reverse_
         assert_eq!(status_b.workers[0].glibc_version, Some(newer_glibc));
 
         let client_proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
+        client_proxy.set_strip_sysroot_lld_linking(true);
         let env = ClientTestEnv::new().await;
         let ws = TempDir::new().unwrap();
         write_macro_lib_app_workspace(ws.path());
@@ -1694,12 +1714,10 @@ async fn e2e_m6c_heterogeneous_dual_glibc_newer_laptop_older_worker_and_reverse_
         );
 
         let execs = client_proxy.recorded_executes().await;
-        let app_req = execs
-            .iter()
-            .find(|r| r.crate_name.as_deref() == Some("app_bin"))
-            .expect("expected client ExecuteRequest for app_bin");
-        assert_eq!(app_req.link_mode, LinkMode::WorkerNativeLibc as i32);
-        assert_eq!(app_req.max_worker_glibc, Some(host));
+        assert!(
+            execs.iter().all(|r| r.link_mode == LinkMode::None as i32),
+            "older client must short-circuit locally without sending doomed WORKER_NATIVE_LIBC ExecuteRequests, got {execs:?}"
+        );
 
         env.shutdown_daemon().await;
         worker.shutdown().await;
@@ -1716,6 +1734,7 @@ async fn e2e_m6c_worker_dt_needed_link_fallback_non_retryable_and_hydrates_local
     coord.wait_for_worker_count(2).await;
 
     let client_proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
+    client_proxy.set_strip_sysroot_lld_linking(true);
     let env = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
 
@@ -1916,6 +1935,7 @@ async fn e2e_m6c_bwob_remote_bin_takes_precedence_over_m5b_and_falls_back_when_d
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6c-t6"), 2);
     coord.wait_for_worker_count(1).await;
     let proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
+    proxy.set_strip_sysroot_lld_linking(true);
 
     let env = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
