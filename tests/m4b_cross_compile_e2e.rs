@@ -46,6 +46,9 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTDOC",
+    "MANY_RUSTS_BWOB",
+    "MANY_RUSTS_REAL_RUSTDOC",
     "CARGO_MANIFEST_DIR",
     "OUT_DIR",
 ];
@@ -118,7 +121,8 @@ impl ClientTestEnv {
                 cmd.env_remove(key);
             }
         }
-        cmd.env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
+        cmd.env("MANY_RUSTS_BWOB", "0")
+            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
             .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);

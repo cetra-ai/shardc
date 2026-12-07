@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use crate::config::Config;
 use crate::proto::ClusterStatus;
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(300);
+const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
     status
@@ -94,6 +96,231 @@ pub fn extract_cargo_target(args: &[String]) -> Option<String> {
     target
 }
 
+/// Returns `true` when `args` (before `--`) explicitly specify `--target-dir`.
+pub fn cargo_args_specify_target_dir(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--target-dir" || arg.starts_with("--target-dir=") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts `--manifest-path <path>` or `--manifest-path=<path>` from `args` (before `--`).
+pub fn extract_cargo_manifest_path(args: &[String]) -> Option<PathBuf> {
+    let mut manifest_path = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--manifest-path" {
+            match args.get(i + 1).map(String::as_str) {
+                Some("--") | None => break,
+                Some(val) => {
+                    if !val.is_empty() {
+                        manifest_path = Some(PathBuf::from(val));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(val) = arg.strip_prefix("--manifest-path=")
+            && !val.is_empty()
+        {
+            manifest_path = Some(PathBuf::from(val));
+        }
+        i += 1;
+    }
+    manifest_path
+}
+
+/// Extracts a leading `+<toolchain>` selector if `args.first()` starts with `'+'` (len > 1).
+pub fn extract_cargo_plus_toolchain(args: &[String]) -> Option<String> {
+    let first = args.first()?;
+    if first.starts_with('+') && first.len() > 1 {
+        Some(first.clone())
+    } else {
+        None
+    }
+}
+
+/// Returns `true` for invocations that do not target a Cargo project where
+/// `CARGO_TARGET_DIR` should be left untouched:
+/// - empty `args`, OR
+/// - after skipping an optional leading `+<toolchain>` arg, the first remaining arg is
+///   empty or in `"-V" | "--version" | "-h" | "--help" | "--list" | "help" | "version" |
+///   "new" | "init" | "login" | "logout" | "search"`, OR
+/// - any arg before `"--"` is `"-h" | "--help" | "-V" | "--version"`.
+pub fn is_non_project_cargo_invocation(args: &[String]) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    let rest = if extract_cargo_plus_toolchain(args).is_some() {
+        &args[1..]
+    } else {
+        args
+    };
+    let Some(first) = rest.first() else {
+        return true;
+    };
+    if first.is_empty()
+        || matches!(
+            first.as_str(),
+            "-V" | "--version"
+                | "-h"
+                | "--help"
+                | "--list"
+                | "help"
+                | "version"
+                | "new"
+                | "init"
+                | "login"
+                | "logout"
+                | "search"
+        )
+    {
+        return true;
+    }
+    for arg in rest {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "-h" | "--help" | "-V" | "--version") {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(serde::Deserialize)]
+struct CargoMetadataTargetDir {
+    target_directory: Option<PathBuf>,
+}
+
+/// Resolves `<target_directory>/bwob` by running `cargo [+toolchain] metadata --no-deps
+/// --format-version 1 [--manifest-path <p>]` with a 5-second timeout.
+/// MUST explicitly `.env_remove("RUSTC_WRAPPER").env_remove("RUSTC_WORKSPACE_WRAPPER")`
+/// and set `.stdin(Stdio::null()).kill_on_drop(true)` so inherited parent wrapper env vars
+/// cannot interfere with metadata probing.
+/// Returns `None` outside a Cargo project or on error.
+/// If `target_directory` already ends with component `"bwob"`, returns it as-is.
+pub async fn resolve_cargo_bwob_target_dir(
+    cwd: &Path,
+    manifest_path: Option<&Path>,
+    plus_toolchain: Option<&str>,
+) -> Option<PathBuf> {
+    let mut cmd = tokio::process::Command::new("cargo");
+    if let Some(tc) = plus_toolchain.filter(|s| !s.is_empty()) {
+        if tc.starts_with('+') {
+            cmd.arg(tc);
+        } else {
+            cmd.arg(format!("+{tc}"));
+        }
+    }
+    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+    if let Some(mp) = manifest_path {
+        cmd.arg("--manifest-path").arg(mp);
+    }
+    cmd.current_dir(cwd)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(CARGO_METADATA_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let meta: CargoMetadataTargetDir = serde_json::from_slice(&output.stdout).ok()?;
+    let target_dir = meta
+        .target_directory
+        .filter(|p| !p.as_os_str().is_empty())?;
+    if target_dir.components().next_back() == Some(Component::Normal(OsStr::new("bwob"))) {
+        Some(target_dir)
+    } else {
+        Some(target_dir.join("bwob"))
+    }
+}
+
+/// Atomically creates or updates `<bin_dir>/many-rusts-rustdoc` pointing to `self_exe`
+/// (creating `bin_dir` if needed; using a unique temporary symlink in `bin_dir` +
+/// `fs::rename` so concurrent `many-rusts cargo` processes never race with `EEXIST`).
+pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(bin_dir).with_context(|| {
+        format!(
+            "failed to create client bin directory {}",
+            bin_dir.display()
+        )
+    })?;
+    let link_path = bin_dir.join("many-rusts-rustdoc");
+    if std::fs::read_link(&link_path).ok().as_deref() == Some(self_exe) {
+        return Ok(link_path);
+    }
+
+    let tmp_path = bin_dir.join(format!(
+        ".many-rusts-rustdoc.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::os::unix::fs::symlink(self_exe, &tmp_path).with_context(|| {
+        format!(
+            "failed to create temporary rustdoc wrapper symlink {} -> {}",
+            tmp_path.display(),
+            self_exe.display()
+        )
+    })?;
+    if let Err(err) = std::fs::rename(&tmp_path, &link_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to install rustdoc wrapper symlink {} -> {}",
+                link_path.display(),
+                self_exe.display()
+            )
+        });
+    }
+    Ok(link_path)
+}
+
+/// Returns `true` if `candidate` refers to our `many-rusts-rustdoc` wrapper symlink or
+/// `self_exe` (by basename `"many-rusts-rustdoc"` or matching `fs::canonicalize`).
+pub fn is_rustdoc_wrapper_path(candidate: &Path, wrapper_symlink: &Path, self_exe: &Path) -> bool {
+    if candidate.as_os_str().is_empty() {
+        return false;
+    }
+    if candidate.file_name().and_then(|n| n.to_str()) == Some("many-rusts-rustdoc") {
+        return true;
+    }
+    if candidate == wrapper_symlink || candidate == self_exe {
+        return true;
+    }
+    if let Ok(canon_candidate) = std::fs::canonicalize(candidate) {
+        if let Ok(canon_self) = std::fs::canonicalize(self_exe)
+            && canon_candidate == canon_self
+        {
+            return true;
+        }
+        if let Ok(canon_wrapper) = std::fs::canonicalize(wrapper_symlink)
+            && canon_candidate == canon_wrapper
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Sums `max_concurrent_jobs` across workers whose reported toolchains support `target_triple`.
 pub fn matching_cluster_cores(status: &ClusterStatus, target_triple: &str) -> u32 {
     status
@@ -137,11 +364,58 @@ pub async fn run_cargo(
         .stderr(Stdio::inherit());
 
     let exe = std::env::current_exe().context("failed to locate current executable")?;
-    cmd.env("RUSTC_WRAPPER", exe);
+    cmd.env("RUSTC_WRAPPER", &exe);
     if std::env::var_os("CARGO_INCREMENTAL").is_none()
         && std::env::var_os("CARGO_BUILD_INCREMENTAL").is_none()
     {
         cmd.env("CARGO_INCREMENTAL", "0");
+    }
+
+    let bwob_enabled = config.resolved_bwob(true);
+    cmd.env("MANY_RUSTS_BWOB", if bwob_enabled { "1" } else { "0" });
+
+    if bwob_enabled {
+        if !cargo_args_specify_target_dir(cargo_args)
+            && std::env::var_os("CARGO_TARGET_DIR")
+                .filter(|s| !s.is_empty())
+                .is_none()
+            && !is_non_project_cargo_invocation(cargo_args)
+            && let Some(bwob_target_dir) = resolve_cargo_bwob_target_dir(
+                cwd,
+                extract_cargo_manifest_path(cargo_args).as_deref(),
+                extract_cargo_plus_toolchain(cargo_args).as_deref(),
+            )
+            .await
+        {
+            cmd.env("CARGO_TARGET_DIR", &bwob_target_dir);
+        }
+
+        match ensure_rustdoc_wrapper_symlink(&config.client_bin_dir(), &exe) {
+            Ok(wrapper_symlink) => {
+                if let Some(existing_rustdoc) =
+                    std::env::var_os("RUSTDOC").filter(|s| !s.is_empty())
+                    && !is_rustdoc_wrapper_path(
+                        Path::new(&existing_rustdoc),
+                        &wrapper_symlink,
+                        &exe,
+                    )
+                {
+                    cmd.env("MANY_RUSTS_REAL_RUSTDOC", existing_rustdoc);
+                } else if let Some(existing_real) =
+                    std::env::var_os("MANY_RUSTS_REAL_RUSTDOC").filter(|s| !s.is_empty())
+                    && is_rustdoc_wrapper_path(Path::new(&existing_real), &wrapper_symlink, &exe)
+                {
+                    cmd.env_remove("MANY_RUSTS_REAL_RUSTDOC");
+                }
+                cmd.env("RUSTDOC", &wrapper_symlink);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to install many-rusts-rustdoc wrapper symlink; leaving RUSTDOC unchanged"
+                );
+            }
+        }
     }
 
     if let Some(p) = cli_config_path {
@@ -426,5 +700,155 @@ mod tests {
             matching_cluster_cores(&status, "x86_64-unknown-linux-gnu"),
             24
         );
+    }
+
+    #[test]
+    fn cargo_bwob_arg_parsers_and_non_project_detection() {
+        assert!(cargo_args_specify_target_dir(&vec_args(&[
+            "build",
+            "--target-dir",
+            "foo"
+        ])));
+        assert!(cargo_args_specify_target_dir(&vec_args(&[
+            "build",
+            "--target-dir=foo"
+        ])));
+        assert!(!cargo_args_specify_target_dir(&vec_args(&[
+            "run",
+            "--",
+            "--target-dir",
+            "foo"
+        ])));
+        assert!(!cargo_args_specify_target_dir(&vec_args(&[
+            "build",
+            "--release"
+        ])));
+
+        assert_eq!(
+            extract_cargo_manifest_path(&vec_args(&["build", "--manifest-path", "a/Cargo.toml"])),
+            Some(PathBuf::from("a/Cargo.toml"))
+        );
+        assert_eq!(
+            extract_cargo_manifest_path(&vec_args(&[
+                "build",
+                "--manifest-path=a/Cargo.toml",
+                "--manifest-path",
+                "b/Cargo.toml"
+            ])),
+            Some(PathBuf::from("b/Cargo.toml"))
+        );
+        assert_eq!(
+            extract_cargo_manifest_path(&vec_args(&[
+                "run",
+                "--",
+                "--manifest-path",
+                "a/Cargo.toml"
+            ])),
+            None
+        );
+
+        assert_eq!(
+            extract_cargo_plus_toolchain(&vec_args(&["+nightly", "test"])),
+            Some("+nightly".to_string())
+        );
+        assert_eq!(extract_cargo_plus_toolchain(&vec_args(&["+"])), None);
+        assert_eq!(
+            extract_cargo_plus_toolchain(&vec_args(&["build", "+nightly"])),
+            None
+        );
+
+        assert!(is_non_project_cargo_invocation(&vec_args(&[])));
+        assert!(is_non_project_cargo_invocation(&vec_args(&["--version"])));
+        assert!(is_non_project_cargo_invocation(&vec_args(&[
+            "+nightly",
+            "--version"
+        ])));
+        assert!(is_non_project_cargo_invocation(&vec_args(&["+nightly"])));
+        assert!(is_non_project_cargo_invocation(&vec_args(&["new", "foo"])));
+        assert!(is_non_project_cargo_invocation(&vec_args(&["help"])));
+        assert!(is_non_project_cargo_invocation(&vec_args(&[
+            "build", "--help"
+        ])));
+        assert!(!is_non_project_cargo_invocation(&vec_args(&["build"])));
+        assert!(!is_non_project_cargo_invocation(&vec_args(&[
+            "+nightly", "test"
+        ])));
+        assert!(!is_non_project_cargo_invocation(&vec_args(&[
+            "test", "--", "--help"
+        ])));
+    }
+
+    #[tokio::test]
+    async fn resolve_cargo_bwob_target_dir_respects_workspace_root_and_non_project() {
+        let ws = tempfile::tempdir().unwrap();
+        let sub_dir = ws.path().join("crates/sub");
+        std::fs::create_dir_all(sub_dir.join("src")).unwrap();
+        std::fs::write(
+            ws.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sub\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sub_dir.join("Cargo.toml"),
+            "[package]\nname = \"sub\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(sub_dir.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+
+        let expected = if let Some(existing) =
+            std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty())
+        {
+            let p = PathBuf::from(existing);
+            if p.components().next_back() == Some(Component::Normal(OsStr::new("bwob"))) {
+                p
+            } else {
+                p.join("bwob")
+            }
+        } else {
+            ws.path().canonicalize().unwrap().join("target/bwob")
+        };
+
+        let resolved_from_sub = resolve_cargo_bwob_target_dir(&sub_dir, None, None).await;
+        assert_eq!(resolved_from_sub.as_deref(), Some(expected.as_path()));
+
+        let unrelated = tempfile::tempdir().unwrap();
+        let manifest = sub_dir.join("Cargo.toml");
+        let resolved_via_manifest =
+            resolve_cargo_bwob_target_dir(unrelated.path(), Some(&manifest), None).await;
+        assert_eq!(resolved_via_manifest.as_deref(), Some(expected.as_path()));
+
+        let resolved_non_project = resolve_cargo_bwob_target_dir(unrelated.path(), None, None).await;
+        assert_eq!(resolved_non_project, None);
+    }
+
+    #[test]
+    fn ensure_rustdoc_wrapper_symlink_is_atomic_and_detects_recursion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("client/bin");
+        let exe_v1 = tmp.path().join("many-rusts-v1");
+        let exe_v2 = tmp.path().join("many-rusts-v2");
+        std::fs::write(&exe_v1, b"v1").unwrap();
+        std::fs::write(&exe_v2, b"v2").unwrap();
+
+        let symlink_path = ensure_rustdoc_wrapper_symlink(&bin_dir, &exe_v1).unwrap();
+        assert_eq!(symlink_path, bin_dir.join("many-rusts-rustdoc"));
+        assert_eq!(std::fs::read_link(&symlink_path).unwrap(), exe_v1);
+
+        // Updates cleanly when self_exe changes.
+        let symlink_path_v2 = ensure_rustdoc_wrapper_symlink(&bin_dir, &exe_v2).unwrap();
+        assert_eq!(symlink_path_v2, symlink_path);
+        assert_eq!(std::fs::read_link(&symlink_path).unwrap(), exe_v2);
+
+        // No leftover temporary files.
+        let entries: Vec<_> = std::fs::read_dir(&bin_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["many-rusts-rustdoc".to_string()]);
+
+        let other_rustdoc = Path::new("/usr/bin/rustdoc");
+        assert!(is_rustdoc_wrapper_path(&symlink_path, &symlink_path, &exe_v2));
+        assert!(is_rustdoc_wrapper_path(&exe_v2, &symlink_path, &exe_v2));
+        assert!(!is_rustdoc_wrapper_path(other_rustdoc, &symlink_path, &exe_v2));
     }
 }
