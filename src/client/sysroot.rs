@@ -173,19 +173,21 @@ mod linux {
     const COMPILER_RUNTIME_ARCHIVES: &[&str] = &["libgcc.a", "libgcc_eh.a", "libc_nonshared.a"];
     const STANDARD_RUNTIME_LIBS: &[&str] = &["c", "m", "pthread", "dl", "rt", "util", "gcc_s"];
 
-    fn validate_single_filename(name: &str, label: &str) -> anyhow::Result<()> {
+    pub(super) fn validate_single_filename(name: &str, label: &str) -> anyhow::Result<()> {
         anyhow::ensure!(
             !name.is_empty()
                 && name != "."
                 && name != ".."
                 && !name.contains('/')
-                && !name.contains('\0'),
+                && !name.contains('\0')
+                && !name.contains('"')
+                && !name.chars().any(char::is_control),
             "invalid {label} filename: {name:?}"
         );
         Ok(())
     }
 
-    fn validate_static_archive(bytes: &[u8], path: &Path) -> anyhow::Result<()> {
+    pub(super) fn validate_static_archive(bytes: &[u8], path: &Path) -> anyhow::Result<()> {
         if bytes.starts_with(b"!<thin>\n") {
             anyhow::bail!(
                 "thin static archive {} is unsupported in virtual sysroot (would leak host paths)",
@@ -666,6 +668,31 @@ mod tests {
                 "expected rejection for metadata: {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_client_base_sysroot_rejects_invalid_target_triple() {
+        assert!(build_client_base_sysroot("../bad").is_err());
+        assert!(build_client_base_sysroot("").is_err());
+        assert!(build_client_base_sysroot("x86_64/unknown-linux-gnu").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_validates_static_archives_and_filenames() {
+        assert!(
+            linux::validate_static_archive(b"!<thin>\n/bad/path\n", Path::new("libthin.a")).is_err()
+        );
+        assert!(linux::validate_static_archive(b"not-an-archive", Path::new("libbad.a")).is_err());
+        assert!(linux::validate_static_archive(b"!<arch>\n", Path::new("libgood.a")).is_ok());
+
+        for bad in ["", ".", "..", "a/b", "a\0b", "bad\"name.so", "bad\nname.so", "bad\x1b.so"] {
+            assert!(
+                linux::validate_single_filename(bad, "soname").is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(linux::validate_single_filename("libc.so.6", "soname").is_ok());
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

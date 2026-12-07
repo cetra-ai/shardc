@@ -591,8 +591,11 @@ fn parse_verdefs(
 
     let expected_count = usize::try_from(verdef_shdr.sh_info)
         .map_err(|_| ElfStubError::Malformed("verdef sh_info overflow"))?;
+    if expected_count > verdef_bytes.len() / VERDEF_SIZE {
+        return Err(ElfStubError::Malformed("verdef sh_info exceeds section size"));
+    }
     let mut visited_verdef = HashSet::new();
-    let mut parsed = Vec::with_capacity(expected_count);
+    let mut parsed = Vec::with_capacity(expected_count.min(1024));
     let mut valid_ndx = HashSet::new();
     let mut rel_off = 0usize;
 
@@ -621,7 +624,11 @@ fn parse_verdefs(
         let vd_aux = endian.read_u32(verdef_bytes, rel_off + 12)?;
         let vd_next = endian.read_u32(verdef_bytes, rel_off + 16)?;
 
-        let mut aux_names = Vec::with_capacity(usize::from(vd_cnt));
+        let vd_cnt_usize = usize::from(vd_cnt);
+        if vd_cnt_usize > verdef_bytes.len() / VERDAUX_SIZE {
+            return Err(ElfStubError::Malformed("verdef vd_cnt exceeds section size"));
+        }
+        let mut aux_names = Vec::with_capacity(vd_cnt_usize.min(64));
         if vd_cnt > 0 {
             let mut aux_off = rel_off
                 .checked_add(usize::try_from(vd_aux).map_err(|_| ElfStubError::Malformed("vd_aux"))?)
@@ -2036,6 +2043,295 @@ mod tests {
 
         for bad in ["", ".", "..", "a/b", "a\0b"] {
             assert!(synthesize_elf64_stub(&exec, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn synthesize_rejects_malformed_versioning_and_excessive_counts() {
+        let make_base = |endian: Endian| {
+            let mut b = SyntheticElfBuilder::new(endian, ET_DYN);
+            let mut str_in = StringInterner::new();
+            let off_sym = str_in.intern(b"ver_fn").unwrap();
+            let off_ver = str_in.intern(b"LIBV_1.0").unwrap();
+            let text_idx = b.add_section(SyntheticSection {
+                sh_type: 1,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                sh_addr: 0x1000,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 16,
+                sh_entsize: 0,
+                data: vec![0xc3; 16],
+            });
+            let dynstr_idx = b.add_section(SyntheticSection {
+                sh_type: SHT_STRTAB,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1100,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 1,
+                sh_entsize: 0,
+                data: str_in.buf,
+            });
+            (b, text_idx, dynstr_idx, off_sym, off_ver)
+        };
+
+        // 1. SHT_GNU_verdef with sh_info = u32::MAX -> Malformed without OOM/panic
+        {
+            let (mut b, text_idx, dynstr_idx, off_sym, off_ver) = make_base(Endian::Little);
+            let mut dynsym_data = vec![0u8; SYM64_SIZE];
+            push_sym64(
+                &mut dynsym_data,
+                Endian::Little,
+                off_sym,
+                (STB_GLOBAL << 4) | STT_FUNC,
+                STV_DEFAULT,
+                text_idx,
+                0x1000,
+                8,
+            );
+            let dynsym_idx = b.add_section(SyntheticSection {
+                sh_type: SHT_DYNSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1200,
+                sh_link: u32::from(dynstr_idx),
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: SYM64_SIZE as u64,
+                data: dynsym_data,
+            });
+            let mut versym_data = Vec::new();
+            Endian::Little.push_u16(&mut versym_data, 0);
+            Endian::Little.push_u16(&mut versym_data, 2);
+            b.add_section(SyntheticSection {
+                sh_type: SHT_GNU_VERSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1300,
+                sh_link: u32::from(dynsym_idx),
+                sh_info: 0,
+                sh_addralign: 2,
+                sh_entsize: 2,
+                data: versym_data,
+            });
+            let mut verdef_data = Vec::new();
+            Endian::Little.push_u16(&mut verdef_data, VER_DEF_CURRENT);
+            Endian::Little.push_u16(&mut verdef_data, 0);
+            Endian::Little.push_u16(&mut verdef_data, 2);
+            Endian::Little.push_u16(&mut verdef_data, 1);
+            Endian::Little.push_u32(&mut verdef_data, elf_hash(b"LIBV_1.0"));
+            Endian::Little.push_u32(&mut verdef_data, 20);
+            Endian::Little.push_u32(&mut verdef_data, 0);
+            Endian::Little.push_u32(&mut verdef_data, off_ver);
+            Endian::Little.push_u32(&mut verdef_data, 0);
+            b.add_section(SyntheticSection {
+                sh_type: SHT_GNU_VERDEF,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1400,
+                sh_link: u32::from(dynstr_idx),
+                sh_info: u32::MAX,
+                sh_addralign: 8,
+                sh_entsize: 0,
+                data: verdef_data,
+            });
+            assert!(matches!(
+                synthesize_elf64_stub(&b.build(), "libv.so"),
+                Err(ElfStubError::Malformed(_))
+            ));
+        }
+
+        // 2. SHT_GNU_verdef with vd_next backward/wrapping offset and vda_next premature/wrapping chain
+        for (vd_cnt, vd_next, vda_next, sh_info) in [
+            // vd_next wrapping back to entry 0 (two's-complement -32)
+            (1u16, 0xffff_ffe0u32, 0u32, 3u32),
+            // vd_next == 0 while sh_info expects more entries
+            (1u16, 0u32, 0u32, 2u32),
+            // vda_next == 0 when vd_cnt == 2 (premature end of verdaux chain)
+            (2u16, 0u32, 0u32, 1u32),
+            // vda_next wrapping back (two's-complement -8) when vd_cnt == 2
+            (2u16, 0u32, 0xffff_fff8u32, 1u32),
+        ] {
+            let (mut b, text_idx, dynstr_idx, off_sym, off_ver) = make_base(Endian::Little);
+            let mut dynsym_data = vec![0u8; SYM64_SIZE];
+            push_sym64(
+                &mut dynsym_data,
+                Endian::Little,
+                off_sym,
+                (STB_GLOBAL << 4) | STT_FUNC,
+                STV_DEFAULT,
+                text_idx,
+                0x1000,
+                8,
+            );
+            let dynsym_idx = b.add_section(SyntheticSection {
+                sh_type: SHT_DYNSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1200,
+                sh_link: u32::from(dynstr_idx),
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: SYM64_SIZE as u64,
+                data: dynsym_data,
+            });
+            let mut versym_data = Vec::new();
+            Endian::Little.push_u16(&mut versym_data, 0);
+            Endian::Little.push_u16(&mut versym_data, 2);
+            b.add_section(SyntheticSection {
+                sh_type: SHT_GNU_VERSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1300,
+                sh_link: u32::from(dynsym_idx),
+                sh_info: 0,
+                sh_addralign: 2,
+                sh_entsize: 2,
+                data: versym_data,
+            });
+
+            let mut verdef_data = Vec::new();
+            // Entry 0 (offset 0, length 32)
+            Endian::Little.push_u16(&mut verdef_data, VER_DEF_CURRENT);
+            Endian::Little.push_u16(&mut verdef_data, 0);
+            Endian::Little.push_u16(&mut verdef_data, 2);
+            Endian::Little.push_u16(&mut verdef_data, vd_cnt);
+            Endian::Little.push_u32(&mut verdef_data, elf_hash(b"LIBV_1.0"));
+            Endian::Little.push_u32(&mut verdef_data, 20);
+            Endian::Little.push_u32(&mut verdef_data, if sh_info == 3 { 32 } else { vd_next });
+            Endian::Little.push_u32(&mut verdef_data, off_ver);
+            Endian::Little.push_u32(&mut verdef_data, vda_next);
+            verdef_data.extend_from_slice(&[0u8; 4]);
+            // Entry 1 (offset 32) for the sh_info == 3 back-edge case
+            if sh_info == 3 {
+                Endian::Little.push_u16(&mut verdef_data, VER_DEF_CURRENT);
+                Endian::Little.push_u16(&mut verdef_data, 0);
+                Endian::Little.push_u16(&mut verdef_data, 3);
+                Endian::Little.push_u16(&mut verdef_data, 1);
+                Endian::Little.push_u32(&mut verdef_data, elf_hash(b"LIBV_1.0"));
+                Endian::Little.push_u32(&mut verdef_data, 20);
+                Endian::Little.push_u32(&mut verdef_data, vd_next);
+                Endian::Little.push_u32(&mut verdef_data, off_ver);
+                Endian::Little.push_u32(&mut verdef_data, 0);
+                verdef_data.extend_from_slice(&[0u8; 4]);
+            }
+            b.add_section(SyntheticSection {
+                sh_type: SHT_GNU_VERDEF,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1400,
+                sh_link: u32::from(dynstr_idx),
+                sh_info,
+                sh_addralign: 8,
+                sh_entsize: 0,
+                data: verdef_data,
+            });
+            assert!(matches!(
+                synthesize_elf64_stub(&b.build(), "libv.so"),
+                Err(ElfStubError::Malformed(_))
+            ));
+        }
+
+        // 3. SHT_GNU_versym referencing an unknown vd_ndx when verdef is present -> Malformed
+        {
+            let (mut b, text_idx, dynstr_idx, off_sym, off_ver) = make_base(Endian::Little);
+            let mut dynsym_data = vec![0u8; SYM64_SIZE];
+            push_sym64(
+                &mut dynsym_data,
+                Endian::Little,
+                off_sym,
+                (STB_GLOBAL << 4) | STT_FUNC,
+                STV_DEFAULT,
+                text_idx,
+                0x1000,
+                8,
+            );
+            let dynsym_idx = b.add_section(SyntheticSection {
+                sh_type: SHT_DYNSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1200,
+                sh_link: u32::from(dynstr_idx),
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: SYM64_SIZE as u64,
+                data: dynsym_data,
+            });
+            let mut versym_data = Vec::new();
+            Endian::Little.push_u16(&mut versym_data, 0);
+            Endian::Little.push_u16(&mut versym_data, 99); // unknown vd_ndx
+            b.add_section(SyntheticSection {
+                sh_type: SHT_GNU_VERSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1300,
+                sh_link: u32::from(dynsym_idx),
+                sh_info: 0,
+                sh_addralign: 2,
+                sh_entsize: 2,
+                data: versym_data,
+            });
+            let mut verdef_data = Vec::new();
+            Endian::Little.push_u16(&mut verdef_data, VER_DEF_CURRENT);
+            Endian::Little.push_u16(&mut verdef_data, 0);
+            Endian::Little.push_u16(&mut verdef_data, 2);
+            Endian::Little.push_u16(&mut verdef_data, 1);
+            Endian::Little.push_u32(&mut verdef_data, elf_hash(b"LIBV_1.0"));
+            Endian::Little.push_u32(&mut verdef_data, 20);
+            Endian::Little.push_u32(&mut verdef_data, 0);
+            Endian::Little.push_u32(&mut verdef_data, off_ver);
+            Endian::Little.push_u32(&mut verdef_data, 0);
+            verdef_data.extend_from_slice(&[0u8; 4]);
+            b.add_section(SyntheticSection {
+                sh_type: SHT_GNU_VERDEF,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1400,
+                sh_link: u32::from(dynstr_idx),
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: 0,
+                data: verdef_data,
+            });
+            assert!(matches!(
+                synthesize_elf64_stub(&b.build(), "libv.so"),
+                Err(ElfStubError::Malformed(_))
+            ));
+        }
+
+        // 4. SHT_GNU_versym without SHT_GNU_verdef containing VERSYM_HIDDEN or non-VER_NDX_GLOBAL -> Malformed
+        for bad_versym in [VERSYM_HIDDEN | VER_NDX_GLOBAL, 2u16] {
+            let (mut b, text_idx, dynstr_idx, off_sym, _) = make_base(Endian::Little);
+            let mut dynsym_data = vec![0u8; SYM64_SIZE];
+            push_sym64(
+                &mut dynsym_data,
+                Endian::Little,
+                off_sym,
+                (STB_GLOBAL << 4) | STT_FUNC,
+                STV_DEFAULT,
+                text_idx,
+                0x1000,
+                8,
+            );
+            let dynsym_idx = b.add_section(SyntheticSection {
+                sh_type: SHT_DYNSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1200,
+                sh_link: u32::from(dynstr_idx),
+                sh_info: 1,
+                sh_addralign: 8,
+                sh_entsize: SYM64_SIZE as u64,
+                data: dynsym_data,
+            });
+            let mut versym_data = Vec::new();
+            Endian::Little.push_u16(&mut versym_data, 0);
+            Endian::Little.push_u16(&mut versym_data, bad_versym);
+            b.add_section(SyntheticSection {
+                sh_type: SHT_GNU_VERSYM,
+                sh_flags: SHF_ALLOC,
+                sh_addr: 0x1300,
+                sh_link: u32::from(dynsym_idx),
+                sh_info: 0,
+                sh_addralign: 2,
+                sh_entsize: 2,
+                data: versym_data,
+            });
+            assert!(matches!(
+                synthesize_elf64_stub(&b.build(), "libv.so"),
+                Err(ElfStubError::Malformed(_))
+            ));
         }
     }
 
