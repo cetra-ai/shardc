@@ -12,8 +12,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::action_key::{analyze_cgu_sharding, compute_sharded_action_key};
 use crate::cas::{
-    CasBlobKey, CasError, CasStore, HotChunkCache, PinGuard, decode_inline_blob, decompress_chunk,
-    encode_blob_chunks, encode_inline_blob, hot_chunks_from_inline_blob,
+    CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, decode_inline_blob,
+    decompress_chunk, encode_blob_chunks, encode_inline_blob, hot_chunks_from_inline_blob,
     inline_blob_from_hot_chunks,
 };
 use crate::config::Config;
@@ -30,12 +30,12 @@ use crate::proto::{
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputKind, InstallToolchain,
+    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
     MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, ShardCguArtifact,
     ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, UploadBlobResponse, WorkerRegistered,
-    WorkerToCoordinator, coordinator_to_worker, execute_event, execute_shards_event,
-    worker_to_coordinator,
+    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, execute_event,
+    execute_shards_event, worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::is_safe_filename;
 
@@ -410,37 +410,9 @@ impl CasService for CasServiceImpl {
         let digest = request.into_inner().digest;
         CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
 
-        let cached_chunks = if self
-            .state
-            .cas
-            .touch_if_present(&CasBlobKey::new(digest.clone(), false))
-        {
-            self.state.hot_cache.get(&digest)
-        } else {
-            self.state.hot_cache.remove(&digest);
-            None
-        };
-
-        let chunks = match cached_chunks {
-            Some(chunks) => chunks,
-            None => {
-                let cas = Arc::clone(&self.state.cas);
-                let digest_c = digest.clone();
-                let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<BlobChunk>, Status> {
-                    let data = cas
-                        .read_bytes(&CasBlobKey::new(digest_c.clone(), false))
-                        .map_err(cas_err_to_status)?;
-                    encode_blob_chunks(&digest_c, &data).map_err(cas_err_to_status)
-                })
-                .await
-                .map_err(|e| Status::internal(format!("download_blob task failed: {e}")))??;
-                let arc_chunks = Arc::new(encoded);
-                self.state
-                    .hot_cache
-                    .insert(digest, Arc::clone(&arc_chunks));
-                arc_chunks
-            }
-        };
+        let chunks = load_blob_chunks_cached(&self.state, &digest)
+            .await?
+            .ok_or_else(|| cas_err_to_status(CasError::NotFound(digest)))?;
 
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
@@ -456,18 +428,260 @@ impl CasService for CasServiceImpl {
 
     async fn batch_upload_blobs(
         &self,
-        _request: Request<Streaming<BlobChunk>>,
+        request: Request<Streaming<BlobChunk>>,
     ) -> Result<Response<BatchUploadBlobsResponse>, Status> {
-        Err(Status::unimplemented("batch CAS not yet implemented"))
+        let mut stream = request.into_inner();
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(8);
+        let cas = Arc::clone(&self.state.cas);
+        let hot_cache = Arc::clone(&self.state.hot_cache);
+
+        let blocking_handle = tokio::task::spawn_blocking(move || {
+            batch_upload_blobs_blocking(cas, hot_cache, &mut chunk_rx)
+        });
+
+        loop {
+            match stream.message().await {
+                Ok(Some(chunk)) => {
+                    if chunk_tx.send(Some(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = chunk_tx.send(None).await;
+                    break;
+                }
+                Err(status) => {
+                    drop(chunk_tx);
+                    let _ = blocking_handle.await;
+                    return Err(status);
+                }
+            }
+        }
+        drop(chunk_tx);
+        let uploaded = blocking_handle
+            .await
+            .map_err(|e| Status::internal(format!("batch_upload_blobs task failed: {e}")))??;
+        Ok(Response::new(BatchUploadBlobsResponse { uploaded }))
     }
 
     type BatchDownloadBlobsStream = ReceiverStream<Result<BatchDownloadBlobEvent, Status>>;
 
     async fn batch_download_blobs(
         &self,
-        _request: Request<BatchDownloadBlobsRequest>,
+        request: Request<BatchDownloadBlobsRequest>,
     ) -> Result<Response<Self::BatchDownloadBlobsStream>, Status> {
-        Err(Status::unimplemented("batch CAS not yet implemented"))
+        let digests = request.into_inner().digests;
+        for digest in &digests {
+            CasStore::validate_digest(digest).map_err(cas_err_to_status)?;
+        }
+
+        let state = Arc::clone(&self.state);
+        let (tx, rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            for digest in digests {
+                match load_blob_chunks_cached(&state, &digest).await {
+                    Ok(Some(chunks)) => {
+                        for chunk in chunks.iter() {
+                            let ev = BatchDownloadBlobEvent {
+                                event: Some(batch_download_blob_event::Event::Chunk(chunk.clone())),
+                            };
+                            if tx.send(Ok(ev)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let ev = BatchDownloadBlobEvent {
+                            event: Some(batch_download_blob_event::Event::NotFoundDigest(digest)),
+                        };
+                        if tx.send(Ok(ev)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+async fn load_blob_chunks_cached(
+    state: &CoordinatorState,
+    digest: &str,
+) -> Result<Option<Arc<Vec<BlobChunk>>>, Status> {
+    if state
+        .cas
+        .touch_if_present(&CasBlobKey::new(digest.to_string(), false))
+    {
+        if let Some(chunks) = state.hot_cache.get(digest) {
+            return Ok(Some(chunks));
+        }
+    } else {
+        state.hot_cache.remove(digest);
+        return Ok(None);
+    }
+
+    let cas = Arc::clone(&state.cas);
+    let digest_c = digest.to_string();
+    let encoded = tokio::task::spawn_blocking(move || {
+        let data = cas.read_bytes(&CasBlobKey::new(digest_c.clone(), false))?;
+        encode_blob_chunks(&digest_c, &data)
+    })
+    .await
+    .map_err(|e| Status::internal(format!("download_blob task failed: {e}")))?;
+
+    match encoded {
+        Ok(chunks) => {
+            let arc_chunks = Arc::new(chunks);
+            state
+                .hot_cache
+                .insert(digest.to_string(), Arc::clone(&arc_chunks));
+            Ok(Some(arc_chunks))
+        }
+        Err(CasError::NotFound(_)) => {
+            state.hot_cache.remove(digest);
+            Ok(None)
+        }
+        Err(err) => Err(cas_err_to_status(err)),
+    }
+}
+
+struct ActiveBlobUpload {
+    expected_digest: String,
+    expected_total_size: u64,
+    expected_offset: u64,
+    chunk_idx: usize,
+    writer: CasWriter,
+    hot_accum: Option<Vec<BlobChunk>>,
+    hot_bytes: u64,
+    max_hot_entry: u64,
+}
+
+impl ActiveBlobUpload {
+    fn start(
+        cas: &Arc<CasStore>,
+        hot_cache: &HotChunkCache,
+        first: BlobChunk,
+    ) -> Result<Self, Status> {
+        CasStore::validate_digest(&first.digest)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if first.offset != 0 {
+            return Err(Status::invalid_argument(format!(
+                "first chunk offset must be 0, got {}",
+                first.offset
+            )));
+        }
+        if first.total_size > 0 && first.raw_len == 0 {
+            return Err(Status::invalid_argument(
+                "zero-length chunk 0 for non-empty blob",
+            ));
+        }
+
+        let writer = cas
+            .begin_write(first.digest.clone(), false)
+            .map_err(cas_err_to_status)?;
+        let max_hot_entry = hot_cache.max_bytes() / 4;
+        let mut active = Self {
+            expected_digest: first.digest.clone(),
+            expected_total_size: first.total_size,
+            expected_offset: 0,
+            chunk_idx: 0,
+            writer,
+            hot_accum: (max_hot_entry > 0).then(Vec::new),
+            hot_bytes: 0,
+            max_hot_entry,
+        };
+        active.push_chunk(first)?;
+        Ok(active)
+    }
+
+    fn push_chunk(&mut self, chunk: BlobChunk) -> Result<(), Status> {
+        let chunk_idx = self.chunk_idx;
+        if chunk_idx > 0 && !chunk.digest.is_empty() && chunk.digest != self.expected_digest {
+            return Err(Status::invalid_argument(format!(
+                "chunk {chunk_idx} digest mismatch: expected {}, got {}",
+                self.expected_digest, chunk.digest
+            )));
+        }
+        if chunk.offset != self.expected_offset {
+            return Err(Status::invalid_argument(format!(
+                "non-contiguous offset at chunk {chunk_idx}: expected {}, got {}",
+                self.expected_offset, chunk.offset
+            )));
+        }
+        if chunk_idx > 0 && chunk.total_size != 0 && chunk.total_size != self.expected_total_size {
+            return Err(Status::invalid_argument(format!(
+                "chunk {chunk_idx} total_size mismatch: expected {}, got {}",
+                self.expected_total_size, chunk.total_size
+            )));
+        }
+        if chunk_idx > 0 && (self.expected_total_size == 0 || chunk.raw_len == 0) {
+            return Err(Status::invalid_argument(format!(
+                "unexpected empty or trailing chunk {chunk_idx}"
+            )));
+        }
+        if self.expected_total_size > 0 && chunk.raw_len == 0 {
+            return Err(Status::invalid_argument(format!(
+                "zero-length chunk {chunk_idx} for non-empty blob"
+            )));
+        }
+
+        let raw_len = usize::try_from(chunk.raw_len)
+            .map_err(|_| Status::invalid_argument("chunk raw_len overflow"))?;
+        let raw = decompress_chunk(&chunk.zstd_data, raw_len).map_err(cas_err_to_status)?;
+
+        let next_offset = self
+            .expected_offset
+            .checked_add(raw.len() as u64)
+            .ok_or_else(|| Status::invalid_argument("blob size overflow"))?;
+        if next_offset > self.expected_total_size {
+            return Err(Status::invalid_argument(format!(
+                "uploaded byte count {next_offset} exceeds declared total_size {}",
+                self.expected_total_size
+            )));
+        }
+
+        self.writer.write_chunk(&raw).map_err(cas_err_to_status)?;
+        self.expected_offset = next_offset;
+        self.chunk_idx += 1;
+
+        if let Some(ref mut acc) = self.hot_accum {
+            self.hot_bytes = self
+                .hot_bytes
+                .saturating_add(chunk.zstd_data.len() as u64);
+            if self.hot_bytes > self.max_hot_entry {
+                self.hot_accum = None;
+            } else {
+                acc.push(chunk);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.expected_offset == self.expected_total_size
+    }
+
+    fn commit(self, hot_cache: &HotChunkCache) -> Result<UploadBlobResponse, Status> {
+        if !self.is_complete() {
+            return Err(Status::invalid_argument(format!(
+                "incomplete upload: expected {} bytes, got {}",
+                self.expected_total_size, self.expected_offset
+            )));
+        }
+        let committed_bytes = self.writer.commit(CAS_PIN_GRACE).map_err(cas_err_to_status)?;
+        if let Some(chunks) = self.hot_accum {
+            hot_cache.insert(self.expected_digest.clone(), Arc::new(chunks));
+        }
+        Ok(UploadBlobResponse {
+            digest: self.expected_digest,
+            committed_bytes,
+        })
     }
 }
 
@@ -477,95 +691,156 @@ fn upload_blob_blocking(
     first: BlobChunk,
     chunk_rx: &mut mpsc::Receiver<Option<BlobChunk>>,
 ) -> Result<UploadBlobResponse, Status> {
-    let expected_digest = first.digest.clone();
-    let expected_total_size = first.total_size;
-    let mut writer = cas
-        .begin_write(expected_digest.clone(), false)
-        .map_err(cas_err_to_status)?;
+    let mut active = ActiveBlobUpload::start(&cas, &hot_cache, first)?;
+    loop {
+        match chunk_rx.blocking_recv() {
+            Some(Some(chunk)) => active.push_chunk(chunk)?,
+            Some(None) => break,
+            None => return Err(Status::cancelled("upload stream aborted")),
+        }
+    }
+    active.commit(&hot_cache)
+}
 
-    let max_hot_entry = hot_cache.max_bytes() / 4;
-    let mut hot_accum: Option<Vec<BlobChunk>> = (max_hot_entry > 0).then(Vec::new);
-    let mut hot_bytes: u64 = 0;
-
-    let mut expected_offset = 0u64;
-    let mut chunk_idx = 0usize;
-    let mut next_chunk = Some(first);
+fn batch_upload_blobs_blocking(
+    cas: Arc<CasStore>,
+    hot_cache: Arc<HotChunkCache>,
+    chunk_rx: &mut mpsc::Receiver<Option<BlobChunk>>,
+) -> Result<Vec<UploadBlobResponse>, Status> {
+    let mut uploaded = Vec::new();
+    let mut active: Option<ActiveBlobUpload> = None;
 
     loop {
-        let chunk = match next_chunk.take() {
-            Some(c) => c,
-            None => match chunk_rx.blocking_recv() {
-                Some(Some(c)) => c,
-                Some(None) => break,
-                None => return Err(Status::cancelled("upload stream aborted")),
-            },
-        };
-
-        if !chunk.digest.is_empty() && chunk.digest != expected_digest {
-            return Err(Status::invalid_argument(format!(
-                "chunk {chunk_idx} digest mismatch: expected {expected_digest}, got {}",
-                chunk.digest
-            )));
+        match chunk_rx.blocking_recv() {
+            Some(Some(chunk)) => {
+                if let Some(ref mut current) = active {
+                    current.push_chunk(chunk)?;
+                } else {
+                    active = Some(ActiveBlobUpload::start(&cas, &hot_cache, chunk)?);
+                }
+                if active.as_ref().is_some_and(ActiveBlobUpload::is_complete) {
+                    let done = active.take().expect("checked above");
+                    uploaded.push(done.commit(&hot_cache)?);
+                }
+            }
+            Some(None) => {
+                if active.is_some() {
+                    return Err(Status::invalid_argument("incomplete blob in batch upload"));
+                }
+                break;
+            }
+            None => return Err(Status::cancelled("upload stream aborted")),
         }
-        if chunk.offset != expected_offset {
-            return Err(Status::invalid_argument(format!(
-                "non-contiguous offset at chunk {chunk_idx}: expected {expected_offset}, got {}",
-                chunk.offset
-            )));
-        }
-        if chunk_idx > 0 && chunk.total_size != 0 && chunk.total_size != expected_total_size {
-            return Err(Status::invalid_argument(format!(
-                "chunk {chunk_idx} total_size mismatch: expected {expected_total_size}, got {}",
-                chunk.total_size
-            )));
-        }
-        if chunk_idx > 0 && (expected_total_size == 0 || chunk.raw_len == 0) {
-            return Err(Status::invalid_argument(format!(
-                "unexpected empty or trailing chunk {chunk_idx}"
-            )));
-        }
+    }
 
-        let raw_len = usize::try_from(chunk.raw_len)
-            .map_err(|_| Status::invalid_argument("chunk raw_len overflow"))?;
-        let raw = decompress_chunk(&chunk.zstd_data, raw_len).map_err(cas_err_to_status)?;
+    Ok(uploaded)
+}
 
-        let next_offset = expected_offset
-            .checked_add(raw.len() as u64)
-            .ok_or_else(|| Status::invalid_argument("blob size overflow"))?;
-        if next_offset > expected_total_size {
-            return Err(Status::invalid_argument(format!(
-                "uploaded byte count {next_offset} exceeds declared total_size {expected_total_size}"
-            )));
-        }
-
-        writer.write_chunk(&raw).map_err(cas_err_to_status)?;
-        expected_offset = next_offset;
-        chunk_idx += 1;
-
-        if let Some(ref mut acc) = hot_accum {
-            hot_bytes = hot_bytes.saturating_add(chunk.zstd_data.len() as u64);
-            if hot_bytes > max_hot_entry {
-                hot_accum = None;
-            } else {
-                acc.push(chunk);
+fn validate_input_manifest(manifest: &[InputFile]) -> Result<(), Status> {
+    let mut seen_tree_roots: HashSet<&str> = HashSet::new();
+    for entry in manifest {
+        let kind = InputKind::try_from(entry.kind).map_err(|_| {
+            Status::invalid_argument(format!(
+                "unknown input kind {} for {}",
+                entry.kind, entry.canonical_path
+            ))
+        })?;
+        match kind {
+            InputKind::Regular => {
+                CasStore::validate_digest(&entry.digest).map_err(|e| {
+                    Status::invalid_argument(format!(
+                        "invalid digest for {}: {e}",
+                        entry.canonical_path
+                    ))
+                })?;
+            }
+            InputKind::Symlink => {}
+            InputKind::TreeBundle => {
+                if entry.canonical_path != "src" && entry.canonical_path != "out" {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid TreeBundle canonical_path {:?}: expected \"src\" or \"out\"",
+                        entry.canonical_path
+                    )));
+                }
+                if !seen_tree_roots.insert(entry.canonical_path.as_str()) {
+                    return Err(Status::invalid_argument(format!(
+                        "duplicate TreeBundle entry for {:?}",
+                        entry.canonical_path
+                    )));
+                }
+                if !entry.symlink_target.is_empty() {
+                    return Err(Status::invalid_argument(format!(
+                        "TreeBundle entry {:?} must have empty symlink_target",
+                        entry.canonical_path
+                    )));
+                }
+                if entry.is_executable {
+                    return Err(Status::invalid_argument(format!(
+                        "TreeBundle entry {:?} must not have is_executable set",
+                        entry.canonical_path
+                    )));
+                }
+                CasStore::validate_digest(&entry.digest).map_err(|e| {
+                    Status::invalid_argument(format!(
+                        "invalid digest for TreeBundle {}: {e}",
+                        entry.canonical_path
+                    ))
+                })?;
             }
         }
     }
 
-    if expected_offset != expected_total_size {
-        return Err(Status::invalid_argument(format!(
-            "incomplete upload: expected {expected_total_size} bytes, got {expected_offset}"
-        )));
+    if !seen_tree_roots.is_empty() {
+        for entry in manifest {
+            let kind = InputKind::try_from(entry.kind).expect("validated in pass 1");
+            if matches!(kind, InputKind::Regular | InputKind::Symlink) {
+                for root in &seen_tree_roots {
+                    if entry.canonical_path == *root
+                        || entry
+                            .canonical_path
+                            .strip_prefix(root)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    {
+                        return Err(Status::invalid_argument(format!(
+                            "manifest entry {:?} overlaps with TreeBundle root {:?}",
+                            entry.canonical_path, root
+                        )));
+                    }
+                }
+            }
+        }
     }
 
-    let committed_bytes = writer.commit(CAS_PIN_GRACE).map_err(cas_err_to_status)?;
-    if let Some(chunks) = hot_accum {
-        hot_cache.insert(expected_digest.clone(), Arc::new(chunks));
+    Ok(())
+}
+
+fn pin_manifest_inputs(
+    cas: &Arc<CasStore>,
+    manifest: &[InputFile],
+) -> Result<Vec<PinGuard>, Vec<String>> {
+    let mut seen_digests = HashSet::new();
+    let mut input_pins = Vec::new();
+    let mut missing_digests = Vec::new();
+
+    for entry in manifest {
+        let Ok(InputKind::Regular | InputKind::TreeBundle) = InputKind::try_from(entry.kind) else {
+            continue;
+        };
+        if !seen_digests.insert(entry.digest.clone()) {
+            continue;
+        }
+        let key = CasBlobKey::new(entry.digest.clone(), false);
+        match cas.pin(&key, CAS_PIN_GRACE) {
+            Ok(pin) => input_pins.push(pin),
+            Err(_) => missing_digests.push(entry.digest.clone()),
+        }
     }
-    Ok(UploadBlobResponse {
-        digest: expected_digest,
-        committed_bytes,
-    })
+
+    if missing_digests.is_empty() {
+        Ok(input_pins)
+    } else {
+        Err(missing_digests)
+    }
 }
 
 #[tonic::async_trait]
@@ -622,22 +897,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 req.protocol_version, PROTOCOL_VERSION
             )));
         }
-        for entry in &req.input_manifest {
-            let kind = InputKind::try_from(entry.kind).map_err(|_| {
-                Status::invalid_argument(format!(
-                    "unknown input kind {} for {}",
-                    entry.kind, entry.canonical_path
-                ))
-            })?;
-            if kind == InputKind::Regular {
-                CasStore::validate_digest(&entry.digest).map_err(|e| {
-                    Status::invalid_argument(format!(
-                        "invalid digest for {}: {e}",
-                        entry.canonical_path
-                    ))
-                })?;
-            }
-        }
+        validate_input_manifest(&req.input_manifest)?;
 
         let action_key = crate::action_key::compute_action_key(&req);
         let (tx, rx) = mpsc::channel(16);
@@ -666,22 +926,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 base_req.protocol_version, PROTOCOL_VERSION
             )));
         }
-        for entry in &base_req.input_manifest {
-            let kind = InputKind::try_from(entry.kind).map_err(|_| {
-                Status::invalid_argument(format!(
-                    "unknown input kind {} for {}",
-                    entry.kind, entry.canonical_path
-                ))
-            })?;
-            if kind == InputKind::Regular {
-                CasStore::validate_digest(&entry.digest).map_err(|e| {
-                    Status::invalid_argument(format!(
-                        "invalid digest for {}: {e}",
-                        entry.canonical_path
-                    ))
-                })?;
-            }
-        }
+        validate_input_manifest(&base_req.input_manifest)?;
 
         let (tx, rx) = mpsc::channel(16);
         let state = Arc::clone(&self.state);
@@ -766,37 +1011,20 @@ async fn run_execute_shards_task(
         Vec::new()
     };
 
-    // 3. Pin all unique Regular input_manifest digests; emit MissingBlobs if any absent.
-    let mut seen_digests = HashSet::new();
-    let mut input_pins = Vec::new();
-    let mut missing_digests = Vec::new();
-
-    for entry in &base_req.input_manifest {
-        let Ok(InputKind::Regular) = InputKind::try_from(entry.kind) else {
-            continue;
-        };
-        if !seen_digests.insert(entry.digest.clone()) {
-            continue;
+    // 3. Pin all unique Regular and TreeBundle input_manifest digests; emit MissingBlobs if any absent.
+    let _input_pins = match pin_manifest_inputs(&state.cas, &base_req.input_manifest) {
+        Ok(pins) => pins,
+        Err(missing_digests) => {
+            let _ = send_execute_shards_event(
+                &tx,
+                execute_shards_event::Event::MissingBlobs(MissingBlobsEvent {
+                    digests: missing_digests,
+                }),
+            )
+            .await;
+            return;
         }
-        let key = CasBlobKey::new(entry.digest.clone(), false);
-        match state.cas.pin(&key, CAS_PIN_GRACE) {
-            Ok(pin) => input_pins.push(pin),
-            Err(_) => missing_digests.push(entry.digest.clone()),
-        }
-    }
-
-    if !missing_digests.is_empty() {
-        let _ = send_execute_shards_event(
-            &tx,
-            execute_shards_event::Event::MissingBlobs(MissingBlobsEvent {
-                digests: missing_digests,
-            }),
-        )
-        .await;
-        return;
-    }
-
-    let _input_pins = input_pins;
+    };
     drop(_inline_input_pins);
 
     // 4. Atomically reserve M = K - 1 remote shard workers.
@@ -1691,36 +1919,19 @@ async fn run_execute_task(
         Vec::new()
     };
 
-    let mut seen_digests = HashSet::new();
-    let mut input_pins = Vec::new();
-    let mut missing_digests = Vec::new();
-
-    for entry in &req.input_manifest {
-        let Ok(InputKind::Regular) = InputKind::try_from(entry.kind) else {
-            continue;
-        };
-        if !seen_digests.insert(entry.digest.clone()) {
-            continue;
+    let _pins_guard = match pin_manifest_inputs(&state.cas, &req.input_manifest) {
+        Ok(pins) => pins,
+        Err(missing_digests) => {
+            let _ = send_execute_event(
+                &tx,
+                execute_event::Event::MissingBlobs(MissingBlobsEvent {
+                    digests: missing_digests,
+                }),
+            )
+            .await;
+            return;
         }
-        let key = CasBlobKey::new(entry.digest.clone(), false);
-        match state.cas.pin(&key, CAS_PIN_GRACE) {
-            Ok(pin) => input_pins.push(pin),
-            Err(_) => missing_digests.push(entry.digest.clone()),
-        }
-    }
-
-    if !missing_digests.is_empty() {
-        let _ = send_execute_event(
-            &tx,
-            execute_event::Event::MissingBlobs(MissingBlobsEvent {
-                digests: missing_digests,
-            }),
-        )
-        .await;
-        return;
-    }
-
-    let _pins_guard = input_pins;
+    };
     drop(_inline_input_pins);
 
     let mut exclude_worker_id: Option<String> = None;
@@ -5335,6 +5546,483 @@ mod tests {
                 assert_eq!(cj.job_id, drop_assign_2.job_id);
             }
             other => panic!("expected CancelJob on w2 after drop, got {other:?}"),
+        }
+    }
+
+    async fn connect_mock_worker_with_bundles(
+        ch: Channel,
+        worker_id: &str,
+        supports_tree_bundles: bool,
+    ) -> (
+        mpsc::Sender<WorkerToCoordinator>,
+        tonic::Streaming<CoordinatorToWorker>,
+    ) {
+        let mut client = worker_client(ch);
+        let (tx, rx) = mpsc::channel(32);
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: worker_id.to_string(),
+                cpu_cores: 2,
+                max_concurrent_jobs: 2,
+                toolchains: vec![sample_toolchain()],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let mut resp_stream = client
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let first = resp_stream.message().await.unwrap().unwrap();
+        match first.msg {
+            Some(coordinator_to_worker::Msg::Registered(reg)) => {
+                assert_eq!(reg.worker_id, worker_id);
+            }
+            other => panic!("expected WorkerRegistered, got {other:?}"),
+        }
+        (tx, resp_stream)
+    }
+
+    async fn collect_batch_download_events(
+        stream: &mut tonic::Streaming<BatchDownloadBlobEvent>,
+    ) -> Vec<(Option<String>, Vec<u8>)> {
+        let mut results: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+        let mut cur_digest: Option<String> = None;
+        let mut cur_total: u64 = 0;
+        let mut cur_buf: Vec<u8> = Vec::new();
+
+        while let Some(ev) = stream.message().await.unwrap() {
+            match ev.event {
+                Some(batch_download_blob_event::Event::NotFoundDigest(d)) => {
+                    assert!(cur_digest.is_none(), "not_found inside open blob stream");
+                    results.push((Some(d), Vec::new()));
+                }
+                Some(batch_download_blob_event::Event::Chunk(chunk)) => {
+                    if chunk.offset == 0 {
+                        assert!(cur_digest.is_none(), "previous blob did not finish");
+                        cur_digest = Some(chunk.digest.clone());
+                        cur_total = chunk.total_size;
+                        cur_buf.clear();
+                    }
+                    assert_eq!(chunk.offset, cur_buf.len() as u64);
+                    let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                    cur_buf.extend_from_slice(&raw);
+                    if cur_buf.len() as u64 == cur_total {
+                        results.push((cur_digest.take(), std::mem::take(&mut cur_buf)));
+                    }
+                }
+                None => panic!("empty BatchDownloadBlobEvent"),
+            }
+        }
+        assert!(cur_digest.is_none(), "truncated blob in batch download");
+        results
+    }
+
+    #[tokio::test]
+    async fn coordinator_batch_upload_and_download_blobs_roundtrip_and_zero_byte() {
+        let coord = spawn_test_coordinator().await;
+        let mut client = cas_client(coord.channel.clone());
+
+        // Empty batch upload -> empty uploaded list; empty batch download -> empty stream.
+        let empty_up = client
+            .batch_upload_blobs(tokio_stream::iter(Vec::<BlobChunk>::new()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(empty_up.uploaded.is_empty());
+
+        let mut empty_dl = client
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(empty_dl.message().await.unwrap().is_none());
+
+        let small_payload = b"hello tree bundle batch cas".to_vec();
+        let small_digest = blake3::hash(&small_payload).to_hex().to_string();
+
+        let multi_len = 2 * 1024 * 1024 + 96 * 1024;
+        let multi_payload: Vec<u8> = (0..multi_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let multi_digest = blake3::hash(&multi_payload).to_hex().to_string();
+
+        let mut chunks = Vec::new();
+        chunks.extend(encode_blob_chunks(EMPTY_BLAKE3_HEX, b"").unwrap());
+        chunks.extend(encode_blob_chunks(&small_digest, &small_payload).unwrap());
+        let multi_chunks = encode_blob_chunks(&multi_digest, &multi_payload).unwrap();
+        assert!(multi_chunks.len() > 1);
+        chunks.extend(multi_chunks);
+
+        let up_resp = client
+            .batch_upload_blobs(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(up_resp.uploaded.len(), 3);
+        assert_eq!(up_resp.uploaded[0].digest, EMPTY_BLAKE3_HEX);
+        assert_eq!(up_resp.uploaded[0].committed_bytes, 0);
+        assert_eq!(up_resp.uploaded[1].digest, small_digest);
+        assert_eq!(up_resp.uploaded[1].committed_bytes, small_payload.len() as u64);
+        assert_eq!(up_resp.uploaded[2].digest, multi_digest);
+        assert_eq!(up_resp.uploaded[2].committed_bytes, multi_payload.len() as u64);
+
+        // HotChunkCache populated on upload for small/zero-byte entries.
+        assert!(coord.state.hot_cache.get(EMPTY_BLAKE3_HEX).is_some());
+        assert!(coord.state.hot_cache.get(&small_digest).is_some());
+
+        // Download all three in a different order via BatchDownloadBlobs.
+        let mut dl_stream = client
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![
+                    multi_digest.clone(),
+                    EMPTY_BLAKE3_HEX.to_string(),
+                    small_digest.clone(),
+                ],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let downloaded = collect_batch_download_events(&mut dl_stream).await;
+        assert_eq!(downloaded.len(), 3);
+        assert_eq!(downloaded[0].0.as_deref(), Some(multi_digest.as_str()));
+        assert_eq!(downloaded[0].1, multi_payload);
+        assert_eq!(downloaded[1].0.as_deref(), Some(EMPTY_BLAKE3_HEX));
+        assert!(downloaded[1].1.is_empty());
+        assert_eq!(downloaded[2].0.as_deref(), Some(small_digest.as_str()));
+        assert_eq!(downloaded[2].1, small_payload);
+    }
+
+    #[tokio::test]
+    async fn coordinator_batch_download_emits_not_found_without_aborting_stream() {
+        let coord = spawn_test_coordinator().await;
+        let mut client = cas_client(coord.channel.clone());
+
+        let p1 = b"first present blob".to_vec();
+        let d1 = blake3::hash(&p1).to_hex().to_string();
+        let p2 = b"second present blob".to_vec();
+        let d2 = blake3::hash(&p2).to_hex().to_string();
+        let missing = "e".repeat(64);
+
+        let mut chunks = encode_blob_chunks(&d1, &p1).unwrap();
+        chunks.extend(encode_blob_chunks(&d2, &p2).unwrap());
+        client
+            .batch_upload_blobs(tokio_stream::iter(chunks))
+            .await
+            .unwrap();
+
+        let mut dl_stream = client
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![d1.clone(), missing.clone(), d2.clone()],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let events = collect_batch_download_events(&mut dl_stream).await;
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], (Some(d1.clone()), p1));
+        assert_eq!(events[1], (Some(missing), Vec::new()));
+        assert_eq!(events[2], (Some(d2), p2));
+
+        // Syntactically invalid digest fails up front with InvalidArgument.
+        let err = client
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![d1, "bad-digest".to_string()],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn coordinator_batch_upload_rejects_incomplete_zero_progress_or_bad_digest() {
+        let coord = spawn_test_coordinator().await;
+        let mut client = cas_client(coord.channel.clone());
+
+        // 1. Digest mismatch.
+        let wrong_digest = "0".repeat(64);
+        let mismatch = encode_blob_chunks(&wrong_digest, b"abc").unwrap();
+        let err = client
+            .batch_upload_blobs(tokio_stream::iter(mismatch))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 2. Bad initial offset.
+        let mut bad_offset = encode_blob_chunks(EMPTY_BLAKE3_HEX, b"").unwrap();
+        bad_offset[0].offset = 4;
+        let err = client
+            .batch_upload_blobs(tokio_stream::iter(bad_offset))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 3. Zero-length chunk for non-empty blob at chunk_idx == 0.
+        let non_empty_digest = blake3::hash(b"0123456789").to_hex().to_string();
+        let zero_prog = vec![BlobChunk {
+            digest: non_empty_digest,
+            total_size: 10,
+            offset: 0,
+            zstd_data: Vec::new(),
+            raw_len: 0,
+        }];
+        let err = client
+            .batch_upload_blobs(tokio_stream::iter(zero_prog))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 4. Truncated stream mid-blob after an earlier complete blob: rejects with InvalidArgument,
+        // while the earlier committed blob remains in CAS.
+        let ok_bytes = b"committed earlier".to_vec();
+        let ok_digest = blake3::hash(&ok_bytes).to_hex().to_string();
+        let mut partial_payload = vec![0u8; 1024 * 1024 + 64];
+        partial_payload[0] = 42;
+        let partial_digest = blake3::hash(&partial_payload).to_hex().to_string();
+        let partial_chunks = encode_blob_chunks(&partial_digest, &partial_payload).unwrap();
+        assert!(partial_chunks.len() > 1);
+
+        let mut mixed = encode_blob_chunks(&ok_digest, &ok_bytes).unwrap();
+        mixed.push(partial_chunks[0].clone()); // truncate before remaining chunks
+        let err = client
+            .batch_upload_blobs(tokio_stream::iter(mixed))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        let missing_after = client
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![ok_digest, partial_digest],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(missing_after.missing_digests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn coordinator_execute_validates_and_pins_tree_bundle_inputs() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+        let mut cas = cas_client(coord.channel.clone());
+
+        let src_bundle = b"MRTB0001-fake-src-bundle".to_vec();
+        let src_digest = blake3::hash(&src_bundle).to_hex().to_string();
+        let out_bundle = b"MRTB0001-fake-out-bundle".to_vec();
+        let out_digest = blake3::hash(&out_bundle).to_hex().to_string();
+
+        // 1. Validation rejections on execute() and execute_shards().
+        let bad_path_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "deps/0".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        assert_eq!(
+            exec.execute(bad_path_req.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            exec.execute_shards(ExecuteShardsRequest {
+                base_request: Some(bad_path_req),
+                exclude_worker_id: None,
+                max_remote_shards: 1,
+                explicit_codegen_units: None,
+                inject_lto_off: false,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+
+        let dup_src_req = sample_execute_request(
+            vec![
+                InputFile {
+                    canonical_path: "src".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: src_digest.clone(),
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "src".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: out_digest.clone(),
+                    symlink_target: String::new(),
+                },
+            ],
+            None,
+        );
+        assert_eq!(
+            exec.execute(dup_src_req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let bad_symlink_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: "../foo".to_string(),
+            }],
+            None,
+        );
+        assert_eq!(
+            exec.execute(bad_symlink_req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let bad_exec_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "out".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: true,
+                digest: out_digest.clone(),
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        assert_eq!(
+            exec.execute(bad_exec_req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let overlap_before_req = sample_execute_request(
+            vec![
+                InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: out_digest.clone(),
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "src".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: src_digest.clone(),
+                    symlink_target: String::new(),
+                },
+            ],
+            None,
+        );
+        assert_eq!(
+            exec.execute(overlap_before_req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        // 2. Connect a legacy worker (supports_tree_bundles = false) and a bundle-capable worker.
+        let (_w_legacy_tx, mut w_legacy_rx) =
+            connect_mock_worker_with_bundles(coord.channel.clone(), "w-legacy", false).await;
+        let (w_bundle_tx, mut w_bundle_rx) =
+            connect_mock_worker_with_bundles(coord.channel.clone(), "w-bundle", true).await;
+
+        // 3. Missing TreeBundle digest emits MissingBlobs.
+        let valid_req = sample_execute_request(
+            vec![
+                InputFile {
+                    canonical_path: "src".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: src_digest.clone(),
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "out".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: out_digest.clone(),
+                    symlink_target: String::new(),
+                },
+            ],
+            None,
+        );
+        let mut s_missing = exec.execute(valid_req.clone()).await.unwrap().into_inner();
+        match s_missing.message().await.unwrap().unwrap().event {
+            Some(execute_event::Event::MissingBlobs(mb)) => {
+                assert_eq!(mb.digests, vec![src_digest.clone(), out_digest.clone()]);
+            }
+            other => panic!("expected MissingBlobs, got {other:?}"),
+        }
+
+        // 4. Upload src bundle via BatchUploadBlobs and pass out bundle via inline_inputs;
+        // coordinator pins both and dispatches strictly to w-bundle (not w-legacy).
+        cas.batch_upload_blobs(tokio_stream::iter(
+            encode_blob_chunks(&src_digest, &src_bundle).unwrap(),
+        ))
+        .await
+        .unwrap();
+
+        let mut dispatch_req = valid_req.clone();
+        dispatch_req.inline_inputs = vec![encode_inline_blob(out_digest.clone(), out_bundle)];
+        let mut s_ok = exec.execute(dispatch_req).await.unwrap().into_inner();
+        match s_ok.message().await.unwrap().unwrap().event {
+            Some(execute_event::Event::AcceptedJobId(_)) => {}
+            other => panic!("expected AcceptedJobId, got {other:?}"),
+        }
+        let assigned = match tokio::time::timeout(Duration::from_secs(2), w_bundle_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w-bundle, got {other:?}"),
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_legacy_rx.message())
+                .await
+                .is_err(),
+            "legacy worker must not receive TreeBundle job"
+        );
+        send_success_completion(&coord, &w_bundle_tx, assigned.job_id).await;
+        match recv_terminal_event(&mut s_ok).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 5. execute_shards also pins TreeBundle inputs (out_digest is now in CAS from inline ingest).
+        let mut shards_missing_req = valid_req;
+        shards_missing_req.estimated_duration_ms = 60_000;
+        shards_missing_req.allow_cgu_sharding = true;
+        let missing_tree_digest = "c".repeat(64);
+        shards_missing_req.input_manifest[0].digest = missing_tree_digest.clone();
+        let mut sh_missing = exec
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(shards_missing_req),
+                exclude_worker_id: None,
+                max_remote_shards: 2,
+                explicit_codegen_units: None,
+                inject_lto_off: false,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        match sh_missing.message().await.unwrap().unwrap().event {
+            Some(execute_shards_event::Event::MissingBlobs(mb)) => {
+                assert_eq!(mb.digests, vec![missing_tree_digest]);
+            }
+            other => panic!("expected MissingBlobs on execute_shards, got {other:?}"),
         }
     }
 }

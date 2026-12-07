@@ -9,7 +9,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::action_cache::ActionCache;
-use crate::action_key::{request_needs_glibc, request_requires_host_abi};
+use crate::action_key::{request_has_tree_bundles, request_needs_glibc, request_requires_host_abi};
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::proto::{
@@ -86,6 +86,7 @@ struct WorkerSessionEntry {
     last_speed_score: f64,
     last_rtt_ms: f64,
     auto_install_toolchains: bool,
+    supports_tree_bundles: bool,
     last_heartbeat: Instant,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -115,6 +116,7 @@ struct QueuedWaiter {
     client_glibc: Option<GlibcVersion>,
     needs_glibc: bool,
     requires_host_abi: bool,
+    requires_tree_bundles: bool,
     exclude_worker_id: Option<String>,
     notify: Arc<Notify>,
     woken: bool,
@@ -233,6 +235,7 @@ impl CoordinatorState {
     ) -> QueueWaiterGuard {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
+        let requires_tree_bundles = request_has_tree_bundles(req);
         let notify = Arc::new(Notify::new());
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         let seq = inner.next_waiter_seq;
@@ -252,6 +255,7 @@ impl CoordinatorState {
                 client_glibc: req.client_glibc,
                 needs_glibc,
                 requires_host_abi,
+                requires_tree_bundles,
                 exclude_worker_id: exclude_worker_id.map(str::to_string),
                 notify: Arc::clone(&notify),
                 woken: false,
@@ -297,6 +301,7 @@ impl CoordinatorState {
                 last_speed_score: initial_speed,
                 last_rtt_ms,
                 auto_install_toolchains: reg.auto_install_toolchains,
+                supports_tree_bundles: reg.supports_tree_bundles,
                 last_heartbeat: Instant::now(),
                 tx,
                 shutdown_tx: Some(shutdown_tx),
@@ -468,6 +473,7 @@ impl CoordinatorState {
         }
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
+        let requires_tree_bundles = request_has_tree_bundles(req);
 
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         let mut has_busy_match = false;
@@ -476,7 +482,14 @@ impl CoordinatorState {
             .values()
             .filter(|w| {
                 exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
-                    && matches_requirements(w, req, needs_glibc, requires_host_abi, false)
+                    && matches_requirements(
+                        w,
+                        req,
+                        needs_glibc,
+                        requires_host_abi,
+                        requires_tree_bundles,
+                        false,
+                    )
             })
             .filter(|w| {
                 has_busy_match = true;
@@ -592,6 +605,9 @@ impl CoordinatorState {
                 if !w.auto_install_toolchains {
                     continue;
                 }
+                if requires_tree_bundles && !w.supports_tree_bundles {
+                    continue;
+                }
                 if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), req.client_glibc.as_ref()) {
                     continue;
                 }
@@ -628,6 +644,7 @@ impl CoordinatorState {
         }
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
+        let requires_tree_bundles = request_has_tree_bundles(req);
 
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if !inner.wait_queue.is_empty() {
@@ -638,7 +655,14 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                matches_requirements(w, req, needs_glibc, requires_host_abi, true)
+                matches_requirements(
+                    w,
+                    req,
+                    needs_glibc,
+                    requires_host_abi,
+                    requires_tree_bundles,
+                    true,
+                )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && w.active_jobs.len() < w.max_concurrent_jobs.min(w.cpu_cores) as usize
@@ -723,6 +747,7 @@ impl CoordinatorState {
         }
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
+        let requires_tree_bundles = request_has_tree_bundles(req);
 
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if !inner.wait_queue.is_empty() {
@@ -734,7 +759,14 @@ impl CoordinatorState {
             .values()
             .filter(|w| {
                 exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
-                    && matches_requirements(w, req, needs_glibc, requires_host_abi, true)
+                    && matches_requirements(
+                        w,
+                        req,
+                        needs_glibc,
+                        requires_host_abi,
+                        requires_tree_bundles,
+                        true,
+                    )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && w.active_jobs.len() < w.max_concurrent_jobs.min(w.cpu_cores) as usize
@@ -916,7 +948,7 @@ impl CoordinatorState {
                     last_heartbeat_ms_ago: u64::try_from(w.last_heartbeat.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
                     rtt_ms: w.last_rtt_ms,
-                    supports_tree_bundles: false,
+                    supports_tree_bundles: w.supports_tree_bundles,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -971,9 +1003,13 @@ fn worker_matches_spec(
     client_glibc: Option<&GlibcVersion>,
     needs_glibc: bool,
     requires_host_abi: bool,
+    requires_tree_bundles: bool,
     require_cgu_sharding: bool,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
+        return false;
+    }
+    if requires_tree_bundles && !worker.supports_tree_bundles {
         return false;
     }
     if rustc_commit_hash == "unknown" || rustc_commit_hash.is_empty() {
@@ -998,6 +1034,7 @@ fn matches_requirements(
     req: &ExecuteRequest,
     needs_glibc: bool,
     requires_host_abi: bool,
+    requires_tree_bundles: bool,
     require_cgu_sharding: bool,
 ) -> bool {
     worker_matches_spec(
@@ -1010,6 +1047,7 @@ fn matches_requirements(
         req.client_glibc.as_ref(),
         needs_glibc,
         requires_host_abi,
+        requires_tree_bundles,
         require_cgu_sharding,
     )
 }
@@ -1029,6 +1067,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             waiter.client_glibc.as_ref(),
             waiter.needs_glibc,
             waiter.requires_host_abi,
+            waiter.requires_tree_bundles,
             false,
         )
 }
@@ -1538,5 +1577,233 @@ mod tests {
         state.finish_job(s_wan, &j1, JobEvent::Failed("cleanup".to_string()));
         state.finish_job(s_b, &j2, JobEvent::Failed("cleanup".to_string()));
         state.finish_job(s_wan, &j3, JobEvent::Failed("cleanup".to_string()));
+    }
+
+    fn register_test_worker_caps(
+        state: &CoordinatorState,
+        worker_id: &str,
+        max_concurrent_jobs: u32,
+        cgu_sharding_supported: bool,
+        auto_install_toolchains: bool,
+        supports_tree_bundles: bool,
+    ) -> (u64, mpsc::Receiver<Result<CoordinatorToWorker, Status>>) {
+        let session_id = state.alloc_session_id();
+        let (tx, rx) = mpsc::channel(32);
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        state.register_worker(
+            session_id,
+            WorkerRegister {
+                worker_id: worker_id.to_string(),
+                cpu_cores: max_concurrent_jobs,
+                max_concurrent_jobs,
+                toolchains: vec![sharding_toolchain(cgu_sharding_supported)],
+                glibc_version: None,
+                auto_install_toolchains,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles,
+            },
+            tx,
+            shutdown_tx,
+        );
+        (session_id, rx)
+    }
+
+    #[tokio::test]
+    async fn coordinator_state_tree_bundle_filtering_assignment_wait_queue_and_auto_install() {
+        use crate::proto::{InputFile, InputKind};
+
+        let (_dir, state) = test_state();
+
+        let (s_legacy, _rx_legacy) =
+            register_test_worker_caps(&state, "w-legacy", 4, true, false, false);
+        let (s_bundle, _rx_bundle) =
+            register_test_worker_caps(&state, "w-bundle", 1, true, false, true);
+
+        let status = state.cluster_status(None).unwrap();
+        let legacy_summary = status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-legacy")
+            .unwrap();
+        let bundle_summary = status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-bundle")
+            .unwrap();
+        assert!(!legacy_summary.supports_tree_bundles);
+        assert!(bundle_summary.supports_tree_bundles);
+
+        let mut tree_req = sharding_request();
+        tree_req.input_manifest = vec![InputFile {
+            canonical_path: "src".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        }];
+
+        let mut regular_req = sharding_request();
+        regular_req.estimated_duration_ms = 100;
+        regular_req.input_manifest = vec![InputFile {
+            canonical_path: "src/lib.rs".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "b".repeat(64),
+            symlink_target: String::new(),
+        }];
+
+        // 1. Direct assignment routes tree_req only to w-bundle; when w-bundle is busy,
+        // tree_req gets Busy instead of falling back to idle w-legacy.
+        let j_bundle = match state.try_assign_job(&tree_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-bundle");
+                a.job_id
+            }
+            other => panic!("expected Assigned on w-bundle, got {other:?}"),
+        };
+        assert!(matches!(
+            state.try_assign_job(&tree_req, None),
+            AssignDecision::Busy
+        ));
+
+        // 2. wait_queue: queued tree_req waiter does not block regular_req from taking w-legacy,
+        // ignores newly registered legacy workers, and wakes when w-bundle frees a slot.
+        let waiter = state.register_queue_waiter(&tree_req, None);
+        let j_reg = match state.try_assign_job(&regular_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-legacy");
+                a.job_id
+            }
+            other => panic!("expected regular_req assigned on w-legacy, got {other:?}"),
+        };
+        state.finish_job(s_legacy, &j_reg, JobEvent::Failed("cleanup".to_string()));
+
+        let (s_legacy2, _rx_legacy2) =
+            register_test_worker_caps(&state, "w-legacy-2", 2, true, false, false);
+        assert!(matches!(
+            state.try_assign_job_for_waiter(&tree_req, None, Some(&waiter)),
+            AssignDecision::Busy
+        ));
+        state.unregister_worker_session("w-legacy-2", s_legacy2);
+
+        let notified = waiter.notified_owned();
+        state.finish_job(s_bundle, &j_bundle, JobEvent::Failed("cleanup".to_string()));
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("tree_req waiter must wake when w-bundle finishes");
+        let j_bundle2 = match state.try_assign_job_for_waiter(&tree_req, None, Some(&waiter)) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-bundle");
+                a.job_id
+            }
+            other => panic!("expected woken tree_req assigned to w-bundle, got {other:?}"),
+        };
+        drop(waiter);
+        state.finish_job(s_bundle, &j_bundle2, JobEvent::Failed("cleanup".to_string()));
+
+        // 3. auto_install_targets: legacy auto-install worker is skipped for tree_req
+        // (receiving regular_req only), while bundle-capable auto-install worker receives tree_req.
+        let (s_inst_legacy, _rx_inst_legacy) =
+            register_test_worker_caps(&state, "w-inst-legacy", 2, false, true, false);
+        let mut missing_tc_tree = tree_req.clone();
+        missing_tc_tree.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        let mut missing_tc_reg = regular_req.clone();
+        missing_tc_reg.target_triple = "x86_64-unknown-linux-gnu".to_string();
+
+        match state.try_assign_job(&missing_tc_tree, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert!(
+                auto_install_targets.is_empty(),
+                "legacy worker must not receive auto-install for TreeBundle request"
+            ),
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+        match state.try_assign_job(&missing_tc_reg, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(auto_install_targets.len(), 1),
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+        let (s_inst_bundle, _rx_inst_bundle) =
+            register_test_worker_caps(&state, "w-inst-bundle", 2, false, true, true);
+        match state.try_assign_job(&missing_tc_tree, None) {
+            AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            } => assert_eq!(auto_install_targets.len(), 1),
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+        state.unregister_worker_session("w-inst-legacy", s_inst_legacy);
+        state.unregister_worker_session("w-inst-bundle", s_inst_bundle);
+
+        // 4. Sharded rlib: with only 1 bundle worker (+1 legacy worker), tree_req cannot shard,
+        // whereas regular_req can. Adding a second bundle worker shards tree_req across bundle workers only.
+        assert!(state.try_assign_sharded_job(&tree_req, None).is_none());
+        let reg_sharded = state
+            .try_assign_sharded_job(&regular_req, None)
+            .expect("regular_req should shard across w-bundle and w-legacy");
+        assert_eq!(reg_sharded.shard_total, 2);
+        for shard in &reg_sharded.shards {
+            let sid = if shard.worker_id == "w-bundle" {
+                s_bundle
+            } else {
+                s_legacy
+            };
+            state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+
+        let (s_bundle2, _rx_bundle2) =
+            register_test_worker_caps(&state, "w-bundle-2", 2, true, false, true);
+        let tree_sharded = state
+            .try_assign_sharded_job(&tree_req, None)
+            .expect("tree_req should shard across w-bundle and w-bundle-2");
+        assert_eq!(tree_sharded.shard_total, 2);
+        let sharded_workers: HashSet<&str> = tree_sharded
+            .shards
+            .iter()
+            .map(|s| s.worker_id.as_str())
+            .collect();
+        assert!(!sharded_workers.contains("w-legacy"));
+        assert!(sharded_workers.contains("w-bundle"));
+        assert!(sharded_workers.contains("w-bundle-2"));
+        for shard in &tree_sharded.shards {
+            let sid = if shard.worker_id == "w-bundle" {
+                s_bundle
+            } else {
+                s_bundle2
+            };
+            state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+
+        // 5. Client shards: exclude w-bundle; tree_req picks only w-bundle-2 (never w-legacy),
+        // and returns None when only w-legacy remains while regular_req still assigns w-legacy.
+        let tree_client_shards = state
+            .try_assign_client_shards(&tree_req, Some("w-bundle"), 4, None)
+            .expect("tree_req client shards should assign w-bundle-2");
+        assert_eq!(tree_client_shards.shard_total, 2);
+        assert_eq!(tree_client_shards.shards.len(), 1);
+        assert_eq!(tree_client_shards.shards[0].worker_id, "w-bundle-2");
+        state.finish_job(
+            s_bundle2,
+            &tree_client_shards.shards[0].job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        state.unregister_worker_session("w-bundle-2", s_bundle2);
+        assert!(
+            state
+                .try_assign_client_shards(&tree_req, Some("w-bundle"), 4, None)
+                .is_none()
+        );
+        let reg_client_shards = state
+            .try_assign_client_shards(&regular_req, Some("w-bundle"), 4, None)
+            .expect("regular_req client shards should still assign w-legacy");
+        assert_eq!(reg_client_shards.shards[0].worker_id, "w-legacy");
+        state.finish_job(
+            s_legacy,
+            &reg_client_shards.shards[0].job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
     }
 }
