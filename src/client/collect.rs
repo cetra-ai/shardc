@@ -26,6 +26,7 @@ pub struct CollectedCargoInputs {
     pub input_manifest: Vec<InputFile>,
     pub blob_bytes: HashMap<String, Vec<u8>>,
     pub blob_paths: HashMap<String, PathBuf>,
+    pub stub_input_paths: HashMap<String, PathBuf>,
     pub tree_bundle_specs: HashMap<String, TreeBundleSpec>,
     pub client_src_root: PathBuf,
     pub rel_rs_canonical: String,
@@ -492,6 +493,7 @@ pub fn collect_cargo_inputs_with_mode(
     let mut input_manifest = Vec::new();
     let mut blob_bytes: HashMap<String, Vec<u8>> = HashMap::new();
     let mut blob_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut stub_input_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut tree_bundle_specs: HashMap<String, TreeBundleSpec> = HashMap::new();
     let mut source_bytes: u64 = 0;
     let mut src_file_bytes: u64 = 0;
@@ -663,16 +665,22 @@ pub fn collect_cargo_inputs_with_mode(
     }
 
     for dep in &resolved_deps.files {
-        if !blob_bytes.contains_key(&dep.digest) {
-            let bytes = fs::read(&dep.local_path).ok()?;
-            if blake3::hash(&bytes).to_hex().as_str() != dep.digest {
-                return None;
+        if dep.is_stub {
+            stub_input_paths
+                .entry(dep.digest.clone())
+                .or_insert_with(|| dep.local_path.clone());
+        } else {
+            if !blob_bytes.contains_key(&dep.digest) {
+                let bytes = fs::read(&dep.local_path).ok()?;
+                if blake3::hash(&bytes).to_hex().as_str() != dep.digest {
+                    return None;
+                }
+                blob_bytes.insert(dep.digest.clone(), bytes);
             }
-            blob_bytes.insert(dep.digest.clone(), bytes);
+            blob_paths
+                .entry(dep.digest.clone())
+                .or_insert_with(|| dep.local_path.clone());
         }
-        blob_paths
-            .entry(dep.digest.clone())
-            .or_insert_with(|| dep.local_path.clone());
         input_manifest.push(InputFile {
             canonical_path: dep.canonical_path.clone(),
             kind: InputKind::Regular as i32,
@@ -730,12 +738,19 @@ pub fn collect_cargo_inputs_with_mode(
         }
     }
 
+    stub_input_paths.retain(|digest, _| {
+        !blob_bytes.contains_key(digest)
+            && !blob_paths.contains_key(digest)
+            && !tree_bundle_specs.contains_key(digest)
+    });
+
     input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
 
     Some(CollectedCargoInputs {
         input_manifest,
         blob_bytes,
         blob_paths,
+        stub_input_paths,
         tree_bundle_specs,
         client_src_root,
         rel_rs_canonical,
@@ -778,6 +793,7 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
     let mut input_manifest = Vec::new();
     let mut pending_files: Vec<PendingRegularFile> = Vec::new();
     let mut blob_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut stub_input_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut tree_bundle_specs: HashMap<String, TreeBundleSpec> = HashMap::new();
     let mut source_bytes: u64 = 0;
     let mut src_file_bytes: u64 = 0;
@@ -996,9 +1012,15 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
     }
 
     for dep in &resolved_deps.files {
-        blob_paths
-            .entry(dep.digest.clone())
-            .or_insert_with(|| dep.local_path.clone());
+        if dep.is_stub {
+            stub_input_paths
+                .entry(dep.digest.clone())
+                .or_insert_with(|| dep.local_path.clone());
+        } else {
+            blob_paths
+                .entry(dep.digest.clone())
+                .or_insert_with(|| dep.local_path.clone());
+        }
         input_manifest.push(InputFile {
             canonical_path: dep.canonical_path.clone(),
             kind: InputKind::Regular as i32,
@@ -1008,12 +1030,17 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
         });
     }
 
+    stub_input_paths.retain(|digest, _| {
+        !blob_paths.contains_key(digest) && !tree_bundle_specs.contains_key(digest)
+    });
+
     input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
 
     Some(CollectedCargoInputs {
         input_manifest,
         blob_bytes: HashMap::new(),
         blob_paths,
+        stub_input_paths,
         tree_bundle_specs,
         client_src_root,
         rel_rs_canonical,
@@ -1775,5 +1802,187 @@ exclude = ["crates"]
 
         // 9. Invalid bundle_digest.
         assert!(detect_crates_io_hint(&valid_mdir, "not-a-digest", &env, 64 * 1024).is_none());
+    }
+
+    #[tokio::test]
+    async fn collect_separates_stub_inputs_from_uploadable_blobs() {
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::config::{ClientConfig, Config};
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let deps_dir = tmp.path().join("target/debug/deps");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let real_path = deps_dir.join("libreal-111.rlib");
+        let real_bytes = b"real-rlib-content".to_vec();
+        fs::write(&real_path, &real_bytes).unwrap();
+        let real_digest = blake3::hash(&real_bytes).to_hex().to_string();
+
+        let stub_path = deps_dir.join("libstub-222.rlib");
+        let stub_real_digest = blake3::hash(b"remote-stub-real-rlib-bytes")
+            .to_hex()
+            .to_string();
+        write_stub_atomic(
+            &stub_path,
+            &StubMetadata {
+                digest: stub_real_digest.clone(),
+                size_bytes: 98_765,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        let args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "--extern".to_string(),
+            format!("real={}", real_path.display()),
+            "--extern".to_string(),
+            format!("stub={}", stub_path.display()),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            None,
+            Some(&tmp.path().join("target")),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        let resolved_deps = ResolvedDeps {
+            files: vec![
+                ResolvedDepFile {
+                    local_path: real_path.clone(),
+                    canonical_path: "deps/0/libreal-111.rlib".to_string(),
+                    digest: real_digest.clone(),
+                    size_bytes: real_bytes.len() as u64,
+                    is_executable: false,
+                    is_so: false,
+                    is_stub: false,
+                    linked_glibc: None,
+                },
+                ResolvedDepFile {
+                    local_path: stub_path.clone(),
+                    canonical_path: "deps/0/libstub-222.rlib".to_string(),
+                    digest: stub_real_digest.clone(),
+                    size_bytes: 98_765,
+                    is_executable: false,
+                    is_so: false,
+                    is_stub: true,
+                    linked_glibc: None,
+                },
+            ],
+            direct_dep_entries: Vec::new(),
+            direct_extern_canonical: HashMap::new(),
+            extra_dep_dirs: vec![SearchDir {
+                path: deps_dir,
+                idx: 0,
+            }],
+            has_so_inputs: false,
+            has_dylib_inputs: false,
+        };
+
+        let direct = collect_cargo_inputs_with_mode(
+            &classified,
+            &resolved_deps,
+            Some(&pkg),
+            None,
+            1024 * 1024,
+            false,
+        )
+        .expect("direct collection should succeed");
+
+        assert!(
+            direct
+                .input_manifest
+                .iter()
+                .any(|f| f.digest == stub_real_digest && f.canonical_path == "deps/0/libstub-222.rlib")
+        );
+        assert!(
+            direct
+                .input_manifest
+                .iter()
+                .any(|f| f.digest == real_digest && f.canonical_path == "deps/0/libreal-111.rlib")
+        );
+        assert_eq!(direct.stub_input_paths.get(&stub_real_digest), Some(&stub_path));
+        assert!(!direct.stub_input_paths.contains_key(&real_digest));
+        assert!(!direct.blob_bytes.contains_key(&stub_real_digest));
+        assert!(!direct.blob_paths.contains_key(&stub_real_digest));
+        assert_eq!(direct.blob_bytes.get(&real_digest), Some(&real_bytes));
+        assert_eq!(direct.blob_paths.get(&real_digest), Some(&real_path));
+
+        // Now test daemon-assisted collection too.
+        let daemon_dir = tempfile::tempdir().unwrap();
+        let sock_path = daemon_dir.path().join("daemon.sock");
+        let cfg = Config {
+            data_dir: Some(daemon_dir.path().to_path_buf()),
+            client: ClientConfig {
+                max_local_jobs: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let client = DaemonClient::for_socket(&sock_path);
+
+        let daemon_collected = collect_cargo_inputs_with_daemon_mode(
+            &classified,
+            &resolved_deps,
+            Some(&pkg),
+            None,
+            1024 * 1024,
+            &client,
+            false,
+        )
+        .await
+        .expect("daemon collection should succeed");
+
+        assert!(
+            daemon_collected
+                .input_manifest
+                .iter()
+                .any(|f| f.digest == stub_real_digest && f.canonical_path == "deps/0/libstub-222.rlib")
+        );
+        assert!(
+            daemon_collected
+                .input_manifest
+                .iter()
+                .any(|f| f.digest == real_digest && f.canonical_path == "deps/0/libreal-111.rlib")
+        );
+        assert_eq!(
+            daemon_collected.stub_input_paths.get(&stub_real_digest),
+            Some(&stub_path)
+        );
+        assert!(!daemon_collected.stub_input_paths.contains_key(&real_digest));
+        assert!(!daemon_collected.blob_bytes.contains_key(&stub_real_digest));
+        assert!(!daemon_collected.blob_paths.contains_key(&stub_real_digest));
+        assert_eq!(daemon_collected.blob_paths.get(&real_digest), Some(&real_path));
+
+        let _ = shutdown_tx.send(());
+        daemon_task.await.unwrap().unwrap();
     }
 }

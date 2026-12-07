@@ -977,6 +977,7 @@ async fn run_wrap_inner(
                     &req,
                     &collected.blob_paths,
                     &collected.tree_bundle_specs,
+                    &collected.stub_input_paths,
                     config.client.colocated_worker,
                     crate_time_key.as_deref(),
                     Some(stream_tx),
@@ -1198,6 +1199,7 @@ async fn run_wrap_inner(
                     &req,
                     &collected.blob_paths,
                     &collected.tree_bundle_specs,
+                    &collected.stub_input_paths,
                     config.client.colocated_worker,
                     crate_time_key.as_deref(),
                     Some(stream_tx),
@@ -2422,6 +2424,12 @@ fn try_finalize_remote(
                 return FinalizeRemoteOutcome::RetryWithoutTreeBundles;
             }
         }
+        Ok(RemoteDaemonOutcome::MissingStubs { missing_stubs }) => {
+            tracing::warn!(
+                count = missing_stubs.len(),
+                "daemon remote execution reported missing stub inputs; falling back"
+            );
+        }
         Err(err) => {
             tracing::warn!(
                 error = %err,
@@ -3027,6 +3035,7 @@ async fn try_client_assembler_sharding(
                 &req,
                 &collected.blob_paths,
                 &collected.tree_bundle_specs,
+                &collected.stub_input_paths,
                 crate_time_key,
                 exclude_worker_id.as_deref(),
                 7,
@@ -3079,6 +3088,13 @@ async fn try_client_assembler_sharding(
                     stdout,
                     stderr,
                 }));
+            }
+            Ok(ClientShardsEvent::MissingStubs { missing_stubs }) => {
+                tracing::warn!(
+                    count = missing_stubs.len(),
+                    "ExecuteShards reported missing stub inputs; falling back"
+                );
+                return Ok(None);
             }
             Ok(other) => {
                 tracing::debug!(?other, "unexpected initial ExecuteShards event; falling back locally");
@@ -3513,6 +3529,28 @@ async fn try_client_assembler_sharding(
                             permit,
                             shard_dir,
                             "unexpected duplicate ShardsAccepted".to_string(),
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                    Ok(ClientShardsEvent::MissingStubs { missing_stubs }) => {
+                        let reason = format!(
+                            "ExecuteShards reported {} missing stub input(s)",
+                            missing_stubs.len()
+                        );
+                        tracing::warn!(%reason, "aborting Local Shard 0");
+                        abort_local_shard0(
+                            &mut decision_tx,
+                            shards_stream.take(),
+                            &mut child,
+                            pid,
+                            &mut pg_guard,
+                            stdout_task,
+                            stderr_task,
+                            &mut barrier_guard,
+                            permit,
+                            shard_dir,
+                            reason,
                         )
                         .await;
                         return Ok(None);
