@@ -20,7 +20,7 @@ use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
     classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
 };
-use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon};
+use crate::client::collect::{collect_cargo_inputs, collect_cargo_inputs_with_daemon_mode};
 use crate::client::daemon::{
     ClientShardsEvent, DaemonClient, ExecuteRemoteStreamEvent, LocalPermitHandle,
     PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
@@ -36,7 +36,7 @@ use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
+    ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
     HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, MAX_GRPC_MESSAGE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, execute_event,
@@ -764,48 +764,7 @@ async fn run_wrap_inner(
         .await;
     }
 
-    let collected_opt = if let Some(dc) = daemon {
-        collect_cargo_inputs_with_daemon(
-            &classified,
-            &resolved_deps,
-            manifest_dir,
-            out_dir_env,
-            config.client.max_source_bytes,
-            dc,
-        )
-        .await
-    } else {
-        collect_cargo_inputs(
-            &classified,
-            &resolved_deps,
-            manifest_dir,
-            out_dir_env,
-            config.client.max_source_bytes,
-        )
-    };
-    let Some(collected) = collected_opt else {
-        tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
-        return run_local_with_dag(
-            config,
-            rustc_path,
-            args,
-            cwd,
-            client_env,
-            inherit_os_env,
-            stream_stdio,
-            &dag_store,
-            Some(&fallback_dag_ctx),
-            daemon,
-            None,
-            None,
-        )
-        .await;
-    };
-
-    let mut normalized_args = classified.normalized_args;
-    // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
-    normalized_args[classified.input_rs_arg_idx] =
-        format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+    let mut base_normalized_args = classified.normalized_args.clone();
     for ext in &classified.direct_externs {
         let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
             return run_local_with_dag(
@@ -824,25 +783,23 @@ async fn run_wrap_inner(
             )
             .await;
         };
-        normalized_args[ext.arg_idx] = if ext.attached_eq {
+        base_normalized_args[ext.arg_idx] = if ext.attached_eq {
             format!("--extern={}{}", ext.prefix_with_eq, canon_path)
         } else {
             format!("{}{}", ext.prefix_with_eq, canon_path)
         };
     }
 
-    if !resolved_deps.extra_dep_dirs.is_empty() {
-        let insert_at = normalized_args
-            .iter()
-            .position(|a| a == "--")
-            .unwrap_or(0);
+    let extra_dep_args: Vec<String> = if !resolved_deps.extra_dep_dirs.is_empty() {
         let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
         for dir in &resolved_deps.extra_dep_dirs {
             extra_args.push("-L".to_string());
             extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
         }
-        normalized_args.splice(insert_at..insert_at, extra_args);
-    }
+        extra_args
+    } else {
+        Vec::new()
+    };
 
     let normalized_env = collect_normalized_env(
         client_env,
@@ -867,29 +824,10 @@ async fn run_wrap_inner(
         &toolchain.release,
     );
 
-    let req = ExecuteRequest {
-        protocol_version: PROTOCOL_VERSION,
-        rustc_release: toolchain.release,
-        rustc_commit_hash: toolchain.commit_hash,
-        rustc_commit_date: toolchain.commit_date,
-        host_triple: toolchain.host_triple,
-        target_triple,
-        llvm_version: toolchain.llvm_version,
-        normalized_args,
-        normalized_env,
-        input_manifest: collected.input_manifest,
-        no_cache: config.client.no_cache,
-        client_glibc,
-        local_idle_slots: 0,
-        rustup_toolchain_hint: client_env
-            .get("RUSTUP_TOOLCHAIN")
-            .filter(|s| !s.is_empty())
-            .cloned(),
-        local_speed_score: 0.0,
-        inline_inputs: Vec::new(),
-        estimated_duration_ms: 0,
-        allow_cgu_sharding,
-    };
+    let rustup_toolchain_hint = client_env
+        .get("RUSTUP_TOOLCHAIN")
+        .filter(|s| !s.is_empty())
+        .cloned();
 
     let mut dep_dirs: Vec<(usize, PathBuf)> = classified
         .dep_search_dirs
@@ -908,75 +846,157 @@ async fn run_wrap_inner(
         .map(|d| (d.idx, d.path.clone()))
         .collect();
 
-    let mapping = PathMapping {
-        src_root: collected.client_src_root,
-        out_dir_root: out_dir_env_norm,
-        emit_root: classified.client_out_dir,
-        dep_dirs,
-        native_dirs,
-    };
-
     if let Some(dc) = daemon {
-        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
-        let mut stream_closed = false;
-        let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+        enum AttemptOutcome {
+            Completed(WrapOutput),
+            RetryWithoutTreeBundles,
+            Fallback,
+        }
 
-        let winner_out: Option<WrapOutput> = if !config.client.colocated_worker
-            && config.client.speculative_hedge_delay_ms > 0
-        {
-            let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
-            let hedge_started = Arc::new(AtomicBool::new(false));
-            let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
-            let mut hedge_cancel_tx = Some(hedge_cancel_tx);
-            let (spillover_tx, spillover_rx) = tokio::sync::oneshot::channel::<()>();
-            let mut spillover_tx = Some(spillover_tx);
-            let (estimate_tx, estimate_rx) = tokio::sync::oneshot::channel::<(u64, u64)>();
-            let mut estimate_tx = Some(estimate_tx);
-            let mut hedge_done = false;
-            let mut remote_fut = Box::pin(dc.execute_remote_streaming(
-                &config.client.coordinator_url,
-                &req,
-                &collected.blob_paths,
-                config.client.colocated_worker,
-                crate_time_key.as_deref(),
-                Some(stream_tx),
-            ));
-            let mut hedge_fut = Box::pin(run_speculative_local(
-                rustc_path,
-                args,
-                cwd,
-                client_env,
-                inherit_os_env,
-                &mapping.emit_root,
+        let supports_tree_bundles = dc
+            .has_tree_bundle_worker(&config.client.coordinator_url)
+            .await
+            .unwrap_or(false);
+        let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+
+        for bundle_attempt in 0..2 {
+            let use_bundles_this_attempt = supports_tree_bundles && bundle_attempt == 0;
+            let Some(collected) = collect_cargo_inputs_with_daemon_mode(
+                &classified,
+                &resolved_deps,
+                manifest_dir,
+                out_dir_env,
+                config.client.max_source_bytes,
                 dc,
-                hedge_delay,
-                hedge_cancel_rx,
-                spillover_rx,
-                estimate_rx,
-                Arc::clone(&hedge_started),
-            ));
+                use_bundles_this_attempt,
+            )
+            .await
+            else {
+                tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
+                break;
+            };
 
-            loop {
-                tokio::select! {
-                    biased;
-                    msg = stream_rx.recv(), if !stream_closed => {
-                        match msg {
-                            Some(ExecuteRemoteStreamEvent::SlowSpillover) => {
-                                if let Some(tx) = spillover_tx.take() {
-                                    let _ = tx.send(());
+            let mut normalized_args = base_normalized_args.clone();
+            // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
+            normalized_args[classified.input_rs_arg_idx] =
+                format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+            if !extra_dep_args.is_empty() {
+                let insert_at = normalized_args
+                    .iter()
+                    .position(|a| a == "--")
+                    .unwrap_or(0);
+                normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
+            }
+
+            let req = ExecuteRequest {
+                protocol_version: PROTOCOL_VERSION,
+                rustc_release: toolchain.release.clone(),
+                rustc_commit_hash: toolchain.commit_hash.clone(),
+                rustc_commit_date: toolchain.commit_date.clone(),
+                host_triple: toolchain.host_triple.clone(),
+                target_triple: target_triple.clone(),
+                llvm_version: toolchain.llvm_version.clone(),
+                normalized_args,
+                normalized_env: normalized_env.clone(),
+                input_manifest: collected.input_manifest,
+                no_cache: config.client.no_cache,
+                client_glibc,
+                local_idle_slots: 0,
+                rustup_toolchain_hint: rustup_toolchain_hint.clone(),
+                local_speed_score: 0.0,
+                inline_inputs: Vec::new(),
+                estimated_duration_ms: 0,
+                allow_cgu_sharding,
+            };
+
+            let mapping = PathMapping {
+                src_root: collected.client_src_root,
+                out_dir_root: out_dir_env_norm.clone(),
+                emit_root: classified.client_out_dir.clone(),
+                dep_dirs: dep_dirs.clone(),
+                native_dirs: native_dirs.clone(),
+            };
+
+            let (stream_tx, mut stream_rx) =
+                tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
+            let mut stream_closed = false;
+            let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+
+            let attempt_outcome = if !config.client.colocated_worker
+                && config.client.speculative_hedge_delay_ms > 0
+            {
+                let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
+                let hedge_started = Arc::new(AtomicBool::new(false));
+                let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
+                let mut hedge_cancel_tx = Some(hedge_cancel_tx);
+                let (spillover_tx, spillover_rx) = tokio::sync::oneshot::channel::<()>();
+                let mut spillover_tx = Some(spillover_tx);
+                let (estimate_tx, estimate_rx) = tokio::sync::oneshot::channel::<(u64, u64)>();
+                let mut estimate_tx = Some(estimate_tx);
+                let mut hedge_done = false;
+                let mut remote_fut = Box::pin(dc.execute_remote_streaming(
+                    &config.client.coordinator_url,
+                    &req,
+                    &collected.blob_paths,
+                    &collected.tree_bundle_specs,
+                    config.client.colocated_worker,
+                    crate_time_key.as_deref(),
+                    Some(stream_tx),
+                ));
+                let mut hedge_fut = Box::pin(run_speculative_local(
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    &mapping.emit_root,
+                    dc,
+                    hedge_delay,
+                    hedge_cancel_rx,
+                    spillover_rx,
+                    estimate_rx,
+                    Arc::clone(&hedge_started),
+                ));
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        msg = stream_rx.recv(), if !stream_closed => {
+                            match msg {
+                                Some(ExecuteRemoteStreamEvent::SlowSpillover) => {
+                                    if let Some(tx) = spillover_tx.take() {
+                                        let _ = tx.send(());
+                                    }
                                 }
-                            }
-                            Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
-                                if pipelined_emitted.is_none()
-                                    && let Some(emitted) = handle_pipelined_metadata(
-                                        delivery,
-                                        &mapping,
-                                        &dag_store,
-                                        &resolved_deps.direct_dep_entries,
-                                        stream_stdio,
-                                    )
-                                {
-                                    pipelined_emitted = Some(emitted);
+                                Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                    if pipelined_emitted.is_none()
+                                        && let Some(emitted) = handle_pipelined_metadata(
+                                            delivery,
+                                            &mapping,
+                                            &dag_store,
+                                            &resolved_deps.direct_dep_entries,
+                                            stream_stdio,
+                                        )
+                                    {
+                                        pipelined_emitted = Some(emitted);
+                                        if let Some(tx) = hedge_cancel_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                        if !hedge_done {
+                                            let _ = (&mut hedge_fut).await;
+                                            hedge_done = true;
+                                        }
+                                    }
+                                }
+                                Some(ExecuteRemoteStreamEvent::EstimatedDuration {
+                                    estimated_duration_ms,
+                                    min_worker_rtt_ms,
+                                }) => {
+                                    if let Some(tx) = estimate_tx.take() {
+                                        let _ = tx.send((estimated_duration_ms, min_worker_rtt_ms));
+                                    }
+                                }
+                                Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {
                                     if let Some(tx) = hedge_cancel_tx.take() {
                                         let _ = tx.send(());
                                     }
@@ -985,199 +1005,228 @@ async fn run_wrap_inner(
                                         hedge_done = true;
                                     }
                                 }
-                            }
-                            Some(ExecuteRemoteStreamEvent::EstimatedDuration {
-                                estimated_duration_ms,
-                                min_worker_rtt_ms,
-                            }) => {
-                                if let Some(tx) = estimate_tx.take() {
-                                    let _ = tx.send((estimated_duration_ms, min_worker_rtt_ms));
+                                None => {
+                                    stream_closed = true;
                                 }
-                            }
-                            Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {
-                                if let Some(tx) = hedge_cancel_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                                if !hedge_done {
-                                    let _ = (&mut hedge_fut).await;
-                                    hedge_done = true;
-                                }
-                            }
-                            None => {
-                                stream_closed = true;
                             }
                         }
-                    }
-                    remote_res = &mut remote_fut => {
-                        if let Some(out) = try_finalize_remote(
-                            remote_res,
-                            &mapping,
-                            manifest_dir,
-                            cwd,
-                            client_env,
-                            &dag_store,
-                            &resolved_deps.direct_dep_entries,
-                            pipelined_emitted.as_ref(),
-                            stream_stdio,
-                        ) {
-                            if let Some(tx) = hedge_cancel_tx.take() {
-                                let _ = tx.send(());
-                            }
-                            if !hedge_done {
-                                let _ = (&mut hedge_fut).await;
-                            }
-                            break Some(out);
-                        } else {
-                            drop(remote_fut);
-                            if pipelined_emitted.is_none()
-                                && !hedge_done
-                                && hedge_started.load(Ordering::Acquire)
-                            {
-                                match (&mut hedge_fut).await {
-                                    Ok(spec_res) => {
-                                        let spec_duration_ms = spec_res.duration_ms;
-                                        match promote_speculative_result(
-                                            spec_res,
-                                            &mapping.emit_root,
-                                            &dag_store,
-                                            &resolved_deps.direct_dep_entries,
-                                        ) {
-                                            Ok(out) => {
-                                                if out.exit_code == 0
-                                                    && let Some(ref key) = crate_time_key
-                                                {
-                                                    let _ = dc
-                                                        .record_crate_time(key, spec_duration_ms)
-                                                        .await;
+                        remote_res = &mut remote_fut => {
+                            match try_finalize_remote(
+                                remote_res,
+                                &mapping,
+                                manifest_dir,
+                                cwd,
+                                client_env,
+                                &dag_store,
+                                &resolved_deps.direct_dep_entries,
+                                pipelined_emitted.as_ref(),
+                                stream_stdio,
+                            ) {
+                                FinalizeRemoteOutcome::Completed(out) => {
+                                    if let Some(tx) = hedge_cancel_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    if !hedge_done {
+                                        let _ = (&mut hedge_fut).await;
+                                    }
+                                    break AttemptOutcome::Completed(out);
+                                }
+                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                    if use_bundles_this_attempt
+                                        && pipelined_emitted.is_none()
+                                        && !hedge_started.load(Ordering::Acquire) =>
+                                {
+                                    if let Some(tx) = hedge_cancel_tx.take() {
+                                        let _ = tx.send(());
+                                    }
+                                    if !hedge_done {
+                                        let _ = (&mut hedge_fut).await;
+                                    }
+                                    drop(remote_fut);
+                                    break AttemptOutcome::RetryWithoutTreeBundles;
+                                }
+                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                | FinalizeRemoteOutcome::Fallback => {
+                                    drop(remote_fut);
+                                    if pipelined_emitted.is_none()
+                                        && !hedge_done
+                                        && hedge_started.load(Ordering::Acquire)
+                                    {
+                                        match (&mut hedge_fut).await {
+                                            Ok(spec_res) => {
+                                                let spec_duration_ms = spec_res.duration_ms;
+                                                match promote_speculative_result(
+                                                    spec_res,
+                                                    &mapping.emit_root,
+                                                    &dag_store,
+                                                    &resolved_deps.direct_dep_entries,
+                                                ) {
+                                                    Ok(out) => {
+                                                        if out.exit_code == 0
+                                                            && let Some(ref key) = crate_time_key
+                                                        {
+                                                            let _ = dc
+                                                                .record_crate_time(
+                                                                    key,
+                                                                    spec_duration_ms,
+                                                                )
+                                                                .await;
+                                                        }
+                                                        break AttemptOutcome::Completed(out);
+                                                    }
+                                                    Err(err) => {
+                                                        tracing::warn!(
+                                                            error = %err,
+                                                            "failed to promote speculative local outputs; falling back locally"
+                                                        );
+                                                        break AttemptOutcome::Fallback;
+                                                    }
                                                 }
-                                                break Some(out);
                                             }
                                             Err(err) => {
-                                                tracing::warn!(
+                                                tracing::debug!(
                                                     error = %err,
-                                                    "failed to promote speculative local outputs; falling back locally"
+                                                    "speculative local compilation failed after remote fallback; falling back locally"
                                                 );
-                                                break None;
+                                                break AttemptOutcome::Fallback;
                                             }
                                         }
-                                    }
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            error = %err,
-                                            "speculative local compilation failed after remote fallback; falling back locally"
-                                        );
-                                        break None;
-                                    }
-                                }
-                            } else {
-                                if let Some(tx) = hedge_cancel_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                                if !hedge_done {
-                                    let _ = (&mut hedge_fut).await;
-                                }
-                                break None;
-                            }
-                        }
-                    }
-                    hedge_res = &mut hedge_fut, if !hedge_done => {
-                        hedge_done = true;
-                        match hedge_res {
-                            Ok(spec_res) => {
-                                drop(remote_fut);
-                                let spec_duration_ms = spec_res.duration_ms;
-                                match promote_speculative_result(
-                                    spec_res,
-                                    &mapping.emit_root,
-                                    &dag_store,
-                                    &resolved_deps.direct_dep_entries,
-                                ) {
-                                    Ok(out) => {
-                                        if out.exit_code == 0
-                                            && let Some(ref key) = crate_time_key
-                                        {
-                                            let _ =
-                                                dc.record_crate_time(key, spec_duration_ms).await;
+                                    } else {
+                                        if let Some(tx) = hedge_cancel_tx.take() {
+                                            let _ = tx.send(());
                                         }
-                                        break Some(out);
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            error = %err,
-                                            "failed to promote speculative local outputs; falling back locally"
-                                        );
-                                        break None;
+                                        if !hedge_done {
+                                            let _ = (&mut hedge_fut).await;
+                                        }
+                                        break AttemptOutcome::Fallback;
                                     }
                                 }
                             }
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "speculative local compilation failed; awaiting remote result"
-                                );
-                            }
                         }
-                    }
-                }
-            }
-        } else {
-            let mut remote_fut = Box::pin(dc.execute_remote_streaming(
-                &config.client.coordinator_url,
-                &req,
-                &collected.blob_paths,
-                config.client.colocated_worker,
-                crate_time_key.as_deref(),
-                Some(stream_tx),
-            ));
-            loop {
-                tokio::select! {
-                    biased;
-                    msg = stream_rx.recv(), if !stream_closed => {
-                        match msg {
-                            Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
-                            Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
-                                if pipelined_emitted.is_none()
-                                    && let Some(emitted) = handle_pipelined_metadata(
-                                        delivery,
-                                        &mapping,
+                        hedge_res = &mut hedge_fut, if !hedge_done => {
+                            hedge_done = true;
+                            match hedge_res {
+                                Ok(spec_res) => {
+                                    drop(remote_fut);
+                                    let spec_duration_ms = spec_res.duration_ms;
+                                    match promote_speculative_result(
+                                        spec_res,
+                                        &mapping.emit_root,
                                         &dag_store,
                                         &resolved_deps.direct_dep_entries,
-                                        stream_stdio,
-                                    )
-                                {
-                                    pipelined_emitted = Some(emitted);
+                                    ) {
+                                        Ok(out) => {
+                                            if out.exit_code == 0
+                                                && let Some(ref key) = crate_time_key
+                                            {
+                                                let _ = dc
+                                                    .record_crate_time(key, spec_duration_ms)
+                                                    .await;
+                                            }
+                                            break AttemptOutcome::Completed(out);
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "failed to promote speculative local outputs; falling back locally"
+                                            );
+                                            break AttemptOutcome::Fallback;
+                                        }
+                                    }
                                 }
-                            }
-                            Some(ExecuteRemoteStreamEvent::EstimatedDuration { .. }) => {}
-                            Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {}
-                            None => {
-                                stream_closed = true;
+                                Err(err) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        "speculative local compilation failed; awaiting remote result"
+                                    );
+                                }
                             }
                         }
                     }
-                    remote_res = &mut remote_fut => {
-                        break try_finalize_remote(
-                            remote_res,
-                            &mapping,
-                            manifest_dir,
-                            cwd,
-                            client_env,
-                            &dag_store,
-                            &resolved_deps.direct_dep_entries,
-                            pipelined_emitted.as_ref(),
-                            stream_stdio,
-                        );
+                }
+            } else {
+                let mut remote_fut = Box::pin(dc.execute_remote_streaming(
+                    &config.client.coordinator_url,
+                    &req,
+                    &collected.blob_paths,
+                    &collected.tree_bundle_specs,
+                    config.client.colocated_worker,
+                    crate_time_key.as_deref(),
+                    Some(stream_tx),
+                ));
+                loop {
+                    tokio::select! {
+                        biased;
+                        msg = stream_rx.recv(), if !stream_closed => {
+                            match msg {
+                                Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
+                                Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                    if pipelined_emitted.is_none()
+                                        && let Some(emitted) = handle_pipelined_metadata(
+                                            delivery,
+                                            &mapping,
+                                            &dag_store,
+                                            &resolved_deps.direct_dep_entries,
+                                            stream_stdio,
+                                        )
+                                    {
+                                        pipelined_emitted = Some(emitted);
+                                    }
+                                }
+                                Some(ExecuteRemoteStreamEvent::EstimatedDuration { .. }) => {}
+                                Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {}
+                                None => {
+                                    stream_closed = true;
+                                }
+                            }
+                        }
+                        remote_res = &mut remote_fut => {
+                            match try_finalize_remote(
+                                remote_res,
+                                &mapping,
+                                manifest_dir,
+                                cwd,
+                                client_env,
+                                &dag_store,
+                                &resolved_deps.direct_dep_entries,
+                                pipelined_emitted.as_ref(),
+                                stream_stdio,
+                            ) {
+                                FinalizeRemoteOutcome::Completed(out) => {
+                                    break AttemptOutcome::Completed(out);
+                                }
+                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                    if use_bundles_this_attempt && pipelined_emitted.is_none() =>
+                                {
+                                    break AttemptOutcome::RetryWithoutTreeBundles;
+                                }
+                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                | FinalizeRemoteOutcome::Fallback => {
+                                    break AttemptOutcome::Fallback;
+                                }
+                            }
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        if let Some(out) = winner_out {
-            return Ok(out);
+            match attempt_outcome {
+                AttemptOutcome::Completed(out) => return Ok(out),
+                AttemptOutcome::RetryWithoutTreeBundles => {
+                    let _ = dc
+                        .invalidate_cluster_status(&config.client.coordinator_url)
+                        .await;
+                    continue;
+                }
+                AttemptOutcome::Fallback => {
+                    final_pipelined_emitted = pipelined_emitted;
+                    break;
+                }
+            }
         }
 
         let suppress_emitted_metadata_path = if stream_stdio {
-            pipelined_emitted
+            final_pipelined_emitted
                 .as_ref()
                 .map(|p| p.rewritten_artifact_path.as_str())
         } else {
@@ -1199,6 +1248,72 @@ async fn run_wrap_inner(
         )
         .await;
     }
+
+    let Some(collected) = collect_cargo_inputs(
+        &classified,
+        &resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        config.client.max_source_bytes,
+    ) else {
+        tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            Some(&fallback_dag_ctx),
+            daemon,
+            None,
+            None,
+        )
+        .await;
+    };
+
+    let mut normalized_args = base_normalized_args;
+    // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
+    normalized_args[classified.input_rs_arg_idx] =
+        format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+    if !extra_dep_args.is_empty() {
+        let insert_at = normalized_args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(0);
+        normalized_args.splice(insert_at..insert_at, extra_dep_args);
+    }
+
+    let req = ExecuteRequest {
+        protocol_version: PROTOCOL_VERSION,
+        rustc_release: toolchain.release,
+        rustc_commit_hash: toolchain.commit_hash,
+        rustc_commit_date: toolchain.commit_date,
+        host_triple: toolchain.host_triple,
+        target_triple,
+        llvm_version: toolchain.llvm_version,
+        normalized_args,
+        normalized_env,
+        input_manifest: collected.input_manifest,
+        no_cache: config.client.no_cache,
+        client_glibc,
+        local_idle_slots: 0,
+        rustup_toolchain_hint,
+        local_speed_score: 0.0,
+        inline_inputs: Vec::new(),
+        estimated_duration_ms: 0,
+        allow_cgu_sharding,
+    };
+
+    let mapping = PathMapping {
+        src_root: collected.client_src_root,
+        out_dir_root: out_dir_env_norm,
+        emit_root: classified.client_out_dir,
+        dep_dirs,
+        native_dirs,
+    };
 
     let action_key = compute_action_key(&req);
 
@@ -2147,6 +2262,12 @@ fn handle_pipelined_metadata(
     })
 }
 
+enum FinalizeRemoteOutcome {
+    Completed(WrapOutput),
+    RetryWithoutTreeBundles,
+    Fallback,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_finalize_remote(
     remote_res: anyhow::Result<RemoteDaemonOutcome>,
@@ -2158,7 +2279,7 @@ fn try_finalize_remote(
     direct_dep_entries: &[DepEntry],
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
-) -> Option<WrapOutput> {
+) -> FinalizeRemoteOutcome {
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
             result,
@@ -2176,7 +2297,7 @@ fn try_finalize_remote(
                     pipelined_emitted,
                     stream_stdio,
                 ) {
-                    Ok(out) => return Some(out),
+                    Ok(out) => return FinalizeRemoteOutcome::Completed(out),
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
                         tracing::warn!(
                             key = %mismatch.key,
@@ -2212,7 +2333,7 @@ fn try_finalize_remote(
                             &pm.rewritten_artifact_path,
                         );
                     }
-                    return Some(WrapOutput {
+                    return FinalizeRemoteOutcome::Completed(WrapOutput {
                         exit_code: result.exit_code,
                         stdout: result.stdout,
                         stderr,
@@ -2220,8 +2341,18 @@ fn try_finalize_remote(
                 }
             }
         }
-        Ok(RemoteDaemonOutcome::Fallback { reason }) => {
-            tracing::debug!(%reason, "daemon remote execution advised local fallback");
+        Ok(RemoteDaemonOutcome::Fallback {
+            reason,
+            retry_without_tree_bundles,
+        }) => {
+            tracing::debug!(
+                %reason,
+                retry_without_tree_bundles,
+                "daemon remote execution advised local fallback"
+            );
+            if retry_without_tree_bundles {
+                return FinalizeRemoteOutcome::RetryWithoutTreeBundles;
+            }
         }
         Err(err) => {
             tracing::warn!(
@@ -2230,7 +2361,7 @@ fn try_finalize_remote(
             );
         }
     }
-    None
+    FinalizeRemoteOutcome::Fallback
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2624,132 +2755,33 @@ async fn try_client_assembler_sharding(
         return Ok(None);
     }
 
-    // 4. Collect cargo inputs.
-    let Some(collected) = collect_cargo_inputs_with_daemon(
-        &local_link.remote_shard,
-        &resolved_deps,
-        manifest_dir,
-        out_dir_env,
-        config.client.max_source_bytes,
-        dc,
-    )
-    .await
-    else {
-        tracing::debug!("input collection failed or exceeded budget; falling back locally");
-        return Ok(None);
-    };
-
-    // 5. Pre-flight local client plugin build BEFORE calling ExecuteShards.
-    let Some(plugin_path) = ensure_plugin_built_async(
-        config.client_codegen_plugins_dir(),
-        sysroot_rustc.to_path_buf(),
-        toolchain.release.clone(),
-        toolchain.commit_hash.clone(),
-        toolchain.host_triple.clone(),
-    )
-    .await
-    .ok()
-    .flatten()
-    else {
-        tracing::debug!("client CGU codegen plugin unavailable; falling back without ExecuteShards");
-        return Ok(None);
-    };
-
-    // 6. Build uncached remote normalized_args, remap_overrides, ExecuteRequest, and PathMapping.
+    // 4-8. Collect cargo inputs (with TreeBundle if supported), pre-flight plugin, open ExecuteShards,
+    //      and retry once without TreeBundles if legacy Coordinator/worker rejects them before Shard 0 starts.
+    let supports_tree_bundles = dc
+        .has_tree_bundle_worker(&config.client.coordinator_url)
+        .await
+        .unwrap_or(false);
     let cwd_norm = lexical_normalize(cwd);
-    let mut normalized_args = local_link.remote_shard.normalized_args;
-    let mut remap_overrides = Vec::new();
-    if local_link.input_rs_is_relative {
-        if collected.client_src_root == cwd_norm {
-            normalized_args[local_link.remote_shard.input_rs_arg_idx] =
-                resolve_same_cwd_input_rs_arg(&local_link.input_rs_raw, &collected.rel_rs_canonical);
-            remap_overrides.push(WireRemapOverride {
-                from_canonical: format!("{CANONICAL_PREFIX}/src"),
-                to: collected.client_src_root.to_string_lossy().into_owned(),
-            });
-        } else if let Ok(rel_dir) = collected.client_src_root.strip_prefix(&cwd_norm) {
-            normalized_args[local_link.remote_shard.input_rs_arg_idx] =
-                format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
-            remap_overrides.push(WireRemapOverride {
-                from_canonical: format!("{CANONICAL_PREFIX}/src"),
-                to: rel_dir.to_string_lossy().into_owned(),
-            });
-        } else {
-            normalized_args[local_link.remote_shard.input_rs_arg_idx] =
-                format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
-            remap_overrides.push(WireRemapOverride {
-                from_canonical: format!("{CANONICAL_PREFIX}/src"),
-                to: collected.client_src_root.to_string_lossy().into_owned(),
-            });
-        }
-    } else {
-        normalized_args[local_link.remote_shard.input_rs_arg_idx] =
-            format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
-        remap_overrides.push(WireRemapOverride {
-            from_canonical: format!("{CANONICAL_PREFIX}/src"),
-            to: collected.client_src_root.to_string_lossy().into_owned(),
-        });
-    }
-    if let Some(ref od) = out_dir_env_norm {
-        remap_overrides.push(WireRemapOverride {
-            from_canonical: format!("{CANONICAL_PREFIX}/out"),
-            to: od.to_string_lossy().into_owned(),
-        });
-    }
-
+    let mut base_normalized_args = local_link.remote_shard.normalized_args.clone();
     for ext in &local_link.remote_shard.direct_externs {
         let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
             return Ok(None);
         };
-        normalized_args[ext.arg_idx] = if ext.attached_eq {
+        base_normalized_args[ext.arg_idx] = if ext.attached_eq {
             format!("--extern={}{}", ext.prefix_with_eq, canon_path)
         } else {
             format!("{}{}", ext.prefix_with_eq, canon_path)
         };
     }
-
-    if !resolved_deps.extra_dep_dirs.is_empty() {
-        let insert_at = normalized_args
-            .iter()
-            .position(|a| a == "--")
-            .unwrap_or(0);
+    let extra_dep_args: Vec<String> = if !resolved_deps.extra_dep_dirs.is_empty() {
         let mut extra_args = Vec::with_capacity(resolved_deps.extra_dep_dirs.len() * 2);
         for dir in &resolved_deps.extra_dep_dirs {
             extra_args.push("-L".to_string());
             extra_args.push(format!("dependency={CANONICAL_PREFIX}/deps/{}", dir.idx));
         }
-        normalized_args.splice(insert_at..insert_at, extra_args);
-    }
-
-    let normalized_env = collect_normalized_env(
-        client_env,
-        Some(&collected.client_src_root),
-        out_dir_env,
-        &config.client.forward_env,
-    );
-
-    let req = ExecuteRequest {
-        protocol_version: PROTOCOL_VERSION,
-        rustc_release: toolchain.release.clone(),
-        rustc_commit_hash: toolchain.commit_hash.clone(),
-        rustc_commit_date: toolchain.commit_date.clone(),
-        host_triple: toolchain.host_triple.clone(),
-        target_triple,
-        llvm_version: toolchain.llvm_version.clone(),
-        normalized_args,
-        normalized_env,
-        input_manifest: collected.input_manifest,
-        no_cache: true,
-        client_glibc,
-        local_idle_slots: 0,
-        rustup_toolchain_hint: client_env
-            .get("RUSTUP_TOOLCHAIN")
-            .filter(|s| !s.is_empty())
-            .cloned(),
-        local_speed_score: 0.0,
-        inline_inputs: Vec::new(),
-        estimated_duration_ms: 0,
-        allow_cgu_sharding: true,
+        extra_args
+    } else {
+        Vec::new()
     };
 
     let mut dep_dirs: Vec<(usize, PathBuf)> = local_link
@@ -2764,15 +2796,7 @@ async fn try_client_assembler_sharding(
             .iter()
             .map(|d| (d.idx, d.path.clone())),
     );
-    let mapping = PathMapping {
-        src_root: collected.client_src_root,
-        out_dir_root: out_dir_env_norm,
-        emit_root: local_link.remote_shard.client_out_dir,
-        dep_dirs,
-        native_dirs: Vec::new(),
-    };
 
-    // 7. Compute exclude_worker_id when colocated_worker = true.
     let exclude_worker_id = if config.client.colocated_worker {
         config
             .worker
@@ -2789,58 +2813,210 @@ async fn try_client_assembler_sharding(
         None
     };
 
-    // 8. Open ExecuteShards stream and await ShardsAccepted.
-    let mut shards_stream = match dc
-        .open_execute_shards(
-            &config.client.coordinator_url,
-            &req,
-            &collected.blob_paths,
-            crate_time_key,
-            exclude_worker_id.as_deref(),
-            7,
-            local_link.explicit_codegen_units,
-            local_link.inject_lto_off,
-            remap_overrides,
+    let mut plugin_path_opt: Option<PathBuf> = None;
+    let mut accepted_shards: Option<(crate::client::daemon::ClientShardsStream, u32, PathMapping)> =
+        None;
+
+    for bundle_attempt in 0..2 {
+        let use_bundles_this_attempt = supports_tree_bundles && bundle_attempt == 0;
+        let Some(collected) = collect_cargo_inputs_with_daemon_mode(
+            &local_link.remote_shard,
+            &resolved_deps,
+            manifest_dir,
+            out_dir_env,
+            config.client.max_source_bytes,
+            dc,
+            use_bundles_this_attempt,
         )
         .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::debug!(error = %err, "open_execute_shards failed; falling back locally");
+        else {
+            tracing::debug!("input collection failed or exceeded budget; falling back locally");
             return Ok(None);
-        }
-    };
+        };
 
-    let shard_total = match shards_stream.next_event().await {
-        Ok(ClientShardsEvent::Accepted { shard_total }) if shard_total >= 2 => shard_total,
-        Ok(ClientShardsEvent::Unavailable(reason)) => {
-            tracing::debug!(%reason, "ExecuteShards unavailable; falling back locally");
-            return Ok(None);
+        if plugin_path_opt.is_none() {
+            let Some(built) = ensure_plugin_built_async(
+                config.client_codegen_plugins_dir(),
+                sysroot_rustc.to_path_buf(),
+                toolchain.release.clone(),
+                toolchain.commit_hash.clone(),
+                toolchain.host_triple.clone(),
+            )
+            .await
+            .ok()
+            .flatten()
+            else {
+                tracing::debug!(
+                    "client CGU codegen plugin unavailable; falling back without ExecuteShards"
+                );
+                return Ok(None);
+            };
+            plugin_path_opt = Some(built);
         }
-        Ok(ClientShardsEvent::CompileError {
-            exit_code,
-            stdout,
-            stderr,
-        }) => {
-            let stderr = rewrite_stderr(&stderr, &mapping);
-            if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
+
+        let mut normalized_args = base_normalized_args.clone();
+        let mut remap_overrides = Vec::new();
+        if local_link.input_rs_is_relative {
+            if collected.client_src_root == cwd_norm {
+                normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+                    resolve_same_cwd_input_rs_arg(
+                        &local_link.input_rs_raw,
+                        &collected.rel_rs_canonical,
+                    );
+                remap_overrides.push(WireRemapOverride {
+                    from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                    to: collected.client_src_root.to_string_lossy().into_owned(),
+                });
+            } else if let Ok(rel_dir) = collected.client_src_root.strip_prefix(&cwd_norm) {
+                normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+                    format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+                remap_overrides.push(WireRemapOverride {
+                    from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                    to: rel_dir.to_string_lossy().into_owned(),
+                });
+            } else {
+                normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+                    format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+                remap_overrides.push(WireRemapOverride {
+                    from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                    to: collected.client_src_root.to_string_lossy().into_owned(),
+                });
+            }
+        } else {
+            normalized_args[local_link.remote_shard.input_rs_arg_idx] =
+                format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
+            remap_overrides.push(WireRemapOverride {
+                from_canonical: format!("{CANONICAL_PREFIX}/src"),
+                to: collected.client_src_root.to_string_lossy().into_owned(),
+            });
+        }
+        if let Some(ref od) = out_dir_env_norm {
+            remap_overrides.push(WireRemapOverride {
+                from_canonical: format!("{CANONICAL_PREFIX}/out"),
+                to: od.to_string_lossy().into_owned(),
+            });
+        }
+        if !extra_dep_args.is_empty() {
+            let insert_at = normalized_args
+                .iter()
+                .position(|a| a == "--")
+                .unwrap_or(0);
+            normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
+        }
+
+        let normalized_env = collect_normalized_env(
+            client_env,
+            Some(&collected.client_src_root),
+            out_dir_env,
+            &config.client.forward_env,
+        );
+
+        let req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: toolchain.release.clone(),
+            rustc_commit_hash: toolchain.commit_hash.clone(),
+            rustc_commit_date: toolchain.commit_date.clone(),
+            host_triple: toolchain.host_triple.clone(),
+            target_triple: target_triple.clone(),
+            llvm_version: toolchain.llvm_version.clone(),
+            normalized_args,
+            normalized_env,
+            input_manifest: collected.input_manifest,
+            no_cache: true,
+            client_glibc,
+            local_idle_slots: 0,
+            rustup_toolchain_hint: client_env
+                .get("RUSTUP_TOOLCHAIN")
+                .filter(|s| !s.is_empty())
+                .cloned(),
+            local_speed_score: 0.0,
+            inline_inputs: Vec::new(),
+            estimated_duration_ms: 0,
+            allow_cgu_sharding: true,
+        };
+
+        let mapping = PathMapping {
+            src_root: collected.client_src_root,
+            out_dir_root: out_dir_env_norm.clone(),
+            emit_root: local_link.remote_shard.client_out_dir.clone(),
+            dep_dirs: dep_dirs.clone(),
+            native_dirs: Vec::new(),
+        };
+
+        let mut shards_stream = match dc
+            .open_execute_shards(
+                &config.client.coordinator_url,
+                &req,
+                &collected.blob_paths,
+                &collected.tree_bundle_specs,
+                crate_time_key,
+                exclude_worker_id.as_deref(),
+                7,
+                local_link.explicit_codegen_units,
+                local_link.inject_lto_off,
+                remap_overrides,
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::debug!(error = %err, "open_execute_shards failed; falling back locally");
                 return Ok(None);
             }
-            return Ok(Some(WrapOutput {
+        };
+
+        match shards_stream.next_event().await {
+            Ok(ClientShardsEvent::Accepted { shard_total }) if shard_total >= 2 => {
+                accepted_shards = Some((shards_stream, shard_total, mapping));
+                break;
+            }
+            Ok(ClientShardsEvent::Unavailable {
+                reason,
+                retry_without_tree_bundles,
+            }) => {
+                tracing::debug!(
+                    %reason,
+                    retry_without_tree_bundles,
+                    "ExecuteShards unavailable"
+                );
+                if retry_without_tree_bundles && use_bundles_this_attempt {
+                    let _ = dc
+                        .invalidate_cluster_status(&config.client.coordinator_url)
+                        .await;
+                    continue;
+                }
+                return Ok(None);
+            }
+            Ok(ClientShardsEvent::CompileError {
                 exit_code,
                 stdout,
                 stderr,
-            }));
+            }) => {
+                let stderr = rewrite_stderr(&stderr, &mapping);
+                if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
+                    return Ok(None);
+                }
+                return Ok(Some(WrapOutput {
+                    exit_code,
+                    stdout,
+                    stderr,
+                }));
+            }
+            Ok(other) => {
+                tracing::debug!(?other, "unexpected initial ExecuteShards event; falling back locally");
+                return Ok(None);
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "ExecuteShards initial event error; falling back locally");
+                return Ok(None);
+            }
         }
-        Ok(other) => {
-            tracing::debug!(?other, "unexpected initial ExecuteShards event; falling back locally");
-            return Ok(None);
-        }
-        Err(err) => {
-            tracing::debug!(error = %err, "ExecuteShards initial event error; falling back locally");
-            return Ok(None);
-        }
+    }
+
+    let Some((shards_stream, shard_total, mapping)) = accepted_shards else {
+        return Ok(None);
     };
+    let plugin_path = plugin_path_opt.expect("plugin built before ExecuteShards");
 
     let permit = match dc.acquire_local_permit().await {
         Ok(p) => p,
@@ -3228,7 +3404,7 @@ async fn try_client_assembler_sharding(
                             stderr,
                         }));
                     }
-                    Ok(ClientShardsEvent::Unavailable(reason)) => {
+                    Ok(ClientShardsEvent::Unavailable { reason, .. }) => {
                         tracing::debug!(%reason, "ExecuteShards became unavailable; aborting Local Shard 0");
                         abort_local_shard0(
                             &mut decision_tx,
@@ -3654,12 +3830,59 @@ async fn upload_missing_blobs(
     blobs: &HashMap<String, Vec<u8>>,
     missing_digests: &[String],
 ) -> anyhow::Result<()> {
+    const MAX_BATCH_BLOBS: usize = 64;
+    const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
+
+    if missing_digests.is_empty() {
+        return Ok(());
+    }
+
+    let mut seen = HashSet::with_capacity(missing_digests.len());
+    let mut batches: Vec<Vec<Vec<BlobChunk>>> = Vec::new();
+    let mut current_batch: Vec<Vec<BlobChunk>> = Vec::new();
+    let mut current_bytes: u64 = 0;
+
     for digest in missing_digests {
+        if !seen.insert(digest.as_str()) {
+            continue;
+        }
         let data = blobs
             .get(digest)
             .with_context(|| format!("missing local blob for digest {digest}"))?;
+        let est_bytes = data.len() as u64;
         let chunks = encode_blob_chunks(digest, data)?;
-        cas_client.upload_blob(tokio_stream::iter(chunks)).await?;
+        if !current_batch.is_empty()
+            && (current_batch.len() >= MAX_BATCH_BLOBS
+                || current_bytes.saturating_add(est_bytes) > MAX_BATCH_BYTES)
+        {
+            batches.push(std::mem::take(&mut current_batch));
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(est_bytes);
+        current_batch.push(chunks);
+    }
+    if !current_batch.is_empty() {
+        batches.push(current_batch);
+    }
+
+    let mut batch_supported = true;
+    for batch in batches {
+        if batch_supported {
+            let all_chunks: Vec<BlobChunk> = batch.iter().flatten().cloned().collect();
+            match cas_client
+                .batch_upload_blobs(tokio_stream::iter(all_chunks))
+                .await
+            {
+                Ok(_) => continue,
+                Err(status) if status.code() == Code::Unimplemented => {
+                    batch_supported = false;
+                }
+                Err(status) => return Err(status.into()),
+            }
+        }
+        for chunks in batch {
+            cas_client.upload_blob(tokio_stream::iter(chunks)).await?;
+        }
     }
     Ok(())
 }
@@ -5335,5 +5558,299 @@ mod tests {
             resolve_same_cwd_input_rs_arg("../proj/src/main.rs", "src/main.rs"),
             "src/main.rs"
         );
+    }
+
+    #[tokio::test]
+    async fn client_retries_without_tree_bundles_on_legacy_coordinator_invalid_argument() {
+        use crate::action_key::request_has_tree_bundles;
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsResponse, GetActionResultResponse, InputKind,
+            UploadBlobResponse, WorkerSummary,
+        };
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct LegacyCoordExec {
+            status_calls: Arc<AtomicUsize>,
+            recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for LegacyCoordExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                let idx = self.status_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![WorkerSummary {
+                        worker_id: "w-legacy".to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        active_jobs: 0,
+                        toolchains: Vec::new(),
+                        glibc_version: None,
+                        speed_score: 1.0,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles: idx == 0,
+                    }],
+                    cluster_cores: 4,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                let req = request.into_inner();
+                let has_bundles = request_has_tree_bundles(&req);
+                self.recorded_executes.lock().unwrap().push(req);
+                if has_bundles {
+                    return Err(tonic::Status::invalid_argument(
+                        "legacy coordinator rejects InputKind::TreeBundle",
+                    ));
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(crate::proto::ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: b"ok-legacy\n".to_vec(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 10,
+                            is_sharded: false,
+                            was_sharded: false,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct LegacyCoordCas;
+
+        #[tonic::async_trait]
+        impl CasService for LegacyCoordCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("target/debug/deps");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"legacy_crate\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let recorded_executes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_exec = LegacyCoordExec {
+            status_calls: Arc::clone(&status_calls),
+            recorded_executes: Arc::clone(&recorded_executes),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .add_service(CasServiceServer::new(LegacyCoordCas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let sock_path = tmp.path().join("daemon.sock");
+        let mut cfg = Config {
+            data_dir: Some(tmp.path().join("data")),
+            ..Config::default()
+        };
+        cfg.client.coordinator_url = coord_url.clone();
+        cfg.client.speculative_hedge_delay_ms = 0;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_cfg = cfg.clone();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tokio::net::UnixStream::connect(&sock_path).await.is_err() {
+            assert!(Instant::now() < deadline, "daemon socket never became ready");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let daemon_client = DaemonClient::for_socket(&sock_path);
+
+        let mut env = base_test_env();
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            pkg.to_string_lossy().into_owned(),
+        );
+        let args = vec_args(&[
+            "--crate-name",
+            "legacy_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--out-dir",
+            &out_dir.to_string_lossy(),
+            "src/lib.rs",
+        ]);
+
+        // Run 1: initial status advertises supports_tree_bundles=true -> Execute gets INVALID_ARGUMENT
+        // -> daemon returns retry_without_tree_bundles=true -> client invalidates cluster status and
+        // retries once with per-file InputKind::Regular, succeeding remotely.
+        let res1 = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            &pkg,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1.exit_code, 0);
+        assert_eq!(res1.stdout, b"ok-legacy\n");
+
+        // Run 2: invalidated snapshot forces fresh GetClusterStatus (now supports_tree_bundles=false),
+        // so client skips TreeBundle directly and succeeds in 1 Execute call.
+        let res2 = run_wrap_with_daemon(
+            &cfg,
+            Path::new("rustc"),
+            &args,
+            &pkg,
+            &env,
+            Some(&daemon_client),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.exit_code, 0);
+        assert_eq!(res2.stdout, b"ok-legacy\n");
+
+        assert_eq!(status_calls.load(Ordering::SeqCst), 2);
+        {
+            let reqs = recorded_executes.lock().unwrap();
+            assert_eq!(reqs.len(), 3);
+            assert!(
+                reqs[0]
+                    .input_manifest
+                    .iter()
+                    .any(|f| f.kind == InputKind::TreeBundle as i32)
+            );
+            assert!(
+                reqs[1]
+                    .input_manifest
+                    .iter()
+                    .all(|f| f.kind != InputKind::TreeBundle as i32)
+            );
+            assert!(
+                reqs[2]
+                    .input_manifest
+                    .iter()
+                    .all(|f| f.kind != InputKind::TreeBundle as i32)
+            );
+        }
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        server_task.abort();
     }
 }
