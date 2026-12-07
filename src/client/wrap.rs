@@ -388,6 +388,7 @@ fn dag_context_from_classified(classified: &ClassifiedRemote) -> DagLocalContext
             .collect(),
         out_dir: classified.client_out_dir.clone(),
         has_untracked_externs: false,
+        cli_native_libs: classified.cli_native_libs.clone(),
     }
 }
 
@@ -727,7 +728,7 @@ async fn run_wrap_inner(
                 RemoteLinkKind::Bin | RemoteLinkKind::Test => bwob_enabled,
                 RemoteLinkKind::None => false,
             };
-            if !want_remote_link {
+            if !want_remote_link || remote.requires_external_native_linking {
                 return run_shardable_or_local_fallback(
                     shardable_fallback,
                     dag_ctx,
@@ -6092,6 +6093,7 @@ mod tests {
             direct_extern_paths: vec![cwd.join("target/debug/deps/libsyn.rlib")],
             out_dir: cwd.join("target/debug/deps"),
             has_untracked_externs: false,
+            cli_native_libs: Vec::new(),
         };
         let pm_entries = pre_hash_direct_externs(&pm_ctx).unwrap();
         assert!(pm_entries.is_empty());

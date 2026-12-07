@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::client::dag::{NativeLibKind, NativeLibSpec, is_standard_os_runtime_lib};
 use crate::proto::CANONICAL_PREFIX;
 
 const MAX_RESPONSE_FILE_DEPTH: usize = 16;
@@ -28,6 +29,7 @@ pub struct DagLocalContext {
     pub direct_extern_paths: Vec<PathBuf>,
     pub out_dir: PathBuf,
     pub has_untracked_externs: bool,
+    pub cli_native_libs: Vec<NativeLibSpec>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,9 @@ pub struct ClassifiedRemote {
     pub dep_search_dirs: Vec<SearchDir>,
     pub native_search_dirs: Vec<SearchDir>,
     pub verbatim_static_files: Vec<String>,
+    pub cli_native_libs: Vec<NativeLibSpec>,
+    pub external_native_search_dirs: Vec<PathBuf>,
+    pub requires_external_native_linking: bool,
     pub normalized_args: Vec<String>,
 }
 
@@ -215,12 +220,119 @@ fn take_eq_or_next<'a>(
     }
 }
 
+fn is_safe_link_lib_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\0')
+        && !name.contains('"')
+        && !name.chars().any(char::is_control)
+}
+
+enum ParsedLinkLib {
+    EmptyValue,
+    EmptyName,
+    Spec {
+        spec: NativeLibSpec,
+        safe: bool,
+    },
+    OtherKind,
+}
+
+fn parse_link_lib_value(val: &str) -> ParsedLinkLib {
+    if val.is_empty() {
+        return ParsedLinkLib::EmptyValue;
+    }
+    if let Some((kind_mods, name_rename)) = val.split_once('=') {
+        let (name, rename) = name_rename
+            .split_once(':')
+            .map(|(n, r)| (n, Some(r)))
+            .unwrap_or((name_rename, None));
+        if name.is_empty() || rename.is_some_and(str::is_empty) {
+            return ParsedLinkLib::EmptyName;
+        }
+        let lookup_name = rename.unwrap_or(name);
+        let (kind, mods_opt) = kind_mods
+            .split_once(':')
+            .map(|(k, m)| (k, Some(m)))
+            .unwrap_or((kind_mods, None));
+        let safe = is_safe_link_lib_name(lookup_name);
+        if kind == "static" {
+            let mut bundle = true;
+            let mut verbatim = false;
+            if let Some(mods) = mods_opt {
+                for m in mods.split(',') {
+                    match m {
+                        "+bundle" => bundle = true,
+                        "-bundle" => bundle = false,
+                        "+verbatim" => verbatim = true,
+                        "-verbatim" => verbatim = false,
+                        _ => {}
+                    }
+                }
+            }
+            ParsedLinkLib::Spec {
+                spec: NativeLibSpec {
+                    kind: NativeLibKind::Static,
+                    name: lookup_name.to_string(),
+                    verbatim,
+                    bundle,
+                },
+                safe,
+            }
+        } else if kind == "dylib" {
+            let mut verbatim = false;
+            if let Some(mods) = mods_opt {
+                for m in mods.split(',') {
+                    match m {
+                        "+verbatim" => verbatim = true,
+                        "-verbatim" => verbatim = false,
+                        _ => {}
+                    }
+                }
+            }
+            ParsedLinkLib::Spec {
+                spec: NativeLibSpec {
+                    kind: NativeLibKind::Dylib,
+                    name: lookup_name.to_string(),
+                    verbatim,
+                    bundle: false,
+                },
+                safe,
+            }
+        } else {
+            ParsedLinkLib::OtherKind
+        }
+    } else {
+        let (name, rename) = val
+            .split_once(':')
+            .map(|(n, r)| (n, Some(r)))
+            .unwrap_or((val, None));
+        if name.is_empty() || rename.is_some_and(str::is_empty) {
+            return ParsedLinkLib::EmptyName;
+        }
+        let lookup_name = rename.unwrap_or(name);
+        let safe = is_safe_link_lib_name(lookup_name);
+        ParsedLinkLib::Spec {
+            spec: NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: lookup_name.to_string(),
+                verbatim: false,
+                bundle: false,
+            },
+            safe,
+        }
+    }
+}
+
 fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<PathBuf>) {
     let mut is_proc_macro_crate = false;
     let mut json_artifacts_requested = false;
     let mut direct_extern_paths = Vec::new();
     let mut explicit_out_dir = None;
     let mut has_untracked_externs = false;
+    let mut cli_native_libs = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -291,6 +403,22 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
             continue;
         }
 
+        if arg == "-l" || arg.starts_with("-l") {
+            let (val, two) = if arg == "-l" {
+                match args.get(i + 1) {
+                    Some(v) => (v.as_str(), true),
+                    None => break,
+                }
+            } else {
+                (&arg["-l".len()..], false)
+            };
+            if let ParsedLinkLib::Spec { spec, safe: true } = parse_link_lib_value(val) {
+                cli_native_libs.push(spec);
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+
         if is_two_arg_value_flag(arg) {
             i += if i + 1 < args.len() { 2 } else { 1 };
         } else {
@@ -309,6 +437,7 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
             direct_extern_paths,
             out_dir,
             has_untracked_externs,
+            cli_native_libs,
         },
         explicit_out_dir,
     )
@@ -475,15 +604,12 @@ fn update_remote_link_codegen_guard(val: &str, remote_link_disqualified: &mut bo
     }
 }
 
-fn is_allowed_native_link_lib(name: &str) -> bool {
-    matches!(name, "c" | "m" | "dl" | "pthread" | "rt" | "util" | "gcc_s")
-}
-
-fn resolve_static_libs_in_native_dirs(
+fn partition_static_libs_in_native_dirs(
     libs: &[(String, bool)],
     native_search_dirs: &[SearchDir],
-) -> Option<Vec<String>> {
+) -> (Vec<String>, bool) {
     let mut verbatim_static_files = Vec::new();
+    let mut has_missing = false;
     for (name, is_verbatim) in libs {
         let filename = if *is_verbatim {
             name.clone()
@@ -493,14 +619,28 @@ fn resolve_static_libs_in_native_dirs(
         let found = native_search_dirs
             .iter()
             .any(|d| d.path.join(&filename).is_file());
-        if !found {
-            return None;
-        }
-        if *is_verbatim && !verbatim_static_files.contains(name) {
-            verbatim_static_files.push(name.clone());
+        if found {
+            if *is_verbatim && !verbatim_static_files.contains(name) {
+                verbatim_static_files.push(name.clone());
+            }
+        } else {
+            has_missing = true;
         }
     }
-    Some(verbatim_static_files)
+    (verbatim_static_files, has_missing)
+}
+
+fn resolve_static_libs_in_native_dirs(
+    libs: &[(String, bool)],
+    native_search_dirs: &[SearchDir],
+) -> Option<Vec<String>> {
+    let (verbatim_static_files, has_missing) =
+        partition_static_libs_in_native_dirs(libs, native_search_dirs);
+    if has_missing {
+        None
+    } else {
+        Some(verbatim_static_files)
+    }
 }
 
 fn check_codegen_value(val: &str) -> bool {
@@ -625,6 +765,10 @@ pub fn classify_rustc_args(
     let mut direct_externs: Vec<DirectExtern> = Vec::new();
     let mut dep_search_dirs: Vec<SearchDir> = Vec::new();
     let mut native_search_dirs: Vec<SearchDir> = Vec::new();
+    let mut cli_native_libs: Vec<NativeLibSpec> = Vec::new();
+    let mut external_native_search_dirs: Vec<PathBuf> = Vec::new();
+    let mut has_external_native_search_dir = false;
+    let mut has_external_dylib_lib = false;
     let mut pending_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_disqualified = false;
@@ -1018,7 +1162,10 @@ pub fn classify_rustc_args(
                         linker_only_indices.push(normalized_args.len());
                         normalized_args.push(format!("native={CANONICAL_PREFIX}/native/{idx}"));
                     } else {
-                        remote_link_disqualified = true;
+                        if !external_native_search_dirs.contains(&dir_abs) {
+                            external_native_search_dirs.push(dir_abs);
+                        }
+                        has_external_native_search_dir = true;
                     }
                     // External -L native=<dir> is stripped from normalized_args.
                 }
@@ -1054,63 +1201,42 @@ pub fn classify_rustc_args(
             } else {
                 (&arg["-l".len()..], false)
             };
-            if val.is_empty() {
-                local_only!("empty -l value");
-            }
-            if let Some((kind_mods, name_rename)) = val.split_once('=') {
-                let (name, rename) = name_rename
-                    .split_once(':')
-                    .map(|(n, r)| (n, Some(r)))
-                    .unwrap_or((name_rename, None));
-                if name.is_empty() || rename.is_some_and(str::is_empty) {
+            match parse_link_lib_value(val) {
+                ParsedLinkLib::EmptyValue => {
+                    local_only!("empty -l value");
+                }
+                ParsedLinkLib::EmptyName => {
                     local_only!("empty -l library name");
                 }
-                let lookup_name = rename.unwrap_or(name);
-                let (kind, mods_opt) = kind_mods
-                    .split_once(':')
-                    .map(|(k, m)| (k, Some(m)))
-                    .unwrap_or((kind_mods, None));
-                if kind == "static" {
-                    let mut bundle = true;
-                    let mut is_verbatim = false;
-                    if let Some(mods) = mods_opt {
-                        for m in mods.split(',') {
-                            match m {
-                                "+bundle" => bundle = true,
-                                "-bundle" => bundle = false,
-                                "+verbatim" => is_verbatim = true,
-                                "-verbatim" => is_verbatim = false,
-                                _ => {}
+                ParsedLinkLib::Spec { spec, safe } => {
+                    match spec.kind {
+                        NativeLibKind::Static => {
+                            if !safe {
+                                remote_link_disqualified = true;
+                                if spec.bundle {
+                                    local_only!("unsafe static library name");
+                                }
+                            } else {
+                                cli_native_libs.push(spec.clone());
+                                remote_link_static_libs.push((spec.name.clone(), spec.verbatim));
+                                if spec.bundle {
+                                    pending_static_libs.push((spec.name, spec.verbatim));
+                                }
+                            }
+                        }
+                        NativeLibKind::Dylib => {
+                            if !safe {
+                                remote_link_disqualified = true;
+                            } else {
+                                if spec.verbatim || !is_standard_os_runtime_lib(&spec.name) {
+                                    has_external_dylib_lib = true;
+                                }
+                                cli_native_libs.push(spec);
                             }
                         }
                     }
-                    if lookup_name.contains('/') || lookup_name.contains("..") {
-                        remote_link_disqualified = true;
-                    }
-                    remote_link_static_libs.push((lookup_name.to_string(), is_verbatim));
-                    if bundle {
-                        if lookup_name.contains('/') || lookup_name.contains("..") {
-                            local_only!("unsafe static library name");
-                        }
-                        pending_static_libs.push((lookup_name.to_string(), is_verbatim));
-                    }
-                } else if kind == "dylib" {
-                    if !is_allowed_native_link_lib(lookup_name) {
-                        remote_link_disqualified = true;
-                    }
-                } else {
-                    remote_link_disqualified = true;
                 }
-            } else {
-                let (name, rename) = val
-                    .split_once(':')
-                    .map(|(n, r)| (n, Some(r)))
-                    .unwrap_or((val, None));
-                if name.is_empty() || rename.is_some_and(str::is_empty) {
-                    local_only!("empty -l library name");
-                }
-                let lookup_name = rename.unwrap_or(name);
-                if !is_allowed_native_link_lib(lookup_name) {
+                ParsedLinkLib::OtherKind => {
                     remote_link_disqualified = true;
                 }
             }
@@ -1352,6 +1478,9 @@ pub fn classify_rustc_args(
             dep_search_dirs,
             native_search_dirs,
             verbatim_static_files,
+            cli_native_libs,
+            external_native_search_dirs,
+            requires_external_native_linking: false,
             normalized_args,
         });
     }
@@ -1395,6 +1524,9 @@ pub fn classify_rustc_args(
             dep_search_dirs,
             native_search_dirs,
             verbatim_static_files,
+            cli_native_libs,
+            external_native_search_dirs,
+            requires_external_native_linking: false,
             normalized_args,
         });
     }
@@ -1413,14 +1545,19 @@ pub fn classify_rustc_args(
             (RemoteLinkKind::None, CrateTimeKind::Lib)
         };
 
-    let remote_verbatim_static_files = if remote_link_kind != RemoteLinkKind::None
+    let proc_macro_disqualified =
+        remote_link_kind == RemoteLinkKind::ProcMacro && has_external_dylib_lib;
+    let remote_link_eligible = remote_link_kind != RemoteLinkKind::None
         && !remote_link_disqualified
-        && !linker_plugin_lto
-    {
-        resolve_static_libs_in_native_dirs(&remote_link_static_libs, &native_search_dirs)
+        && !proc_macro_disqualified
+        && !linker_plugin_lto;
+    let (in_target_verbatim_static_files, has_external_static_lib) = if remote_link_eligible {
+        partition_static_libs_in_native_dirs(&remote_link_static_libs, &native_search_dirs)
     } else {
-        None
+        (Vec::new(), false)
     };
+    let requires_external_native_linking =
+        has_external_native_search_dir || has_external_dylib_lib || has_external_static_lib;
 
     let is_local_link_crate_type = !crate_types
         .iter()
@@ -1544,6 +1681,9 @@ pub fn classify_rustc_args(
                 dep_search_dirs: shard_dep_dirs,
                 native_search_dirs: Vec::new(),
                 verbatim_static_files: Vec::new(),
+                cli_native_libs: Vec::new(),
+                external_native_search_dirs: Vec::new(),
+                requires_external_native_linking: false,
                 normalized_args: filtered_args,
             },
             dag_ctx: shard_dag_ctx,
@@ -1556,7 +1696,7 @@ pub fn classify_rustc_args(
         }
     };
 
-    if let Some(verbatim_static_files) = remote_verbatim_static_files {
+    if remote_link_eligible {
         let shardable_fallback = if shardable_disqualify_reason.is_none() {
             Some(build_shardable_local_link(
                 normalized_args.clone(),
@@ -1606,7 +1746,10 @@ pub fn classify_rustc_args(
             direct_externs,
             dep_search_dirs,
             native_search_dirs,
-            verbatim_static_files,
+            verbatim_static_files: in_target_verbatim_static_files,
+            cli_native_libs,
+            external_native_search_dirs,
+            requires_external_native_linking,
             normalized_args,
         };
 
@@ -2661,15 +2804,77 @@ mod tests {
             other => panic!("expected RemoteLinkable with Some(shardable_fallback), got {other:?}"),
         }
 
-        // 4. Disqualifiers: disallowed -l, external -L native=, -L framework=, -l framework=,
-        //    -C linker=, -C linker-flavor=, -C target-feature=+crt-static, unsafe -C link-arg/link-args,
-        //    and missing static:-bundle lib -> NEVER RemoteLinkable (ShardableLocalLink for bin, LocalOnly for proc-macro).
-        let disqualifier_flags: &[&[&str]] = &[
-            &["-l", "ssl"],
-            &["-l", "alias:ssl"],
-            &["-l", "dylib=ssl"],
-            &["-l", "framework=Security"],
+        // 4. External dynamic -l flags disqualify proc-macro (LocalOnly) while permitting bin
+        //    (RemoteLinkable with requires_external_native_linking == true).
+        for ext_dylib in [&["-l", "ssl"], &["-l", "alias:ssl"], &["-l", "dylib=ssl"]] {
+            let mut bin_args = s(&["--crate-name", "app", "--crate-type", "bin"]);
+            bin_args.extend(s(ext_dylib));
+            bin_args.push("src/main.rs".to_string());
+            match classify_rustc_args(&bin_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+                Classification::RemoteLinkable { remote, .. } => {
+                    assert!(
+                        remote.requires_external_native_linking,
+                        "expected requires_external_native_linking for bin with {ext_dylib:?}"
+                    );
+                }
+                other => panic!(
+                    "expected RemoteLinkable for bin with {ext_dylib:?}, got {other:?}"
+                ),
+            }
+
+            let mut pm_args = s(&["--crate-name", "pm", "--crate-type", "proc-macro"]);
+            pm_args.extend(s(ext_dylib));
+            pm_args.push("src/lib.rs".to_string());
+            assert!(
+                matches!(
+                    classify_rustc_args(&pm_args, cwd, Some(cwd), None, Some(&target_dir), &[]),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly (not RemoteLinkable) for proc-macro with {ext_dylib:?}"
+            );
+        }
+
+        // 5. External -L native= and missing/external static:-bundle become RemoteLinkable with
+        //    requires_external_native_linking == true for both bin and proc-macro.
+        let ext_static_or_dir_flags: &[&[&str]] = &[
             &["-L", "native=/usr/lib"],
+            &["-L", &native_str, "-l", "static:-bundle=missing_foo"],
+        ];
+        for extra in ext_static_or_dir_flags {
+            let mut bin_args = s(&["--crate-name", "app", "--crate-type", "bin"]);
+            bin_args.extend(s(extra));
+            bin_args.push("src/main.rs".to_string());
+            match classify_rustc_args(&bin_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+                Classification::RemoteLinkable { remote, .. } => {
+                    assert!(
+                        remote.requires_external_native_linking,
+                        "expected requires_external_native_linking for bin with {extra:?}"
+                    );
+                }
+                other => panic!("expected RemoteLinkable for bin with {extra:?}, got {other:?}"),
+            }
+
+            let mut pm_args = s(&["--crate-name", "pm", "--crate-type", "proc-macro"]);
+            pm_args.extend(s(extra));
+            pm_args.push("src/lib.rs".to_string());
+            match classify_rustc_args(&pm_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+                Classification::RemoteLinkable { remote, .. } => {
+                    assert!(
+                        remote.requires_external_native_linking,
+                        "expected requires_external_native_linking for proc-macro with {extra:?}"
+                    );
+                }
+                other => {
+                    panic!("expected RemoteLinkable for proc-macro with {extra:?}, got {other:?}")
+                }
+            }
+        }
+
+        // 6. Disqualifiers: -l framework=, -L framework=, -C linker=, -C linker-flavor=,
+        //    -C target-feature=+crt-static, unsafe -C link-arg/link-args -> NEVER RemoteLinkable
+        //    (ShardableLocalLink for bin, LocalOnly for proc-macro).
+        let disqualifier_flags: &[&[&str]] = &[
+            &["-l", "framework=Security"],
             &["-L", "framework=/Library/Frameworks"],
             &["-C", "linker=clang"],
             &["-C", "linker_flavor=ld.lld"],
@@ -2686,7 +2891,6 @@ mod tests {
             &["-C", "link-arg"],
             &["-C", "link_args"],
             &["-C", "link-args=-Wl,-z,relro -lssl"],
-            &["-L", &native_str, "-l", "static:-bundle=missing_foo"],
         ];
 
         for extra in disqualifier_flags {
@@ -2711,6 +2915,226 @@ mod tests {
                 ),
                 "expected LocalOnly (not RemoteLinkable) for proc-macro with {extra:?}"
             );
+        }
+    }
+
+    #[test]
+    fn classify_external_native_libs_bin_vs_proc_macro_and_modifiers() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+
+        // 1. bin with -L native=/opt/ext/lib (plus duplicate to verify dedup order) and
+        //    -l ssl -l dylib:+verbatim=libcustom.so.1 -l static:-bundle=foo -> RemoteLinkable
+        //    with requires_external_native_linking == true, external_native_search_dirs stripped
+        //    from normalized_args, and exact cli_native_libs.
+        let bin_args = s(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "-L",
+            "native=/opt/ext/lib",
+            "-L",
+            "native=/opt/ext/other",
+            "-Lnative=/opt/ext/lib",
+            "-l",
+            "ssl",
+            "-ldylib:+verbatim=libcustom.so.1",
+            "-l",
+            "static:-bundle=foo",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&bin_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, dag_ctx, .. } => {
+                assert!(remote.requires_external_native_linking);
+                assert_eq!(
+                    remote.external_native_search_dirs,
+                    vec![
+                        PathBuf::from("/opt/ext/lib"),
+                        PathBuf::from("/opt/ext/other"),
+                    ]
+                );
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("/opt/ext"))
+                );
+                let expected_libs = vec![
+                    NativeLibSpec {
+                        kind: NativeLibKind::Dylib,
+                        name: "ssl".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    },
+                    NativeLibSpec {
+                        kind: NativeLibKind::Dylib,
+                        name: "libcustom.so.1".to_string(),
+                        verbatim: true,
+                        bundle: false,
+                    },
+                    NativeLibSpec {
+                        kind: NativeLibKind::Static,
+                        name: "foo".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    },
+                ];
+                assert_eq!(remote.cli_native_libs, expected_libs);
+                assert_eq!(dag_ctx.cli_native_libs, expected_libs);
+            }
+            other => panic!("expected RemoteLinkable for bin with external libs, got {other:?}"),
+        }
+
+        // 2. proc-macro with -l ssl -> disqualified (LocalOnly, NOT RemoteLinkable!).
+        let pm_dylib_args = s(&[
+            "--crate-name",
+            "pm_bad",
+            "--crate-type",
+            "proc-macro",
+            "-l",
+            "ssl",
+            "src/lib.rs",
+        ]);
+        assert!(matches!(
+            classify_rustc_args(&pm_dylib_args, cwd, Some(cwd), None, None, &[]),
+            Classification::LocalOnly { .. }
+        ));
+
+        // 3. proc-macro with -L native=/opt/ext/lib -l static=my_static -> RemoteLinkable
+        //    with requires_external_native_linking == true.
+        let pm_static_args = s(&[
+            "--crate-name",
+            "pm_static",
+            "--crate-type",
+            "proc-macro",
+            "-L",
+            "native=/opt/ext/lib",
+            "-l",
+            "static=my_static",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&pm_static_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable { remote, .. } => {
+                assert!(remote.requires_external_native_linking);
+                assert_eq!(
+                    remote.external_native_search_dirs,
+                    vec![PathBuf::from("/opt/ext/lib")]
+                );
+                assert_eq!(
+                    remote.cli_native_libs,
+                    vec![NativeLibSpec {
+                        kind: NativeLibKind::Static,
+                        name: "my_static".to_string(),
+                        verbatim: false,
+                        bundle: true,
+                    }]
+                );
+            }
+            other => panic!("expected RemoteLinkable for proc-macro static lib, got {other:?}"),
+        }
+
+        // 4. rlib with -l static:-bundle=foo -l z -> RemoteEligible with cli_native_libs preserved.
+        let rlib_args = s(&[
+            "--crate-name",
+            "my_rlib",
+            "--crate-type",
+            "rlib",
+            "-l",
+            "static:-bundle=foo",
+            "-l",
+            "z",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&rlib_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert!(!remote.requires_external_native_linking);
+                assert_eq!(
+                    remote.cli_native_libs,
+                    vec![
+                        NativeLibSpec {
+                            kind: NativeLibKind::Static,
+                            name: "foo".to_string(),
+                            verbatim: false,
+                            bundle: false,
+                        },
+                        NativeLibSpec {
+                            kind: NativeLibKind::Dylib,
+                            name: "z".to_string(),
+                            verbatim: false,
+                            bundle: false,
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected RemoteEligible for rlib, got {other:?}"),
+        }
+
+        // 5. LocalOnly crate where -C incremental=/tmp/inc precedes -l z -> DagLocalContext
+        //    still preserves z in cli_native_libs.
+        let inc_args = s(&[
+            "--crate-name",
+            "inc_rlib",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "incremental=/tmp/inc",
+            "-l",
+            "z",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&inc_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::LocalOnly { dag_ctx, .. } => {
+                assert_eq!(
+                    dag_ctx.cli_native_libs,
+                    vec![NativeLibSpec {
+                        kind: NativeLibKind::Dylib,
+                        name: "z".to_string(),
+                        verbatim: false,
+                        bundle: false,
+                    }]
+                );
+            }
+            other => panic!("expected LocalOnly for incremental rlib, got {other:?}"),
+        }
+
+        // 6. -l framework=Security and unsafe -l ../evil / -l . still disqualify RemoteLinkable,
+        //    and unsafe names are excluded from DagLocalContext.cli_native_libs.
+        for bad_l in ["framework=Security", "../evil", "."] {
+            let bin_bad = s(&[
+                "--crate-name",
+                "app_bad",
+                "--crate-type",
+                "bin",
+                "-l",
+                bad_l,
+                "src/main.rs",
+            ]);
+            match classify_rustc_args(&bin_bad, cwd, Some(cwd), None, None, &[]) {
+                Classification::ShardableLocalLink(ll) => {
+                    assert!(
+                        ll.dag_ctx.cli_native_libs.is_empty(),
+                        "expected unsafe/framework -l {bad_l} omitted from cli_native_libs"
+                    );
+                }
+                other => {
+                    panic!("expected ShardableLocalLink for bin with -l {bad_l}, got {other:?}")
+                }
+            }
+
+            let pm_bad = s(&[
+                "--crate-name",
+                "pm_bad",
+                "--crate-type",
+                "proc-macro",
+                "-l",
+                bad_l,
+                "src/lib.rs",
+            ]);
+            assert!(matches!(
+                classify_rustc_args(&pm_bad, cwd, Some(cwd), None, None, &[]),
+                Classification::LocalOnly { .. }
+            ));
         }
     }
 }
