@@ -469,6 +469,13 @@ impl CasStore {
         self.evict_if_needed_locked(&mut inner, None)
     }
 
+    /// Evicts unpinned, past-grace blobs in LRU order until `total_bytes <= target_bytes`
+    /// (or no evictable blobs remain). Returns number of evicted blobs.
+    pub fn evict_to_bytes(&self, target_bytes: u64) -> u64 {
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        self.evict_to_bytes_locked(&mut inner, target_bytes, None)
+    }
+
     fn normalize_key(&self, key: &CasBlobKey) -> CasBlobKey {
         CasBlobKey {
             digest: key.digest.clone(),
@@ -608,7 +615,16 @@ impl CasStore {
     }
 
     fn evict_if_needed_locked(&self, inner: &mut CasIndex, skip_key: Option<&CasBlobKey>) -> u64 {
-        if inner.total_bytes <= self.max_bytes {
+        self.evict_to_bytes_locked(inner, self.max_bytes, skip_key)
+    }
+
+    fn evict_to_bytes_locked(
+        &self,
+        inner: &mut CasIndex,
+        target_bytes: u64,
+        skip_key: Option<&CasBlobKey>,
+    ) -> u64 {
+        if inner.total_bytes <= target_bytes {
             return 0;
         }
 
@@ -626,7 +642,7 @@ impl CasStore {
 
         let mut evicted = 0u64;
         for (_seq, key, size_bytes) in candidates {
-            if inner.total_bytes <= self.max_bytes {
+            if inner.total_bytes <= target_bytes {
                 break;
             }
             if inner.entries.remove(&key).is_some() {
@@ -1509,5 +1525,53 @@ mod tests {
         let mut two_chunks = hot_chunks.as_ref().clone();
         two_chunks.push(two_chunks[0].clone());
         assert!(inline_blob_from_hot_chunks(&digest, raw.len() as u64, &two_chunks).is_none());
+    }
+
+    #[test]
+    fn cas_evict_to_bytes_respects_pins_and_grace() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024).unwrap();
+
+        let da = store
+            .put_bytes(None, false, &[1u8; 40], Duration::ZERO)
+            .unwrap();
+        let db = store
+            .put_bytes(None, false, &[2u8; 40], Duration::ZERO)
+            .unwrap();
+        let dc = store
+            .put_bytes(None, false, &[3u8; 40], Duration::from_secs(60))
+            .unwrap();
+        let dd = store
+            .put_bytes(None, false, &[4u8; 40], Duration::ZERO)
+            .unwrap();
+
+        let ka = CasBlobKey::new(da, false);
+        let kb = CasBlobKey::new(db, false);
+        let kc = CasBlobKey::new(dc, false);
+        let kd = CasBlobKey::new(dd, false);
+
+        // Pin B and touch D after A so LRU order of evictables is A, then D.
+        let pin_b = store.pin(&kb, Duration::ZERO).unwrap();
+        assert_eq!(store.stats().total_bytes, 160);
+
+        // Target 80 bytes: A (40) and D (40) are evicted, bringing total to 80;
+        // B (pinned) and C (under 60s grace) are preserved.
+        assert_eq!(store.evict_to_bytes(80), 2);
+        assert!(!store.contains_and_touch(&ka));
+        assert!(store.contains_and_touch(&kb));
+        assert!(store.contains_and_touch(&kc));
+        assert!(!store.contains_and_touch(&kd));
+        assert_eq!(store.stats().total_bytes, 80);
+
+        // Trying to evict further down to 0 evicts nothing while B is pinned and C has grace.
+        assert_eq!(store.evict_to_bytes(0), 0);
+        assert_eq!(store.stats().total_bytes, 80);
+
+        // Once B is unpinned, evicting to 0 evicts B and still preserves C (grace).
+        drop(pin_b);
+        assert_eq!(store.evict_to_bytes(0), 1);
+        assert!(!store.contains_and_touch(&kb));
+        assert!(store.contains_and_touch(&kc));
+        assert_eq!(store.stats().total_bytes, 40);
     }
 }
