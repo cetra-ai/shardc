@@ -756,6 +756,7 @@ impl ActiveBlobUpload {
                 acc.push(chunk);
             }
         }
+
         Ok(())
     }
 
@@ -852,7 +853,7 @@ fn batch_upload_blobs_blocking(
     Ok((uploaded, session_bindings))
 }
 
-fn validate_input_manifest(manifest: &[InputFile]) -> Result<(), Status> {
+fn validate_input_manifest(manifest: &[InputFile], link_mode: i32) -> Result<(), Status> {
     let mut seen_tree_roots: HashSet<&str> = HashSet::new();
     for entry in manifest {
         let kind = InputKind::try_from(entry.kind).map_err(|_| {
@@ -872,9 +873,9 @@ fn validate_input_manifest(manifest: &[InputFile]) -> Result<(), Status> {
             }
             InputKind::Symlink => {}
             InputKind::TreeBundle => {
-                if entry.canonical_path != "src" && entry.canonical_path != "out" {
+                if !matches!(entry.canonical_path.as_str(), "src" | "out" | "sysroot") {
                     return Err(Status::invalid_argument(format!(
-                        "invalid TreeBundle canonical_path {:?}: expected \"src\" or \"out\"",
+                        "invalid TreeBundle canonical_path {:?}: expected \"src\", \"out\", or \"sysroot\"",
                         entry.canonical_path
                     )));
                 }
@@ -925,6 +926,12 @@ fn validate_input_manifest(manifest: &[InputFile]) -> Result<(), Status> {
                 }
             }
         }
+    }
+
+    if link_mode == LinkMode::ClientVirtualSysroot as i32 && !seen_tree_roots.contains("sysroot") {
+        return Err(Status::invalid_argument(
+            "CLIENT_VIRTUAL_SYSROOT requires a sysroot TreeBundle input",
+        ));
     }
 
     Ok(())
@@ -1054,7 +1061,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 req.protocol_version, PROTOCOL_VERSION
             )));
         }
-        validate_input_manifest(&req.input_manifest)?;
+        validate_input_manifest(&req.input_manifest, req.link_mode)?;
 
         let action_key = crate::action_key::compute_action_key(&req);
         let (tx, rx) = mpsc::channel(16);
@@ -1083,7 +1090,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 base_req.protocol_version, PROTOCOL_VERSION
             )));
         }
-        validate_input_manifest(&base_req.input_manifest)?;
+        validate_input_manifest(&base_req.input_manifest, base_req.link_mode)?;
 
         let (tx, rx) = mpsc::channel(16);
         let state = Arc::clone(&self.state);
@@ -2887,6 +2894,7 @@ pub async fn serve_coordinator_on_listener(
         .add_service(worker_svc)
         .serve_with_incoming(incoming)
         .await?;
+
     Ok(())
 }
 
@@ -7431,7 +7439,8 @@ mod tests {
             Some(coordinator_to_worker::Msg::CancelJob(_))
         ));
 
-        // Fail-closed checks: missing max_worker_glibc, cross target, ClientVirtualSysroot, unknown i32.
+        // Fail-closed checks: missing max_worker_glibc, cross target, ClientVirtualSysroot (when
+        // workers lack supports_tree_bundles/supports_sysroot_lld_linking), unknown i32.
         let mut bad_no_max = req_max_235.clone();
         bad_no_max.max_worker_glibc = None;
         assert!(matches!(
@@ -7459,6 +7468,53 @@ mod tests {
             coord.state.try_assign_job(&bad_unknown, None),
             AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
         ));
+
+        // Positive ClientVirtualSysroot match: a worker with supports_tree_bundles=true and
+        // supports_sysroot_lld_linking=true matches even when worker_glibc (2.39) > client_glibc (2.35).
+        let mut lld_tc = sample_toolchain();
+        lld_tc.supports_sysroot_lld_linking = true;
+        let (_w5_tx, _w5_rx) = {
+            let mut w_client = worker_client(coord.channel.clone());
+            let (tx, rx) = mpsc::channel(32);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w5-sysroot-lld".to_string(),
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![lld_tc],
+                    glibc_version: Some(g239),
+                    auto_install_toolchains: false,
+                    speed_score: 10.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                })),
+            })
+            .await
+            .unwrap();
+            let mut resp_stream = w_client
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                resp_stream.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            (tx, resp_stream)
+        };
+        let mut ok_sysroot = bad_sysroot.clone();
+        ok_sysroot.client_glibc = Some(g235);
+        ok_sysroot.max_worker_glibc = None;
+        let sysroot_assign = match coord.state.try_assign_job(&ok_sysroot, None) {
+            AssignDecision::Assigned(a) => a,
+            other => panic!("expected ClientVirtualSysroot assign on w5, got {other:?}"),
+        };
+        assert_eq!(sysroot_assign.worker_id, "w5-sysroot-lld");
+        coord
+            .state
+            .cancel_job(&sysroot_assign.job_id, "test cleanup")
+            .await;
 
         // 4. auto_install_targets: missing commit_hash with max_worker_glibc=2.35 dispatches
         //    InstallToolchain(requires_host_abi=true) ONLY to w1 (never w2 or w3).
@@ -7787,6 +7843,379 @@ mod tests {
                 .await
                 .is_err(),
             "second eligible worker must receive 0 AssignJobs after JobLinkFallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_virtual_sysroot_scheduling_manifest_and_proc_macro_cache() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.queue_wait_ms = 2_000;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let g231 = GlibcVersion {
+            major: 2,
+            minor: 31,
+        };
+        let g299 = GlibcVersion {
+            major: 2,
+            minor: 99,
+        };
+
+        let sysroot_a = b"MRTB0001-sysroot-a".to_vec();
+        let sysroot_a_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &sysroot_a, Duration::from_secs(60))
+            .unwrap();
+        let sysroot_b = b"MRTB0001-sysroot-b".to_vec();
+        let sysroot_b_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &sysroot_b, Duration::from_secs(60))
+            .unwrap();
+        let out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"\x7fELF-out", Duration::from_secs(60))
+            .unwrap();
+
+        // 1. Manifest validation:
+        //    - ClientVirtualSysroot without a "sysroot" TreeBundle is rejected on execute() & execute_shards().
+        //    - Overlapping regular file "sysroot/lib/libc.so" with "sysroot" TreeBundle is rejected.
+        //    - Valid "sysroot" TreeBundle is accepted.
+        let mut missing_sysroot_req = make_rs_request(&coord, b"fn main() {}", false);
+        missing_sysroot_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__many_rusts__/src/main.rs".to_string(),
+        ];
+        missing_sysroot_req.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        missing_sysroot_req.client_glibc = Some(g231);
+
+        let err_missing = exec.execute(missing_sysroot_req.clone()).await.unwrap_err();
+        assert_eq!(err_missing.code(), Code::InvalidArgument);
+        assert!(
+            err_missing
+                .message()
+                .contains("CLIENT_VIRTUAL_SYSROOT requires a sysroot TreeBundle input"),
+            "unexpected message: {}",
+            err_missing.message()
+        );
+        assert_eq!(
+            exec.execute_shards(ExecuteShardsRequest {
+                base_request: Some(missing_sysroot_req.clone()),
+                exclude_worker_id: None,
+                max_remote_shards: 1,
+                explicit_codegen_units: None,
+                inject_lto_off: false,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+
+        let mut overlap_sysroot_req = missing_sysroot_req.clone();
+        overlap_sysroot_req.input_manifest.push(InputFile {
+            canonical_path: "sysroot".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: sysroot_a_digest.clone(),
+            symlink_target: String::new(),
+        });
+        overlap_sysroot_req.input_manifest.push(InputFile {
+            canonical_path: "sysroot/lib/libc.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: out_digest.clone(),
+            symlink_target: String::new(),
+        });
+        assert_eq!(
+            exec.execute(overlap_sysroot_req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let mut valid_bin_req = missing_sysroot_req;
+        valid_bin_req.input_manifest.push(InputFile {
+            canonical_path: "sysroot".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: sysroot_a_digest.clone(),
+            symlink_target: String::new(),
+        });
+
+        // Helper to connect a mock worker with explicit tree-bundle and lld capabilities.
+        async fn connect_sysroot_worker(
+            ch: Channel,
+            worker_id: &str,
+            auto_install_toolchains: bool,
+            supports_tree_bundles: bool,
+            supports_sysroot_lld_linking: bool,
+            glibc: Option<GlibcVersion>,
+        ) -> (
+            mpsc::Sender<WorkerToCoordinator>,
+            tonic::Streaming<CoordinatorToWorker>,
+        ) {
+            let mut tc = sample_toolchain();
+            tc.supports_sysroot_lld_linking = supports_sysroot_lld_linking;
+            tc.target_triples
+                .push("aarch64-unknown-linux-gnu".to_string());
+            let mut client = worker_client(ch);
+            let (tx, rx) = mpsc::channel(32);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![tc],
+                    glibc_version: glibc,
+                    auto_install_toolchains,
+                    speed_score: 10.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles,
+                    supports_native_linking: false,
+                })),
+            })
+            .await
+            .unwrap();
+            let mut resp = client
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                resp.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            (tx, resp)
+        }
+
+        // 2. Worker matching & wait_queue:
+        //    - w-no-bundle (tree=false, lld=true) must NOT match
+        //    - w-no-lld (tree=true, lld=false) must NOT match
+        //    - w-lld (tree=true, lld=true, glibc=2.99) MUST match for client_glibc=2.31
+        //      even when target_triple != host_triple!
+        let (_w_nb_tx, mut w_nb_rx) =
+            connect_sysroot_worker(coord.channel.clone(), "w-no-bundle", true, false, true, Some(g231))
+                .await;
+        let (_w_nl_tx, mut w_nl_rx) =
+            connect_sysroot_worker(coord.channel.clone(), "w-no-lld", true, true, false, Some(g231))
+                .await;
+        let (w_lld_tx, mut w_lld_rx) =
+            connect_sysroot_worker(coord.channel.clone(), "w-lld", true, true, true, Some(g299))
+                .await;
+
+        let mut cross_bin_req = valid_bin_req.clone();
+        cross_bin_req.target_triple = "aarch64-unknown-linux-gnu".to_string();
+
+        // Bin run 1 -> assigned to w-lld (even with glibc 2.99 > 2.31 and cross-target).
+        let mut s_bin1 = exec.execute(cross_bin_req.clone()).await.unwrap().into_inner();
+        let aj_bin1 = match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w-lld, got {other:?}"),
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_nb_rx.message())
+                .await
+                .is_err(),
+            "w-no-bundle must not receive ClientVirtualSysroot job"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_nl_rx.message())
+                .await
+                .is_err(),
+            "w-no-lld must not receive ClientVirtualSysroot job"
+        );
+
+        // 3. While w-lld is busy, a second ClientVirtualSysroot request waits in wait_queue
+        //    instead of dispatching to idle w-no-bundle / w-no-lld, then wakes on w-lld!
+        let mut s_bin2 = exec.execute(cross_bin_req.clone()).await.unwrap().into_inner();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_nb_rx.message())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_nl_rx.message())
+                .await
+                .is_err()
+        );
+
+        // Complete bin1 with linked_glibc=2.31; verify bin skips AC (entry_count stays 0).
+        w_lld_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_bin1.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: out_digest.clone(),
+                            size_bytes: 8,
+                            is_executable: true,
+                        }],
+                        linked_glibc: Some(g231),
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_bin1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0 && r.linked_glibc == Some(g231)
+        ));
+        assert_eq!(coord.state.action_cache.entry_count().unwrap(), 0);
+
+        let aj_bin2 = match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected queued ClientVirtualSysroot job on w-lld, got {other:?}"),
+        };
+        send_success_completion(&coord, &w_lld_tx, aj_bin2.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_bin2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert_eq!(
+            coord.state.action_cache.entry_count().unwrap(),
+            0,
+            "ClientVirtualSysroot bin must never populate ActionCache"
+        );
+
+        // 4. ClientVirtualSysroot proc-macro IS cacheable and keyed by sysroot digest.
+        let mut pm_req = valid_bin_req.clone();
+        pm_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        let mut s_pm1 = exec.execute(pm_req.clone()).await.unwrap().into_inner();
+        let aj_pm1 = match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for proc-macro, got {other:?}"),
+        };
+        w_lld_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_pm1.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libpm.so".to_string(),
+                            digest: out_digest.clone(),
+                            size_bytes: 8,
+                            is_executable: true,
+                        }],
+                        linked_glibc: Some(g231),
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_pm1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0 && r.linked_glibc == Some(g231)
+        ));
+        assert_eq!(coord.state.action_cache.entry_count().unwrap(), 1);
+
+        // Repeat with identical sysroot_a_digest -> AC hit (no worker job).
+        let mut s_pm_hit = exec.execute(pm_req.clone()).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_pm_hit).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0 && r.linked_glibc == Some(g231)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_lld_rx.message())
+                .await
+                .is_err(),
+            "identical sysroot proc-macro must hit ActionCache"
+        );
+
+        // Change sysroot digest to sysroot_b_digest -> AC miss (dispatches to w-lld).
+        let mut pm_req_b = pm_req;
+        for entry in &mut pm_req_b.input_manifest {
+            if entry.canonical_path == "sysroot" {
+                entry.digest = sysroot_b_digest.clone();
+            }
+        }
+        let mut s_pm_miss = exec.execute(pm_req_b).await.unwrap().into_inner();
+        let aj_pm_b = match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on AC miss for different sysroot, got {other:?}"),
+        };
+        send_success_completion(&coord, &w_lld_tx, aj_pm_b.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_pm_miss).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // 5. auto_install_targets: missing commit_hash dispatches InstallToolchain ONLY to w-lld
+        //    (never w-no-bundle or w-no-lld).
+        let mut install_req = valid_bin_req;
+        install_req.rustc_commit_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let mut s_inst = exec.execute(install_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_inst).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
+                assert!(!inst.requires_host_abi);
+                assert_eq!(inst.rustc_release, "1.85.0");
+            }
+            other => panic!("expected InstallToolchain on w-lld, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), w_nb_rx.message())
+                .await
+                .is_err(),
+            "w-no-bundle must not receive InstallToolchain for ClientVirtualSysroot"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), w_nl_rx.message())
+                .await
+                .is_err(),
+            "w-no-lld must not receive InstallToolchain for ClientVirtualSysroot"
         );
     }
 }

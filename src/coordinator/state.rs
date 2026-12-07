@@ -695,7 +695,17 @@ impl CoordinatorState {
                             continue;
                         }
                     }
-                    Ok(crate::proto::LinkMode::ClientVirtualSysroot) | Err(_) => continue,
+                    Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
+                        if !w.supports_tree_bundles {
+                            continue;
+                        }
+                        if !w.toolchains.is_empty()
+                            && !w.toolchains.iter().any(|tc| tc.supports_sysroot_lld_linking)
+                        {
+                            continue;
+                        }
+                    }
+                    Err(_) => continue,
                 }
                 if requires_host_abi
                     && !w.toolchains.is_empty()
@@ -1358,7 +1368,13 @@ fn worker_matches_spec(
             }
             crate::proto::LinkMode::WorkerNativeLibc
         }
-        Ok(crate::proto::LinkMode::ClientVirtualSysroot) | Err(_) => return false,
+        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
+            if !worker.supports_tree_bundles {
+                return false;
+            }
+            crate::proto::LinkMode::ClientVirtualSysroot
+        }
+        Err(_) => return false,
     };
     worker.toolchains.iter().any(|tc| {
         tc.commit_hash != "unknown"
@@ -1367,6 +1383,8 @@ fn worker_matches_spec(
             && (!requires_host_abi || tc.host_triple == host_triple)
             && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
                 || tc.host_triple == target_triple)
+            && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
+                || tc.supports_sysroot_lld_linking)
             && tc.llvm_version == llvm_version
             && tc.target_triples.iter().any(|t| t == target_triple)
             && (!require_cgu_sharding || tc.cgu_sharding_supported)
