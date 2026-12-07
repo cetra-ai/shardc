@@ -29,13 +29,13 @@ use crate::proto::{
     BatchUploadBlobsResponse, BlobChunk, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
+    GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent,
-    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
-    RenewSessionLeaseResponse, ShardCguArtifact,
-    ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, UploadBlobResponse, WorkerRegistered,
+    LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
+    PipelinedMetadataEvent, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ShardCguArtifact, ShardObjectsEvent,
+    ShardRole, ShardSpec, ShardsAccepted, UploadBlobResponse, WorkerRegistered,
     WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, execute_event,
     execute_shards_event, worker_to_coordinator,
 };
@@ -232,14 +232,40 @@ async fn send_accepted_event(
     .is_ok()
 }
 
+fn should_skip_action_cache(req: &ExecuteRequest) -> bool {
+    if req.no_cache {
+        return true;
+    }
+    let Ok(mode) = LinkMode::try_from(req.link_mode) else {
+        return true;
+    };
+    if mode != LinkMode::None && !crate::action_key::request_is_proc_macro(req) {
+        return true;
+    }
+    if mode == LinkMode::WorkerNativeLibc && req.max_worker_glibc.is_none() {
+        return true;
+    }
+    false
+}
+
 async fn try_lookup_single_key(
     state: &CoordinatorState,
     key: &str,
     omit_output_blobs: bool,
+    max_worker_glibc: Option<&GlibcVersion>,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
     let Some(result) = state.action_cache.get(key)? else {
         return Ok(None);
     };
+    if let Some(max_g) = max_worker_glibc {
+        let compatible = result
+            .linked_glibc
+            .as_ref()
+            .is_some_and(|built| (built.major, built.minor) <= (max_g.major, max_g.minor));
+        if !compatible {
+            return Ok(None);
+        }
+    }
     match verify_and_pin_outputs(&state.cas, &result.outputs) {
         Ok(_pins) => {
             let cas = Arc::clone(&state.cas);
@@ -271,15 +297,19 @@ async fn lookup_action_cache_entry(
     primary_key: &str,
     secondary_key: Option<&str>,
     omit_output_blobs: bool,
+    max_worker_glibc: Option<&GlibcVersion>,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
-    if let Some(hit) = try_lookup_single_key(state, primary_key, omit_output_blobs).await? {
+    if let Some(hit) =
+        try_lookup_single_key(state, primary_key, omit_output_blobs, max_worker_glibc).await?
+    {
         state.record_cache_hit();
         return Ok(Some(hit));
     }
     if let Some(sec) = secondary_key
         && !sec.is_empty()
         && sec != primary_key
-        && let Some(hit) = try_lookup_single_key(state, sec, omit_output_blobs).await?
+        && let Some(hit) =
+            try_lookup_single_key(state, sec, omit_output_blobs, max_worker_glibc).await?
     {
         state.record_cache_hit();
         return Ok(Some(hit));
@@ -986,6 +1016,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &req.action_key,
             req.secondary_action_key.as_deref(),
             req.omit_output_blobs,
+            req.max_worker_glibc.as_ref(),
         )
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -1906,7 +1937,7 @@ async fn run_sharded_attempt(
                                             state,
                                             tx,
                                             &req.session_id,
-                                            req.no_cache,
+                                            should_skip_action_cache(req),
                                             req.omit_output_blobs,
                                             action_key,
                                             secondary_key,
@@ -2003,7 +2034,7 @@ async fn run_sharded_attempt(
                     state,
                     tx,
                     &req.session_id,
-                    req.no_cache,
+                    should_skip_action_cache(req),
                     req.omit_output_blobs,
                     action_key,
                     secondary_key,
@@ -2028,12 +2059,18 @@ async fn run_execute_task(
     let sharding = analyze_cgu_sharding(&req);
     let secondary_key = compute_sharded_action_key(&req);
 
-    if !req.no_cache {
+    if !should_skip_action_cache(&req) {
+        let max_worker_glibc = if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
+            req.max_worker_glibc.as_ref()
+        } else {
+            None
+        };
         match lookup_action_cache_entry(
             &state,
             &action_key,
             secondary_key.as_deref(),
             req.omit_output_blobs,
+            max_worker_glibc,
         )
         .await
         {
@@ -2242,7 +2279,7 @@ async fn run_execute_task(
                                     rustup_toolchain_hint: req.rustup_toolchain_hint.clone(),
                                     requires_host_abi: crate::action_key::request_requires_host_abi(
                                         &req,
-                                    ),
+                                    ) || req.link_mode == LinkMode::WorkerNativeLibc as i32,
                                 },
                             )),
                         };
@@ -2508,7 +2545,7 @@ async fn run_execute_task(
                                     &req.session_id,
                                     result.outputs.iter().map(|o| o.digest.as_str()),
                                 );
-                                if !req.no_cache
+                                if !should_skip_action_cache(&req)
                                     && let Err(e) = state.action_cache.put(&action_key, &result)
                                 {
                                     tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
@@ -2579,6 +2616,20 @@ async fn run_execute_task(
                     let _ =
                         send_execute_event(&tx, execute_event::Event::UnavailableReason(reason))
                             .await;
+                    return;
+                }
+                Some(JobEvent::LinkFallback {
+                    reason,
+                    missing_native_libs,
+                }) => {
+                    let _ = send_execute_event(
+                        &tx,
+                        execute_event::Event::LinkFallback(LinkFallbackEvent {
+                            reason,
+                            missing_native_libs,
+                        }),
+                    )
+                    .await;
                     return;
                 }
                 Some(JobEvent::Failed(reason)) => {
@@ -2751,7 +2802,10 @@ impl WorkerService for WorkerServiceImpl {
                                     state.finish_job(
                                         session_id,
                                         &fb.job_id,
-                                        JobEvent::Failed(fb.reason),
+                                        JobEvent::LinkFallback {
+                                            reason: fb.reason,
+                                            missing_native_libs: fb.missing_native_libs,
+                                        },
                                     );
                                 }
                                 None => {}
@@ -2844,9 +2898,9 @@ mod tests {
     use crate::proto::execution_service_client::ExecutionServiceClient;
     use crate::proto::worker_service_client::WorkerServiceClient;
     use crate::proto::{
-        ActionResult, EMPTY_BLAKE3_HEX, GlibcVersion, InputFile, JobCompleted, JobExecutionError,
-        JobPipelinedMetadata, PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains, WorkerHeartbeat,
-        WorkerRegister,
+        ActionResult, EMPTY_BLAKE3_HEX, InputFile, JobCompleted, JobExecutionError,
+        JobLinkFallback, JobPipelinedMetadata, PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains,
+        WorkerHeartbeat, WorkerRegister,
     };
     use tempfile::TempDir;
     use tokio::task::JoinHandle;
@@ -2965,7 +3019,8 @@ mod tests {
         }
     }
 
-    async fn connect_mock_worker_opts(
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_mock_worker_native(
         ch: Channel,
         worker_id: &str,
         max_concurrent_jobs: u32,
@@ -2973,6 +3028,7 @@ mod tests {
         auto_install_toolchains: bool,
         toolchains: Vec<ToolchainInfo>,
         glibc_version: Option<GlibcVersion>,
+        supports_native_linking: bool,
     ) -> (
         mpsc::Sender<WorkerToCoordinator>,
         tonic::Streaming<CoordinatorToWorker>,
@@ -2990,7 +3046,7 @@ mod tests {
                 speed_score,
                 rtt_ms: 0.0,
                 supports_tree_bundles: false,
-                supports_native_linking: false,
+                supports_native_linking,
             })),
         })
         .await
@@ -3011,6 +3067,31 @@ mod tests {
         }
 
         (tx, resp_stream)
+    }
+
+    async fn connect_mock_worker_opts(
+        ch: Channel,
+        worker_id: &str,
+        max_concurrent_jobs: u32,
+        speed_score: f64,
+        auto_install_toolchains: bool,
+        toolchains: Vec<ToolchainInfo>,
+        glibc_version: Option<GlibcVersion>,
+    ) -> (
+        mpsc::Sender<WorkerToCoordinator>,
+        tonic::Streaming<CoordinatorToWorker>,
+    ) {
+        connect_mock_worker_native(
+            ch,
+            worker_id,
+            max_concurrent_jobs,
+            speed_score,
+            auto_install_toolchains,
+            toolchains,
+            glibc_version,
+            false,
+        )
+        .await
     }
 
     async fn connect_mock_worker(
@@ -7127,5 +7208,581 @@ mod tests {
             execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
             other => panic!("expected Completed for prefer_remote_queue=true, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn dual_glibc_matching_assign_wait_queue_and_auto_install() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.queue_wait_ms = 2_000;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let g239 = GlibcVersion {
+            major: 2,
+            minor: 39,
+        };
+
+        let (w1_tx, mut w1_rx) = connect_mock_worker_native(
+            coord.channel.clone(),
+            "w1",
+            1,
+            10.0,
+            true,
+            vec![sample_toolchain()],
+            Some(g235),
+            true,
+        )
+        .await;
+        let (_w2_tx, mut w2_rx) = connect_mock_worker_native(
+            coord.channel.clone(),
+            "w2",
+            1,
+            20.0,
+            true,
+            vec![sample_toolchain()],
+            Some(g239),
+            true,
+        )
+        .await;
+        let (_w3_tx, mut w3_rx) = connect_mock_worker_native(
+            coord.channel.clone(),
+            "w3",
+            1,
+            30.0,
+            true,
+            vec![sample_toolchain()],
+            Some(g235),
+            false,
+        )
+        .await;
+        // Cross-host sysroot worker (glibc 2.35, supports_native_linking=true, but toolchain host_triple != target_triple)
+        let cross_host_tc = ToolchainInfo {
+            host_triple: "aarch64-apple-darwin".to_string(),
+            ..sample_toolchain()
+        };
+        let (_w4_tx, mut w4_rx) = connect_mock_worker_native(
+            coord.channel.clone(),
+            "w4-cross-host",
+            1,
+            40.0,
+            true,
+            vec![cross_host_tc],
+            Some(g235),
+            true,
+        )
+        .await;
+
+        let status = exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        let w1_sum = status.workers.iter().find(|w| w.worker_id == "w1").unwrap();
+        let w2_sum = status.workers.iter().find(|w| w.worker_id == "w2").unwrap();
+        let w3_sum = status.workers.iter().find(|w| w.worker_id == "w3").unwrap();
+        assert!(w1_sum.supports_native_linking);
+        assert!(w2_sum.supports_native_linking);
+        assert!(!w3_sum.supports_native_linking);
+
+        // 1. WORKER_NATIVE_LIBC with max_worker_glibc = 2.35 matches ONLY w1 (rejects w2=2.39 and w3=!native).
+        let mut req_max_235 = make_rs_request(&coord, b"fn main() {}", true);
+        req_max_235.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        req_max_235.link_mode = LinkMode::WorkerNativeLibc as i32;
+        req_max_235.max_worker_glibc = Some(g235);
+
+        let mut s_hold = exec.execute(req_max_235.clone()).await.unwrap().into_inner();
+        let j_hold = match tokio::time::timeout(Duration::from_secs(2), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on w1, got {other:?}"),
+        };
+
+        // 2. wait_queue: while w1 is busy, another max_worker_glibc = 2.35 request waits
+        // instead of matching idle w2 (2.39) or w3 (!supports_native_linking), then runs on w1.
+        let mut s_wait = exec.execute(req_max_235.clone()).await.unwrap().into_inner();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), w2_rx.message())
+                .await
+                .is_err(),
+            "w2 (glibc 2.39) must not receive max_worker_glibc=2.35 job"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), w3_rx.message())
+                .await
+                .is_err(),
+            "w3 (supports_native_linking=false) must not receive native-link job"
+        );
+
+        send_success_completion(&coord, &w1_tx, j_hold).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_hold).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let j_waited = match tokio::time::timeout(Duration::from_secs(2), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected queued job to wake and assign to w1, got {other:?}"),
+        };
+        send_success_completion(&coord, &w1_tx, j_waited).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_wait).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // 3. Dual-glibc bounds with deps/0/libpm.so:
+        //    - min=2.35, max=2.39 matches both w1 and w2 (never w3)
+        //    - min=2.39, max=2.39 matches ONLY w2
+        let so_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"\x7fELF-pm", Duration::from_secs(60))
+            .unwrap();
+        let mut req_dual = req_max_235.clone();
+        req_dual.input_manifest.push(InputFile {
+            canonical_path: "deps/0/libpm.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: so_digest,
+            symlink_target: String::new(),
+        });
+        req_dual.min_worker_glibc = Some(g235);
+        req_dual.max_worker_glibc = Some(g239);
+
+        let a1 = match coord.state.try_assign_job(&req_dual, None) {
+            AssignDecision::Assigned(a) => a,
+            other => panic!("expected first dual-glibc assign, got {other:?}"),
+        };
+        assert!(a1.worker_id == "w1" || a1.worker_id == "w2");
+        let a2 = match coord.state.try_assign_job(&req_dual, None) {
+            AssignDecision::Assigned(a) => a,
+            other => panic!("expected second dual-glibc assign, got {other:?}"),
+        };
+        assert!(a2.worker_id == "w1" || a2.worker_id == "w2");
+        assert_ne!(a1.worker_id, a2.worker_id);
+        assert!(matches!(
+            coord.state.try_assign_job(&req_dual, None),
+            AssignDecision::Busy
+        ));
+        coord
+            .state
+            .cancel_job(&a1.job_id, "test cleanup")
+            .await;
+        let rx1 = if a1.worker_id == "w1" {
+            &mut w1_rx
+        } else {
+            &mut w2_rx
+        };
+        assert!(matches!(
+            rx1.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::CancelJob(_))
+        ));
+
+        coord
+            .state
+            .cancel_job(&a2.job_id, "test cleanup")
+            .await;
+        let rx2 = if a2.worker_id == "w1" {
+            &mut w1_rx
+        } else {
+            &mut w2_rx
+        };
+        assert!(matches!(
+            rx2.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::CancelJob(_))
+        ));
+
+        req_dual.min_worker_glibc = Some(g239);
+        req_dual.max_worker_glibc = Some(g239);
+        let a_only_w2 = match coord.state.try_assign_job(&req_dual, None) {
+            AssignDecision::Assigned(a) => a,
+            other => panic!("expected min=2.39 max=2.39 assign on w2, got {other:?}"),
+        };
+        assert_eq!(a_only_w2.worker_id, "w2");
+        coord
+            .state
+            .cancel_job(&a_only_w2.job_id, "test cleanup")
+            .await;
+        assert!(matches!(
+            w2_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::CancelJob(_))
+        ));
+
+        // Fail-closed checks: missing max_worker_glibc, cross target, ClientVirtualSysroot, unknown i32.
+        let mut bad_no_max = req_max_235.clone();
+        bad_no_max.max_worker_glibc = None;
+        assert!(matches!(
+            coord.state.try_assign_job(&bad_no_max, None),
+            AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
+        ));
+
+        let mut bad_cross = req_max_235.clone();
+        bad_cross.target_triple = "aarch64-unknown-linux-gnu".to_string();
+        assert!(matches!(
+            coord.state.try_assign_job(&bad_cross, None),
+            AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
+        ));
+
+        let mut bad_sysroot = req_max_235.clone();
+        bad_sysroot.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        assert!(matches!(
+            coord.state.try_assign_job(&bad_sysroot, None),
+            AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
+        ));
+
+        let mut bad_unknown = req_max_235.clone();
+        bad_unknown.link_mode = 999;
+        assert!(matches!(
+            coord.state.try_assign_job(&bad_unknown, None),
+            AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
+        ));
+
+        // 4. auto_install_targets: missing commit_hash with max_worker_glibc=2.35 dispatches
+        //    InstallToolchain(requires_host_abi=true) ONLY to w1 (never w2 or w3).
+        let mut install_req = req_max_235.clone();
+        install_req.rustc_commit_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string();
+        let mut s_inst = exec.execute(install_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_inst).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+
+        let inst_msg = tokio::time::timeout(Duration::from_secs(2), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match inst_msg.msg {
+            Some(coordinator_to_worker::Msg::InstallToolchain(inst)) => {
+                assert!(inst.requires_host_abi);
+                assert_eq!(inst.host_triple, "x86_64-unknown-linux-gnu");
+                assert_eq!(inst.target_triple, "x86_64-unknown-linux-gnu");
+            }
+            other => panic!("expected InstallToolchain on w1, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), w2_rx.message())
+                .await
+                .is_err(),
+            "w2 must not receive InstallToolchain for max_worker_glibc=2.35"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), w3_rx.message())
+                .await
+                .is_err(),
+            "w3 must not receive InstallToolchain for WORKER_NATIVE_LIBC"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), w4_rx.message())
+                .await
+                .is_err(),
+            "w4 (cross-host toolchain) must not receive InstallToolchain for WORKER_NATIVE_LIBC"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_cache_verifies_linked_glibc_and_skips_linked_binaries() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let g239 = GlibcVersion {
+            major: 2,
+            minor: 39,
+        };
+
+        let (w_tx, mut w_rx) = connect_mock_worker_native(
+            coord.channel.clone(),
+            "w-ac",
+            1,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            Some(g239),
+            true,
+        )
+        .await;
+
+        let out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"\x7fELF-bin-out", Duration::from_secs(60))
+            .unwrap();
+
+        // 1. Linked bin (WORKER_NATIVE_LIBC, --crate-type bin, no_cache=false) is NEVER cached.
+        let mut linked_bin_req = make_rs_request(&coord, b"fn main() {}", false);
+        linked_bin_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__many_rusts__/src/main.rs".to_string(),
+        ];
+        linked_bin_req.link_mode = LinkMode::WorkerNativeLibc as i32;
+        linked_bin_req.max_worker_glibc = Some(g239);
+
+        for _ in 0..2 {
+            let mut s = exec.execute(linked_bin_req.clone()).await.unwrap().into_inner();
+            let aj = tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let job_id = match aj.msg {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+                other => panic!("expected AssignJob for linked_bin_req, got {other:?}"),
+            };
+            w_tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: out_digest.clone(),
+                            size_bytes: 12,
+                            is_executable: true,
+                        }],
+                        linked_glibc: Some(g239),
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                recv_terminal_event(&mut s).await,
+                execute_event::Event::Completed(r) if r.exit_code == 0
+            ));
+            assert_eq!(coord.state.action_cache.entry_count().unwrap(), 0);
+        }
+
+        // 2. Metadata-only bin (LINK_MODE_NONE, --crate-type bin, no_cache=false) IS cached.
+        let mut meta_bin_req = linked_bin_req.clone();
+        meta_bin_req.link_mode = LinkMode::None as i32;
+        meta_bin_req.max_worker_glibc = None;
+
+        let mut s_meta1 = exec.execute(meta_bin_req.clone()).await.unwrap().into_inner();
+        let aj_meta = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for meta_bin_req, got {other:?}"),
+        };
+        send_success_completion(&coord, &w_tx, aj_meta.job_id).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_meta1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert_eq!(coord.state.action_cache.entry_count().unwrap(), 1);
+
+        let mut s_meta2 = exec.execute(meta_bin_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_meta2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), w_rx.message())
+                .await
+                .is_err(),
+            "second LINK_MODE_NONE execution should hit ActionCache"
+        );
+
+        // 3. Cached proc-macro (linked_glibc = 2.39) misses for max_worker_glibc = 2.35
+        //    WITHOUT deleting the AC entry, and hits for max_worker_glibc = 2.39!
+        let mut pm_req = make_rs_request(&coord, b"pub fn pm() {}", false);
+        pm_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        pm_req.link_mode = LinkMode::WorkerNativeLibc as i32;
+        pm_req.max_worker_glibc = Some(g239);
+
+        let pm_key = compute_action_key(&pm_req);
+        let mut s_pm = exec.execute(pm_req.clone()).await.unwrap().into_inner();
+        let aj_pm = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for proc-macro, got {other:?}"),
+        };
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: aj_pm.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libpm.so".to_string(),
+                        digest: out_digest,
+                        size_bytes: 12,
+                        is_executable: true,
+                    }],
+                    linked_glibc: Some(g239),
+                }),
+                duration_ms: 5,
+                inline_outputs: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_pm).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert_eq!(coord.state.action_cache.entry_count().unwrap(), 2);
+
+        let miss_235 = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: pm_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: Some(g235),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !miss_235.hit,
+            "linked_glibc 2.39 must miss for max_worker_glibc 2.35"
+        );
+
+        let hit_239 = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: pm_key,
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: Some(g239),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            hit_239.hit,
+            "entry must NOT be deleted on 2.35 mismatch and must hit for 2.39"
+        );
+        assert_eq!(hit_239.result.unwrap().linked_glibc, Some(g239));
+    }
+
+    #[tokio::test]
+    async fn job_link_fallback_is_terminal_without_failover_retry() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let (w1_tx, mut w1_rx) = connect_mock_worker_native(
+            coord.channel.clone(),
+            "w1",
+            1,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            Some(g235),
+            true,
+        )
+        .await;
+        let (w2_tx, mut w2_rx) = connect_mock_worker_native(
+            coord.channel.clone(),
+            "w2",
+            1,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            Some(g235),
+            true,
+        )
+        .await;
+
+        let mut req = make_rs_request(&coord, b"fn main() {}", true);
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__many_rusts__/src/main.rs".to_string(),
+        ];
+        req.link_mode = LinkMode::WorkerNativeLibc as i32;
+        req.max_worker_glibc = Some(g235);
+
+        let mut stream = exec.execute(req).await.unwrap().into_inner();
+
+        let (chosen_tx, mut other_rx, job_id) = tokio::select! {
+            msg1 = w1_rx.message() => {
+                let aj = match msg1.unwrap().unwrap().msg {
+                    Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+                    other => panic!("expected AssignJob on w1, got {other:?}"),
+                };
+                (w1_tx, w2_rx, aj.job_id)
+            }
+            msg2 = w2_rx.message() => {
+                let aj = match msg2.unwrap().unwrap().msg {
+                    Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+                    other => panic!("expected AssignJob on w2, got {other:?}"),
+                };
+                (w2_tx, w1_rx, aj.job_id)
+            }
+        };
+
+        chosen_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobLinkFallback(JobLinkFallback {
+                    job_id,
+                    reason: "disallowed DT_NEEDED: libssl.so.3".to_string(),
+                    missing_native_libs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::LinkFallback(fb) => {
+                assert_eq!(fb.reason, "disallowed DT_NEEDED: libssl.so.3");
+                assert!(fb.missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback terminal event, got {other:?}"),
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), other_rx.message())
+                .await
+                .is_err(),
+            "second eligible worker must receive 0 AssignJobs after JobLinkFallback"
+        );
     }
 }

@@ -55,6 +55,10 @@ pub enum JobEvent {
     },
     ShardCompleted(ShardCompleted),
     ShardCompileError(ShardCompileError),
+    LinkFallback {
+        reason: String,
+        missing_native_libs: Vec<String>,
+    },
     Failed(String),
 }
 
@@ -111,6 +115,7 @@ struct WorkerSessionEntry {
     last_rtt_ms: f64,
     auto_install_toolchains: bool,
     supports_tree_bundles: bool,
+    supports_native_linking: bool,
     last_heartbeat: Instant,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -137,7 +142,9 @@ struct QueuedWaiter {
     host_triple: String,
     llvm_version: String,
     target_triple: String,
-    client_glibc: Option<GlibcVersion>,
+    min_worker_glibc: Option<GlibcVersion>,
+    max_worker_glibc: Option<GlibcVersion>,
+    link_mode: i32,
     needs_glibc: bool,
     requires_host_abi: bool,
     requires_tree_bundles: bool,
@@ -304,7 +311,9 @@ impl CoordinatorState {
                 host_triple: req.host_triple.clone(),
                 llvm_version: req.llvm_version.clone(),
                 target_triple: req.target_triple.clone(),
-                client_glibc: req.client_glibc,
+                min_worker_glibc: req.min_worker_glibc.or(req.client_glibc),
+                max_worker_glibc: req.max_worker_glibc,
+                link_mode: req.link_mode,
                 needs_glibc,
                 requires_host_abi,
                 requires_tree_bundles,
@@ -354,6 +363,7 @@ impl CoordinatorState {
                 last_rtt_ms,
                 auto_install_toolchains: reg.auto_install_toolchains,
                 supports_tree_bundles: reg.supports_tree_bundles,
+                supports_native_linking: reg.supports_native_linking,
                 last_heartbeat: Instant::now(),
                 tx,
                 shutdown_tx: Some(shutdown_tx),
@@ -653,6 +663,7 @@ impl CoordinatorState {
             } = &mut *inner;
             auto_install_history
                 .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
+            let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
             for w in workers.values() {
                 if !w.auto_install_toolchains {
                     continue;
@@ -660,8 +671,31 @@ impl CoordinatorState {
                 if requires_tree_bundles && !w.supports_tree_bundles {
                     continue;
                 }
-                if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), req.client_glibc.as_ref()) {
+                if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc) {
                     continue;
+                }
+                match crate::proto::LinkMode::try_from(req.link_mode) {
+                    Ok(crate::proto::LinkMode::None) => {}
+                    Ok(crate::proto::LinkMode::WorkerNativeLibc) => {
+                        if !w.supports_native_linking
+                            || req.target_triple != req.host_triple
+                            || !glibc_at_most(
+                                w.glibc_version.as_ref(),
+                                req.max_worker_glibc.as_ref(),
+                            )
+                        {
+                            continue;
+                        }
+                        if !w.toolchains.is_empty()
+                            && !w
+                                .toolchains
+                                .iter()
+                                .any(|tc| tc.host_triple == req.target_triple)
+                        {
+                            continue;
+                        }
+                    }
+                    Ok(crate::proto::LinkMode::ClientVirtualSysroot) | Err(_) => continue,
                 }
                 if requires_host_abi
                     && !w.toolchains.is_empty()
@@ -1001,7 +1035,7 @@ impl CoordinatorState {
                         .unwrap_or(u64::MAX),
                     rtt_ms: w.last_rtt_ms,
                     supports_tree_bundles: w.supports_tree_bundles,
-                    supports_native_linking: false,
+                    supports_native_linking: w.supports_native_linking,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -1261,6 +1295,13 @@ fn glibc_at_least(worker: Option<&GlibcVersion>, client: Option<&GlibcVersion>) 
     }
 }
 
+fn glibc_at_most(worker: Option<&GlibcVersion>, max_glibc: Option<&GlibcVersion>) -> bool {
+    match (worker, max_glibc) {
+        (Some(w), Some(m)) => (w.major, w.minor) <= (m.major, m.minor),
+        _ => false,
+    }
+}
+
 fn worker_slot_rank(w: &WorkerSessionEntry) -> (f64, usize) {
     let max_jobs = w.max_concurrent_jobs.max(1) as usize;
     let free = max_jobs.saturating_sub(w.active_jobs.len());
@@ -1283,7 +1324,9 @@ fn worker_matches_spec(
     host_triple: &str,
     llvm_version: &str,
     target_triple: &str,
-    client_glibc: Option<&GlibcVersion>,
+    min_worker_glibc: Option<&GlibcVersion>,
+    max_worker_glibc: Option<&GlibcVersion>,
+    link_mode: i32,
     needs_glibc: bool,
     requires_host_abi: bool,
     requires_tree_bundles: bool,
@@ -1298,14 +1341,32 @@ fn worker_matches_spec(
     if rustc_commit_hash == "unknown" || rustc_commit_hash.is_empty() {
         return false;
     }
-    if needs_glibc && !glibc_at_least(worker.glibc_version.as_ref(), client_glibc) {
+    if needs_glibc && !glibc_at_least(worker.glibc_version.as_ref(), min_worker_glibc) {
         return false;
     }
+    let parsed_link_mode = match crate::proto::LinkMode::try_from(link_mode) {
+        Ok(crate::proto::LinkMode::None) => crate::proto::LinkMode::None,
+        Ok(crate::proto::LinkMode::WorkerNativeLibc) => {
+            if !worker.supports_native_linking {
+                return false;
+            }
+            if target_triple != host_triple {
+                return false;
+            }
+            if !glibc_at_most(worker.glibc_version.as_ref(), max_worker_glibc) {
+                return false;
+            }
+            crate::proto::LinkMode::WorkerNativeLibc
+        }
+        Ok(crate::proto::LinkMode::ClientVirtualSysroot) | Err(_) => return false,
+    };
     worker.toolchains.iter().any(|tc| {
         tc.commit_hash != "unknown"
             && tc.rustc_release == rustc_release
             && tc.commit_hash == rustc_commit_hash
             && (!requires_host_abi || tc.host_triple == host_triple)
+            && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
+                || tc.host_triple == target_triple)
             && tc.llvm_version == llvm_version
             && tc.target_triples.iter().any(|t| t == target_triple)
             && (!require_cgu_sharding || tc.cgu_sharding_supported)
@@ -1320,6 +1381,7 @@ fn matches_requirements(
     requires_tree_bundles: bool,
     require_cgu_sharding: bool,
 ) -> bool {
+    let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
     worker_matches_spec(
         worker,
         &req.rustc_release,
@@ -1327,7 +1389,9 @@ fn matches_requirements(
         &req.host_triple,
         &req.llvm_version,
         &req.target_triple,
-        req.client_glibc.as_ref(),
+        effective_min_glibc,
+        req.max_worker_glibc.as_ref(),
+        req.link_mode,
         needs_glibc,
         requires_host_abi,
         requires_tree_bundles,
@@ -1347,7 +1411,9 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             &waiter.host_triple,
             &waiter.llvm_version,
             &waiter.target_triple,
-            waiter.client_glibc.as_ref(),
+            waiter.min_worker_glibc.as_ref(),
+            waiter.max_worker_glibc.as_ref(),
+            waiter.link_mode,
             waiter.needs_glibc,
             waiter.requires_host_abi,
             waiter.requires_tree_bundles,
