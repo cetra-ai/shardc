@@ -1,0 +1,1239 @@
+use std::fs::{self, FileTimes};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use many_rusts::cas::CasBlobKey;
+use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
+use many_rusts::config::Config;
+use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use many_rusts::proto::execution_service_client::ExecutionServiceClient;
+use many_rusts::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
+use many_rusts::stub::{STUB_FILE_LEN, StubMetadata, read_stub_file};
+use many_rusts::worker::run_worker_with_shutdown;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tonic::transport::{Channel, Endpoint};
+use walkdir::WalkDir;
+
+const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+
+const SANITIZED_ENV_VARS: &[&str] = &[
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_INCREMENTAL",
+    "CARGO_BUILD_INCREMENTAL",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_TARGET",
+    "CARGO_BUILD_JOBS",
+    "MANY_RUSTS_DISABLE",
+    "MANY_RUSTS_NO_CACHE",
+    "MANY_RUSTS_CONFIG",
+    "MANY_RUSTS_WRAPPER_MODE",
+    "MANY_RUSTS_COLOCATED_WORKER",
+    "MANY_RUSTS_MAX_LOCAL_JOBS",
+    "MANY_RUSTS_MAX_CARGO_JOBS",
+    "MANY_RUSTS_HEDGE_DELAY_MS",
+    "MANY_RUSTS_COORDINATOR",
+    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
+    "MANY_RUSTS_WORKER_MAX_JOBS",
+    "MANY_RUSTS_WORKER_AUTO_INSTALL",
+    "MANY_RUSTS_WORKER_ID",
+    "MANY_RUSTS_DATA_DIR",
+    "MANY_RUSTS_DAEMON_SOCKET",
+    "MANY_RUSTS_BWOB",
+    "RUSTDOC",
+    "MANY_RUSTS_REAL_RUSTDOC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC",
+    "MAKEFLAGS",
+    "CARGO_MAKEFLAGS",
+    "MFLAGS",
+    "CARGO_MANIFEST_DIR",
+    "OUT_DIR",
+];
+
+fn send_sync_daemon_shutdown(socket_path: &Path) {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket_path) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let Ok(payload) = serde_json::to_vec(&DaemonRequest::Shutdown) else {
+        return;
+    };
+    let Ok(len) = u32::try_from(payload.len()) else {
+        return;
+    };
+    if stream.write_all(&len.to_be_bytes()).is_err() {
+        return;
+    }
+    if stream.write_all(&payload).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+    let mut ack = [0u8; 64];
+    let _ = stream.read(&mut ack);
+}
+
+struct ClientTestEnv {
+    _client_dir: TempDir,
+    client_data_dir: PathBuf,
+    daemon_socket: PathBuf,
+    xdg_config_home: PathBuf,
+    cargo_home: PathBuf,
+    pin_stable_toolchain: bool,
+}
+
+impl Drop for ClientTestEnv {
+    fn drop(&mut self) {
+        send_sync_daemon_shutdown(&self.daemon_socket);
+    }
+}
+
+impl ClientTestEnv {
+    async fn new() -> Self {
+        let client_dir = TempDir::new().unwrap();
+        let client_data_dir = client_dir.path().join("data");
+        let daemon_socket = client_dir.path().join("daemon.sock");
+        let xdg_config_home = client_dir.path().join("xdg_config");
+        let cargo_home = client_dir.path().join("cargo_home");
+        fs::create_dir_all(&client_data_dir).unwrap();
+        fs::create_dir_all(&xdg_config_home).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+
+        let pin_stable_toolchain = Command::new("rustup")
+            .args(["which", "--toolchain", "stable", "rustc"])
+            .output()
+            .await
+            .is_ok_and(|out| out.status.success());
+
+        Self {
+            _client_dir: client_dir,
+            client_data_dir,
+            daemon_socket,
+            xdg_config_home,
+            cargo_home,
+            pin_stable_toolchain,
+        }
+    }
+
+    /// Builds a `many-rusts` command with sanitized environment, default-on BwoB
+    /// (does NOT set `MANY_RUSTS_BWOB=0`), and `MANY_RUSTS_COLOCATED_WORKER=1`.
+    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(MANY_RUSTS_BIN);
+        cmd.current_dir(cwd).args(args);
+        for key in SANITIZED_ENV_VARS {
+            cmd.env_remove(key);
+        }
+        cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
+            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
+            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+            .env("XDG_CONFIG_HOME", &self.xdg_config_home)
+            .env("CARGO_HOME", &self.cargo_home);
+        if self.pin_stable_toolchain {
+            cmd.env("RUSTUP_TOOLCHAIN", "stable");
+        }
+        cmd
+    }
+
+    async fn shutdown_daemon(&self) {
+        let _ = DaemonClient::for_socket(&self.daemon_socket)
+            .shutdown()
+            .await;
+    }
+}
+
+struct TestCoordinator {
+    _coord_dir: TempDir,
+    state: Arc<CoordinatorState>,
+    coord_url: String,
+    exec_client: ExecutionServiceClient<Channel>,
+    coord_task: JoinHandle<()>,
+}
+
+impl Drop for TestCoordinator {
+    fn drop(&mut self) {
+        self.coord_task.abort();
+    }
+}
+
+impl TestCoordinator {
+    async fn start() -> Self {
+        let coord_dir = TempDir::new().unwrap();
+        let coord_cfg = Config {
+            data_dir: Some(coord_dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+
+        let server_state = Arc::clone(&state);
+        let coord_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, server_state).await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .unwrap();
+        let exec_client = ExecutionServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        Self {
+            _coord_dir: coord_dir,
+            state,
+            coord_url,
+            exec_client,
+            coord_task,
+        }
+    }
+
+    async fn status(&mut self) -> ClusterStatus {
+        self.exec_client
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .expect("get_cluster_status failed")
+            .into_inner()
+    }
+
+    async fn wait_for_worker_count(&mut self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = self.status().await;
+            if st.workers.len() == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} worker(s), saw {}",
+                st.workers.len()
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+struct WritableTempDir(TempDir);
+
+impl WritableTempDir {
+    fn new() -> Self {
+        Self(TempDir::new().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for WritableTempDir {
+    fn drop(&mut self) {
+        for entry in WalkDir::new(self.0.path())
+            .follow_links(false)
+            .contents_first(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_dir()
+                && let Ok(meta) = entry.metadata()
+            {
+                let mode = meta.permissions().mode();
+                if (mode & 0o700) != 0o700 {
+                    let _ = fs::set_permissions(
+                        entry.path(),
+                        fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct RealWorkerHandle {
+    _owned_dir: WritableTempDir,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Drop for RealWorkerHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl RealWorkerHandle {
+    fn spawn(coord_url: &str, worker_id: Option<&str>, max_concurrent_jobs: u32) -> Self {
+        let owned = WritableTempDir::new();
+        let data_dir = owned.path().to_path_buf();
+
+        let mut worker_cfg = Config {
+            data_dir: Some(data_dir),
+            ..Config::default()
+        };
+        worker_cfg.worker.coordinator_url = coord_url.to_string();
+        worker_cfg.worker.worker_id = worker_id.map(ToString::to_string);
+        worker_cfg.worker.max_concurrent_jobs = max_concurrent_jobs;
+        worker_cfg.worker.allow_root = true;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task =
+            tokio::spawn(async move { run_worker_with_shutdown(&worker_cfg, shutdown_rx).await });
+
+        Self {
+            _owned_dir: owned,
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.task.take() {
+            handle
+                .await
+                .expect("real worker task panicked")
+                .expect("real worker exited with error");
+        }
+    }
+}
+
+fn write_file(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+fn assert_output_ok(out: &Output, context: &str) {
+    assert!(
+        out.status.success(),
+        "{context} failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+async fn run_binary_stdout(bin_path: &Path) -> String {
+    let out = Command::new(bin_path)
+        .output()
+        .await
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", bin_path.display()));
+    assert_output_ok(&out, &format!("running {}", bin_path.display()));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Finds `lib<crate_name>-*.<ext>` artifacts under `profile_dir` across both
+/// pre-1.100 (`<profile>/deps/`) and Cargo >= 1.100 (`<profile>/build/<crate>/<hash>/out/`) layouts.
+fn find_crate_artifacts(profile_dir: &Path, crate_name: &str, ext: &str) -> Vec<PathBuf> {
+    let prefix = format!("lib{crate_name}-");
+    let suffix = format!(".{ext}");
+    let mut found = Vec::new();
+    for entry in WalkDir::new(profile_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if entry.file_type().is_file()
+            && let Some(name) = entry.file_name().to_str()
+            && name.starts_with(&prefix)
+            && name.ends_with(&suffix)
+        {
+            found.push(entry.into_path());
+        }
+    }
+    found.sort();
+    found
+}
+
+fn assert_is_stub(path: &Path) -> StubMetadata {
+    let meta = fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("stat {} failed: {e}", path.display()));
+    assert_eq!(
+        meta.len(),
+        STUB_FILE_LEN as u64,
+        "expected {STUB_FILE_LEN}-byte MRSTUB01 stub at {}, got {} bytes",
+        path.display(),
+        meta.len()
+    );
+    read_stub_file(path)
+        .unwrap_or_else(|e| panic!("read_stub_file({}) failed: {e}", path.display()))
+        .unwrap_or_else(|| panic!("expected valid MRSTUB01 stub at {}", path.display()))
+}
+
+fn assert_is_real_artifact(path: &Path) {
+    let meta = fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("stat {} failed: {e}", path.display()));
+    assert!(
+        meta.len() > STUB_FILE_LEN as u64,
+        "expected hydrated/real artifact (> {STUB_FILE_LEN} bytes) at {}, got {} bytes",
+        path.display(),
+        meta.len()
+    );
+    assert!(
+        read_stub_file(path)
+            .unwrap_or_else(|e| panic!("read_stub_file({}) failed: {e}", path.display()))
+            .is_none(),
+        "expected real non-stub bytes at {}",
+        path.display()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t1"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crate_a\", \"crate_b\", \"app_bin\", \"crate_unused_lib\"]\n",
+    );
+    write_file(
+        &ws.path().join("crate_a/Cargo.toml"),
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("crate_a/src/lib.rs"),
+        "pub fn base_val() -> i32 { 21 }\n",
+    );
+    write_file(
+        &ws.path().join("crate_b/Cargo.toml"),
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_a = { path = \"../crate_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("crate_b/src/lib.rs"),
+        "pub fn doubled() -> i32 { crate_a::base_val() * 2 }\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncrate_b = { path = \"../crate_b\" }\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/src/main.rs"),
+        "fn main() { println!(\"bwob-ok:{}\", crate_b::doubled()); }\n",
+    );
+    write_file(
+        &ws.path().join("crate_unused_lib/Cargo.toml"),
+        "[package]\nname = \"crate_unused_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("crate_unused_lib/src/lib.rs"),
+        "pub fn unused_fn() -> &'static str { \"unused-ok\" }\n",
+    );
+
+    let cfg_path = ws.path().join("many-rusts.toml");
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    // 1. Default-on BwoB build (no --bwob flag): isolates into target/bwob.
+    let out1 = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out1, "default-on BwoB cargo build --release");
+
+    let bwob_bin = ws.path().join("target/bwob/release/app_bin");
+    assert!(bwob_bin.is_file(), "expected binary at {}", bwob_bin.display());
+    assert!(
+        !ws.path().join("target/release").exists(),
+        "target/release must NOT exist when default BwoB target isolation is active"
+    );
+    assert_eq!(run_binary_stdout(&bwob_bin).await, "bwob-ok:42");
+
+    let bwob_profile = ws.path().join("target/bwob/release");
+    let unused_rlibs = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rlib");
+    let unused_rmetas = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rmeta");
+    assert!(
+        !unused_rlibs.is_empty() && !unused_rmetas.is_empty(),
+        "expected crate_unused_lib .rlib and .rmeta in {}",
+        bwob_profile.display()
+    );
+    for p in unused_rlibs.iter().chain(unused_rmetas.iter()) {
+        assert_is_stub(p);
+    }
+
+    let crate_a_rlibs = find_crate_artifacts(&bwob_profile, "crate_a", "rlib");
+    let crate_b_rlibs = find_crate_artifacts(&bwob_profile, "crate_b", "rlib");
+    assert!(!crate_a_rlibs.is_empty() && !crate_b_rlibs.is_empty());
+    for p in crate_a_rlibs.iter().chain(crate_b_rlibs.iter()) {
+        assert_is_real_artifact(p);
+    }
+
+    // 2. Second build must perform zero recompilations (preserved mtime keeps Cargo fingerprints).
+    let out2 = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out2, "second BwoB cargo build --release");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !stderr2.contains("Compiling "),
+        "expected zero recompilations on second BwoB build, got stderr:\n{stderr2}"
+    );
+
+    // 3. Explicit --no-bwob builds into target/release with real (non-stub) .rlib files.
+    let out3 = env
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "--no-bwob", "cargo", "build", "--release"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out3, "--no-bwob cargo build --release");
+
+    let non_bwob_bin = ws.path().join("target/release/app_bin");
+    assert!(non_bwob_bin.is_file());
+    assert_eq!(run_binary_stdout(&non_bwob_bin).await, "bwob-ok:42");
+
+    let non_bwob_profile = ws.path().join("target/release");
+    let non_bwob_unused_rlibs = find_crate_artifacts(&non_bwob_profile, "crate_unused_lib", "rlib");
+    assert!(!non_bwob_unused_rlibs.is_empty());
+    for p in &non_bwob_unused_rlibs {
+        assert_is_real_artifact(p);
+    }
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t2"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env1 = ClientTestEnv::new().await;
+    let env2 = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\"]\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/src/lib.rs"),
+        "pub fn alpha() -> u32 { 17 }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/src/lib.rs"),
+        "pub fn beta() -> u32 { lib_a::alpha() + 25 }\n",
+    );
+
+    let cfg_path = ws.path().join("many-rusts.toml");
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    // Client 1: cold default-on BwoB build into target/bwob.
+    let out1 = env1
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "--lib"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out1, "Client 1 BwoB cargo build --release --lib");
+
+    let bwob_profile = ws.path().join("target/bwob/release");
+    let lib_a_stubs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
+    let lib_b_stubs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
+    assert!(!lib_a_stubs.is_empty() && !lib_b_stubs.is_empty());
+    for p in lib_a_stubs.iter().chain(lib_b_stubs.iter()) {
+        assert_is_stub(p);
+    }
+
+    let st1 = coord.status().await;
+    assert!(
+        st1.action_cache_entries >= 2,
+        "expected >= 2 AC entries after Client 1 BwoB build, got {}",
+        st1.action_cache_entries
+    );
+
+    // Client 2: separate client data_dir/daemon_socket running --no-bwob into target/release.
+    let out2 = env2
+        .many_rusts_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_arg,
+                "--no-bwob",
+                "cargo",
+                "build",
+                "--release",
+                "--lib",
+            ],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out2, "Client 2 --no-bwob cargo build --release --lib");
+
+    let st2 = coord.status().await;
+    assert!(
+        st2.action_cache_hits >= st1.action_cache_hits + 2,
+        "expected >= 2 AC hits from Client 2 (before={}, after={})",
+        st1.action_cache_hits,
+        st2.action_cache_hits
+    );
+    assert_eq!(
+        st2.action_cache_misses, st1.action_cache_misses,
+        "expected 0 new AC misses on Client 2 build (before={}, after={})",
+        st1.action_cache_misses, st2.action_cache_misses
+    );
+
+    let non_bwob_profile = ws.path().join("target/release");
+    let lib_a_real = find_crate_artifacts(&non_bwob_profile, "lib_a", "rlib");
+    let lib_b_real = find_crate_artifacts(&non_bwob_profile, "lib_b", "rlib");
+    assert!(!lib_a_real.is_empty() && !lib_b_real.is_empty());
+    for p in lib_a_real.iter().chain(lib_b_real.iter()) {
+        assert_is_real_artifact(p);
+    }
+
+    env1.shutdown_daemon().await;
+    env2.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_bwob_cargo_check_clippy_doc_and_doctests() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t3"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    // ext_lib_a and ext_lib_b are non-workspace path dependencies excluded from workspace members.
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_c\"]\nexclude = [\"ext_lib_a\", \"ext_lib_b\"]\n",
+    );
+    write_file(
+        &ws.path().join("ext_lib_a/Cargo.toml"),
+        "[package]\nname = \"ext_lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("ext_lib_a/src/lib.rs"),
+        "pub fn base() -> i32 { 19 }\n",
+    );
+    write_file(
+        &ws.path().join("ext_lib_b/Cargo.toml"),
+        "[package]\nname = \"ext_lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_lib_a = { path = \"../ext_lib_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("ext_lib_b/src/lib.rs"),
+        "pub fn compute() -> i32 { ext_lib_a::base() + 23 }\n",
+    );
+    write_file(
+        &ws.path().join("lib_c/Cargo.toml"),
+        "[package]\nname = \"lib_c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_lib_b = { path = \"../ext_lib_b\" }\n",
+    );
+    write_file(
+        &ws.path().join("lib_c/src/lib.rs"),
+        r#"/// Computes the combined value from `ext_lib_b` and `ext_lib_a`.
+///
+/// ```
+/// assert_eq!(lib_c::compute(), 42);
+/// ```
+pub fn compute() -> i32 {
+    ext_lib_b::compute()
+}
+"#,
+    );
+
+    let cfg_path = ws.path().join("many-rusts.toml");
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let bwob_debug_profile = ws.path().join("target/bwob/debug");
+
+    // Step A: cargo check produces MRSTUB01 .rmeta stubs for ext_lib_a and ext_lib_b.
+    let check_out = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "check"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&check_out, "many-rusts cargo check");
+
+    let ext_a_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rmeta");
+    let ext_b_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rmeta");
+    assert!(!ext_a_rmetas.is_empty() && !ext_b_rmetas.is_empty());
+    for p in ext_a_rmetas.iter().chain(ext_b_rmetas.iter()) {
+        assert_is_stub(p);
+    }
+
+    // Step B: cargo doc --no-deps while ext_lib_a and ext_lib_b .rmetas are still stubs.
+    let doc_out = env
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "doc", "--no-deps"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&doc_out, "many-rusts cargo doc --no-deps");
+
+    for p in ext_a_rmetas.iter().chain(ext_b_rmetas.iter()) {
+        assert_is_real_artifact(p);
+    }
+
+    // Step C: cargo test --doc exercises rustdoc --test linking hydration (including transitive ext_lib_a).
+    let doctest_out = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "test", "--doc"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&doctest_out, "many-rusts cargo test --doc");
+    let doctest_stdout = String::from_utf8_lossy(&doctest_out.stdout);
+    assert!(
+        doctest_stdout.contains("1 passed"),
+        "expected doctest '1 passed' in stdout:\n{doctest_stdout}"
+    );
+
+    let ext_a_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rlib");
+    let ext_b_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rlib");
+    let lib_c_rlibs = find_crate_artifacts(&bwob_debug_profile, "lib_c", "rlib");
+    assert!(
+        !ext_a_rlibs.is_empty() && !ext_b_rlibs.is_empty() && !lib_c_rlibs.is_empty(),
+        "expected .rlib artifacts after doctest"
+    );
+    for p in ext_a_rlibs
+        .iter()
+        .chain(ext_b_rlibs.iter())
+        .chain(lib_c_rlibs.iter())
+    {
+        assert_is_real_artifact(p);
+    }
+
+    // Step D: cargo clippy if clippy-driver is installed on the host toolchain.
+    let mut clippy_ver_cmd = Command::new("cargo");
+    clippy_ver_cmd.args(["clippy", "--version"]);
+    if env.pin_stable_toolchain {
+        clippy_ver_cmd.env("RUSTUP_TOOLCHAIN", "stable");
+    }
+    let has_clippy = clippy_ver_cmd
+        .output()
+        .await
+        .is_ok_and(|out| out.status.success());
+
+    if has_clippy {
+        let clean_out = env
+            .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "clean"])
+            .output()
+            .await
+            .unwrap();
+        assert_output_ok(&clean_out, "many-rusts cargo clean before clippy");
+
+        let clippy_out = env
+            .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "clippy"])
+            .output()
+            .await
+            .unwrap();
+        assert_output_ok(&clippy_out, "many-rusts cargo clippy");
+
+        let clippy_ext_a_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rmeta");
+        let clippy_ext_b_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rmeta");
+        assert!(
+            !clippy_ext_a_rmetas.is_empty() && !clippy_ext_b_rmetas.is_empty(),
+            "expected ext_lib_a/ext_lib_b .rmeta files after cargo clippy"
+        );
+        for p in clippy_ext_a_rmetas
+            .iter()
+            .chain(clippy_ext_b_rmetas.iter())
+        {
+            assert_is_real_artifact(p);
+        }
+    }
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_bwob_many_rusts_hydrate_materializes_all_stubs_preserving_mtime() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t4"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\"]\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/src/lib.rs"),
+        "pub fn seed() -> i32 { 11 }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/src/lib.rs"),
+        "pub fn value() -> i32 { lib_a::seed() * 3 }\n",
+    );
+
+    let cfg_path = ws.path().join("many-rusts.toml");
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let build_out = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&build_out, "cargo build --lib before hydrate");
+
+    let bwob_root = ws.path().join("target/bwob");
+    let mut stub_paths = Vec::new();
+    for entry in WalkDir::new(&bwob_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if entry.file_type().is_file()
+            && read_stub_file(entry.path()).ok().flatten().is_some()
+        {
+            stub_paths.push(entry.into_path());
+        }
+    }
+    stub_paths.sort();
+    assert!(
+        stub_paths.len() >= 4,
+        "expected at least 4 MRSTUB01 stubs (.rlib/.rmeta for lib_a & lib_b), found {}: {:?}",
+        stub_paths.len(),
+        stub_paths
+    );
+
+    // Compute target mtime first so hardlinked top-level/deps files are not backdated twice.
+    let target_mtimes: Vec<(PathBuf, SystemTime)> = stub_paths
+        .iter()
+        .map(|p| {
+            let orig = fs::metadata(p).unwrap().modified().unwrap();
+            (p.clone(), orig - Duration::from_secs(60))
+        })
+        .collect();
+
+    for (p, backdated) in &target_mtimes {
+        let f = fs::File::options().write(true).open(p).unwrap();
+        f.set_times(FileTimes::new().set_modified(*backdated))
+            .unwrap();
+    }
+
+    let recorded_mtimes: Vec<(PathBuf, SystemTime)> = stub_paths
+        .iter()
+        .map(|p| (p.clone(), fs::metadata(p).unwrap().modified().unwrap()))
+        .collect();
+
+    // Run `many-rusts hydrate` with NO [path] argument (auto-discovers target/bwob).
+    let hydrate_out = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "hydrate"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&hydrate_out, "many-rusts hydrate");
+
+    // Zero MRSTUB01 stubs must remain anywhere under target/bwob/.
+    for entry in WalkDir::new(&bwob_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if entry.file_type().is_file() {
+            assert!(
+                read_stub_file(entry.path()).unwrap().is_none(),
+                "stub remained after hydrate: {}",
+                entry.path().display()
+            );
+        }
+    }
+
+    // Verify every previously stubbed file is materialized and kept its exact backdated mtime.
+    for (p, expected_mtime) in &recorded_mtimes {
+        assert_is_real_artifact(p);
+        let actual_mtime = fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(
+            actual_mtime,
+            *expected_mtime,
+            "hydration altered mtime for {}",
+            p.display()
+        );
+    }
+
+    // Follow-up cargo build --lib must do zero recompilations.
+    let rebuild_out = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&rebuild_out, "follow-up cargo build --lib after hydrate");
+    let rebuild_stderr = String::from_utf8_lossy(&rebuild_out.stderr);
+    assert!(
+        !rebuild_stderr.contains("Compiling "),
+        "expected zero recompilations after mtime-preserving hydrate, got stderr:\n{rebuild_stderr}"
+    );
+
+    // Shut down daemon, worker, and coordinator completely, then link offline with plain rustc.
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+    drop(coord);
+
+    let offline_dir = TempDir::new().unwrap();
+    let main_rs = offline_dir.path().join("main.rs");
+    let out_bin = offline_dir.path().join("offline_app");
+    write_file(
+        &main_rs,
+        "fn main() { println!(\"offline:{}\", lib_b::value()); }\n",
+    );
+
+    let bwob_debug = ws.path().join("target/bwob/debug");
+    let lib_b_rlib = bwob_debug.join("liblib_b.rlib");
+    let lib_a_rlibs = find_crate_artifacts(&bwob_debug, "lib_a", "rlib");
+    assert!(!lib_a_rlibs.is_empty());
+
+    let mut rustc_cmd = Command::new("rustc");
+    rustc_cmd
+        .current_dir(offline_dir.path())
+        .args(["--edition", "2021"])
+        .arg("--extern")
+        .arg(format!("lib_b={}", lib_b_rlib.display()));
+    let mut dep_dirs = vec![bwob_debug.join("deps")];
+    for rlib in &lib_a_rlibs {
+        if let Some(parent) = rlib.parent() {
+            let p = parent.to_path_buf();
+            if !dep_dirs.contains(&p) {
+                dep_dirs.push(p);
+            }
+        }
+    }
+    for dir in &dep_dirs {
+        if dir.is_dir() {
+            rustc_cmd
+                .arg("-L")
+                .arg(format!("dependency={}", dir.display()));
+        }
+    }
+    rustc_cmd.arg("-o").arg(&out_bin).arg(&main_rs);
+    for key in SANITIZED_ENV_VARS {
+        rustc_cmd.env_remove(key);
+    }
+    rustc_cmd.env("MANY_RUSTS_COORDINATOR", "http://127.0.0.1:1");
+    if env.pin_stable_toolchain {
+        rustc_cmd.env("RUSTUP_TOOLCHAIN", "stable");
+    }
+
+    let rustc_out = rustc_cmd.output().await.unwrap();
+    assert_output_ok(&rustc_out, "offline plain rustc link against hydrated artifacts");
+    assert_eq!(run_binary_stdout(&out_bin).await, "offline:33");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
+    let mut coord = TestCoordinator::start().await;
+    let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t5"), 2);
+    coord.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\"]\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/src/lib.rs"),
+        "pub fn part() -> i32 { 7 }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/src/lib.rs"),
+        "pub fn whole() -> i32 { lib_a::part() * 6 }\n",
+    );
+
+    // Step 1: Compile lib_a with colocated_worker=1 and hedge=0 so lib_a is remotely built as stubs.
+    let cfg_step1 = ws.path().join("cfg_step1.toml");
+    write_file(
+        &cfg_step1,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nspeculative_hedge_delay_ms = 0\n",
+            coord.coord_url
+        ),
+    );
+    let out_a = env
+        .many_rusts_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_step1.to_str().unwrap(),
+                "cargo",
+                "build",
+                "--release",
+                "-p",
+                "lib_a",
+            ],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out_a, "step 1 build lib_a as stubs");
+
+    let bwob_profile = ws.path().join("target/bwob/release");
+    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
+    assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
+    for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
+        assert_is_stub(p);
+    }
+
+    // Step 2: Compile lib_b with colocated_worker=false (MANY_RUSTS_COLOCATED_WORKER=0) and aggressive hedge=10ms.
+    let cfg_step2 = ws.path().join("cfg_step2.toml");
+    write_file(
+        &cfg_step2,
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nspeculative_hedge_delay_ms = 10\n",
+            coord.coord_url
+        ),
+    );
+    let out_b = env
+        .many_rusts_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_step2.to_str().unwrap(),
+                "cargo",
+                "build",
+                "--release",
+                "-p",
+                "lib_b",
+            ],
+        )
+        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out_b, "step 2 build lib_b with aggressive hedge suppressed");
+
+    // lib_b was built remotely as a stub, and lib_a's .rlib/.rmeta remain unhydrated stubs.
+    let lib_b_rlibs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
+    let lib_b_rmetas = find_crate_artifacts(&bwob_profile, "lib_b", "rmeta");
+    assert!(!lib_b_rlibs.is_empty() && !lib_b_rmetas.is_empty());
+    for p in lib_b_rlibs.iter().chain(lib_b_rmetas.iter()) {
+        assert_is_stub(p);
+    }
+    for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
+        assert_is_stub(p);
+    }
+
+    env.shutdown_daemon().await;
+    worker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
+    let mut coord1 = TestCoordinator::start().await;
+    let worker1 = RealWorkerHandle::spawn(&coord1.coord_url, Some("w-m6b1-t6-1"), 2);
+    coord1.wait_for_worker_count(1).await;
+
+    let env = ClientTestEnv::new().await;
+    let ws = TempDir::new().unwrap();
+
+    write_file(
+        &ws.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"lib_a\", \"lib_b\", \"app_bin\"]\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/Cargo.toml"),
+        "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.path().join("lib_a/src/lib.rs"),
+        "pub fn token() -> i32 { 99 }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/Cargo.toml"),
+        "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("lib_b/src/lib.rs"),
+        "pub fn wrap_token() -> i32 { lib_a::token() + 1 }\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n",
+    );
+    write_file(
+        &ws.path().join("app_bin/src/main.rs"),
+        "fn main() { println!(\"{}\", lib_a::token()); }\n",
+    );
+
+    let cfg_path = ws.path().join("many-rusts.toml");
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord1.coord_url),
+    );
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let out_a = env
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_a"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out_a, "build lib_a into stubs on coord1");
+
+    let bwob_profile = ws.path().join("target/bwob/release");
+    let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
+    let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
+    assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
+
+    let mut lib_a_digests = Vec::new();
+    for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
+        let meta = assert_is_stub(p);
+        let raw_stub_bytes = fs::read(p).unwrap();
+        let raw_stub_digest = blake3::hash(&raw_stub_bytes).to_hex().to_string();
+        lib_a_digests.push((meta.digest, raw_stub_digest));
+    }
+
+    // Tear down coord1/worker1/daemon and spin up coord2 with a completely empty CAS.
+    env.shutdown_daemon().await;
+    worker1.shutdown().await;
+    drop(coord1);
+
+    let mut coord2 = TestCoordinator::start().await;
+    let worker2 = RealWorkerHandle::spawn(&coord2.coord_url, Some("w-m6b1-t6-2"), 2);
+    coord2.wait_for_worker_count(1).await;
+
+    write_file(
+        &cfg_path,
+        &format!("[client]\ncoordinator_url = \"{}\"\n", coord2.coord_url),
+    );
+
+    // Case A: Remote-eligible downstream crate lib_b must fail with missing-stub diagnostic
+    // and must NEVER upload lib_a's stub bytes into coord2 CAS.
+    let out_b = env
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_b"],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord2.coord_url)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out_b.status.success(),
+        "expected non-zero exit for lib_b with missing CAS stubs"
+    );
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert!(
+        stderr_b.contains("missing CAS stub"),
+        "expected clear missing-stub diagnostic in lib_b stderr:\n{stderr_b}"
+    );
+    for (real_digest, stub_bytes_digest) in &lib_a_digests {
+        assert!(
+            !coord2
+                .state
+                .cas
+                .contains_and_touch(&CasBlobKey::new(real_digest, false)),
+            "coord2 CAS must not contain missing lib_a real digest {real_digest}"
+        );
+        assert!(
+            !coord2
+                .state
+                .cas
+                .contains_and_touch(&CasBlobKey::new(stub_bytes_digest, false)),
+            "coord2 CAS must NEVER receive uploaded MRSTUB01 stub bytes {stub_bytes_digest}"
+        );
+    }
+
+    // Case B: Local-only binary app_bin must fail with missing-stub diagnostic
+    // and must NOT invoke rustc against raw MRSTUB01 bytes.
+    let out_bin = env
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_bin"],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord2.coord_url)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        !out_bin.status.success(),
+        "expected non-zero exit for app_bin with missing CAS stubs"
+    );
+    let stderr_bin = String::from_utf8_lossy(&out_bin.stderr);
+    assert!(
+        stderr_bin.contains("missing CAS stub"),
+        "expected clear missing-stub diagnostic in app_bin stderr:\n{stderr_bin}"
+    );
+    assert!(
+        !stderr_bin.contains("invalid archive") && !stderr_bin.contains("failed to read"),
+        "rustc must NOT be invoked against unhydrated MRSTUB01 bytes; got stderr:\n{stderr_bin}"
+    );
+
+    env.shutdown_daemon().await;
+    worker2.shutdown().await;
+}
