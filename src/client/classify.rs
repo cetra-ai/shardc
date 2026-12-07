@@ -30,6 +30,14 @@ pub struct DagLocalContext {
     pub has_untracked_externs: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteLinkKind {
+    None,
+    ProcMacro,
+    Bin,
+    Test,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClassifiedRemote {
     pub input_rs_abs: PathBuf,
@@ -43,6 +51,8 @@ pub struct ClassifiedRemote {
     pub split_debuginfo: Option<String>,
     pub is_metadata_only: bool,
     pub is_proc_macro_crate: bool,
+    pub crate_time_kind: CrateTimeKind,
+    pub remote_link_kind: RemoteLinkKind,
     pub json_artifacts_requested: bool,
     pub direct_externs: Vec<DirectExtern>,
     pub dep_search_dirs: Vec<SearchDir>,
@@ -67,6 +77,11 @@ pub struct ClassifiedLocalLink {
 #[allow(clippy::large_enum_variant)]
 pub enum Classification {
     RemoteEligible(ClassifiedRemote),
+    RemoteLinkable {
+        remote: ClassifiedRemote,
+        shardable_fallback: Option<ClassifiedLocalLink>,
+        dag_ctx: DagLocalContext,
+    },
     ShardableLocalLink(ClassifiedLocalLink),
     LocalOnly {
         reason: &'static str,
@@ -387,6 +402,101 @@ fn is_linker_only_codegen_val(val: &str) -> bool {
     )
 }
 
+fn is_unsafe_link_arg_token(tok: &str) -> bool {
+    tok.is_empty()
+        || tok.contains('/')
+        || tok.contains('@')
+        || tok.contains(".so.")
+        || tok.ends_with(".o")
+        || tok.ends_with(".a")
+        || tok.ends_with(".so")
+        || tok.ends_with(".ld")
+        || tok.ends_with(".lds")
+        || matches!(
+            tok,
+            "-static" | "-Bstatic" | "-static-pie" | "-static-libgcc"
+        )
+        || tok.starts_with("-T")
+        || tok.starts_with("--script")
+        || tok.starts_with("--version-script")
+        || tok.starts_with("--dynamic-list")
+        || tok.starts_with("-fuse-ld")
+        || tok.starts_with("-L")
+        || tok.starts_with("-l")
+}
+
+fn check_link_arg_token(tok: &str) -> bool {
+    if let Some(wl) = tok.strip_prefix("-Wl,") {
+        wl.split(',').all(|sub| !is_unsafe_link_arg_token(sub))
+    } else {
+        !is_unsafe_link_arg_token(tok)
+    }
+}
+
+fn update_remote_link_codegen_guard(val: &str, remote_link_disqualified: &mut bool) {
+    let (raw_key, opt_val) = match val.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (val, None),
+    };
+    match raw_key.replace('_', "-").as_str() {
+        "linker" | "linker-flavor" => {
+            *remote_link_disqualified = true;
+        }
+        "target-feature" => {
+            if opt_val.is_some_and(|v| v.split(',').any(|item| item == "+crt-static")) {
+                *remote_link_disqualified = true;
+            }
+        }
+        "link-arg" => {
+            let Some(v) = opt_val else {
+                *remote_link_disqualified = true;
+                return;
+            };
+            if !check_link_arg_token(v) {
+                *remote_link_disqualified = true;
+            }
+        }
+        "link-args" => {
+            let Some(v) = opt_val else {
+                *remote_link_disqualified = true;
+                return;
+            };
+            if !v.split_ascii_whitespace().all(check_link_arg_token) {
+                *remote_link_disqualified = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_allowed_native_link_lib(name: &str) -> bool {
+    matches!(name, "c" | "m" | "dl" | "pthread" | "rt" | "util" | "gcc_s")
+}
+
+fn resolve_static_libs_in_native_dirs(
+    libs: &[(String, bool)],
+    native_search_dirs: &[SearchDir],
+) -> Option<Vec<String>> {
+    let mut verbatim_static_files = Vec::new();
+    for (name, is_verbatim) in libs {
+        let filename = if *is_verbatim {
+            name.clone()
+        } else {
+            format!("lib{name}.a")
+        };
+        let found = native_search_dirs
+            .iter()
+            .any(|d| d.path.join(&filename).is_file());
+        if !found {
+            return None;
+        }
+        if *is_verbatim && !verbatim_static_files.contains(name) {
+            verbatim_static_files.push(name.clone());
+        }
+    }
+    Some(verbatim_static_files)
+}
+
 fn check_codegen_value(val: &str) -> bool {
     let (key, opt_rhs) = val
         .split_once('=')
@@ -510,6 +620,8 @@ pub fn classify_rustc_args(
     let mut dep_search_dirs: Vec<SearchDir> = Vec::new();
     let mut native_search_dirs: Vec<SearchDir> = Vec::new();
     let mut pending_static_libs: Vec<(String, bool)> = Vec::new();
+    let mut remote_link_static_libs: Vec<(String, bool)> = Vec::new();
+    let mut remote_link_disqualified = false;
     let mut linker_only_indices: Vec<usize> = Vec::new();
     let mut last_emit_val_idx: Option<usize> = None;
     let mut explicit_lto: Option<String> = None;
@@ -729,6 +841,7 @@ pub fn classify_rustc_args(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
+            update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
                 linker_only_indices.push(normalized_args.len() + 1);
@@ -750,6 +863,7 @@ pub fn classify_rustc_args(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
+            update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
             }
@@ -769,6 +883,7 @@ pub fn classify_rustc_args(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
+            update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
             }
@@ -861,6 +976,7 @@ pub fn classify_rustc_args(
                     if d.is_empty() {
                         local_only!("empty -L framework dir");
                     }
+                    remote_link_disqualified = true;
                     // Strip -L framework=<dir>; frameworks are resolved during final local linking.
                 }
                 LibSearchKind::Dependency(d) => {
@@ -895,6 +1011,8 @@ pub fn classify_rustc_args(
                         normalized_args.push("-L".to_string());
                         linker_only_indices.push(normalized_args.len());
                         normalized_args.push(format!("native={CANONICAL_PREFIX}/native/{idx}"));
+                    } else {
+                        remote_link_disqualified = true;
                     }
                     // External -L native=<dir> is stripped from normalized_args.
                 }
@@ -960,12 +1078,22 @@ pub fn classify_rustc_args(
                             }
                         }
                     }
+                    if lookup_name.contains('/') || lookup_name.contains("..") {
+                        remote_link_disqualified = true;
+                    }
+                    remote_link_static_libs.push((lookup_name.to_string(), is_verbatim));
                     if bundle {
                         if lookup_name.contains('/') || lookup_name.contains("..") {
                             local_only!("unsafe static library name");
                         }
                         pending_static_libs.push((lookup_name.to_string(), is_verbatim));
                     }
+                } else if kind == "dylib" {
+                    if !is_allowed_native_link_lib(lookup_name) {
+                        remote_link_disqualified = true;
+                    }
+                } else {
+                    remote_link_disqualified = true;
                 }
             } else {
                 let (name, rename) = val
@@ -974,6 +1102,10 @@ pub fn classify_rustc_args(
                     .unwrap_or((val, None));
                 if name.is_empty() || rename.is_some_and(str::is_empty) {
                     local_only!("empty -l library name");
+                }
+                let lookup_name = rename.unwrap_or(name);
+                if !is_allowed_native_link_lib(lookup_name) {
+                    remote_link_disqualified = true;
                 }
             }
             if two {
@@ -1180,23 +1312,11 @@ pub fn classify_rustc_args(
         && !emit_kinds.is_empty()
         && emit_kinds.iter().all(|k| k == "metadata" || k == "dep-info")
     {
-        let mut verbatim_static_files = Vec::new();
-        for (name, is_verbatim) in pending_static_libs {
-            let filename = if is_verbatim {
-                name.clone()
-            } else {
-                format!("lib{name}.a")
-            };
-            let found = native_search_dirs
-                .iter()
-                .any(|d| d.path.join(&filename).is_file());
-            if !found {
-                local_only!("missing bundling static library in target native search dirs");
-            }
-            if is_verbatim && !verbatim_static_files.contains(&name) {
-                verbatim_static_files.push(name);
-            }
-        }
+        let Some(verbatim_static_files) =
+            resolve_static_libs_in_native_dirs(&pending_static_libs, &native_search_dirs)
+        else {
+            local_only!("missing bundling static library in target native search dirs");
+        };
         if !saw_out_dir {
             normalized_args.splice(
                 0..0,
@@ -1219,6 +1339,8 @@ pub fn classify_rustc_args(
             split_debuginfo,
             is_metadata_only: true,
             is_proc_macro_crate: dag_ctx.is_proc_macro_crate,
+            crate_time_kind: CrateTimeKind::Lib,
+            remote_link_kind: RemoteLinkKind::None,
             json_artifacts_requested: dag_ctx.json_artifacts_requested,
             direct_externs,
             dep_search_dirs,
@@ -1233,23 +1355,11 @@ pub fn classify_rustc_args(
         && !crate_types.is_empty()
         && crate_types.iter().all(|ct| ct == "lib" || ct == "rlib")
     {
-        let mut verbatim_static_files = Vec::new();
-        for (name, is_verbatim) in pending_static_libs {
-            let filename = if is_verbatim {
-                name.clone()
-            } else {
-                format!("lib{name}.a")
-            };
-            let found = native_search_dirs
-                .iter()
-                .any(|d| d.path.join(&filename).is_file());
-            if !found {
-                local_only!("missing bundling static library in target native search dirs");
-            }
-            if is_verbatim && !verbatim_static_files.contains(&name) {
-                verbatim_static_files.push(name);
-            }
-        }
+        let Some(verbatim_static_files) =
+            resolve_static_libs_in_native_dirs(&pending_static_libs, &native_search_dirs)
+        else {
+            local_only!("missing bundling static library in target native search dirs");
+        };
         if !saw_out_dir {
             normalized_args.splice(
                 0..0,
@@ -1272,6 +1382,8 @@ pub fn classify_rustc_args(
             split_debuginfo,
             is_metadata_only: false,
             is_proc_macro_crate: dag_ctx.is_proc_macro_crate,
+            crate_time_kind: CrateTimeKind::Lib,
+            remote_link_kind: RemoteLinkKind::None,
             json_artifacts_requested: dag_ctx.json_artifacts_requested,
             direct_externs,
             dep_search_dirs,
@@ -1280,6 +1392,29 @@ pub fn classify_rustc_args(
             normalized_args,
         });
     }
+
+    let (remote_link_kind, remote_crate_time_kind) =
+        if is_compiled_emit && !is_test_crate && crate_types.len() == 1 && crate_types[0] == "proc-macro" {
+            (RemoteLinkKind::ProcMacro, CrateTimeKind::Lib)
+        } else if is_compiled_emit && is_test_crate && crate_types.iter().all(|ct| ct == "bin") {
+            (RemoteLinkKind::Test, CrateTimeKind::Test)
+        } else if is_compiled_emit
+            && !is_test_crate
+            && (crate_types.is_empty() || (crate_types.len() == 1 && crate_types[0] == "bin"))
+        {
+            (RemoteLinkKind::Bin, CrateTimeKind::Bin)
+        } else {
+            (RemoteLinkKind::None, CrateTimeKind::Lib)
+        };
+
+    let remote_verbatim_static_files = if remote_link_kind != RemoteLinkKind::None
+        && !remote_link_disqualified
+        && !linker_plugin_lto
+    {
+        resolve_static_libs_in_native_dirs(&remote_link_static_libs, &native_search_dirs)
+    } else {
+        None
+    };
 
     let is_local_link_crate_type = !crate_types
         .iter()
@@ -1296,30 +1431,47 @@ pub fn classify_rustc_args(
                         .any(|ct| matches!(ct.as_str(), "bin" | "dylib" | "cdylib")))
         };
 
-    if is_compiled_emit && is_local_link_crate_type {
+    let shardable_disqualify_reason = if is_compiled_emit && is_local_link_crate_type {
         if matches!(explicit_codegen_units, Some(0 | 1)) {
-            local_only!("cgu sharding disabled for codegen-units <= 1");
-        }
-        if linker_plugin_lto {
-            local_only!("cgu sharding unsupported with linker-plugin-lto");
-        }
-        if explicit_lto
+            Some("cgu sharding disabled for codegen-units <= 1")
+        } else if linker_plugin_lto {
+            Some("cgu sharding unsupported with linker-plugin-lto")
+        } else if explicit_lto
             .as_deref()
             .is_some_and(|v| !is_cgu_off_value(v))
         {
-            local_only!("cgu sharding unsupported with LTO");
+            Some("cgu sharding unsupported with LTO")
+        } else {
+            None
         }
+    } else {
+        Some("unsupported emit or crate-type")
+    };
 
+    let build_shardable_local_link = |shard_args: Vec<String>,
+                                      mut shard_input_idx: usize,
+                                      mut shard_externs: Vec<DirectExtern>,
+                                      shard_dep_dirs: Vec<SearchDir>,
+                                      shard_input_abs: PathBuf,
+                                      shard_input_raw: String,
+                                      shard_derived_root: Option<PathBuf>,
+                                      shard_cargo_target: Option<PathBuf>,
+                                      shard_target_triple: Option<String>,
+                                      shard_crate_name: Option<String>,
+                                      shard_opt_level: String,
+                                      shard_split_debuginfo: Option<String>,
+                                      shard_dag_ctx: DagLocalContext|
+     -> ClassifiedLocalLink {
         let inject_lto_off =
-            matches!(opt_level.as_str(), "1" | "2" | "3" | "s" | "z") && explicit_lto.is_none();
+            matches!(shard_opt_level.as_str(), "1" | "2" | "3" | "s" | "z") && explicit_lto.is_none();
 
-        let mut is_stripped = vec![false; normalized_args.len()];
-        for idx in linker_only_indices {
+        let mut is_stripped = vec![false; shard_args.len()];
+        for &idx in &linker_only_indices {
             is_stripped[idx] = true;
         }
-        let mut filtered_args = Vec::with_capacity(normalized_args.len() + 3);
-        let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(normalized_args.len());
-        for (old_idx, arg) in normalized_args.into_iter().enumerate() {
+        let mut filtered_args = Vec::with_capacity(shard_args.len() + 3);
+        let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(shard_args.len());
+        for (old_idx, arg) in shard_args.into_iter().enumerate() {
             if is_stripped[old_idx] {
                 old_to_new.push(None);
             } else {
@@ -1327,16 +1479,16 @@ pub fn classify_rustc_args(
                 filtered_args.push(arg);
             }
         }
-        input_rs_arg_idx = old_to_new[input_rs_arg_idx].expect("input_rs_arg_idx not stripped");
-        for ext in &mut direct_externs {
+        shard_input_idx = old_to_new[shard_input_idx].expect("input_rs_arg_idx not stripped");
+        for ext in &mut shard_externs {
             ext.arg_idx = old_to_new[ext.arg_idx].expect("extern arg_idx not stripped");
         }
         let remapped_last_emit_val_idx = last_emit_val_idx.and_then(|idx| old_to_new[idx]);
 
         if emit_kinds.is_empty() {
             filtered_args.splice(0..0, ["--emit=dep-info,link".to_string()]);
-            input_rs_arg_idx += 1;
-            for ext in &mut direct_externs {
+            shard_input_idx += 1;
+            for ext in &mut shard_externs {
                 ext.arg_idx += 1;
             }
         } else if !emit_kinds.iter().any(|k| k == "dep-info")
@@ -1350,8 +1502,8 @@ pub fn classify_rustc_args(
                 0..0,
                 ["--out-dir".to_string(), format!("{CANONICAL_PREFIX}/emit")],
             );
-            input_rs_arg_idx += 2;
-            for ext in &mut direct_externs {
+            shard_input_idx += 2;
+            for ext in &mut shard_externs {
                 ext.arg_idx += 2;
             }
         }
@@ -1361,42 +1513,123 @@ pub fn classify_rustc_args(
         } else {
             CrateTimeKind::Bin
         };
-        let input_rs_is_relative = !Path::new(&input_rs_raw).is_absolute();
-        let client_out_dir = dag_ctx.out_dir.clone();
-        let is_proc_macro_crate = dag_ctx.is_proc_macro_crate;
-        let json_artifacts_requested = dag_ctx.json_artifacts_requested;
+        let input_rs_is_relative = !Path::new(&shard_input_raw).is_absolute();
+        let client_out_dir = shard_dag_ctx.out_dir.clone();
+        let is_proc_macro_crate = shard_dag_ctx.is_proc_macro_crate;
+        let json_artifacts_requested = shard_dag_ctx.json_artifacts_requested;
 
-        return Classification::ShardableLocalLink(ClassifiedLocalLink {
+        ClassifiedLocalLink {
             remote_shard: ClassifiedRemote {
-                input_rs_abs,
-                input_rs_arg_idx,
+                input_rs_abs: shard_input_abs,
+                input_rs_arg_idx: shard_input_idx,
                 client_out_dir,
-                derived_target_root,
-                cargo_target_dir: cargo_target_dir_norm,
-                target_triple,
-                crate_name,
-                opt_level,
-                split_debuginfo,
+                derived_target_root: shard_derived_root,
+                cargo_target_dir: shard_cargo_target,
+                target_triple: shard_target_triple,
+                crate_name: shard_crate_name,
+                opt_level: shard_opt_level,
+                split_debuginfo: shard_split_debuginfo,
                 is_metadata_only: false,
                 is_proc_macro_crate,
+                crate_time_kind,
+                remote_link_kind: RemoteLinkKind::None,
                 json_artifacts_requested,
-                direct_externs,
-                dep_search_dirs,
+                direct_externs: shard_externs,
+                dep_search_dirs: shard_dep_dirs,
                 native_search_dirs: Vec::new(),
                 verbatim_static_files: Vec::new(),
                 normalized_args: filtered_args,
             },
-            dag_ctx,
+            dag_ctx: shard_dag_ctx,
             crate_time_kind,
             is_test_crate,
             input_rs_is_relative,
-            input_rs_raw,
+            input_rs_raw: shard_input_raw,
             inject_lto_off,
             explicit_codegen_units,
-        });
+        }
+    };
+
+    if let Some(verbatim_static_files) = remote_verbatim_static_files {
+        let shardable_fallback = if shardable_disqualify_reason.is_none() {
+            Some(build_shardable_local_link(
+                normalized_args.clone(),
+                input_rs_arg_idx,
+                direct_externs.clone(),
+                dep_search_dirs.clone(),
+                input_rs_abs.clone(),
+                input_rs_raw,
+                derived_target_root.clone(),
+                cargo_target_dir_norm.clone(),
+                target_triple.clone(),
+                crate_name.clone(),
+                opt_level.clone(),
+                split_debuginfo.clone(),
+                dag_ctx.clone(),
+            ))
+        } else {
+            None
+        };
+
+        if !saw_out_dir {
+            normalized_args.splice(
+                0..0,
+                ["--out-dir".to_string(), format!("{CANONICAL_PREFIX}/emit")],
+            );
+            input_rs_arg_idx += 2;
+            for ext in &mut direct_externs {
+                ext.arg_idx += 2;
+            }
+        }
+
+        let remote = ClassifiedRemote {
+            input_rs_abs,
+            input_rs_arg_idx,
+            client_out_dir: dag_ctx.out_dir.clone(),
+            derived_target_root,
+            cargo_target_dir: cargo_target_dir_norm,
+            target_triple,
+            crate_name,
+            opt_level,
+            split_debuginfo,
+            is_metadata_only: false,
+            is_proc_macro_crate: dag_ctx.is_proc_macro_crate,
+            crate_time_kind: remote_crate_time_kind,
+            remote_link_kind,
+            json_artifacts_requested: dag_ctx.json_artifacts_requested,
+            direct_externs,
+            dep_search_dirs,
+            native_search_dirs,
+            verbatim_static_files,
+            normalized_args,
+        };
+
+        return Classification::RemoteLinkable {
+            remote,
+            shardable_fallback,
+            dag_ctx,
+        };
     }
 
-    local_only!("unsupported emit or crate-type");
+    if let Some(reason) = shardable_disqualify_reason {
+        local_only!(reason);
+    }
+
+    Classification::ShardableLocalLink(build_shardable_local_link(
+        normalized_args,
+        input_rs_arg_idx,
+        direct_externs,
+        dep_search_dirs,
+        input_rs_abs,
+        input_rs_raw,
+        derived_target_root,
+        cargo_target_dir_norm,
+        target_triple,
+        crate_name,
+        opt_level,
+        split_debuginfo,
+        dag_ctx,
+    ))
 }
 
 #[cfg(test)]
@@ -1425,7 +1658,9 @@ mod tests {
         let args = s(&["@outer.rsp"]);
         match classify_rustc_args(&args, cwd, Some(cwd), None, None, &[]) {
             Classification::LocalOnly { .. } => {}
-            Classification::RemoteEligible(_) | Classification::ShardableLocalLink(_) => {
+            Classification::RemoteEligible(_)
+            | Classification::RemoteLinkable { .. }
+            | Classification::ShardableLocalLink(_) => {
                 panic!("expected LocalOnly when -C incremental is inside @file")
             }
         }
@@ -1482,8 +1717,8 @@ mod tests {
                 assert_eq!(c.normalized_args[1], "/__many_rusts__/emit");
                 assert_eq!(c.normalized_args[c.input_rs_arg_idx], "src/main.rs");
             }
-            Classification::ShardableLocalLink(_) => {
-                panic!("expected RemoteEligible metadata-only, got ShardableLocalLink")
+            Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                panic!("expected RemoteEligible metadata-only, got ShardableLocalLink/RemoteLinkable")
             }
             Classification::LocalOnly { reason, .. } => {
                 panic!("expected RemoteEligible metadata-only, got LocalOnly: {reason}")
@@ -1530,8 +1765,8 @@ mod tests {
         ]);
         match classify_rustc_args(&lib_args, cwd, Some(cwd), None, None, &[]) {
             Classification::RemoteEligible(c) => assert!(!c.is_metadata_only),
-            Classification::ShardableLocalLink(_) => {
-                panic!("expected RemoteEligible compiled lib, got ShardableLocalLink")
+            Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                panic!("expected RemoteEligible compiled lib, got ShardableLocalLink/RemoteLinkable")
             }
             Classification::LocalOnly { reason, .. } => {
                 panic!("expected RemoteEligible compiled lib, got LocalOnly: {reason}")
@@ -1655,8 +1890,8 @@ mod tests {
                     .any(|a| a == "native=/__many_rusts__/native/1"));
                 assert_eq!(c.verbatim_static_files, vec!["custom.obj".to_string()]);
             }
-            Classification::ShardableLocalLink(_) => {
-                panic!("expected RemoteEligible, got ShardableLocalLink")
+            Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                panic!("expected RemoteEligible, got ShardableLocalLink/RemoteLinkable")
             }
             Classification::LocalOnly { reason, .. } => {
                 panic!("expected RemoteEligible, got LocalOnly: {reason}")
@@ -1693,8 +1928,8 @@ mod tests {
                     .iter()
                     .any(|a| a.contains("/unrelated/host/path")));
             }
-            Classification::ShardableLocalLink(_) => {
-                panic!("expected RemoteEligible, got ShardableLocalLink")
+            Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                panic!("expected RemoteEligible, got ShardableLocalLink/RemoteLinkable")
             }
             Classification::LocalOnly { reason, .. } => {
                 panic!("expected RemoteEligible, got LocalOnly: {reason}")
@@ -1738,8 +1973,8 @@ mod tests {
                 // --out-dir was prepended, so ext.arg_idx points to the value token in normalized_args.
                 assert_eq!(c.normalized_args[ext.arg_idx], "noprelude:core=/p/libcore.rlib");
             }
-            Classification::ShardableLocalLink(_) => {
-                panic!("expected RemoteEligible, got ShardableLocalLink")
+            Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                panic!("expected RemoteEligible, got ShardableLocalLink/RemoteLinkable")
             }
             Classification::LocalOnly { reason, .. } => {
                 panic!("expected RemoteEligible, got LocalOnly: {reason}")
@@ -1790,7 +2025,9 @@ mod tests {
                 assert_eq!(dag_ctx.direct_extern_paths, vec![PathBuf::from("/deps/libquote.rlib")]);
                 assert_eq!(dag_ctx.out_dir, cwd.join("target/debug/deps"));
             }
-            Classification::RemoteEligible(_) | Classification::ShardableLocalLink(_) => {
+            Classification::RemoteEligible(_)
+            | Classification::RemoteLinkable { .. }
+            | Classification::ShardableLocalLink(_) => {
                 panic!("expected LocalOnly for proc-macro + incremental")
             }
         }
@@ -1818,7 +2055,9 @@ mod tests {
                 assert!(dag_ctx.has_untracked_externs);
                 assert!(!dag_ctx.is_proc_macro_crate);
             }
-            Classification::RemoteEligible(_) | Classification::ShardableLocalLink(_) => {
+            Classification::RemoteEligible(_)
+            | Classification::RemoteLinkable { .. }
+            | Classification::ShardableLocalLink(_) => {
                 panic!("expected LocalOnly")
             }
         }
@@ -1829,7 +2068,9 @@ mod tests {
             Classification::LocalOnly { dag_ctx, .. } => {
                 assert!(dag_ctx.has_untracked_externs);
             }
-            Classification::RemoteEligible(_) | Classification::ShardableLocalLink(_) => {
+            Classification::RemoteEligible(_)
+            | Classification::RemoteLinkable { .. }
+            | Classification::ShardableLocalLink(_) => {
                 panic!("expected LocalOnly")
             }
         }
@@ -1868,8 +2109,8 @@ mod tests {
                 Classification::RemoteEligible(c) => {
                     assert_eq!(c.opt_level, *expected_opt, "args={raw_args:?}");
                 }
-                Classification::ShardableLocalLink(_) => {
-                    panic!("expected RemoteEligible for {raw_args:?}, got ShardableLocalLink");
+                Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                    panic!("expected RemoteEligible for {raw_args:?}, got ShardableLocalLink/RemoteLinkable");
                 }
                 Classification::LocalOnly { reason, .. } => {
                     panic!("expected RemoteEligible for {raw_args:?}, got LocalOnly: {reason}");
@@ -1929,8 +2170,8 @@ mod tests {
                     assert!(!c.normalized_args.iter().any(|a| a.contains("--target")));
                     assert!(!c.normalized_args.iter().any(|a| a == "aarch64-apple-darwin"));
                 }
-                Classification::ShardableLocalLink(_) => {
-                    panic!("expected RemoteEligible for {target_args:?}, got ShardableLocalLink");
+                Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                    panic!("expected RemoteEligible for {target_args:?}, got ShardableLocalLink/RemoteLinkable");
                 }
                 Classification::LocalOnly { reason, .. } => {
                     panic!("expected RemoteEligible for {target_args:?}, got LocalOnly: {reason}");
@@ -1972,8 +2213,8 @@ mod tests {
                     assert!(!c.normalized_args.iter().any(|a| a.contains("framework=")));
                     assert!(!c.normalized_args.iter().any(|a| a == "-L"));
                 }
-                Classification::ShardableLocalLink(_) => {
-                    panic!("expected RemoteEligible for {fw_args:?}, got ShardableLocalLink");
+                Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                    panic!("expected RemoteEligible for {fw_args:?}, got ShardableLocalLink/RemoteLinkable");
                 }
                 Classification::LocalOnly { reason, .. } => {
                     panic!("expected RemoteEligible for {fw_args:?}, got LocalOnly: {reason}");
@@ -2015,8 +2256,8 @@ mod tests {
                 Classification::RemoteEligible(c) => {
                     assert_eq!(c.split_debuginfo.as_deref(), Some(expected_mode));
                 }
-                Classification::ShardableLocalLink(_) => {
-                    panic!("expected RemoteEligible for {dbg_args:?}, got ShardableLocalLink");
+                Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                    panic!("expected RemoteEligible for {dbg_args:?}, got ShardableLocalLink/RemoteLinkable");
                 }
                 Classification::LocalOnly { reason, .. } => {
                     panic!("expected RemoteEligible for {dbg_args:?}, got LocalOnly: {reason}");
@@ -2058,8 +2299,8 @@ mod tests {
                         c.normalized_args
                     );
                 }
-                Classification::ShardableLocalLink(_) => {
-                    panic!("expected RemoteEligible for {ok_args:?}, got ShardableLocalLink");
+                Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
+                    panic!("expected RemoteEligible for {ok_args:?}, got ShardableLocalLink/RemoteLinkable");
                 }
                 Classification::LocalOnly { reason, .. } => {
                     panic!("expected RemoteEligible for {ok_args:?}, got LocalOnly: {reason}");
@@ -2096,37 +2337,57 @@ mod tests {
         let deps_str = deps_dir.to_string_lossy().into_owned();
         let native_str = format!("native={}", native_dir.display());
 
-        // 1. bin, dylib, cdylib, omitted --crate-type, and --test classify as ShardableLocalLink
-        //    with CrateTimeKind::Bin vs CrateTimeKind::Test and accurate index remapping.
-        for (raw_args, expected_kind, expected_test) in [
+        // 1. bin, omitted --crate-type, and --test classify as RemoteLinkable with Some(shardable_fallback),
+        //    while dylib and cdylib classify as ShardableLocalLink, with accurate CrateTimeKind and index remapping.
+        for (raw_args, expected_kind, expected_test, expected_remote_link) in [
             (
                 s(&["--crate-name", "app", "--crate-type", "bin", "src/main.rs"]),
                 CrateTimeKind::Bin,
                 false,
+                Some(RemoteLinkKind::Bin),
             ),
             (
                 s(&["--crate-name", "dynlib", "--crate-type", "dylib", "src/lib.rs"]),
                 CrateTimeKind::Bin,
                 false,
+                None,
             ),
             (
                 s(&["--crate-name", "clib", "--crate-type", "cdylib", "src/lib.rs"]),
                 CrateTimeKind::Bin,
                 false,
+                None,
             ),
             (
                 s(&["--crate-name", "omitted", "src/main.rs"]),
                 CrateTimeKind::Bin,
                 false,
+                Some(RemoteLinkKind::Bin),
             ),
             (
                 s(&["--crate-name", "app_test", "--test", "tests/it.rs"]),
                 CrateTimeKind::Test,
                 true,
+                Some(RemoteLinkKind::Test),
             ),
         ] {
-            match classify_rustc_args(&raw_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
-                Classification::ShardableLocalLink(ll) => {
+            match (
+                expected_remote_link,
+                classify_rustc_args(&raw_args, cwd, Some(cwd), None, Some(&target_dir), &[]),
+            ) {
+                (
+                    Some(expected_rlk),
+                    Classification::RemoteLinkable {
+                        remote,
+                        shardable_fallback: Some(ll),
+                        ..
+                    },
+                ) => {
+                    assert_eq!(remote.remote_link_kind, expected_rlk);
+                    assert_eq!(remote.crate_time_kind, expected_kind);
+                    assert_eq!(remote.normalized_args[0], "--out-dir");
+                    assert_eq!(remote.normalized_args[1], "/__many_rusts__/emit");
+                    assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], ll.input_rs_raw);
                     assert_eq!(ll.crate_time_kind, expected_kind);
                     assert_eq!(ll.is_test_crate, expected_test);
                     assert!(ll.input_rs_is_relative);
@@ -2137,7 +2398,18 @@ mod tests {
                         ll.input_rs_raw
                     );
                 }
-                other => panic!("expected ShardableLocalLink for {raw_args:?}, got {other:?}"),
+                (None, Classification::ShardableLocalLink(ll)) => {
+                    assert_eq!(ll.crate_time_kind, expected_kind);
+                    assert_eq!(ll.is_test_crate, expected_test);
+                    assert!(ll.input_rs_is_relative);
+                    assert!(!ll.inject_lto_off);
+                    assert!(ll.remote_shard.normalized_args.contains(&"--emit=dep-info,link".to_string()));
+                    assert_eq!(
+                        ll.remote_shard.normalized_args[ll.remote_shard.input_rs_arg_idx],
+                        ll.input_rs_raw
+                    );
+                }
+                (_, other) => panic!("unexpected classification for {raw_args:?}: {other:?}"),
             }
         }
 
@@ -2210,13 +2482,43 @@ mod tests {
             other => panic!("expected ShardableLocalLink, got {other:?}"),
         }
 
-        // 3. proc-macro, staticlib, codegen-units=1, lto=thin, linker-plugin-lto,
-        //    incremental, save-temps, --emit=asm, and --test metadata-only remain LocalOnly.
+        // 3. proc-macro, bin codegen-units=1, and bin lto=thin classify as RemoteLinkable with
+        //    shardable_fallback = None, while staticlib, linker-plugin-lto, incremental,
+        //    save-temps, --emit=asm, and --test metadata-only remain LocalOnly.
+        for (remote_args, expected_rlk, expected_ctk) in [
+            (
+                s(&["--crate-type", "proc-macro", "src/lib.rs"]),
+                RemoteLinkKind::ProcMacro,
+                CrateTimeKind::Lib,
+            ),
+            (
+                s(&["--crate-type", "bin", "-C", "codegen-units=1", "src/main.rs"]),
+                RemoteLinkKind::Bin,
+                CrateTimeKind::Bin,
+            ),
+            (
+                s(&["--crate-type", "bin", "-C", "lto=thin", "src/main.rs"]),
+                RemoteLinkKind::Bin,
+                CrateTimeKind::Bin,
+            ),
+        ] {
+            match classify_rustc_args(&remote_args, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteLinkable {
+                    remote,
+                    shardable_fallback: None,
+                    ..
+                } => {
+                    assert_eq!(remote.remote_link_kind, expected_rlk);
+                    assert_eq!(remote.crate_time_kind, expected_ctk);
+                }
+                other => panic!(
+                    "expected RemoteLinkable with shardable_fallback: None for {remote_args:?}, got {other:?}"
+                ),
+            }
+        }
+
         for local_args in [
-            s(&["--crate-type", "proc-macro", "src/lib.rs"]),
             s(&["--crate-type", "staticlib", "src/lib.rs"]),
-            s(&["--crate-type", "bin", "-C", "codegen-units=1", "src/main.rs"]),
-            s(&["--crate-type", "bin", "-C", "lto=thin", "src/main.rs"]),
             s(&["--crate-type", "bin", "-C", "linker-plugin-lto", "src/main.rs"]),
             s(&["--crate-type", "bin", "-C", "incremental=/tmp/inc", "src/main.rs"]),
             s(&["--crate-type", "bin", "-C", "save-temps", "src/main.rs"]),
@@ -2229,6 +2531,178 @@ mod tests {
                     Classification::LocalOnly { .. }
                 ),
                 "expected LocalOnly for {local_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_remote_linkable_proc_macro_bin_test_and_disqualifiers() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let target_dir = cwd.join("target/release");
+        let deps_dir = target_dir.join("deps");
+        let native_dir = target_dir.join("build/sys/out");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&native_dir).unwrap();
+        fs::write(native_dir.join("libfoo.a"), b"archive").unwrap();
+
+        let native_str = format!("native={}", native_dir.display());
+        let dep_rlib = deps_dir.join("libdep.rlib");
+
+        // 1. proc-macro -> RemoteLinkable { ProcMacro, shardable_fallback: None }, shifting indices when --out-dir omitted
+        let pm_args = s(&[
+            "--crate-name",
+            "my_macro",
+            "--crate-type",
+            "proc-macro",
+            "--extern",
+            &format!("dep={}", dep_rlib.display()),
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&pm_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback: None,
+                dag_ctx,
+            } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::ProcMacro);
+                assert_eq!(remote.crate_time_kind, CrateTimeKind::Lib);
+                assert!(remote.is_proc_macro_crate);
+                assert!(dag_ctx.is_proc_macro_crate);
+                assert_eq!(remote.normalized_args[0], "--out-dir");
+                assert_eq!(remote.normalized_args[1], "/__many_rusts__/emit");
+                assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/lib.rs");
+                assert_eq!(
+                    remote.normalized_args[remote.direct_externs[0].arg_idx],
+                    format!("dep={}", dep_rlib.display())
+                );
+            }
+            other => panic!("expected RemoteLinkable ProcMacro, got {other:?}"),
+        }
+
+        // 2. bin with -C lto=thin -> RemoteLinkable { Bin, shardable_fallback: None }
+        let lto_bin_args = s(&[
+            "--crate-name",
+            "app_lto",
+            "--crate-type",
+            "bin",
+            "-C",
+            "lto=thin",
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(&lto_bin_args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback: None,
+                ..
+            } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::Bin);
+                assert_eq!(remote.crate_time_kind, CrateTimeKind::Bin);
+            }
+            other => panic!("expected RemoteLinkable Bin for -C lto=thin, got {other:?}"),
+        }
+
+        // 3. bin with -l static:-bundle=foo (in-target native dir) + -l m + safe -C link-arg=-Wl,-z,relro -> RemoteLinkable
+        //    preserving -L native= and -l flags in remote.normalized_args while stripping them in shardable_fallback.
+        let ok_static_bin_args = s(&[
+            "--crate-name",
+            "app_static",
+            "--crate-type",
+            "bin",
+            "-L",
+            &native_str,
+            "-l",
+            "static:-bundle=foo",
+            "-l",
+            "alias:m",
+            "-l",
+            "dylib=pthread",
+            "-C",
+            "link-arg=-Wl,-z,relro",
+            "-C",
+            "link_args=-Wl,--as-needed -Wl,-z,now",
+            "--extern",
+            &format!("dep={}", dep_rlib.display()),
+            "src/main.rs",
+        ]);
+        match classify_rustc_args(
+            &ok_static_bin_args,
+            cwd,
+            Some(cwd),
+            None,
+            Some(&target_dir),
+            &[],
+        ) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback: Some(ll),
+                ..
+            } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::Bin);
+                assert_eq!(remote.crate_time_kind, CrateTimeKind::Bin);
+                assert_eq!(remote.native_search_dirs.len(), 1);
+                assert!(remote.normalized_args.iter().any(|a| a == "native=/__many_rusts__/native/0"));
+                assert!(remote.normalized_args.iter().any(|a| a == "static:-bundle=foo"));
+                assert!(remote.normalized_args.iter().any(|a| a == "alias:m"));
+                assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/main.rs");
+                assert_eq!(
+                    remote.normalized_args[remote.direct_externs[0].arg_idx],
+                    format!("dep={}", dep_rlib.display())
+                );
+                assert!(!ll.remote_shard.normalized_args.iter().any(|a| a.starts_with("native=")));
+                assert!(!ll.remote_shard.normalized_args.iter().any(|a| a == "-l"));
+            }
+            other => panic!("expected RemoteLinkable with Some(shardable_fallback), got {other:?}"),
+        }
+
+        // 4. Disqualifiers: disallowed -l, external -L native=, -L framework=, -l framework=,
+        //    -C linker=, -C linker-flavor=, -C target-feature=+crt-static, unsafe -C link-arg/link-args,
+        //    and missing static:-bundle lib -> NEVER RemoteLinkable (ShardableLocalLink for bin, LocalOnly for proc-macro).
+        let disqualifier_flags: &[&[&str]] = &[
+            &["-l", "ssl"],
+            &["-l", "alias:ssl"],
+            &["-l", "dylib=ssl"],
+            &["-l", "framework=Security"],
+            &["-L", "native=/usr/lib"],
+            &["-L", "framework=/Library/Frameworks"],
+            &["-C", "linker=clang"],
+            &["-C", "linker_flavor=ld.lld"],
+            &["-C", "target-feature=+crt-static"],
+            &["-C", "target_feature=+avx2,+crt-static"],
+            &["-C", "link-arg=-static"],
+            &["-C", "link-arg=-static-pie"],
+            &["-C", "link-arg=-static-libgcc"],
+            &["-C", "link-arg=-Wl,--as-needed,-static"],
+            &["-C", "link-arg=-Wl,-z,relro,-lssl"],
+            &["-C", "link-arg=-Wl,-soname,libfoo.so.1"],
+            &["-C", "link-arg=-Tscript.ld"],
+            &["-C", "link-arg"],
+            &["-C", "link_args"],
+            &["-C", "link-args=-Wl,-z,relro -lssl"],
+            &["-L", &native_str, "-l", "static:-bundle=missing_foo"],
+        ];
+
+        for extra in disqualifier_flags {
+            let mut bin_args = s(&["--crate-name", "app", "--crate-type", "bin"]);
+            bin_args.extend(s(extra));
+            bin_args.push("src/main.rs".to_string());
+            assert!(
+                matches!(
+                    classify_rustc_args(&bin_args, cwd, Some(cwd), None, Some(&target_dir), &[]),
+                    Classification::ShardableLocalLink(_)
+                ),
+                "expected ShardableLocalLink (not RemoteLinkable) for bin with {extra:?}"
+            );
+
+            let mut pm_args = s(&["--crate-name", "pm", "--crate-type", "proc-macro"]);
+            pm_args.extend(s(extra));
+            pm_args.push("src/lib.rs".to_string());
+            assert!(
+                matches!(
+                    classify_rustc_args(&pm_args, cwd, Some(cwd), None, Some(&target_dir), &[]),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly (not RemoteLinkable) for proc-macro with {extra:?}"
             );
         }
     }
