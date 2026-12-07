@@ -338,6 +338,8 @@ mod tests {
             allow_cgu_sharding: false,
             crates_io_hints: Vec::new(),
             omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
         }
     }
 
@@ -746,5 +748,29 @@ mod tests {
         req_true.omit_output_blobs = true;
 
         assert_eq!(compute_action_key(&req_false), compute_action_key(&req_true));
+    }
+
+    #[test]
+    fn action_key_ignores_session_id_and_prefer_remote_queue() {
+        let mut base = sample_request();
+        base.rustc_release = "1.101.0-nightly".to_string();
+        base.allow_cgu_sharding = true;
+        base.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-O".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+
+        let base_key = compute_action_key(&base);
+        let base_sharded = compute_sharded_action_key(&base);
+        assert!(base_sharded.is_some());
+
+        let mut mutated = base.clone();
+        mutated.session_id = "mr-session-12345".to_string();
+        mutated.prefer_remote_queue = true;
+
+        assert_eq!(compute_action_key(&mutated), base_key);
+        assert_eq!(compute_sharded_action_key(&mutated), base_sharded);
     }
 }

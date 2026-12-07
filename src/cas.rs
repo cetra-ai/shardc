@@ -322,7 +322,20 @@ impl CasStore {
         missing
     }
 
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
     pub fn pin(self: &Arc<Self>, key: &CasBlobKey, grace: Duration) -> Result<PinGuard, CasError> {
+        self.pin_with_size(key, grace).map(|(guard, _)| guard)
+    }
+
+    /// Pins `key` in CAS (identical to `pin`) and also returns its recorded uncompressed byte size.
+    pub fn pin_with_size(
+        self: &Arc<Self>,
+        key: &CasBlobKey,
+        grace: Duration,
+    ) -> Result<(PinGuard, u64), CasError> {
         let norm = self.normalize_key(key);
         let path = Self::blob_path_in(&self.root, self.mode, &norm)?;
 
@@ -339,16 +352,21 @@ impl CasStore {
 
         let now = Instant::now();
         let seq = inner.alloc_seq();
-        if let Some(entry) = inner.entries.get_mut(&norm) {
+        let size_bytes = {
+            let entry = inner.entries.get_mut(&norm).expect("checked above");
             entry.pin_count += 1;
             entry.grace_until = entry.grace_until.max(now + grace);
             entry.last_used_seq = seq;
-        }
+            entry.size_bytes
+        };
 
-        Ok(PinGuard {
-            store: Arc::clone(self),
-            key: norm,
-        })
+        Ok((
+            PinGuard {
+                store: Arc::clone(self),
+                key: norm,
+            },
+            size_bytes,
+        ))
     }
 
     pub fn put_bytes(
@@ -472,8 +490,13 @@ impl CasStore {
     /// Evicts unpinned, past-grace blobs in LRU order until `total_bytes <= target_bytes`
     /// (or no evictable blobs remain). Returns number of evicted blobs.
     pub fn evict_to_bytes(&self, target_bytes: u64) -> u64 {
+        self.evict_to_bytes_at(target_bytes, Instant::now())
+    }
+
+    /// Evicts unpinned entries whose `grace_until <= now` in LRU order until `total_bytes <= target_bytes`.
+    pub fn evict_to_bytes_at(&self, target_bytes: u64, now: Instant) -> u64 {
         let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        self.evict_to_bytes_locked(&mut inner, target_bytes, None)
+        self.evict_to_bytes_locked(&mut inner, target_bytes, None, now)
     }
 
     fn normalize_key(&self, key: &CasBlobKey) -> CasBlobKey {
@@ -615,7 +638,7 @@ impl CasStore {
     }
 
     fn evict_if_needed_locked(&self, inner: &mut CasIndex, skip_key: Option<&CasBlobKey>) -> u64 {
-        self.evict_to_bytes_locked(inner, self.max_bytes, skip_key)
+        self.evict_to_bytes_locked(inner, self.max_bytes, skip_key, Instant::now())
     }
 
     fn evict_to_bytes_locked(
@@ -623,12 +646,12 @@ impl CasStore {
         inner: &mut CasIndex,
         target_bytes: u64,
         skip_key: Option<&CasBlobKey>,
+        now: Instant,
     ) -> u64 {
         if inner.total_bytes <= target_bytes {
             return 0;
         }
 
-        let now = Instant::now();
         let mut candidates: Vec<(u64, CasBlobKey, u64)> = inner
             .entries
             .iter()
@@ -700,6 +723,7 @@ pub fn encode_blob_chunks(digest: &str, data: &[u8]) -> Result<Vec<BlobChunk>, C
             offset: 0,
             zstd_data: Vec::new(),
             raw_len: 0,
+            session_id: String::new(),
         }]);
     }
 
@@ -718,6 +742,7 @@ pub fn encode_blob_chunks(digest: &str, data: &[u8]) -> Result<Vec<BlobChunk>, C
             offset,
             zstd_data: compressed,
             raw_len: slice.len() as u32,
+            session_id: String::new(),
         });
         offset += slice.len() as u64;
     }
@@ -798,6 +823,7 @@ pub fn hot_chunks_from_inline_blob(blob: &InlineBlob) -> Option<Arc<Vec<BlobChun
         offset: 0,
         zstd_data: blob.data.clone(),
         raw_len: blob.raw_len as u32,
+        session_id: String::new(),
     }]))
 }
 
@@ -1306,6 +1332,7 @@ mod tests {
                 offset: 0,
                 zstd_data: vec![0xAAu8; len],
                 raw_len: len as u32,
+                session_id: String::new(),
             }])
         };
 
@@ -1573,5 +1600,37 @@ mod tests {
         assert!(!store.contains_and_touch(&kb));
         assert!(store.contains_and_touch(&kc));
         assert_eq!(store.stats().total_bytes, 40);
+    }
+
+    #[test]
+    fn cas_pin_with_size_returns_exact_size_and_blocks_eviction() {
+        let dir = TempDir::new().unwrap();
+        let max_bytes = 4096;
+        let store =
+            CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, max_bytes).unwrap();
+        assert_eq!(store.max_bytes(), max_bytes);
+
+        let payload = vec![0x5Au8; 123];
+        let digest = store
+            .put_bytes(None, false, &payload, Duration::ZERO)
+            .unwrap();
+        let key = CasBlobKey::new(digest, false);
+
+        let (guard, size_bytes) = store
+            .pin_with_size(&key, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(size_bytes, payload.len() as u64);
+
+        // Even well past the grace period, the active PinGuard blocks eviction.
+        let future = Instant::now() + Duration::from_secs(120);
+        assert_eq!(store.evict_to_bytes_at(0, future), 0);
+        assert!(store.contains_and_touch(&key));
+        assert_eq!(store.stats().total_bytes, payload.len() as u64);
+
+        // Once PinGuard is dropped, evict_to_bytes_at(0, future) reclaims it immediately.
+        drop(guard);
+        assert_eq!(store.evict_to_bytes_at(0, future), 1);
+        assert!(!store.contains_and_touch(&key));
+        assert_eq!(store.stats().total_bytes, 0);
     }
 }

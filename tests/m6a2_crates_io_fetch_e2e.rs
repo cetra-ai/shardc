@@ -657,6 +657,7 @@ async fn e2e_crates_io_fetch_zero_upload_happy_path() {
                 crate_version: "0.4.2+meta.1".to_string(),
                 package_sha256: crate_a.package_sha256.clone(),
             }],
+            session_id: String::new(),
         })
         .await
         .unwrap()
@@ -1090,6 +1091,7 @@ async fn e2e_zip_bomb_exceeding_coordinator_max_source_bytes_falls_back_safely()
                 crate_version: "0.1.0".to_string(),
                 package_sha256: bomb_crate.package_sha256.clone(),
             }],
+            session_id: String::new(),
         })
         .await
         .unwrap()

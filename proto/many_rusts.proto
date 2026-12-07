@@ -70,6 +70,8 @@ message CratesIoHint {
 message FindMissingBlobsRequest {
   repeated string digests = 1;
   repeated CratesIoHint crates_io_hints = 2;
+  // Optional client CAS session lease ID; pins present digests while active (Milestone 6b-2).
+  string session_id = 3;
 }
 
 message FindMissingBlobsResponse {
@@ -82,6 +84,8 @@ message BlobChunk {
   uint64 offset = 3;       // Uncompressed byte offset
   bytes zstd_data = 4;     // Independently zstd-compressed chunk (empty for 0-byte blob)
   uint32 raw_len = 5;      // Uncompressed length of this chunk (0 for 0-byte blob)
+  // Optional client CAS session lease ID; set on first chunk of a blob upload (Milestone 6b-2).
+  string session_id = 6;
 }
 
 message UploadBlobResponse {
@@ -108,12 +112,28 @@ message BatchDownloadBlobEvent {
   }
 }
 
+message RenewSessionLeaseRequest {
+  string session_id = 1;
+}
+
+message RenewSessionLeaseResponse {
+  uint64 ttl_secs = 1;
+}
+
+message ReleaseSessionLeaseRequest {
+  string session_id = 1;
+}
+
+message ReleaseSessionLeaseResponse {}
+
 service CasService {
   rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
   rpc UploadBlob(stream BlobChunk) returns (UploadBlobResponse);
   rpc DownloadBlob(DownloadBlobRequest) returns (stream BlobChunk);
   rpc BatchUploadBlobs(stream BlobChunk) returns (BatchUploadBlobsResponse);
   rpc BatchDownloadBlobs(BatchDownloadBlobsRequest) returns (stream BatchDownloadBlobEvent);
+  rpc RenewSessionLease(RenewSessionLeaseRequest) returns (RenewSessionLeaseResponse);
+  rpc ReleaseSessionLease(ReleaseSessionLeaseRequest) returns (ReleaseSessionLeaseResponse);
 }
 
 // --- Execution Service (Client -> Coordinator) ---
@@ -152,6 +172,8 @@ message GetActionResultRequest {
   string action_key = 1;
   optional string secondary_action_key = 2;
   bool omit_output_blobs = 3;
+  // Optional client CAS session lease ID; pins returned output digests while active (Milestone 6b-2).
+  string session_id = 4;
 }
 
 message GetActionResultResponse {
@@ -181,6 +203,10 @@ message ExecuteRequest {
   bool allow_cgu_sharding = 18;
   repeated CratesIoHint crates_io_hints = 19; // non-keyed; never hashed into ActionKey
   bool omit_output_blobs = 20; // non-keyed; never hashed into ActionKey
+  // Optional client CAS session lease ID; pins referenced/emitted digests while active (non-keyed).
+  string session_id = 21;
+  // When true (with local_idle_slots == 0), Coordinator waits up to bwob_queue_wait_ms instead of queue_wait_ms (non-keyed).
+  bool prefer_remote_queue = 22;
 }
 
 message MissingBlobsEvent {

@@ -526,6 +526,8 @@ fn make_rs_request(
         allow_cgu_sharding: false,
         crates_io_hints: Vec::new(),
         omit_output_blobs: false,
+        session_id: String::new(),
+        prefer_remote_queue: false,
     }
 }
 

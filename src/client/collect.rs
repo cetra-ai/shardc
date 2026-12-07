@@ -1183,6 +1183,7 @@ mod tests {
             extra_dep_dirs: Vec::new(),
             has_so_inputs: false,
             has_dylib_inputs: false,
+            stub_bytes_to_hydrate: 0,
         }
     }
 
@@ -1431,6 +1432,7 @@ exclude = ["crates"]
             }],
             has_so_inputs: false,
             has_dylib_inputs: false,
+            stub_bytes_to_hydrate: 0,
         };
 
         // Small source budget (128 bytes) succeeds despite 2048-byte dep .rlib.
@@ -1893,6 +1895,7 @@ exclude = ["crates"]
             }],
             has_so_inputs: false,
             has_dylib_inputs: false,
+            stub_bytes_to_hydrate: 0,
         };
 
         let direct = collect_cargo_inputs_with_mode(

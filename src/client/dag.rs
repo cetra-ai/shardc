@@ -113,6 +113,7 @@ pub struct ResolvedDeps {
     pub extra_dep_dirs: Vec<SearchDir>,
     pub has_so_inputs: bool,
     pub has_dylib_inputs: bool,
+    pub stub_bytes_to_hydrate: u64,
 }
 
 impl ResolvedDeps {
@@ -652,6 +653,7 @@ impl DagStore {
             extra_dep_dirs,
             has_so_inputs: accum.has_so_inputs,
             has_dylib_inputs: accum.has_dylib_inputs,
+            stub_bytes_to_hydrate: 0,
         })
     }
 
@@ -1083,6 +1085,7 @@ impl DagStore {
             extra_dep_dirs,
             has_so_inputs: accum.has_so_inputs,
             has_dylib_inputs: accum.has_dylib_inputs,
+            stub_bytes_to_hydrate: 0,
         })
     }
 }

@@ -32,7 +32,9 @@ use crate::proto::{
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent, ShardCguArtifact,
+    MissingBlobsEvent, OutputFile, PROTOCOL_VERSION, PipelinedMetadataEvent,
+    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
+    RenewSessionLeaseResponse, ShardCguArtifact,
     ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, UploadBlobResponse, WorkerRegistered,
     WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, execute_event,
     execute_shards_event, worker_to_coordinator,
@@ -528,6 +530,24 @@ impl CasService for CasServiceImpl {
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn renew_session_lease(
+        &self,
+        _request: Request<RenewSessionLeaseRequest>,
+    ) -> Result<Response<RenewSessionLeaseResponse>, Status> {
+        Err(Status::unimplemented(
+            "session leases are not implemented yet",
+        ))
+    }
+
+    async fn release_session_lease(
+        &self,
+        _request: Request<ReleaseSessionLeaseRequest>,
+    ) -> Result<Response<ReleaseSessionLeaseResponse>, Status> {
+        Err(Status::unimplemented(
+            "session leases are not implemented yet",
+        ))
     }
 }
 
@@ -2831,6 +2851,8 @@ mod tests {
             allow_cgu_sharding: false,
             crates_io_hints: Vec::new(),
             omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
         }
     }
 
@@ -2917,6 +2939,7 @@ mod tests {
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![EMPTY_BLAKE3_HEX.to_string(), multi_digest.clone()],
                 crates_io_hints: Vec::new(),
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -2952,6 +2975,7 @@ mod tests {
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![EMPTY_BLAKE3_HEX.to_string(), multi_digest.clone()],
                 crates_io_hints: Vec::new(),
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -3028,6 +3052,7 @@ mod tests {
             offset: 0,
             zstd_data: Vec::new(),
             raw_len: 0,
+            session_id: String::new(),
         }];
         let err_bad_digest = client
             .upload_blob(tokio_stream::iter(bad_digest_chunk))
@@ -3072,6 +3097,7 @@ mod tests {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -4222,6 +4248,7 @@ mod tests {
                 action_key,
                 secondary_action_key: None,
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -4578,6 +4605,7 @@ mod tests {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
                 omit_output_blobs: true,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -4599,6 +4627,7 @@ mod tests {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -4870,6 +4899,7 @@ mod tests {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -4893,6 +4923,7 @@ mod tests {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -5472,6 +5503,7 @@ mod tests {
                 action_key: k_missing.clone(),
                 secondary_action_key: Some(k_sharded.clone()),
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -5492,6 +5524,7 @@ mod tests {
                 action_key: k_normal.clone(),
                 secondary_action_key: Some(k_sharded.clone()),
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -5514,6 +5547,7 @@ mod tests {
                 action_key: k_normal.clone(),
                 secondary_action_key: Some(k_sharded.clone()),
                 omit_output_blobs: false,
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -6107,6 +6141,7 @@ mod tests {
             offset: 0,
             zstd_data: Vec::new(),
             raw_len: 0,
+            session_id: String::new(),
         }];
         let err = client
             .batch_upload_blobs(tokio_stream::iter(zero_prog))
@@ -6136,6 +6171,7 @@ mod tests {
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![ok_digest, partial_digest],
                 crates_io_hints: Vec::new(),
+                session_id: String::new(),
             })
             .await
             .unwrap()
@@ -6529,6 +6565,7 @@ mod tests {
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![dig1.clone(), unhinted_digest.clone()],
                 crates_io_hints: vec![hint1],
+                session_id: String::new(),
             })
             .await
             .unwrap()

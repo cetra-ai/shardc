@@ -993,6 +993,7 @@ async fn e2e_batch_cas_upload_and_download_mixed_found_and_not_found() {
                 missing_digest.clone(),
             ],
             crates_io_hints: Vec::new(),
+            session_id: String::new(),
         })
         .await
         .unwrap()

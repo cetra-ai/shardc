@@ -29,6 +29,8 @@ pub struct ClientConfig {
     pub forward_env: Vec<String>,
     pub cgu_sharding: bool,
     pub bwob: Option<bool>,
+    pub bwob_local_overflow: bool,
+    pub bwob_max_local_hydrate_bytes: u64,
 }
 
 impl Default for ClientConfig {
@@ -48,6 +50,8 @@ impl Default for ClientConfig {
             forward_env: Vec::new(),
             cgu_sharding: true,
             bwob: None,
+            bwob_local_overflow: true,
+            bwob_max_local_hydrate_bytes: 4 * 1024 * 1024,
         }
     }
 }
@@ -71,6 +75,9 @@ pub struct CoordinatorConfig {
     pub crates_io_fetch: bool,
     pub crates_io_base_url: String,
     pub max_source_bytes: u64,
+    pub bwob_queue_wait_ms: u64,
+    pub session_lease_ttl_secs: u64,
+    pub session_lease_max_fraction: f64,
 }
 
 impl Default for CoordinatorConfig {
@@ -89,6 +96,9 @@ impl Default for CoordinatorConfig {
             crates_io_fetch: true,
             crates_io_base_url: DEFAULT_CRATES_IO_BASE_URL.to_string(),
             max_source_bytes: DEFAULT_COORDINATOR_MAX_SOURCE_BYTES,
+            bwob_queue_wait_ms: 300_000,
+            session_lease_ttl_secs: 300,
+            session_lease_max_fraction: 0.50,
         }
     }
 }
@@ -202,6 +212,20 @@ impl Config {
             config.coordinator.queue_wait_ms =
                 parse_env_int("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS") {
+            config.coordinator.bwob_queue_wait_ms =
+                parse_env_int("MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS") {
+            config.coordinator.session_lease_ttl_secs =
+                parse_env_int("MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION") {
+            config.coordinator.session_lease_max_fraction = parse_env_f64(
+                "MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION",
+                &val,
+            )?;
+        }
         if let Some(val) = env("MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS") {
             config.coordinator.cgu_shard_min_duration_ms = parse_env_int(
                 "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
@@ -246,6 +270,14 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_BWOB") {
             config.client.bwob = Some(parse_env_bool("MANY_RUSTS_BWOB", &val)?);
         }
+        if let Some(val) = env("MANY_RUSTS_BWOB_LOCAL_OVERFLOW") {
+            config.client.bwob_local_overflow =
+                parse_env_bool("MANY_RUSTS_BWOB_LOCAL_OVERFLOW", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES") {
+            config.client.bwob_max_local_hydrate_bytes =
+                parse_env_int("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES", &val)?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CGU_SHARDING") {
             config.worker.enable_cgu_sharding =
                 parse_env_bool("MANY_RUSTS_WORKER_CGU_SHARDING", &val)?;
@@ -271,6 +303,15 @@ impl Config {
             (2..=8).contains(&config.coordinator.cgu_max_shards),
             "coordinator.cgu_max_shards must be in 2..=8, got {}",
             config.coordinator.cgu_max_shards
+        );
+        anyhow::ensure!(
+            config.coordinator.session_lease_ttl_secs >= 1,
+            "coordinator.session_lease_ttl_secs must be >= 1"
+        );
+        anyhow::ensure!(
+            config.coordinator.session_lease_max_fraction.is_finite()
+                && (0.0..=1.0).contains(&config.coordinator.session_lease_max_fraction),
+            "coordinator.session_lease_max_fraction must be within [0.0, 1.0]"
         );
 
         Ok(config)
@@ -445,6 +486,11 @@ where
 {
     val.parse::<T>()
         .map_err(|e| anyhow::anyhow!("invalid integer value for {name} ({val:?}): {e}"))
+}
+
+fn parse_env_f64(name: &str, val: &str) -> anyhow::Result<f64> {
+    val.parse::<f64>()
+        .map_err(|e| anyhow::anyhow!("invalid float value for {name} ({val:?}): {e}"))
 }
 
 #[cfg(test)]
@@ -1002,5 +1048,89 @@ max_source_bytes = 1048576
             _ => None,
         });
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn config_m6b2_defaults_env_overrides_and_validation() {
+        let cfg = Config::default();
+        assert!(cfg.client.bwob_local_overflow);
+        assert_eq!(cfg.client.bwob_max_local_hydrate_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.coordinator.bwob_queue_wait_ms, 300_000);
+        assert_eq!(cfg.coordinator.session_lease_ttl_secs, 300);
+        assert_eq!(cfg.coordinator.session_lease_max_fraction, 0.50);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            r#"
+[client]
+bwob_local_overflow = false
+bwob_max_local_hydrate_bytes = 1048576
+
+[coordinator]
+bwob_queue_wait_ms = 60000
+session_lease_ttl_secs = 120
+session_lease_max_fraction = 0.25
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(!toml_cfg.client.bwob_local_overflow);
+        assert_eq!(toml_cfg.client.bwob_max_local_hydrate_bytes, 1_048_576);
+        assert_eq!(toml_cfg.coordinator.bwob_queue_wait_ms, 60_000);
+        assert_eq!(toml_cfg.coordinator.session_lease_ttl_secs, 120);
+        assert_eq!(toml_cfg.coordinator.session_lease_max_fraction, 0.25);
+
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_BWOB_LOCAL_OVERFLOW", "1");
+        vars.insert("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES", "8388608");
+        vars.insert("MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS", "450000");
+        vars.insert("MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS", "900");
+        vars.insert("MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION", "0.75");
+
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(env_cfg.client.bwob_local_overflow);
+        assert_eq!(env_cfg.client.bwob_max_local_hydrate_bytes, 8_388_608);
+        assert_eq!(env_cfg.coordinator.bwob_queue_wait_ms, 450_000);
+        assert_eq!(env_cfg.coordinator.session_lease_ttl_secs, 900);
+        assert_eq!(env_cfg.coordinator.session_lease_max_fraction, 0.75);
+
+        // Validation: session_lease_ttl_secs = 0 rejected (env and TOML).
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS" => Some("0".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        let mut bad_ttl = tempfile::NamedTempFile::new().unwrap();
+        writeln!(bad_ttl, "[coordinator]\nsession_lease_ttl_secs = 0\n").unwrap();
+        assert!(Config::load_with_env(Some(bad_ttl.path()), &|_| None).is_err());
+
+        // Validation: session_lease_max_fraction out of [0.0, 1.0], NaN, or invalid float rejected.
+        for bad in ["1.5", "-0.1", "NaN", "inf", "not-a-float"] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION" => Some(bad.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected error for session_lease_max_fraction={bad}"
+            );
+        }
+        // Boundary values 0.0 and 1.0 are valid.
+        for ok in ["0.0", "1.0"] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION" => Some(ok.to_string()),
+                    _ => None,
+                })
+                .is_ok(),
+                "expected ok for session_lease_max_fraction={ok}"
+            );
+        }
     }
 }

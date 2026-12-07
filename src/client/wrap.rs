@@ -982,6 +982,8 @@ async fn run_wrap_inner(
                 allow_cgu_sharding,
                 crates_io_hints,
                 omit_output_blobs: bwob_enabled,
+                session_id: String::new(),
+                prefer_remote_queue: false,
             };
 
             let mapping = PathMapping {
@@ -1412,6 +1414,8 @@ async fn run_wrap_inner(
         allow_cgu_sharding,
         crates_io_hints: Vec::new(),
         omit_output_blobs: bwob_enabled,
+        session_id: String::new(),
+        prefer_remote_queue: false,
     };
 
     let mapping = PathMapping {
@@ -3125,6 +3129,8 @@ async fn try_client_assembler_sharding(
             allow_cgu_sharding: true,
             crates_io_hints,
             omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
         };
 
         let mapping = PathMapping {
@@ -3938,6 +3944,7 @@ async fn try_remote_execute(
                 action_key: action_key.to_string(),
                 secondary_action_key,
                 omit_output_blobs: bwob_enabled,
+                session_id: String::new(),
             })
             .await?
             .into_inner();
@@ -3994,6 +4001,7 @@ async fn try_remote_execute(
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: all_digests,
                 crates_io_hints: req.crates_io_hints.clone(),
+                session_id: String::new(),
             })
             .await?
             .into_inner()
@@ -4759,6 +4767,7 @@ mod tests {
             extra_dep_dirs: Vec::new(),
             has_so_inputs: false,
             has_dylib_inputs: false,
+            stub_bytes_to_hydrate: 0,
         };
 
         let Classification::RemoteEligible(classified) = classify_rustc_args(
@@ -6036,6 +6045,22 @@ mod tests {
                 &self,
                 _request: tonic::Request<BatchDownloadBlobsRequest>,
             ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
                 Err(tonic::Status::unimplemented("not used"))
             }
         }

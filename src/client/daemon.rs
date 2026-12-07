@@ -2432,6 +2432,7 @@ async fn execute_remote_pipeline(
                     action_key: action_key.to_string(),
                     secondary_action_key,
                     omit_output_blobs: req.omit_output_blobs,
+                    session_id: String::new(),
                 })
                 .await
             {
@@ -2551,6 +2552,7 @@ async fn execute_remote_pipeline(
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: non_inlined_digests.clone(),
                 crates_io_hints: find_hints,
+                session_id: String::new(),
             })
             .await
         {
@@ -6024,6 +6026,8 @@ esac
             allow_cgu_sharding: false,
             crates_io_hints: Vec::new(),
             omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -6378,6 +6382,20 @@ esac
         ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
             Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
         }
+
+        async fn renew_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+        }
+
+        async fn release_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+        }
     }
 
     async fn spawn_mock_coordinator(
@@ -6464,6 +6482,8 @@ esac
             allow_cgu_sharding,
             crates_io_hints: Vec::new(),
             omit_output_blobs: false,
+            session_id: String::new(),
+            prefer_remote_queue: false,
         }
     }
 
@@ -6863,6 +6883,22 @@ esac
             ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
                 Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
             }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -7074,6 +7110,22 @@ esac
                 _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
             ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
                 Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
         }
 
@@ -7385,6 +7437,22 @@ esac
             ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
                 Err(tonic::Status::unimplemented("not used"))
             }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -7677,6 +7745,22 @@ esac
                 _request: tonic::Request<BatchDownloadBlobsRequest>,
             ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
         }
 
@@ -8052,6 +8136,22 @@ esac
             ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
             }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
         }
 
         #[derive(Clone)]
@@ -8360,6 +8460,22 @@ esac
                 _request: tonic::Request<BatchDownloadBlobsRequest>,
             ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
         }
 
@@ -8746,6 +8862,22 @@ esac
                 Ok(tonic::Response::new(
                     tokio_stream::wrappers::ReceiverStream::new(rx),
                 ))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("session lease not implemented in mock"))
             }
         }
 

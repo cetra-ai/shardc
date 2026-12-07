@@ -539,6 +539,24 @@ impl CasService for ProxyCasService {
         });
         Ok(Response::new(ReceiverStream::new(rx)))
     }
+
+    async fn renew_session_lease(
+        &self,
+        request: Request<many_rusts::proto::RenewSessionLeaseRequest>,
+    ) -> Result<Response<many_rusts::proto::RenewSessionLeaseResponse>, Status> {
+        self.client()
+            .renew_session_lease(request.into_inner())
+            .await
+    }
+
+    async fn release_session_lease(
+        &self,
+        request: Request<many_rusts::proto::ReleaseSessionLeaseRequest>,
+    ) -> Result<Response<many_rusts::proto::ReleaseSessionLeaseResponse>, Status> {
+        self.client()
+            .release_session_lease(request.into_inner())
+            .await
+    }
 }
 
 struct ProxyExecutionService {

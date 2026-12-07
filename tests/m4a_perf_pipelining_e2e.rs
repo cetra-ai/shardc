@@ -540,6 +540,8 @@ fn make_rs_request(coord: &TestCoordinator, src: &[u8], no_cache: bool) -> Execu
         allow_cgu_sharding: false,
         crates_io_hints: Vec::new(),
         omit_output_blobs: false,
+        session_id: String::new(),
+        prefer_remote_queue: false,
     }
 }
 
