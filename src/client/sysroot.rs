@@ -1,13 +1,16 @@
 //! Client Base Sysroot `TreeBundle` builder and worker-side `metadata.json` validator.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::Context;
 
 pub const SYSROOT_METADATA_REL_PATH: &str = "metadata.json";
 pub const SYSROOT_METADATA_VERSION: u32 = 1;
 pub const MAX_SYSROOT_METADATA_BYTES: usize = 64 * 1024;
+pub const MAX_SYSROOT_EXT_DIRS: usize = 128;
+pub const MAX_ELF_STUB_CACHE_ENTRIES: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SysrootMetadata {
@@ -17,6 +20,10 @@ pub struct SysrootMetadata {
     pub pt_interp: String,
     pub has_pie_crt: bool,
     pub has_non_pie_crt: bool,
+    /// Ordered external library subdirs inside the sysroot TreeBundle (e.g. `["ext/0", "ext/1"]`),
+    /// passed to `ld.lld` via `-L <sysroot>/<dir>` in exact order ahead of `-L <sysroot>/lib`.
+    #[serde(default)]
+    pub ext_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +33,145 @@ pub struct BaseSysrootBundle {
     /// Exact encoded `TreeBundle` length (`bytes.len() as u64`).
     pub byte_len: u64,
     pub metadata: SysrootMetadata,
+}
+
+/// Cached unpacked client base sysroot data held in memory (e.g. by the client daemon)
+/// so augmented sysroot builds reuse `entries` and `cc_lib_dirs` without re-running `cc`
+/// or re-decoding the base TreeBundle.
+#[derive(Debug, Clone)]
+pub struct BaseSysrootCacheData {
+    pub bundle: BaseSysrootBundle,
+    pub entries: Vec<crate::tree_bundle::TreeEntry>,
+    pub cc_lib_dirs: Vec<PathBuf>,
+}
+
+/// File stat fingerprint + fallback soname key for caching synthesized ELF64 stubs across builds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StubCacheKey {
+    pub canonical_path: PathBuf,
+    pub fallback_soname: String,
+    pub len: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Bounded in-memory cache of synthesized ELF64 stubs (clear-on-overflow at
+/// `MAX_ELF_STUB_CACHE_ENTRIES` = 512 so long-lived daemons stay bounded).
+#[derive(Debug, Default)]
+pub struct ElfStubCache {
+    entries: HashMap<StubCacheKey, crate::elf_stub::SynthesizedElfStub>,
+}
+
+impl ElfStubCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, key: &StubCacheKey) -> Option<&crate::elf_stub::SynthesizedElfStub> {
+        self.entries.get(key)
+    }
+
+    pub fn insert(&mut self, key: StubCacheKey, stub: crate::elf_stub::SynthesizedElfStub) {
+        if self.entries.len() >= MAX_ELF_STUB_CACHE_ENTRIES && !self.entries.contains_key(&key) {
+            self.entries.clear();
+        }
+        self.entries.insert(key, stub);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalLibKind {
+    /// Dynamic library (`-l foo` or `-l dylib=foo`): searches `.so` first, then `.a`.
+    Dylib,
+    /// Static library (`-l static=foo`): searches `.a` only.
+    Static,
+    /// Reactive `missing_native_libs` hint (kind unknown): if `allow_external_dylibs`,
+    /// captures `.so` stub AND (if a sibling `.a` exists in the same dir within cap) `.a`;
+    /// if `!allow_external_dylibs`, captures `.a` only.
+    AnyHint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ExternalLibRequest {
+    pub kind: ExternalLibKind,
+    pub name: String,
+    #[serde(default)]
+    pub verbatim: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExternalSysrootError {
+    #[error("external static libraries exceed cap ({used_bytes} > {max_bytes} bytes)")]
+    StaticCapExceeded { used_bytes: u64, max_bytes: u64 },
+    #[error("external dynamic library {name} is disallowed for proc-macro remote linking")]
+    DisallowedDylibForProcMacro { name: String },
+    #[error("unable to resolve external library {name}")]
+    UnresolvedLibrary { name: String },
+    #[error("invalid or unsupported external library {path}: {reason}")]
+    InvalidLibrary { path: String, reason: String },
+    #[error("augmented sysroot error: {0}")]
+    Other(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AugmentedSysrootRequest<'a> {
+    /// Ordered external `-L native=<dir>` directories from the linking invocation's CLI.
+    pub external_search_dirs: &'a [PathBuf],
+    /// In-target `-L native=<dir>` directories from the linking invocation's CLI
+    /// (used ONLY to skip external lookup when a library is already provided in-target!).
+    pub in_target_native_dirs: &'a [PathBuf],
+    /// External and/or reactive library requests to resolve.
+    pub libs: &'a [ExternalLibRequest],
+    /// True for `bin`/`--test` (allows `.so` stubs & GNU linker scripts);
+    /// False for `proc-macro` (static `.a` archives ONLY — rejects any external `.so`!).
+    pub allow_external_dylibs: bool,
+    /// Cap on total unique external static `.a` archive bytes (e.g. `bwob_max_external_static_bytes`).
+    pub max_external_static_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InTargetNativeEntry {
+    /// Synthesized ELF64 `.so` stub bytes to mount at `native/<idx>/<filename>`.
+    StubBytes {
+        filename: String,
+        digest: String,
+        bytes: Vec<u8>,
+    },
+    /// Relative symlink `native/<idx>/<filename> -> <target>` (e.g. `libfoo.so -> libfoo.so.1`).
+    Symlink {
+        filename: String,
+        target: String,
+    },
+}
+
+/// Returns `true` iff `name` is a shared library filename: has a non-empty stem before `".so"`
+/// (ending with `".so"`) OR `rsplit_once(".so.")` has a non-empty stem and a non-empty suffix
+/// whose `.`-separated segments are all non-empty ASCII digits (e.g. `libfoo.so`, `libfoo.so.1`,
+/// `libfoo.so.1.2.3`; rejects `".so"`, `".so.1"`, and auxiliary build files like `libfoo.so.d`,
+/// `libfoo.so.o`, `libfoo.so.tmp`).
+pub fn is_shared_library_filename(name: &str) -> bool {
+    if let Some(stem) = name.strip_suffix(".so") {
+        return !stem.is_empty();
+    }
+    if let Some((stem, suffix)) = name.rsplit_once(".so.") {
+        return !stem.is_empty()
+            && !suffix.is_empty()
+            && suffix
+                .split('.')
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()));
+    }
+    false
 }
 
 fn validate_pt_interp(pt_interp: &str) -> anyhow::Result<()> {
@@ -61,6 +207,39 @@ fn validate_pt_interp(pt_interp: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_ext_dirs(ext_dirs: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ext_dirs.len() <= MAX_SYSROOT_EXT_DIRS,
+        "sysroot metadata ext_dirs count {} exceeds max {MAX_SYSROOT_EXT_DIRS}",
+        ext_dirs.len()
+    );
+    let mut prev_idx: Option<u32> = None;
+    for dir in ext_dirs {
+        let idx_str = dir
+            .strip_prefix("ext/")
+            .ok_or_else(|| anyhow::anyhow!("invalid sysroot ext_dir {dir:?} (expected ext/<idx>)"))?;
+        anyhow::ensure!(
+            !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()),
+            "invalid sysroot ext_dir index in {dir:?}"
+        );
+        anyhow::ensure!(
+            idx_str == "0" || !idx_str.starts_with('0'),
+            "sysroot ext_dir index must not have leading zeros: {dir:?}"
+        );
+        let idx: u32 = idx_str
+            .parse()
+            .with_context(|| format!("invalid sysroot ext_dir index in {dir:?}"))?;
+        if let Some(prev) = prev_idx {
+            anyhow::ensure!(
+                idx > prev,
+                "sysroot ext_dirs must have strictly increasing indices (got {dir:?} after ext/{prev})"
+            );
+        }
+        prev_idx = Some(idx);
+    }
+    Ok(())
+}
+
 fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
     anyhow::ensure!(
         meta.version == SYSROOT_METADATA_VERSION,
@@ -83,6 +262,7 @@ fn validate_sysroot_metadata(meta: &SysrootMetadata) -> anyhow::Result<()> {
         meta.has_pie_crt,
         "sysroot metadata must provide PIE CRT objects (has_pie_crt == true)"
     );
+    validate_ext_dirs(&meta.ext_dirs)?;
     Ok(())
 }
 
@@ -125,10 +305,12 @@ pub fn load_sysroot_metadata(sysroot_dir: &Path) -> anyhow::Result<SysrootMetada
     Ok(meta)
 }
 
-/// Probes the local Linux glibc host and synthesizes a deterministic, job-path-independent
-/// Client Base Sysroot `TreeBundle`.
+/// Probes the local Linux glibc host and synthesizes both the packed `BaseSysrootBundle`
+/// and its reusable `BaseSysrootCacheData`.
 #[cfg(not(target_os = "linux"))]
-pub fn build_client_base_sysroot(target_triple: &str) -> anyhow::Result<BaseSysrootBundle> {
+pub fn build_client_base_sysroot_with_data(
+    target_triple: &str,
+) -> anyhow::Result<BaseSysrootCacheData> {
     anyhow::ensure!(
         crate::worker::toolchain::validate_toolchain_spec(target_triple),
         "invalid target_triple: {target_triple:?}"
@@ -138,31 +320,93 @@ pub fn build_client_base_sysroot(target_triple: &str) -> anyhow::Result<BaseSysr
     ))
 }
 
+/// Probes the local Linux glibc host and synthesizes both the packed `BaseSysrootBundle`
+/// and its reusable `BaseSysrootCacheData`.
+#[cfg(target_os = "linux")]
+pub fn build_client_base_sysroot_with_data(
+    target_triple: &str,
+) -> anyhow::Result<BaseSysrootCacheData> {
+    linux::build_client_base_sysroot_with_data_impl(target_triple)
+}
+
 /// Probes the local Linux glibc host and synthesizes a deterministic, job-path-independent
 /// Client Base Sysroot `TreeBundle`.
-#[cfg(target_os = "linux")]
 pub fn build_client_base_sysroot(target_triple: &str) -> anyhow::Result<BaseSysrootBundle> {
-    linux::build_client_base_sysroot_impl(target_triple)
+    build_client_base_sysroot_with_data(target_triple).map(|data| data.bundle)
+}
+
+/// Builds an augmented sysroot `TreeBundle` (`base + ext/<idx>/...`) preserving exact `-L`
+/// directory precedence.
+#[cfg(not(target_os = "linux"))]
+pub fn build_augmented_sysroot(
+    _base: &BaseSysrootCacheData,
+    _req: &AugmentedSysrootRequest<'_>,
+    _stub_cache: &mut ElfStubCache,
+) -> Result<BaseSysrootBundle, ExternalSysrootError> {
+    Err(ExternalSysrootError::Other(
+        "client virtual sysroot is only supported on Linux glibc hosts".to_string(),
+    ))
+}
+
+/// Builds an augmented sysroot `TreeBundle` (`base + ext/<idx>/...`) preserving exact `-L`
+/// directory precedence.
+#[cfg(target_os = "linux")]
+pub fn build_augmented_sysroot(
+    base: &BaseSysrootCacheData,
+    req: &AugmentedSysrootRequest<'_>,
+    stub_cache: &mut ElfStubCache,
+) -> Result<BaseSysrootBundle, ExternalSysrootError> {
+    linux::build_augmented_sysroot_impl(base, req, stub_cache)
+}
+
+/// Scans an in-target `-L native=<dir>` directory for ELF64 shared objects matching
+/// `is_shared_library_filename` and synthesizes minimal ELF64 interface stubs + relative
+/// soname symlinks to mount in `native/<idx>/` alongside `.a` archives.
+#[cfg(not(target_os = "linux"))]
+pub fn collect_in_target_native_so_entries(
+    _dir: &Path,
+    _stub_cache: &mut ElfStubCache,
+) -> anyhow::Result<Vec<InTargetNativeEntry>> {
+    Err(anyhow::anyhow!(
+        "client virtual sysroot is only supported on Linux glibc hosts"
+    ))
+}
+
+/// Scans an in-target `-L native=<dir>` directory for ELF64 shared objects matching
+/// `is_shared_library_filename` and synthesizes minimal ELF64 interface stubs + relative
+/// soname symlinks to mount in `native/<idx>/` alongside `.a` archives.
+#[cfg(target_os = "linux")]
+pub fn collect_in_target_native_so_entries(
+    dir: &Path,
+    stub_cache: &mut ElfStubCache,
+) -> anyhow::Result<Vec<InTargetNativeEntry>> {
+    linux::collect_in_target_native_so_entries_impl(dir, stub_cache)
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::{HashMap, HashSet};
-    use std::fs;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+    use std::fs::{self, File};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
     use anyhow::Context;
 
     use super::{
-        BaseSysrootBundle, MAX_SYSROOT_METADATA_BYTES, SYSROOT_METADATA_REL_PATH,
-        SYSROOT_METADATA_VERSION, SysrootMetadata, validate_pt_interp,
+        AugmentedSysrootRequest, BaseSysrootBundle, BaseSysrootCacheData, ElfStubCache,
+        ExternalLibKind, ExternalLibRequest, ExternalSysrootError, InTargetNativeEntry,
+        MAX_SYSROOT_EXT_DIRS, MAX_SYSROOT_METADATA_BYTES, SYSROOT_METADATA_REL_PATH,
+        SYSROOT_METADATA_VERSION, StubCacheKey, SysrootMetadata, is_shared_library_filename,
+        validate_pt_interp,
     };
     use crate::client::linker_script::{
-        looks_like_gnu_linker_script, parse_gnu_linker_script, rewrite_gnu_linker_script,
+        MAX_LINKER_SCRIPT_BYTES, looks_like_gnu_linker_script, parse_gnu_linker_script,
+        rewrite_gnu_linker_script,
     };
     use crate::elf::is_elf_bytes;
-    use crate::elf_stub::{parse_elf64_pt_interp, synthesize_elf64_stub};
+    use crate::elf_stub::{SynthesizedElfStub, parse_elf64_pt_interp, synthesize_elf64_stub};
     use crate::tree_bundle::{TreeEntry, TreeEntryKind, encode_tree_bundle};
     use crate::worker::toolchain::{detect_glibc_version, validate_toolchain_spec};
 
@@ -419,9 +663,9 @@ mod linux {
         Ok(deduped)
     }
 
-    pub(super) fn build_client_base_sysroot_impl(
+    pub(super) fn build_client_base_sysroot_with_data_impl(
         target_triple: &str,
-    ) -> anyhow::Result<BaseSysrootBundle> {
+    ) -> anyhow::Result<BaseSysrootCacheData> {
         anyhow::ensure!(
             validate_toolchain_spec(target_triple),
             "invalid target_triple: {target_triple:?}"
@@ -544,6 +788,7 @@ mod linux {
             pt_interp,
             has_pie_crt: true,
             has_non_pie_crt,
+            ext_dirs: Vec::new(),
         };
         let meta_bytes =
             serde_json::to_vec_pretty(&metadata).context("failed to serialize SysrootMetadata")?;
@@ -564,12 +809,910 @@ mod linux {
         let byte_len = bytes.len() as u64;
         let digest = blake3::hash(&bytes).to_hex().to_string();
 
+        Ok(BaseSysrootCacheData {
+            bundle: BaseSysrootBundle {
+                digest,
+                bytes,
+                byte_len,
+                metadata,
+            },
+            entries: deduped,
+            cc_lib_dirs,
+        })
+    }
+
+    struct StaticBudget {
+        used_bytes: u64,
+        max_bytes: u64,
+        counted_paths: HashSet<PathBuf>,
+    }
+
+    fn read_magic_prefix(path: &Path) -> std::io::Result<([u8; 8], usize)> {
+        let mut file = File::open(path)?;
+        let mut buf = [0u8; 8];
+        let mut read = 0;
+        while read < buf.len() {
+            let n = file.read(&mut buf[read..])?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        Ok((buf, read))
+    }
+
+    fn file_starts_with_ar_magic(path: &Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        matches!(read_magic_prefix(path), Ok((buf, len)) if buf[..len].starts_with(b"!<arch>\n"))
+    }
+
+    fn resolve_external_lib_file(
+        raw: &str,
+        script_dir: Option<&Path>,
+        external_search_dirs: &[PathBuf],
+        cc_lib_dirs: &[PathBuf],
+    ) -> Option<PathBuf> {
+        let raw = raw.strip_prefix('=').unwrap_or(raw);
+        if raw.is_empty() {
+            return None;
+        }
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            return p.is_file().then(|| p.to_path_buf());
+        }
+        if let Some(dir) = script_dir {
+            let candidate = dir.join(p);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        for dir in external_search_dirs {
+            let candidate = dir.join(p);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        for dir in cc_lib_dirs {
+            let candidate = dir.join(p);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        cc_print_file_name(raw)
+    }
+
+    fn synthesize_or_get_stub(
+        canonical: &Path,
+        entry_basename: &str,
+        meta: &fs::Metadata,
+        stub_cache: &mut ElfStubCache,
+    ) -> Result<SynthesizedElfStub, ExternalSysrootError> {
+        let cache_key = StubCacheKey {
+            canonical_path: canonical.to_path_buf(),
+            fallback_soname: entry_basename.to_string(),
+            len: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nanos: meta.mtime_nsec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        if let Some(cached) = stub_cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+        let bytes = fs::read(canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: canonical.display().to_string(),
+            reason: format!("failed to read ELF64 library: {e}"),
+        })?;
+        let stub = synthesize_elf64_stub(&bytes, entry_basename).map_err(|e| {
+            ExternalSysrootError::InvalidLibrary {
+                path: canonical.display().to_string(),
+                reason: format!("failed to synthesize ELF64 stub: {e}"),
+            }
+        })?;
+        validate_single_filename(&stub.soname, "DT_SONAME").map_err(|e| {
+            ExternalSysrootError::InvalidLibrary {
+                path: canonical.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        stub_cache.insert(cache_key, stub.clone());
+        Ok(stub)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_library_file_into(
+        path: &Path,
+        entry_basename: &str,
+        dest_subdir: &str,
+        depth: usize,
+        allow_dylibs: bool,
+        require_static: bool,
+        external_search_dirs: &[PathBuf],
+        cc_lib_dirs: &[PathBuf],
+        static_budget: &mut StaticBudget,
+        visited: &mut HashSet<(String, PathBuf, String)>,
+        entries: &mut Vec<TreeEntry>,
+        stub_cache: &mut ElfStubCache,
+        followups: &mut Vec<ExternalLibRequest>,
+    ) -> Result<(), ExternalSysrootError> {
+        validate_single_filename(entry_basename, "library entry").map_err(|e| {
+            ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: e.to_string(),
+            }
+        })?;
+        let canonical =
+            fs::canonicalize(path).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to canonicalize library path: {e}"),
+            })?;
+        let visit_key = (
+            dest_subdir.to_string(),
+            canonical.clone(),
+            entry_basename.to_string(),
+        );
+        if visited.contains(&visit_key) {
+            return Ok(());
+        }
+        if depth > MAX_CAPTURE_DEPTH {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("library capture recursion depth exceeded {MAX_CAPTURE_DEPTH}"),
+            });
+        }
+        visited.insert(visit_key);
+
+        let meta = fs::metadata(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: format!("failed to stat library file: {e}"),
+        })?;
+        let (head_buf, head_len) =
+            read_magic_prefix(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to read library header: {e}"),
+            })?;
+        let head = &head_buf[..head_len];
+
+        if head.starts_with(b"!<thin>\n") {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: "thin static archive is unsupported in virtual sysroot (would leak host paths)".to_string(),
+            });
+        }
+
+        if head.starts_with(b"!<arch>\n") {
+            let file_len = meta.len();
+            if !static_budget.counted_paths.contains(&canonical) {
+                let new_used = static_budget.used_bytes.saturating_add(file_len);
+                if new_used > static_budget.max_bytes {
+                    return Err(ExternalSysrootError::StaticCapExceeded {
+                        used_bytes: new_used,
+                        max_bytes: static_budget.max_bytes,
+                    });
+                }
+                static_budget.counted_paths.insert(canonical.clone());
+                static_budget.used_bytes = new_used;
+            }
+            let bytes = fs::read(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: format!("failed to read static archive: {e}"),
+            })?;
+            validate_static_archive(&bytes, path).map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: e.to_string(),
+                }
+            })?;
+            entries.push(TreeEntry {
+                rel_path: format!("{dest_subdir}/{entry_basename}"),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: bytes,
+                },
+            });
+            return Ok(());
+        }
+
+        if head.starts_with(b"\x7fELF") {
+            if require_static {
+                return Err(ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: "expected static archive, found ELF shared object".to_string(),
+                });
+            }
+            if !allow_dylibs {
+                return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                    name: entry_basename.to_string(),
+                });
+            }
+            let stub = synthesize_or_get_stub(&canonical, entry_basename, &meta, stub_cache)?;
+            let soname = stub.soname;
+            entries.push(TreeEntry {
+                rel_path: format!("{dest_subdir}/{soname}"),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: stub.bytes,
+                },
+            });
+            if entry_basename != soname {
+                entries.push(TreeEntry {
+                    rel_path: format!("{dest_subdir}/{entry_basename}"),
+                    kind: TreeEntryKind::Symlink { target: soname },
+                });
+            }
+            return Ok(());
+        }
+
+        if meta.len() > MAX_LINKER_SCRIPT_BYTES as u64 {
+            return Err(ExternalSysrootError::InvalidLibrary {
+                path: path.display().to_string(),
+                reason: "unsupported library format (oversized non-ELF, non-archive file)".to_string(),
+            });
+        }
+
+        let bytes = fs::read(&canonical).map_err(|e| ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: format!("failed to read library file: {e}"),
+        })?;
+
+        if looks_like_gnu_linker_script(&bytes) {
+            if require_static {
+                return Err(ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: "expected static archive, found GNU linker script".to_string(),
+                });
+            }
+            if !allow_dylibs {
+                return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                    name: entry_basename.to_string(),
+                });
+            }
+            let parsed = parse_gnu_linker_script(&bytes).map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: path.display().to_string(),
+                    reason: format!("failed to parse GNU linker script: {e}"),
+                }
+            })?;
+            let script_dir = path.parent();
+            let mut local_followups = Vec::new();
+            let rewritten = rewrite_gnu_linker_script(
+                &parsed,
+                |ref_path| -> Result<String, ExternalSysrootError> {
+                    let resolved = resolve_external_lib_file(
+                        ref_path,
+                        script_dir,
+                        external_search_dirs,
+                        cc_lib_dirs,
+                    )
+                    .ok_or_else(|| ExternalSysrootError::InvalidLibrary {
+                        path: path.display().to_string(),
+                        reason: format!("failed to resolve linker script reference {ref_path:?}"),
+                    })?;
+                    let ref_base = resolved.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                        ExternalSysrootError::InvalidLibrary {
+                            path: resolved.display().to_string(),
+                            reason: "resolved linker script reference has non-UTF-8 or missing filename".to_string(),
+                        }
+                    })?;
+                    validate_single_filename(ref_base, "referenced library").map_err(|e| {
+                        ExternalSysrootError::InvalidLibrary {
+                            path: resolved.display().to_string(),
+                            reason: e.to_string(),
+                        }
+                    })?;
+                    capture_library_file_into(
+                        &resolved,
+                        ref_base,
+                        dest_subdir,
+                        depth + 1,
+                        allow_dylibs,
+                        false,
+                        external_search_dirs,
+                        cc_lib_dirs,
+                        static_budget,
+                        visited,
+                        entries,
+                        stub_cache,
+                        followups,
+                    )?;
+                    Ok(format!("=/{dest_subdir}/{ref_base}"))
+                },
+                |flag| -> Result<String, ExternalSysrootError> {
+                    if let Some(rest) = flag.strip_prefix("-l") {
+                        let (verbatim, subname) = if let Some(v) = rest.strip_prefix(':') {
+                            (true, v)
+                        } else {
+                            (false, rest)
+                        };
+                        validate_single_filename(subname, "linker script -l library").map_err(
+                            |e| ExternalSysrootError::InvalidLibrary {
+                                path: path.display().to_string(),
+                                reason: e.to_string(),
+                            },
+                        )?;
+                        if verbatim || !STANDARD_RUNTIME_LIBS.contains(&subname) {
+                            local_followups.push(ExternalLibRequest {
+                                kind: ExternalLibKind::Dylib,
+                                name: subname.to_string(),
+                                verbatim,
+                            });
+                        }
+                    }
+                    Ok(flag.to_string())
+                },
+            )?;
+            followups.extend(local_followups);
+            entries.push(TreeEntry {
+                rel_path: format!("{dest_subdir}/{entry_basename}"),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: rewritten.into_bytes(),
+                },
+            });
+            return Ok(());
+        }
+
+        Err(ExternalSysrootError::InvalidLibrary {
+            path: path.display().to_string(),
+            reason: "unsupported library format (expected GNU linker script, ELF64 .so, or static archive)".to_string(),
+        })
+    }
+
+    fn is_satisfied_in_target(
+        lib: &ExternalLibRequest,
+        in_target_native_dirs: &[PathBuf],
+        allow_external_dylibs: bool,
+    ) -> bool {
+        for dir in in_target_native_dirs {
+            match lib.kind {
+                ExternalLibKind::Static => {
+                    let fname = if lib.verbatim {
+                        lib.name.clone()
+                    } else {
+                        format!("lib{}.a", lib.name)
+                    };
+                    if file_starts_with_ar_magic(&dir.join(&fname)) {
+                        return true;
+                    }
+                }
+                ExternalLibKind::Dylib | ExternalLibKind::AnyHint => {
+                    if allow_external_dylibs {
+                        if lib.verbatim {
+                            if dir.join(&lib.name).is_file() {
+                                return true;
+                            }
+                        } else if dir.join(format!("lib{}.so", lib.name)).is_file()
+                            || dir.join(format!("lib{}.a", lib.name)).is_file()
+                        {
+                            return true;
+                        }
+                    } else {
+                        let fname = if lib.verbatim {
+                            lib.name.clone()
+                        } else {
+                            format!("lib{}.a", lib.name)
+                        };
+                        if file_starts_with_ar_magic(&dir.join(&fname)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn can_capture_sibling_static_within_budget(
+        a_path: &Path,
+        static_budget: &StaticBudget,
+    ) -> bool {
+        let Ok(canon) = fs::canonicalize(a_path) else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(&canon) else {
+            return false;
+        };
+        let Ok((head, head_len)) = read_magic_prefix(&canon) else {
+            return false;
+        };
+        if !head[..head_len].starts_with(b"!<arch>\n") {
+            return false;
+        }
+        let extra = if static_budget.counted_paths.contains(&canon) {
+            0
+        } else {
+            meta.len()
+        };
+        static_budget
+            .used_bytes
+            .checked_add(extra)
+            .is_some_and(|total| total <= static_budget.max_bytes)
+    }
+
+    pub(super) fn build_augmented_sysroot_impl(
+        base: &BaseSysrootCacheData,
+        req: &AugmentedSysrootRequest<'_>,
+        stub_cache: &mut ElfStubCache,
+    ) -> Result<BaseSysrootBundle, ExternalSysrootError> {
+        // 1. Validate & deduplicate initial requests preserving order.
+        let mut queue: VecDeque<ExternalLibRequest> = VecDeque::new();
+        let mut seen_requests: HashSet<ExternalLibRequest> = HashSet::new();
+        for lib in req.libs {
+            validate_single_filename(&lib.name, "external library").map_err(|e| {
+                ExternalSysrootError::InvalidLibrary {
+                    path: lib.name.clone(),
+                    reason: e.to_string(),
+                }
+            })?;
+            if seen_requests.insert(lib.clone()) {
+                queue.push_back(lib.clone());
+            }
+        }
+
+        let mut static_budget = StaticBudget {
+            used_bytes: 0,
+            max_bytes: req.max_external_static_bytes,
+            counted_paths: HashSet::new(),
+        };
+        let mut visited: HashSet<(String, PathBuf, String)> = HashSet::new();
+        let mut ext_entries: Vec<TreeEntry> = Vec::new();
+        let mut populated_slots: BTreeSet<usize> = BTreeSet::new();
+
+        let n_ext = req.external_search_dirs.len();
+
+        while let Some(lib) = queue.pop_front() {
+            // 2. Skip standard OS runtime libs unless overridden in external_search_dirs.
+            if !lib.verbatim {
+                if lib.kind == ExternalLibKind::Static {
+                    let expected_rel = format!("lib/lib{}.a", lib.name);
+                    let in_base = base.entries.iter().any(|e| e.rel_path == expected_rel);
+                    let in_ext_dirs = req
+                        .external_search_dirs
+                        .iter()
+                        .any(|d| d.join(format!("lib{}.a", lib.name)).is_file());
+                    if in_base && !in_ext_dirs {
+                        continue;
+                    }
+                } else if STANDARD_RUNTIME_LIBS.contains(&lib.name.as_str()) {
+                    let so_name = format!("lib{}.so", lib.name);
+                    let a_name = format!("lib{}.a", lib.name);
+                    let in_ext_dirs = req
+                        .external_search_dirs
+                        .iter()
+                        .any(|d| d.join(&so_name).is_file() || d.join(&a_name).is_file());
+                    if !in_ext_dirs {
+                        continue;
+                    }
+                }
+            }
+
+            // 3. Skip libs already satisfied inside in_target_native_dirs.
+            if is_satisfied_in_target(&lib, req.in_target_native_dirs, req.allow_external_dylibs) {
+                continue;
+            }
+
+            // 4. Search external_search_dirs[0..N] then base.cc_lib_dirs (slot N).
+            let mut resolved_any = false;
+            let mut saw_disallowed_dylib_for_hint = false;
+            let mut followups: Vec<ExternalLibRequest> = Vec::new();
+
+            'search: for slot_idx in 0..=n_ext {
+                let dirs: &[PathBuf] = if slot_idx < n_ext {
+                    std::slice::from_ref(&req.external_search_dirs[slot_idx])
+                } else {
+                    &base.cc_lib_dirs
+                };
+                let dest_subdir = format!("ext/{slot_idx}");
+
+                for dir in dirs {
+                    match lib.kind {
+                        ExternalLibKind::Static => {
+                            let fname = if lib.verbatim {
+                                lib.name.clone()
+                            } else {
+                                format!("lib{}.a", lib.name)
+                            };
+                            let candidate = dir.join(&fname);
+                            if candidate.is_file() {
+                                capture_library_file_into(
+                                    &candidate,
+                                    &fname,
+                                    &dest_subdir,
+                                    0,
+                                    req.allow_external_dylibs,
+                                    true,
+                                    req.external_search_dirs,
+                                    &base.cc_lib_dirs,
+                                    &mut static_budget,
+                                    &mut visited,
+                                    &mut ext_entries,
+                                    stub_cache,
+                                    &mut followups,
+                                )?;
+                                populated_slots.insert(slot_idx);
+                                resolved_any = true;
+                                break 'search;
+                            }
+                        }
+                        ExternalLibKind::Dylib => {
+                            if lib.verbatim {
+                                let candidate = dir.join(&lib.name);
+                                if candidate.is_file() {
+                                    capture_library_file_into(
+                                        &candidate,
+                                        &lib.name,
+                                        &dest_subdir,
+                                        0,
+                                        req.allow_external_dylibs,
+                                        false,
+                                        req.external_search_dirs,
+                                        &base.cc_lib_dirs,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                        stub_cache,
+                                        &mut followups,
+                                    )?;
+                                    populated_slots.insert(slot_idx);
+                                    resolved_any = true;
+                                    break 'search;
+                                }
+                            } else {
+                                let so_name = format!("lib{}.so", lib.name);
+                                let so_path = dir.join(&so_name);
+                                if so_path.is_file() {
+                                    if !req.allow_external_dylibs {
+                                        return Err(
+                                            ExternalSysrootError::DisallowedDylibForProcMacro {
+                                                name: lib.name.clone(),
+                                            },
+                                        );
+                                    }
+                                    capture_library_file_into(
+                                        &so_path,
+                                        &so_name,
+                                        &dest_subdir,
+                                        0,
+                                        true,
+                                        false,
+                                        req.external_search_dirs,
+                                        &base.cc_lib_dirs,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                        stub_cache,
+                                        &mut followups,
+                                    )?;
+                                    populated_slots.insert(slot_idx);
+                                    resolved_any = true;
+                                    break 'search;
+                                }
+                                let a_name = format!("lib{}.a", lib.name);
+                                let a_path = dir.join(&a_name);
+                                if a_path.is_file() {
+                                    capture_library_file_into(
+                                        &a_path,
+                                        &a_name,
+                                        &dest_subdir,
+                                        0,
+                                        req.allow_external_dylibs,
+                                        true,
+                                        req.external_search_dirs,
+                                        &base.cc_lib_dirs,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                        stub_cache,
+                                        &mut followups,
+                                    )?;
+                                    populated_slots.insert(slot_idx);
+                                    resolved_any = true;
+                                    break 'search;
+                                }
+                            }
+                        }
+                        ExternalLibKind::AnyHint => {
+                            if lib.verbatim {
+                                let candidate = dir.join(&lib.name);
+                                if candidate.is_file() {
+                                    capture_library_file_into(
+                                        &candidate,
+                                        &lib.name,
+                                        &dest_subdir,
+                                        0,
+                                        req.allow_external_dylibs,
+                                        false,
+                                        req.external_search_dirs,
+                                        &base.cc_lib_dirs,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                        stub_cache,
+                                        &mut followups,
+                                    )?;
+                                    populated_slots.insert(slot_idx);
+                                    resolved_any = true;
+                                    break 'search;
+                                }
+                            } else if req.allow_external_dylibs {
+                                let so_name = format!("lib{}.so", lib.name);
+                                let a_name = format!("lib{}.a", lib.name);
+                                let so_path = dir.join(&so_name);
+                                let a_path = dir.join(&a_name);
+                                if so_path.is_file() {
+                                    capture_library_file_into(
+                                        &so_path,
+                                        &so_name,
+                                        &dest_subdir,
+                                        0,
+                                        true,
+                                        false,
+                                        req.external_search_dirs,
+                                        &base.cc_lib_dirs,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                        stub_cache,
+                                        &mut followups,
+                                    )?;
+                                    if a_path.is_file()
+                                        && can_capture_sibling_static_within_budget(
+                                            &a_path,
+                                            &static_budget,
+                                        )
+                                    {
+                                        capture_library_file_into(
+                                            &a_path,
+                                            &a_name,
+                                            &dest_subdir,
+                                            0,
+                                            true,
+                                            true,
+                                            req.external_search_dirs,
+                                            &base.cc_lib_dirs,
+                                            &mut static_budget,
+                                            &mut visited,
+                                            &mut ext_entries,
+                                            stub_cache,
+                                            &mut followups,
+                                        )?;
+                                    }
+                                    populated_slots.insert(slot_idx);
+                                    resolved_any = true;
+                                    break 'search;
+                                } else if a_path.is_file() {
+                                    capture_library_file_into(
+                                        &a_path,
+                                        &a_name,
+                                        &dest_subdir,
+                                        0,
+                                        true,
+                                        true,
+                                        req.external_search_dirs,
+                                        &base.cc_lib_dirs,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                        stub_cache,
+                                        &mut followups,
+                                    )?;
+                                    populated_slots.insert(slot_idx);
+                                    resolved_any = true;
+                                    break 'search;
+                                }
+                            } else {
+                                let so_name = format!("lib{}.so", lib.name);
+                                if dir.join(&so_name).is_file() {
+                                    saw_disallowed_dylib_for_hint = true;
+                                }
+                                let a_name = format!("lib{}.a", lib.name);
+                                let a_path = dir.join(&a_name);
+                                if a_path.is_file() {
+                                    capture_library_file_into(
+                                        &a_path,
+                                        &a_name,
+                                        &dest_subdir,
+                                        0,
+                                        false,
+                                        true,
+                                        req.external_search_dirs,
+                                        &base.cc_lib_dirs,
+                                        &mut static_budget,
+                                        &mut visited,
+                                        &mut ext_entries,
+                                        stub_cache,
+                                        &mut followups,
+                                    )?;
+                                    populated_slots.insert(slot_idx);
+                                    resolved_any = true;
+                                    break 'search;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !resolved_any {
+                if saw_disallowed_dylib_for_hint {
+                    return Err(ExternalSysrootError::DisallowedDylibForProcMacro {
+                        name: lib.name,
+                    });
+                }
+                return Err(ExternalSysrootError::UnresolvedLibrary { name: lib.name });
+            }
+
+            for f in followups {
+                if seen_requests.insert(f.clone()) {
+                    queue.push_back(f);
+                }
+            }
+        }
+
+        // 5. Fast path: zero ext/ entries added.
+        if ext_entries.is_empty() {
+            return Ok(base.bundle.clone());
+        }
+
+        // 6. Collect populated ext_dirs in strictly ascending numeric order.
+        let ext_dirs: Vec<String> = populated_slots
+            .into_iter()
+            .map(|idx| format!("ext/{idx}"))
+            .collect();
+        if ext_dirs.len() > MAX_SYSROOT_EXT_DIRS {
+            return Err(ExternalSysrootError::Other(format!(
+                "augmented sysroot ext_dirs count {} exceeds max {MAX_SYSROOT_EXT_DIRS}",
+                ext_dirs.len()
+            )));
+        }
+
+        // 7. Clone base entries, replace metadata.json, append ext/ entries, deduplicate & pack.
+        let metadata = SysrootMetadata {
+            ext_dirs,
+            ..base.bundle.metadata.clone()
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&metadata)
+            .map_err(|e| ExternalSysrootError::Other(format!("serialize metadata: {e}")))?;
+        if meta_bytes.len() > MAX_SYSROOT_METADATA_BYTES {
+            return Err(ExternalSysrootError::Other(format!(
+                "serialized SysrootMetadata exceeds {MAX_SYSROOT_METADATA_BYTES} bytes"
+            )));
+        }
+
+        let mut entries = Vec::with_capacity(base.entries.len() + ext_entries.len() + 1);
+        for entry in &base.entries {
+            if entry.rel_path != SYSROOT_METADATA_REL_PATH {
+                entries.push(entry.clone());
+            }
+        }
+        entries.push(TreeEntry {
+            rel_path: SYSROOT_METADATA_REL_PATH.to_string(),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: meta_bytes,
+            },
+        });
+        entries.extend(ext_entries);
+
+        let mut deduped = deduplicate_entries(entries)
+            .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+        let bytes = encode_tree_bundle(&mut deduped)
+            .map_err(|e| ExternalSysrootError::Other(e.to_string()))?;
+        let byte_len = bytes.len() as u64;
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+
         Ok(BaseSysrootBundle {
             digest,
             bytes,
             byte_len,
             metadata,
         })
+    }
+
+    pub(super) fn collect_in_target_native_so_entries_impl(
+        dir: &Path,
+        stub_cache: &mut ElfStubCache,
+    ) -> anyhow::Result<Vec<InTargetNativeEntry>> {
+        let read_dir = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to read in-target native dir {}", dir.display())
+                });
+            }
+        };
+
+        let mut by_filename: BTreeMap<String, InTargetNativeEntry> = BTreeMap::new();
+        let mut insert_checked = |filename: String, entry: InTargetNativeEntry| -> anyhow::Result<()> {
+            if let Some(existing) = by_filename.get(&filename) {
+                anyhow::ensure!(
+                    existing == &entry,
+                    "conflicting in-target native entry for {:?}",
+                    filename
+                );
+            } else {
+                by_filename.insert(filename, entry);
+            }
+            Ok(())
+        };
+
+        for entry_res in read_dir {
+            let dir_entry = entry_res.with_context(|| {
+                format!("failed reading directory entry in {}", dir.display())
+            })?;
+            let file_name_os = dir_entry.file_name();
+            let Some(name) = file_name_os.to_str() else {
+                let lossy = file_name_os.to_string_lossy();
+                if is_shared_library_filename(&lossy) {
+                    anyhow::bail!(
+                        "in-target shared library {:?} in {} has non-UTF-8 filename",
+                        lossy,
+                        dir.display()
+                    );
+                }
+                continue;
+            };
+            if !is_shared_library_filename(name) {
+                continue;
+            }
+            let path = dir_entry.path();
+            let sym_meta = fs::symlink_metadata(&path).with_context(|| {
+                format!("failed to stat in-target entry {}", path.display())
+            })?;
+            if sym_meta.file_type().is_dir() {
+                continue;
+            }
+            let meta = fs::metadata(&path).with_context(|| {
+                format!("failed to stat in-target shared library {}", path.display())
+            })?;
+            if meta.is_dir() {
+                continue;
+            }
+            validate_single_filename(name, "in-target shared library")?;
+
+            let (head, head_len) = read_magic_prefix(&path).with_context(|| {
+                format!("failed to read header of in-target shared library {}", path.display())
+            })?;
+            anyhow::ensure!(
+                head[..head_len].starts_with(b"\x7fELF"),
+                "in-target shared library {} is not an ELF64 shared object",
+                path.display()
+            );
+
+            let canonical = fs::canonicalize(&path).with_context(|| {
+                format!("failed to canonicalize in-target shared library {}", path.display())
+            })?;
+            let canon_meta = fs::metadata(&canonical).with_context(|| {
+                format!("failed to stat canonical shared library {}", canonical.display())
+            })?;
+            let stub = synthesize_or_get_stub(&canonical, name, &canon_meta, stub_cache)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let digest = blake3::hash(&stub.bytes).to_hex().to_string();
+            let soname = stub.soname;
+
+            insert_checked(
+                soname.clone(),
+                InTargetNativeEntry::StubBytes {
+                    filename: soname.clone(),
+                    digest,
+                    bytes: stub.bytes,
+                },
+            )?;
+            if name != soname {
+                insert_checked(
+                    name.to_string(),
+                    InTargetNativeEntry::Symlink {
+                        filename: name.to_string(),
+                        target: soname,
+                    },
+                )?;
+            }
+        }
+
+        Ok(by_filename.into_values().collect())
     }
 }
 
@@ -587,7 +1730,122 @@ mod tests {
             pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
             has_pie_crt: true,
             has_non_pie_crt: true,
+            ext_dirs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn load_sysroot_metadata_validates_ext_dirs() {
+        let dir = TempDir::new().unwrap();
+        let meta_path = dir.path().join(SYSROOT_METADATA_REL_PATH);
+
+        // Missing ext_dirs field in JSON defaults to empty via #[serde(default)].
+        let legacy_json = r#"{
+            "version": 1,
+            "target_triple": "x86_64-unknown-linux-gnu",
+            "client_glibc": [2, 39],
+            "pt_interp": "/lib64/ld-linux-x86-64.so.2",
+            "has_pie_crt": true,
+            "has_non_pie_crt": true
+        }"#;
+        fs::write(&meta_path, legacy_json).unwrap();
+        assert_eq!(load_sysroot_metadata(dir.path()).unwrap().ext_dirs, Vec::<String>::new());
+
+        // Accepts ["ext/0", "ext/2"].
+        let mut ok_sparse = valid_sample_metadata();
+        ok_sparse.ext_dirs = vec!["ext/0".to_string(), "ext/2".to_string()];
+        fs::write(&meta_path, serde_json::to_vec_pretty(&ok_sparse).unwrap()).unwrap();
+        assert_eq!(load_sysroot_metadata(dir.path()).unwrap(), ok_sparse);
+
+        // Accepts up to MAX_SYSROOT_EXT_DIRS entries.
+        let mut ok_max = valid_sample_metadata();
+        ok_max.ext_dirs = (0..MAX_SYSROOT_EXT_DIRS).map(|i| format!("ext/{i}")).collect();
+        fs::write(&meta_path, serde_json::to_vec_pretty(&ok_max).unwrap()).unwrap();
+        assert_eq!(load_sysroot_metadata(dir.path()).unwrap().ext_dirs.len(), MAX_SYSROOT_EXT_DIRS);
+
+        // Rejects unsorted, duplicate, traversal, leading zero, plus sign, non-digit, > MAX_SYSROOT_EXT_DIRS.
+        let mut too_many = valid_sample_metadata();
+        too_many.ext_dirs = (0..=MAX_SYSROOT_EXT_DIRS).map(|i| format!("ext/{i}")).collect();
+        let bad_ext_lists: Vec<Vec<String>> = vec![
+            vec!["ext/1".into(), "ext/0".into()],
+            vec!["ext/0".into(), "ext/0".into()],
+            vec!["ext/../lib".into()],
+            vec!["ext/01".into()],
+            vec!["ext/+1".into()],
+            vec!["ext/".into()],
+            vec!["lib".into()],
+            vec!["ext/0/sub".into()],
+            too_many.ext_dirs,
+        ];
+        for bad_ext_dirs in bad_ext_lists {
+            let mut m = valid_sample_metadata();
+            m.ext_dirs = bad_ext_dirs.clone();
+            fs::write(&meta_path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+            assert!(
+                load_sysroot_metadata(dir.path()).is_err(),
+                "expected rejection for ext_dirs: {bad_ext_dirs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_library_filename_and_stub_cache_bounds() {
+        assert!(is_shared_library_filename("libfoo.so"));
+        assert!(is_shared_library_filename("libfoo.so.1"));
+        assert!(is_shared_library_filename("libfoo.so.1.2.3"));
+        assert!(!is_shared_library_filename(".so"));
+        assert!(!is_shared_library_filename(".so.1"));
+        assert!(!is_shared_library_filename("libfoo.so."));
+        assert!(!is_shared_library_filename("libfoo.so.1."));
+        assert!(!is_shared_library_filename("libfoo.so..1"));
+        assert!(!is_shared_library_filename("libfoo.so.d"));
+        assert!(!is_shared_library_filename("libfoo.so.o"));
+        assert!(!is_shared_library_filename("libfoo.so.tmp"));
+        assert!(!is_shared_library_filename("libfoo.a"));
+
+        let mut cache = ElfStubCache::new();
+        assert!(cache.is_empty());
+        for i in 0..MAX_ELF_STUB_CACHE_ENTRIES {
+            let key = StubCacheKey {
+                canonical_path: PathBuf::from(format!("/tmp/lib{i}.so")),
+                fallback_soname: format!("lib{i}.so"),
+                len: 100,
+                mtime_secs: 1,
+                mtime_nanos: 0,
+                dev: 1,
+                ino: i as u64,
+            };
+            cache.insert(
+                key,
+                crate::elf_stub::SynthesizedElfStub {
+                    bytes: vec![1],
+                    soname: format!("lib{i}.so"),
+                    exported_symbol_count: 0,
+                },
+            );
+        }
+        assert_eq!(cache.len(), MAX_ELF_STUB_CACHE_ENTRIES);
+
+        // Inserting one more clears and holds just the new entry.
+        let overflow_key = StubCacheKey {
+            canonical_path: PathBuf::from("/tmp/overflow.so"),
+            fallback_soname: "liboverflow.so".to_string(),
+            len: 100,
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            dev: 1,
+            ino: 99999,
+        };
+        cache.insert(
+            overflow_key.clone(),
+            crate::elf_stub::SynthesizedElfStub {
+                bytes: vec![2],
+                soname: "liboverflow.so".to_string(),
+                exported_symbol_count: 0,
+            },
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&overflow_key).is_some());
     }
 
     #[test]
@@ -930,5 +2188,454 @@ int main(void) {
                 "sysroot-ok:3:1:1\n"
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn build_augmented_sysroot_live_ext_so_script_copy_reloc_static_cap_and_proc_macro_guard() {
+        let (host_triple, lld_bin, needs_flavor_gnu) = find_host_triple_and_lld();
+        let base = build_client_base_sysroot_with_data(&host_triple)
+            .expect("build_client_base_sysroot_with_data");
+
+        let tempdir = TempDir::new().expect("tempdir");
+        let ext_dir = tempdir.path().join("ext_libs");
+        let ext_dir_2 = tempdir.path().join("ext_libs_2");
+        let in_target_dir = tempdir.path().join("target_native");
+        let build_dir = tempdir.path().join("build");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::create_dir_all(&ext_dir_2).unwrap();
+        fs::create_dir_all(&in_target_dir).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
+
+        // 1. Versioned shared library libm6d2ext.so.1 (with version script, exported func,
+        //    and exported global data symbol for COPY relocation) + GNU linker script libm6d2ext.so.
+        let ext_c = build_dir.join("ext.c");
+        fs::write(
+            &ext_c,
+            r#"
+int m6d2_magic = 42;
+int m6d2_add(int a, int b) {
+    return a + b + m6d2_magic;
+}
+"#,
+        )
+        .unwrap();
+        let ver_script = build_dir.join("ext.ver");
+        fs::write(
+            &ver_script,
+            "M6D2_1.0 {\n  global:\n    m6d2_magic;\n    m6d2_add;\n  local:\n    *;\n};\n",
+        )
+        .unwrap();
+        let ext_so_1 = ext_dir.join("libm6d2ext.so.1");
+        let st = std::process::Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-O2",
+                "-Wl,-soname,libm6d2ext.so.1",
+                &format!("-Wl,--version-script={}", ver_script.display()),
+            ])
+            .arg(&ext_c)
+            .arg("-o")
+            .arg(&ext_so_1)
+            .status()
+            .expect("compile libm6d2ext.so.1");
+        assert!(st.success());
+
+        let ext_linker_script = ext_dir.join("libm6d2ext.so");
+        fs::write(
+            &ext_linker_script,
+            format!("GROUP ( {} -lc )\n", ext_so_1.display()),
+        )
+        .unwrap();
+
+        // 2. Soname-less shared library libnosoname.so.
+        let nosoname_c = build_dir.join("nosoname.c");
+        fs::write(
+            &nosoname_c,
+            "int m6d2_mul(int a, int b) { return a * b; }\n",
+        )
+        .unwrap();
+        let nosoname_so = ext_dir.join("libnosoname.so");
+        let st = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2"])
+            .arg(&nosoname_c)
+            .arg("-o")
+            .arg(&nosoname_so)
+            .status()
+            .expect("compile libnosoname.so");
+        assert!(st.success());
+
+        // 3. External static archive libm6d2stat.a (ar rcs).
+        let stat_c = build_dir.join("stat.c");
+        fs::write(&stat_c, "int m6d2_sub(int a, int b) { return a - b; }\n").unwrap();
+        let stat_o = build_dir.join("stat.o");
+        let st = std::process::Command::new("cc")
+            .args(["-c", "-fPIC", "-O2"])
+            .arg(&stat_c)
+            .arg("-o")
+            .arg(&stat_o)
+            .status()
+            .expect("compile stat.o");
+        assert!(st.success());
+        let stat_a = ext_dir.join("libm6d2stat.a");
+        let st = std::process::Command::new("ar")
+            .args(["rcs"])
+            .arg(&stat_a)
+            .arg(&stat_o)
+            .status()
+            .expect("ar rcs libm6d2stat.a");
+        assert!(st.success());
+
+        // 4. Thin archive libthin.a (ar rcsT).
+        let thin_a = ext_dir.join("libthin.a");
+        let st = std::process::Command::new("ar")
+            .args(["rcsT"])
+            .arg(&thin_a)
+            .arg(&stat_o)
+            .status()
+            .expect("ar rcsT libthin.a");
+        assert!(st.success());
+
+        // 5. Sibling .so + .a in ext_dir_2 for AnyHint budget-cap test + script -l followup test.
+        let sibling_so = ext_dir_2.join("libsib.so");
+        fs::copy(&nosoname_so, &sibling_so).unwrap();
+        let sibling_a = ext_dir_2.join("libsib.a");
+        fs::copy(&stat_a, &sibling_a).unwrap();
+
+        let mut stub_cache = ElfStubCache::new();
+        let ext_dirs_slice = [ext_dir.clone()];
+        let libs = vec![
+            ExternalLibRequest {
+                kind: ExternalLibKind::Dylib,
+                name: "m6d2ext".to_string(),
+                verbatim: false,
+            },
+            ExternalLibRequest {
+                kind: ExternalLibKind::Dylib,
+                name: "nosoname".to_string(),
+                verbatim: false,
+            },
+            ExternalLibRequest {
+                kind: ExternalLibKind::Static,
+                name: "m6d2stat".to_string(),
+                verbatim: false,
+            },
+            // Standard OS runtime lib already in base sysroot should be skipped.
+            ExternalLibRequest {
+                kind: ExternalLibKind::Dylib,
+                name: "m".to_string(),
+                verbatim: false,
+            },
+        ];
+
+        let req = AugmentedSysrootRequest {
+            external_search_dirs: &ext_dirs_slice,
+            in_target_native_dirs: &[],
+            libs: &libs,
+            allow_external_dylibs: true,
+            max_external_static_bytes: 64 * 1024 * 1024,
+        };
+        let aug_a = build_augmented_sysroot(&base, &req, &mut stub_cache)
+            .expect("build_augmented_sysroot A");
+        let aug_b = build_augmented_sysroot(&base, &req, &mut stub_cache)
+            .expect("build_augmented_sysroot B");
+        assert_eq!(aug_a.digest, aug_b.digest);
+        assert_eq!(aug_a.bytes, aug_b.bytes);
+        assert!(stub_cache.len() >= 2);
+        assert_eq!(aug_a.metadata.ext_dirs, vec!["ext/0".to_string()]);
+
+        // Unpack read-only (declare guard AFTER tempdir).
+        let sandbox_dir = tempdir.path().join("sandbox");
+        let unpacked = sandbox_dir.join("sysroot");
+        struct RestoreWritableGuard(std::path::PathBuf);
+        impl Drop for RestoreWritableGuard {
+            fn drop(&mut self) {
+                make_dirs_writable_top_down(&self.0);
+            }
+        }
+        let _restore_guard = RestoreWritableGuard(unpacked.clone());
+        crate::tree_bundle::unpack_to_readonly_dir(
+            &aug_a.bytes,
+            &unpacked,
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+        )
+        .expect("unpack augmented sysroot");
+
+        let meta = load_sysroot_metadata(&unpacked).expect("load augmented metadata");
+        assert_eq!(meta.ext_dirs, vec!["ext/0".to_string()]);
+
+        let rewritten_script =
+            fs::read_to_string(unpacked.join("ext/0/libm6d2ext.so")).expect("read rewritten script");
+        assert!(
+            rewritten_script.contains("=/ext/0/libm6d2ext.so.1"),
+            "unexpected script: {rewritten_script}"
+        );
+        assert!(
+            !rewritten_script.contains(ext_dir.to_string_lossy().as_ref()),
+            "host path leaked in script: {rewritten_script}"
+        );
+
+        let stub_so_1 =
+            fs::read(unpacked.join("ext/0/libm6d2ext.so.1")).expect("read stub libm6d2ext.so.1");
+        assert!(stub_so_1.len() < fs::metadata(&ext_so_1).unwrap().len() as usize);
+        assert!(crate::elf::parse_dt_needed(&stub_so_1).unwrap().is_empty());
+
+        let stub_nosoname =
+            fs::read(unpacked.join("ext/0/libnosoname.so")).expect("read stub libnosoname.so");
+        let resynth = crate::elf_stub::synthesize_elf64_stub(&stub_nosoname, "fallback.so")
+            .expect("inspect stub soname");
+        assert_eq!(resynth.soname, "libnosoname.so");
+
+        assert_eq!(
+            fs::read(unpacked.join("ext/0/libm6d2stat.a")).unwrap(),
+            fs::read(&stat_a).unwrap()
+        );
+
+        // Compile & link real C binary via translate_cc_args_to_lld + rust-lld (ZERO host /usr/lib!).
+        let main_c = build_dir.join("main.c");
+        fs::write(
+            &main_c,
+            r#"
+#include <stdio.h>
+extern int m6d2_magic;
+extern int m6d2_add(int a, int b);
+extern int m6d2_mul(int a, int b);
+extern int m6d2_sub(int a, int b);
+int main(void) {
+    printf("ext-ok:%d:%d:%d:%d\n", m6d2_magic, m6d2_add(3, 5), m6d2_mul(6, 7), m6d2_sub(20, 9));
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let main_o = build_dir.join("main.o");
+        let st = std::process::Command::new("cc")
+            .args(["-c", "-fno-pie", "-O2"])
+            .arg(&main_c)
+            .arg("-o")
+            .arg(&main_o)
+            .status()
+            .expect("compile main.c");
+        assert!(st.success());
+
+        let app_bin = build_dir.join("ext_app");
+        let rustc_sysroot = tempdir.path().join("fake_rustc_sysroot");
+        fs::create_dir_all(&rustc_sysroot).unwrap();
+        let (prefix, lld_args) = crate::worker::lld_driver::translate_cc_args_to_lld(
+            &[
+                "-no-pie".into(),
+                main_o.to_string_lossy().into_owned(),
+                "-lm6d2ext".into(),
+                "-lnosoname".into(),
+                "-lm6d2stat".into(),
+                "-lc".into(),
+                "-lgcc_s".into(),
+                "-o".into(),
+                app_bin.to_string_lossy().into_owned(),
+            ],
+            &lld_bin,
+            &unpacked,
+            &rustc_sysroot,
+            &meta,
+        )
+        .expect("translate_cc_args_to_lld");
+        let _ = needs_flavor_gnu;
+        let lld_out = std::process::Command::new(&lld_bin)
+            .args(&prefix)
+            .args(&lld_args)
+            .output()
+            .expect("run lld");
+        assert!(
+            lld_out.status.success(),
+            "lld link failed: {}",
+            String::from_utf8_lossy(&lld_out.stderr)
+        );
+
+        let run_app = std::process::Command::new(&app_bin)
+            .env("LD_LIBRARY_PATH", &ext_dir)
+            .output()
+            .expect("run ext_app");
+        assert!(
+            run_app.status.success(),
+            "ext_app failed: {}",
+            String::from_utf8_lossy(&run_app.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_app.stdout),
+            "ext-ok:42:50:42:11\n"
+        );
+
+        // Guard checks: proc-macro disallows external dylibs, allows external static .a.
+        let pm_dylib_err = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs_slice,
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "m6d2ext".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: false,
+                max_external_static_bytes: 64 * 1024 * 1024,
+            },
+            &mut stub_cache,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            pm_dylib_err,
+            ExternalSysrootError::DisallowedDylibForProcMacro { .. }
+        ));
+
+        let pm_hint_err = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs_slice,
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::AnyHint,
+                    name: "m6d2ext".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: false,
+                max_external_static_bytes: 64 * 1024 * 1024,
+            },
+            &mut stub_cache,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            pm_hint_err,
+            ExternalSysrootError::DisallowedDylibForProcMacro { .. }
+        ));
+
+        let pm_static_ok = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs_slice,
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "m6d2stat".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: false,
+                max_external_static_bytes: 64 * 1024 * 1024,
+            },
+            &mut stub_cache,
+        )
+        .expect("proc-macro allows static .a");
+        assert_eq!(pm_static_ok.metadata.ext_dirs, vec!["ext/0".to_string()]);
+
+        // Static cap exceeded -> StaticCapExceeded.
+        let cap_err = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs_slice,
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "m6d2stat".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 1,
+            },
+            &mut stub_cache,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            cap_err,
+            ExternalSysrootError::StaticCapExceeded { .. }
+        ));
+
+        // AnyHint skips oversized sibling .a without failing!
+        let hint_sib_ok = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: std::slice::from_ref(&ext_dir_2),
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::AnyHint,
+                    name: "sib".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 1,
+            },
+            &mut stub_cache,
+        )
+        .expect("AnyHint skips oversized sibling .a");
+        assert_eq!(hint_sib_ok.metadata.ext_dirs, vec!["ext/0".to_string()]);
+
+        // Thin archive -> InvalidLibrary.
+        let thin_err = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs_slice,
+                in_target_native_dirs: &[],
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "thin".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 64 * 1024 * 1024,
+            },
+            &mut stub_cache,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            thin_err,
+            ExternalSysrootError::InvalidLibrary { .. }
+        ));
+
+        // Fast path when satisfied in_target_native_dirs -> base.bundle unchanged.
+        fs::copy(&stat_a, in_target_dir.join("libm6d2stat.a")).unwrap();
+        let fast_path = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs_slice,
+                in_target_native_dirs: std::slice::from_ref(&in_target_dir),
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "m6d2stat".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 64 * 1024 * 1024,
+            },
+            &mut stub_cache,
+        )
+        .expect("satisfied in-target skips external capture");
+        assert_eq!(fast_path.digest, base.bundle.digest);
+        assert!(fast_path.metadata.ext_dirs.is_empty());
+
+        // collect_in_target_native_so_entries: synthesizes stubs + symlinks for .so, ignores .a and .d.
+        fs::copy(&ext_so_1, in_target_dir.join("libm6d2ext.so.1")).unwrap();
+        symlink("libm6d2ext.so.1", in_target_dir.join("libm6d2ext.so")).unwrap();
+        fs::copy(&nosoname_so, in_target_dir.join("libnosoname.so")).unwrap();
+        fs::write(in_target_dir.join("libnosoname.so.d"), b"depfile").unwrap();
+        let collected =
+            collect_in_target_native_so_entries(&in_target_dir, &mut stub_cache)
+                .expect("collect_in_target_native_so_entries");
+        assert_eq!(collected.len(), 3);
+        assert!(matches!(
+            &collected[0],
+            InTargetNativeEntry::Symlink { filename, target }
+                if filename == "libm6d2ext.so" && target == "libm6d2ext.so.1"
+        ));
+        assert!(matches!(
+            &collected[1],
+            InTargetNativeEntry::StubBytes { filename, .. } if filename == "libm6d2ext.so.1"
+        ));
+        assert!(matches!(
+            &collected[2],
+            InTargetNativeEntry::StubBytes { filename, .. } if filename == "libnosoname.so"
+        ));
+
+        // Non-ELF .so in in-target dir -> Err.
+        fs::write(in_target_dir.join("libbroken.so"), b"GROUP ( /usr/lib/libc.so )").unwrap();
+        assert!(collect_in_target_native_so_entries(&in_target_dir, &mut stub_cache).is_err());
     }
 }
