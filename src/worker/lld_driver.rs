@@ -635,6 +635,10 @@ pub fn translate_cc_args_to_lld(
         lld_args.push(obj.to_string_lossy().into_owned());
     }
     lld_args.extend(translated_args);
+    for ext_dir in &meta.ext_dirs {
+        lld_args.push("-L".to_string());
+        lld_args.push(sysroot_dir.join(ext_dir).to_string_lossy().into_owned());
+    }
     lld_args.push("-L".to_string());
     lld_args.push(lib_dir.to_string_lossy().into_owned());
     for obj in epilogue {
@@ -791,6 +795,7 @@ mod tests {
             pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
             has_pie_crt: true,
             has_non_pie_crt,
+            ext_dirs: Vec::new(),
         }
     }
 
@@ -1150,5 +1155,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(empty_err, LldDriverError::ResponseFile { .. }));
+    }
+
+    #[test]
+    fn translate_cc_args_emits_ext_dirs_ahead_of_sysroot_lib() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_ext");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let native_0 = sandbox_dir.join("native").join("0");
+        let rustc_sysroot = dir.path().join("toolchain");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&native_0).unwrap();
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+
+        let mut meta = sample_meta(true);
+        meta.ext_dirs = vec!["ext/0".to_string(), "ext/1".to_string()];
+
+        let (_, lld_args) = translate_cc_args_to_lld(
+            &[
+                "-pie".into(),
+                "-L".into(),
+                native_0.to_string_lossy().into_owned(),
+                "main.o".into(),
+                "-lfoo".into(),
+            ],
+            Path::new("/usr/bin/ld.lld"),
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+        )
+        .unwrap();
+
+        let search_dirs: Vec<String> = lld_args
+            .windows(2)
+            .filter(|w| w[0] == "-L")
+            .map(|w| w[1].clone())
+            .collect();
+        assert_eq!(
+            search_dirs,
+            vec![
+                native_0.to_string_lossy().into_owned(),
+                sysroot_dir.join("ext/0").to_string_lossy().into_owned(),
+                sysroot_dir.join("ext/1").to_string_lossy().into_owned(),
+                sysroot_dir.join("lib").to_string_lossy().into_owned(),
+            ]
+        );
     }
 }
