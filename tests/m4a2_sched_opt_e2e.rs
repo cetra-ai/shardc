@@ -834,38 +834,28 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
     fs::create_dir_all(&heavy_out_dir).unwrap();
     fs::create_dir_all(&pre_dir).unwrap();
 
-    // Part 1: short_crate (120ms < 2 * 250ms) runs locally despite high effective speed.
-    let short_out = env
-        .many_rusts_command(
-            proj.path(),
-            &[
-                "wrap",
-                "rustc",
-                "--crate-name",
-                "short_crate",
-                "--crate-type",
-                "rlib",
-                "--edition",
-                "2021",
-                "--emit=link",
-                "--out-dir",
-                short_out_dir.to_str().unwrap(),
-                "short.rs",
-            ],
-        )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+    // Part 1: short_crate still dispatches remotely under slot-pool scheduling (carrying estimated_duration_ms=120).
+    let pre_short = Command::new(&real_rustc)
+        .current_dir(proj.path())
+        .args([
+            "--crate-name",
+            "short_crate",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--emit=link",
+            "--out-dir",
+        ])
+        .arg(&pre_dir)
+        .arg("short.rs")
         .output()
         .await
         .unwrap();
-    assert_output_ok(&short_out, "short_crate local routing wrap");
-    assert!(
-        w_mock.assign_rx.try_recv().is_err(),
-        "short_crate must run locally and never dispatch AssignJob to high-RTT worker"
-    );
-    assert!(short_out_dir.join("libshort_crate.rlib").is_file());
+    assert_output_ok(&pre_short, "pre-compile short_crate .rlib");
+    let short_rlib_bytes = fs::read(pre_dir.join("libshort_crate.rlib")).unwrap();
+    let short_rlib_digest = blake3::hash(&short_rlib_bytes).to_hex().to_string();
+    let short_rlib_len = short_rlib_bytes.len() as u64;
 
     // Pre-compile heavy.rs so the mock worker returns a real .rlib.
     let pre_heavy = Command::new(&real_rustc)
@@ -890,8 +880,40 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
     let heavy_rlib_digest = blake3::hash(&heavy_rlib_bytes).to_hex().to_string();
     let heavy_rlib_len = heavy_rlib_bytes.len() as u64;
 
-    // Part 2: heavy_crate (2000ms >= 2 * 250ms) dispatches to mock worker with estimated_duration_ms == 2000.
+    // Both short_crate (120ms) and heavy_crate (2000ms) dispatch remotely with persisted estimated_duration_ms.
     let responder_task = tokio::spawn(async move {
+        let assigned_short = tokio::time::timeout(Duration::from_secs(5), w_mock.assign_rx.recv())
+            .await
+            .expect("timed out waiting for AssignJob on short_crate")
+            .expect("assign_rx closed unexpectedly");
+        let req_short = assigned_short
+            .request
+            .as_ref()
+            .expect("AssignJob missing ExecuteRequest");
+        assert_eq!(req_short.estimated_duration_ms, 120);
+        w_mock
+            .out_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assigned_short.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libshort_crate.rlib".to_string(),
+                            digest: short_rlib_digest.clone(),
+                            size_bytes: short_rlib_len,
+                            is_executable: false,
+                        }],
+                    }),
+                    duration_ms: 120,
+                    inline_outputs: vec![encode_inline_blob(short_rlib_digest, short_rlib_bytes)],
+                })),
+            })
+            .await
+            .unwrap();
+
         let assigned = tokio::time::timeout(Duration::from_secs(5), w_mock.assign_rx.recv())
             .await
             .expect("timed out waiting for AssignJob on heavy_crate")
@@ -927,6 +949,34 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
 
         w_mock
     });
+
+    let short_out = env
+        .many_rusts_command(
+            proj.path(),
+            &[
+                "wrap",
+                "rustc",
+                "--crate-name",
+                "short_crate",
+                "--crate-type",
+                "rlib",
+                "--edition",
+                "2021",
+                "--emit=link",
+                "--out-dir",
+                short_out_dir.to_str().unwrap(),
+                "short.rs",
+            ],
+        )
+        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&short_out, "short_crate remote dispatch wrap");
+    assert!(short_out_dir.join("libshort_crate.rlib").is_file());
 
     let heavy_out = env
         .many_rusts_command(

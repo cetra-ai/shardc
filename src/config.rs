@@ -40,7 +40,7 @@ impl Default for ClientConfig {
             max_source_bytes: 64 * 1024 * 1024,
             max_cargo_jobs: 64,
             max_local_jobs: None,
-            speculative_hedge_delay_ms: 1000,
+            speculative_hedge_delay_ms: 0,
             daemon_idle_timeout_secs: 600,
             daemon_socket: None,
             exclude_crates: Vec::new(),
@@ -420,7 +420,7 @@ mod tests {
     fn config_defaults_and_role_partitioning() {
         let mut cfg = Config::default();
         assert_eq!(cfg.client.coordinator_url, "http://127.0.0.1:9876");
-        assert_eq!(cfg.client.speculative_hedge_delay_ms, 1000);
+        assert_eq!(cfg.client.speculative_hedge_delay_ms, 0);
         assert_eq!(cfg.worker.coordinator_url, "http://127.0.0.1:9876");
         assert_eq!(cfg.coordinator.listen_addr, "0.0.0.0:9876");
         assert_eq!(cfg.coordinator.cas_max_bytes, 50 * 1024 * 1024 * 1024);

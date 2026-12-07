@@ -703,14 +703,14 @@ async fn e2e_multi_worker_parallel_workspace_build() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_speed_weighted_scheduler_prefers_fast_worker() {
+async fn e2e_slot_pool_scheduler_balances_by_free_slot_ratio() {
     let mut coord = TestCoordinator::start().await;
     let mut exec = coord.exec_client.clone();
 
-    let mut w_slow = MockWorkerHandle::connect(
+    let mut w_a = MockWorkerHandle::connect(
         coord.channel.clone(),
         MockWorkerOpts {
-            worker_id: "w-slow",
+            worker_id: "w-a",
             max_concurrent_jobs: 2,
             speed_score: 0.4,
             auto_install_toolchains: false,
@@ -719,10 +719,10 @@ async fn e2e_speed_weighted_scheduler_prefers_fast_worker() {
         },
     )
     .await;
-    let mut w_fast = MockWorkerHandle::connect(
+    let mut w_b = MockWorkerHandle::connect(
         coord.channel.clone(),
         MockWorkerOpts {
-            worker_id: "w-fast",
+            worker_id: "w-b",
             max_concurrent_jobs: 2,
             speed_score: 6.0,
             auto_install_toolchains: false,
@@ -733,39 +733,42 @@ async fn e2e_speed_weighted_scheduler_prefers_fast_worker() {
     .await;
     coord.wait_for_worker_count(2).await;
 
+    // Job 1 lands on w-a (both 2/2 free, ratio 1.0, tie-break w-a < w-b).
     let mut s1 = exec
         .execute(make_rs_request(&coord, b"pub fn j1() {}", true, 0, None))
         .await
         .unwrap()
         .into_inner();
-    let j1 = tokio::time::timeout(Duration::from_secs(2), w_fast.assign_rx.recv())
+    let j1 = tokio::time::timeout(Duration::from_secs(2), w_a.assign_rx.recv())
         .await
-        .expect("timed out waiting for job 1 on w-fast")
-        .expect("w-fast assign_rx closed");
+        .expect("timed out waiting for job 1 on w-a")
+        .expect("w-a assign_rx closed");
 
+    // Job 2 lands on w-b (2/2 free ratio 1.0 > w-a's 1/2 ratio 0.5).
     let mut s2 = exec
         .execute(make_rs_request(&coord, b"pub fn j2() {}", true, 0, None))
         .await
         .unwrap()
         .into_inner();
-    let j2 = tokio::time::timeout(Duration::from_secs(2), w_fast.assign_rx.recv())
+    let j2 = tokio::time::timeout(Duration::from_secs(2), w_b.assign_rx.recv())
         .await
-        .expect("timed out waiting for job 2 on w-fast")
-        .expect("w-fast assign_rx closed");
+        .expect("timed out waiting for job 2 on w-b")
+        .expect("w-b assign_rx closed");
 
+    // Job 3 lands on w-a (both 1/2 free, tie-break w-a < w-b).
     let mut s3 = exec
         .execute(make_rs_request(&coord, b"pub fn j3() {}", true, 0, None))
         .await
         .unwrap()
         .into_inner();
-    let j3 = tokio::time::timeout(Duration::from_secs(2), w_slow.assign_rx.recv())
+    let j3 = tokio::time::timeout(Duration::from_secs(2), w_a.assign_rx.recv())
         .await
-        .expect("timed out waiting for overflow job 3 on w-slow")
-        .expect("w-slow assign_rx closed");
+        .expect("timed out waiting for job 3 on w-a")
+        .expect("w-a assign_rx closed");
 
-    send_success_completion(&coord, &w_fast.out_tx, j1.job_id).await;
-    send_success_completion(&coord, &w_fast.out_tx, j2.job_id).await;
-    send_success_completion(&coord, &w_slow.out_tx, j3.job_id).await;
+    send_success_completion(&coord, &w_a.out_tx, j1.job_id).await;
+    send_success_completion(&coord, &w_b.out_tx, j2.job_id).await;
+    send_success_completion(&coord, &w_a.out_tx, j3.job_id).await;
 
     assert!(matches!(
         recv_terminal_event(&mut s1, Duration::from_secs(5)).await.1,
@@ -780,8 +783,8 @@ async fn e2e_speed_weighted_scheduler_prefers_fast_worker() {
         execute_event::Event::Completed(r) if r.exit_code == 0
     ));
 
-    w_fast.shutdown().await;
-    w_slow.shutdown().await;
+    w_a.shutdown().await;
+    w_b.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -946,7 +949,7 @@ async fn e2e_heartbeat_lease_expiration_evicts_stalled_worker_and_fails_over() {
         coord.channel.clone(),
         MockWorkerOpts {
             worker_id: "w-stall",
-            max_concurrent_jobs: 1,
+            max_concurrent_jobs: 2,
             speed_score: 5.0,
             auto_install_toolchains: false,
             toolchains: vec![sample_toolchain()],

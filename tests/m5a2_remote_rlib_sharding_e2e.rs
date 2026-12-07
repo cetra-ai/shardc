@@ -1178,8 +1178,8 @@ async fn e2e_m5a2_shard_worker_failure_falls_back_cleanly_to_unsharded() {
     let mock_worker = MockWorkerHandle::connect(
         coord.channel.clone(),
         "mock-w1-fail",
-        4,
-        4,
+        1,
+        1,
         mock_speed,
         vec![advertised_nightly_tc],
         move |assign, out_tx| {
@@ -1325,8 +1325,8 @@ async fn e2e_m5a2_shard_compile_error_fast_fails_without_unsharded_retry() {
     let mock_worker = MockWorkerHandle::connect(
         coord.channel.clone(),
         "mock-w1-compile-err",
-        4,
-        4,
+        1,
+        1,
         mock_speed,
         vec![advertised_nightly_tc],
         move |assign, out_tx| {

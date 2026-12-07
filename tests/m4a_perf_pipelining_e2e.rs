@@ -1269,7 +1269,7 @@ async fn e2e_m4a_continuous_rtt_and_throughput_ewma_adaptation() {
         }
     }
 
-    // 3. Verify GetClusterStatus reports w-b.speed_score > w-a.speed_score.
+    // 3. Verify GetClusterStatus keeps reported speed_scores stable (no throughput_factor distortion).
     let status = coord.status().await;
     let wa_summary = status
         .workers
@@ -1281,29 +1281,21 @@ async fn e2e_m4a_continuous_rtt_and_throughput_ewma_adaptation() {
         .iter()
         .find(|w| w.worker_id == "w-b")
         .expect("missing w-b in ClusterStatus");
-    assert!(
-        wb_summary.speed_score > wa_summary.speed_score,
-        "expected w-b.speed_score > w-a.speed_score, got w-a={}, w-b={}",
-        wa_summary.speed_score,
-        wb_summary.speed_score
-    );
+    assert!((wa_summary.speed_score - 4.0).abs() < 1e-9);
+    assert!((wb_summary.speed_score - 4.0).abs() < 1e-9);
 
-    // 4. With both workers idle, a new job is routed to fast w-b over slow w-a.
+    // 4. With both workers idle, a new job routes deterministically to w-a ("w-a" < "w-b").
     let mut s_next = exec
-        .execute(make_rs_request(&coord, b"pub fn route_wb() {}", true))
+        .execute(make_rs_request(&coord, b"pub fn route_wa() {}", true))
         .await
         .unwrap()
         .into_inner();
-    let aj_next = tokio::time::timeout(Duration::from_secs(2), w_b.assign_rx.recv())
+    let aj_next = tokio::time::timeout(Duration::from_secs(2), w_a.assign_rx.recv())
         .await
-        .expect("timed out waiting for new job routed to w-b")
-        .expect("w-b assign_rx closed");
-    assert!(
-        w_a.assign_rx.try_recv().is_err(),
-        "slow w-a should not receive the job when fast w-b is idle"
-    );
+        .expect("timed out waiting for new job routed to w-a")
+        .expect("w-a assign_rx closed");
 
-    send_success_completion_with_duration(&coord, &w_b.out_tx, aj_next.job_id, 500).await;
+    send_success_completion_with_duration(&coord, &w_a.out_tx, aj_next.job_id, 500).await;
     assert!(matches!(
         recv_terminal_event(&mut s_next, Duration::from_secs(5)).await.1,
         execute_event::Event::Completed(r) if r.exit_code == 0
@@ -1314,7 +1306,7 @@ async fn e2e_m4a_continuous_rtt_and_throughput_ewma_adaptation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
+async fn e2e_m4a_low_speed_worker_is_not_flagged_slow_spillover_and_keeps_pipelining() {
     let mut coord = TestCoordinator::start().await;
     let toolchains: Vec<ToolchainInfo> = discover_toolchains()
         .into_iter()
@@ -1323,7 +1315,7 @@ async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
     let mut w_slow = MockWorkerHandle::connect(
         coord.channel.clone(),
         MockWorkerOpts {
-            worker_id: "w-slow-spillover-e2e",
+            worker_id: "w-slow-e2e",
             max_concurrent_jobs: 2,
             speed_score: 0.1,
             rtt_ms: 200.0,
@@ -1338,192 +1330,109 @@ async fn e2e_m4a_slow_spillover_accelerates_hedge_and_suppresses_pipelining() {
     let env = ClientTestEnv::new().await;
     let proj = TempDir::new().unwrap();
     let out_dir = proj.path().join("out");
+    let pre_dir = proj.path().join("pre");
     fs::create_dir_all(&out_dir).unwrap();
+    fs::create_dir_all(&pre_dir).unwrap();
     write_file(
         &proj.path().join("lib.rs"),
-        "pub fn slow_spillover_answer() -> i32 { 42 }\n",
+        "pub fn no_slow_spillover_answer() -> i32 { 42 }\n",
     );
 
-    // Start the daemon explicitly with 1 local job slot.
-    let mut daemon_child = ChildGuard(Some(
-        env.many_rusts_command(
-            proj.path(),
-            &[
-                "daemon",
-                "--socket",
-                env.daemon_socket.to_str().unwrap(),
-                "--idle-timeout",
-                "60",
-            ],
-        )
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap(),
-    ));
-    let daemon_deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if UnixStream::connect(&env.daemon_socket).await.is_ok() {
-            break;
-        }
-        if let Some(status) = daemon_child.0.as_mut().unwrap().try_wait().unwrap() {
-            panic!("daemon exited unexpectedly before socket ready: {status}");
-        }
-        assert!(
-            Instant::now() < daemon_deadline,
-            "timed out waiting for explicit daemon socket {}",
-            env.daemon_socket.display()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let real_rustc = if env.pin_stable_toolchain {
+        let out = Command::new("rustup")
+            .args(["which", "--toolchain", "stable", "rustc"])
+            .output()
+            .await
+            .unwrap();
+        assert_output_ok(&out, "rustup which --toolchain stable rustc");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    } else {
+        "rustc".to_string()
+    };
+    let pre = Command::new(&real_rustc)
+        .current_dir(proj.path())
+        .args([
+            "--crate-name",
+            "no_slow_spill_e2e",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2021",
+            "--emit=link",
+            "--out-dir",
+        ])
+        .arg(&pre_dir)
+        .arg("lib.rs")
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&pre, "pre-compile rlib");
+    let rlib_bytes = fs::read(pre_dir.join("libno_slow_spill_e2e.rlib")).unwrap();
+    let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+    let rlib_len = rlib_bytes.len() as u64;
 
-    // Saturate the 1 local core before launching `many-rusts wrap` (simulating Wave 1).
-    let dc = DaemonClient::for_socket(&env.daemon_socket);
-    let wave1_permit = dc.acquire_local_permit().await.unwrap();
-
-    let (assign_seen_tx, assign_seen_rx) = oneshot::channel::<()>();
     let responder_task = tokio::spawn(async move {
         let assigned = tokio::time::timeout(Duration::from_secs(5), w_slow.assign_rx.recv())
             .await
-            .expect("timed out waiting for AssignJob on slow mock worker")
+            .expect("timed out waiting for AssignJob on low-speed worker")
             .expect("assign_rx closed unexpectedly");
         assert!(
-            assigned.disable_pipelining,
-            "expected AssignJob.disable_pipelining == true on slow spillover worker"
+            !assigned.disable_pipelining,
+            "slot-pool scheduler must keep disable_pipelining = false"
         );
-
-        // Send JobPipelinedMetadata anyway to verify coordinator defense-in-depth suppression.
-        let fake_rmeta = b"suppressed-slow-worker-rmeta".to_vec();
-        let fake_rmeta_digest = blake3::hash(&fake_rmeta).to_hex().to_string();
-        let meta_json_line = br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libslow_spill_e2e.rmeta","emit":"metadata"}"#.to_vec();
-        let mut meta_json_with_nl = meta_json_line;
-        meta_json_with_nl.push(b'\n');
-
         w_slow
             .out_tx
             .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
-                    JobPipelinedMetadata {
-                        job_id: assigned.job_id.clone(),
-                        metadata: Some(OutputFile {
-                            rel_path: "libslow_spill_e2e.rmeta".to_string(),
-                            digest: fake_rmeta_digest.clone(),
-                            size_bytes: fake_rmeta.len() as u64,
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assigned.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libno_slow_spill_e2e.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_len,
                             is_executable: false,
-                        }),
-                        json_artifact_line: meta_json_with_nl,
-                        inline_blob: Some(encode_inline_blob(fake_rmeta_digest, fake_rmeta)),
-                    },
-                )),
+                        }],
+                    }),
+                    duration_ms: 250,
+                    inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
+                })),
             })
             .await
             .unwrap();
-
-        let _ = assign_seen_tx.send(());
-
-        let cancel = tokio::select! {
-            res = w_slow.cancel_rx.recv() => {
-                res.expect("cancel_rx closed before receiving CancelJob")
-            }
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                panic!("timed out waiting for CancelJob on slow mock worker");
-            }
-        };
-        assert_eq!(cancel.job_id, assigned.job_id);
         w_slow
     });
 
-    let started = Instant::now();
-    let shim_child = env
+    let output = env
         .many_rusts_command(
             proj.path(),
             &[
                 "wrap",
                 "rustc",
                 "--crate-name",
-                "slow_spill_e2e",
+                "no_slow_spill_e2e",
                 "--crate-type",
                 "rlib",
                 "--edition",
                 "2021",
-                "--emit=dep-info,metadata,link",
-                "--error-format=json",
-                "--json=artifacts",
+                "--emit=link",
                 "--out-dir",
                 out_dir.to_str().unwrap(),
                 "lib.rs",
             ],
         )
         .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "15000")
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-
-    tokio::time::timeout(Duration::from_secs(5), assign_seen_rx)
+        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .output()
         .await
-        .expect("timed out waiting for slow worker AssignJob notification")
-        .expect("assign_seen_tx dropped unexpectedly");
-
-    // Simulate Wave 1 finishing so the speculative local hedge can wake up immediately.
-    wave1_permit.release(false).await;
-
-    let output = tokio::time::timeout(Duration::from_secs(10), shim_child.wait_with_output())
-        .await
-        .expect("timed out waiting for wrap child to exit")
         .unwrap();
-    let elapsed = started.elapsed();
-
-    assert_output_ok(&output, "slow spillover accelerated local hedge wrap");
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "expected wrap to finish well below hedge_delay=15000ms via accelerated spillover hedge, took {elapsed:?}"
-    );
-
-    let rlib_out = out_dir.join("libslow_spill_e2e.rlib");
-    let rmeta_out = out_dir.join("libslow_spill_e2e.rmeta");
-    assert!(
-        rlib_out.is_file() && fs::metadata(&rlib_out).unwrap().len() > 0,
-        "expected compiled .rlib at {}",
-        rlib_out.display()
-    );
-    assert!(
-        rmeta_out.is_file() && fs::metadata(&rmeta_out).unwrap().len() > 0,
-        "expected compiled .rmeta at {}",
-        rmeta_out.display()
-    );
-
-    let mut metadata_json_count = 0usize;
-    for line in output.stderr.split(|&b| b == b'\n') {
-        let trimmed = line.trim_ascii();
-        if !trimmed.starts_with(b"{") {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed)
-            && val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
-            && val.get("emit").and_then(|v| v.as_str()) == Some("metadata")
-        {
-            metadata_json_count += 1;
-        }
-    }
-    assert_eq!(
-        metadata_json_count,
-        1,
-        "expected exactly 1 metadata JSON artifact line in stderr, got {metadata_json_count}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_output_ok(&output, "slot-pool low-speed worker wrap");
+    assert!(out_dir.join("libno_slow_spill_e2e.rlib").is_file());
 
     let w_slow = responder_task.await.unwrap();
     env.shutdown_daemon().await;
-    if let Some(mut child) = daemon_child.0.take() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        let _ = child.start_kill();
-    }
     w_slow.shutdown().await;
 }
 

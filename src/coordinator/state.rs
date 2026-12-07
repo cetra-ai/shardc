@@ -20,9 +20,6 @@ use crate::proto::{
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
-const LOCAL_FIRST_RATIO: f64 = 0.75;
-const DEFAULT_JOB_DURATION_REF_MS: f64 = 1_500.0;
-const SHARDED_JOB_DURATION_REF_MS: f64 = 2_000.0;
 
 #[derive(Debug)]
 pub enum JobEvent {
@@ -43,7 +40,6 @@ pub struct AssignedJob {
     pub worker_id: String,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
-    pub is_slow_spillover: bool,
 }
 
 #[derive(Debug)]
@@ -69,15 +65,9 @@ pub struct ClientShardsAssignment {
     pub shards: Vec<AssignedShard>, // shard_index = 1..=M
 }
 
-pub fn effective_shard_speedup(k: usize) -> f64 {
-    const FRONTEND_FRACTION: f64 = 0.20;
-    1.0 / (FRONTEND_FRACTION + (1.0 - FRONTEND_FRACTION) / (k as f64))
-}
-
 #[derive(Debug)]
 pub enum AssignDecision {
     Assigned(AssignedJob),
-    PreferLocal(String),
     Busy,
     NoEligibleWorker {
         auto_install_targets: Vec<mpsc::Sender<Result<CoordinatorToWorker, Status>>>,
@@ -95,9 +85,6 @@ struct WorkerSessionEntry {
     active_jobs: HashSet<String>,
     last_speed_score: f64,
     last_rtt_ms: f64,
-    job_ms_ewma: Option<f64>,
-    throughput_factor: f64,
-    has_calibrated_speed: bool,
     auto_install_toolchains: bool,
     last_heartbeat: Instant,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
@@ -110,7 +97,6 @@ struct InFlightJob {
     session_id: u64,
     event_tx: mpsc::UnboundedSender<JobEvent>,
     pipelined_sent: u8,
-    is_sharded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -163,7 +149,6 @@ struct RegistryInner {
     workers: HashMap<String, WorkerSessionEntry>,
     in_flight_jobs: HashMap<String, InFlightJob>,
     auto_install_history: HashMap<(String, String, String), Instant>,
-    cluster_job_ms_ewma: Option<f64>,
     wait_queue: BTreeMap<WaiterPriorityKey, QueuedWaiter>,
     next_waiter_seq: u64,
 }
@@ -291,7 +276,6 @@ impl CoordinatorState {
         } else {
             1.0
         };
-        let has_calibrated_speed = reg.speed_score.is_finite() && reg.speed_score > 0.0;
         let last_rtt_ms = if reg.rtt_ms.is_finite() && reg.rtt_ms > 0.0 {
             reg.rtt_ms
         } else {
@@ -312,9 +296,6 @@ impl CoordinatorState {
                 active_jobs: HashSet::new(),
                 last_speed_score: initial_speed,
                 last_rtt_ms,
-                job_ms_ewma: None,
-                throughput_factor: 1.0,
-                has_calibrated_speed,
                 auto_install_toolchains: reg.auto_install_toolchains,
                 last_heartbeat: Instant::now(),
                 tx,
@@ -333,7 +314,6 @@ impl CoordinatorState {
                         senders.push(job.event_tx);
                     }
                 }
-                recompute_throughput_factors(&mut inner);
             }
             wake_eligible_waiters_locked(&mut inner);
             (senders, old_shutdown)
@@ -358,7 +338,6 @@ impl CoordinatorState {
                 return;
             }
             let old = inner.workers.remove(worker_id).expect("checked above");
-            recompute_throughput_factors(&mut inner);
             inner
                 .auto_install_history
                 .retain(|(wid, _, _), _| wid != worker_id);
@@ -452,7 +431,6 @@ impl CoordinatorState {
                 }
             }
             if !expired_ids.is_empty() {
-                recompute_throughput_factors(&mut inner);
                 wake_eligible_waiters_locked(&mut inner);
             }
             (expired_ids, shutdown_txs, senders)
@@ -546,97 +524,23 @@ impl CoordinatorState {
             }
         }
 
-        let job_ref_ms = if req.estimated_duration_ms > 0 {
-            req.estimated_duration_ms as f64
-        } else {
-            DEFAULT_JOB_DURATION_REF_MS
-        };
-
-        let pick_best = |list: &[&WorkerSessionEntry]| -> Option<String> {
-            list.iter()
+        if !free_candidates.is_empty() {
+            let chosen_id = free_candidates
+                .iter()
                 .copied()
                 .max_by(|a, b| {
-                    let (wa, fa) = worker_weight_for(a, job_ref_ms);
-                    let (wb, fb) = worker_weight_for(b, job_ref_ms);
-                    wa.total_cmp(&wb)
+                    let (ra, fa) = worker_slot_rank(a);
+                    let (rb, fb) = worker_slot_rank(b);
+                    ra.total_cmp(&rb)
                         .then_with(|| fa.cmp(&fb))
                         .then_with(|| b.worker_id.cmp(&a.worker_id))
                 })
                 .map(|w| w.worker_id.clone())
-        };
-
-        if !free_candidates.is_empty() {
-            enum CandidateOutcome {
-                Assign(String),
-                PreferLocal(String),
-            }
-
-            let outcome = if req.local_idle_slots > 0
-                && req.local_speed_score.is_finite()
-                && req.local_speed_score > 0.0
-            {
-                let threshold = req.local_speed_score * LOCAL_FIRST_RATIO;
-                let fast_enough: Vec<&WorkerSessionEntry> = free_candidates
-                    .iter()
-                    .copied()
-                    .filter(|w| {
-                        (!w.has_calibrated_speed
-                            || worker_effective_cpu_speed_for(w, job_ref_ms) >= threshold)
-                            && (req.estimated_duration_ms == 0
-                                || !w.has_calibrated_speed
-                                || w.last_rtt_ms <= 0.0
-                                || (req.estimated_duration_ms as f64) >= 2.0 * w.last_rtt_ms)
-                    })
-                    .collect();
-                if !fast_enough.is_empty() {
-                    CandidateOutcome::Assign(pick_best(&fast_enough).expect("fast_enough non-empty"))
-                } else {
-                    let best_id = pick_best(&free_candidates).expect("free_candidates non-empty");
-                    let chosen = inner.workers.get(&best_id).expect("chosen worker exists");
-                    let speed_ok = !chosen.has_calibrated_speed
-                        || worker_effective_cpu_speed_for(chosen, job_ref_ms) >= threshold;
-                    if speed_ok
-                        && req.estimated_duration_ms > 0
-                        && chosen.has_calibrated_speed
-                        && chosen.last_rtt_ms > 0.0
-                        && (req.estimated_duration_ms as f64) < 2.0 * chosen.last_rtt_ms
-                    {
-                        CandidateOutcome::PreferLocal(format!(
-                            "local cores idle and short crate (est_ms={} < 2 * rtt_ms={:.1}ms on {})",
-                            req.estimated_duration_ms,
-                            chosen.last_rtt_ms,
-                            chosen.worker_id,
-                        ))
-                    } else {
-                        CandidateOutcome::PreferLocal(format!(
-                            "local cores idle and faster (local={:.2} vs remote {} effective={:.2}, rtt={:.1}ms)",
-                            req.local_speed_score,
-                            chosen.worker_id,
-                            worker_effective_cpu_speed_for(chosen, job_ref_ms),
-                            chosen.last_rtt_ms,
-                        ))
-                    }
-                }
-            } else {
-                CandidateOutcome::Assign(pick_best(&free_candidates).expect("free_candidates non-empty"))
-            };
-
-            let chosen_id = match outcome {
-                CandidateOutcome::PreferLocal(reason) => {
-                    remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
-                    return AssignDecision::PreferLocal(reason);
-                }
-                CandidateOutcome::Assign(id) => id,
-            };
+                .expect("free_candidates non-empty");
 
             let job_id = Uuid::new_v4().to_string();
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
-            let is_slow_spillover = req.local_speed_score.is_finite()
-                && req.local_speed_score > 0.0
-                && worker.has_calibrated_speed
-                && worker_effective_cpu_speed_for(worker, job_ref_ms)
-                    < req.local_speed_score * LOCAL_FIRST_RATIO;
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
@@ -648,7 +552,6 @@ impl CoordinatorState {
                     session_id,
                     event_tx,
                     pipelined_sent: 0,
-                    is_sharded: false,
                 },
             );
             remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
@@ -657,7 +560,6 @@ impl CoordinatorState {
                 worker_id,
                 worker_tx,
                 event_rx,
-                is_slow_spillover,
             });
         }
 
@@ -743,60 +645,23 @@ impl CoordinatorState {
             })
             .collect();
 
-        let shard_ref_ms = (req.estimated_duration_ms as f64).max(SHARDED_JOB_DURATION_REF_MS);
         candidates.sort_by(|a, b| {
-            let sa = worker_effective_speed_for(a, shard_ref_ms);
-            let sb = worker_effective_speed_for(b, shard_ref_ms);
-            let fa = (a.max_concurrent_jobs.min(a.cpu_cores) as usize)
-                .saturating_sub(a.active_jobs.len());
-            let fb = (b.max_concurrent_jobs.min(b.cpu_cores) as usize)
-                .saturating_sub(b.active_jobs.len());
-            sb.total_cmp(&sa)
+            let (ra, fa) = worker_shard_slot_rank(a);
+            let (rb, fb) = worker_shard_slot_rank(b);
+            rb.total_cmp(&ra)
                 .then_with(|| fb.cmp(&fa))
+                .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
                 .then_with(|| a.worker_id.cmp(&b.worker_id))
         });
 
-        let mut max_k = candidates
+        let mut best_k = candidates
             .len()
             .min(self.config.cgu_max_shards.clamp(2, 8) as usize);
         if let Some(cgu) = explicit_codegen_units {
-            max_k = max_k.min(cgu as usize);
+            best_k = best_k.min(cgu as usize);
         }
-        if max_k < 2 {
+        if best_k < 2 {
             return None;
-        }
-
-        let speed_w0 = worker_effective_speed_for(candidates[0], shard_ref_ms);
-        if !speed_w0.is_finite() || speed_w0 <= 0.0 {
-            return None;
-        }
-
-        let mut best: Option<(usize, f64)> = None;
-        for k in 2..=max_k {
-            let speed_k = worker_effective_speed_for(candidates[k - 1], shard_ref_ms);
-            if !speed_k.is_finite() || speed_k <= 0.0 {
-                continue;
-            }
-            let agg_speed = effective_shard_speedup(k) * speed_k;
-            if agg_speed > speed_w0 {
-                match best {
-                    Some((_, best_agg)) if agg_speed <= best_agg => {}
-                    _ => best = Some((k, agg_speed)),
-                }
-            }
-        }
-        let (best_k, best_agg_speed) = best?;
-
-        if req.local_idle_slots > 0
-            && req.local_speed_score.is_finite()
-            && req.local_speed_score > 0.0
-        {
-            let threshold = req.local_speed_score * LOCAL_FIRST_RATIO;
-            if candidates[..best_k].iter().any(|w| w.has_calibrated_speed)
-                && best_agg_speed < threshold
-            {
-                return None;
-            }
         }
 
         let chosen_ids: Vec<String> = candidates[..best_k]
@@ -825,7 +690,6 @@ impl CoordinatorState {
                     session_id,
                     event_tx,
                     pipelined_sent: 0,
-                    is_sharded: true,
                 },
             );
             shards.push(AssignedShard {
@@ -877,61 +741,26 @@ impl CoordinatorState {
             })
             .collect();
 
-        let local_speed = if req.local_speed_score.is_finite() && req.local_speed_score > 0.0 {
-            req.local_speed_score
-        } else {
-            1.0
-        };
-        let shard_ref_ms = (req.estimated_duration_ms as f64).max(SHARDED_JOB_DURATION_REF_MS);
-        let candidate_speed = |w: &WorkerSessionEntry| -> f64 {
-            if w.has_calibrated_speed {
-                worker_effective_cpu_speed_for(w, shard_ref_ms)
-            } else {
-                local_speed
-            }
-        };
-
         candidates.sort_by(|a, b| {
-            let sa = candidate_speed(a);
-            let sb = candidate_speed(b);
-            let fa = (a.max_concurrent_jobs.min(a.cpu_cores) as usize)
-                .saturating_sub(a.active_jobs.len());
-            let fb = (b.max_concurrent_jobs.min(b.cpu_cores) as usize)
-                .saturating_sub(b.active_jobs.len());
-            sb.total_cmp(&sa)
+            let (ra, fa) = worker_shard_slot_rank(a);
+            let (rb, fb) = worker_shard_slot_rank(b);
+            rb.total_cmp(&ra)
                 .then_with(|| fb.cmp(&fa))
+                .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
                 .then_with(|| a.worker_id.cmp(&b.worker_id))
         });
 
         let cgu_cap = self.config.cgu_max_shards.clamp(2, 8).saturating_sub(1) as usize;
-        let mut max_m = candidates
+        let mut best_m = candidates
             .len()
             .min(max_remote_shards as usize)
             .min(cgu_cap);
         if let Some(cgu) = explicit_codegen_units {
-            max_m = max_m.min(cgu.saturating_sub(1) as usize);
+            best_m = best_m.min(cgu.saturating_sub(1) as usize);
         }
-        if max_m == 0 {
+        if best_m == 0 {
             return None;
         }
-
-        let mut best: Option<(usize, f64)> = None;
-        for m in 1..=max_m {
-            let k = m + 1;
-            let cmp_speed = candidate_speed(candidates[m - 1]);
-            if !cmp_speed.is_finite() || cmp_speed <= 0.0 {
-                continue;
-            }
-            if effective_shard_speedup(k) * cmp_speed > local_speed {
-                let bottleneck = cmp_speed.min(local_speed);
-                let agg = effective_shard_speedup(k) * bottleneck;
-                match best {
-                    Some((_, best_agg)) if agg <= best_agg => {}
-                    _ => best = Some((m, agg)),
-                }
-            }
-        }
-        let (best_m, _) = best?;
 
         let chosen_ids: Vec<String> = candidates[..best_m]
             .iter()
@@ -956,7 +785,6 @@ impl CoordinatorState {
                     session_id,
                     event_tx,
                     pipelined_sent: 0,
-                    is_sharded: true,
                 },
             );
             shards.push(AssignedShard {
@@ -1013,40 +841,11 @@ impl CoordinatorState {
                 return;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
-            let throughput_sample = if job.is_sharded {
-                None
-            } else {
-                match &event {
-                    JobEvent::Completed {
-                        result,
-                        duration_ms,
-                        ..
-                    } if result.exit_code == 0 && *duration_ms >= 50 => Some(*duration_ms as f64),
-                    _ => None,
-                }
-            };
-            let mut updated_worker = false;
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
                 worker.last_heartbeat = Instant::now();
-                if let Some(sample) = throughput_sample {
-                    const WORKER_ALPHA: f64 = 0.30;
-                    worker.job_ms_ewma = Some(match worker.job_ms_ewma {
-                        Some(prev) => (1.0 - WORKER_ALPHA) * prev + WORKER_ALPHA * sample,
-                        None => sample,
-                    });
-                    updated_worker = true;
-                }
-            }
-            if updated_worker && let Some(sample) = throughput_sample {
-                const CLUSTER_ALPHA: f64 = 0.15;
-                inner.cluster_job_ms_ewma = Some(match inner.cluster_job_ms_ewma {
-                    Some(prev) => (1.0 - CLUSTER_ALPHA) * prev + CLUSTER_ALPHA * sample,
-                    None => sample,
-                });
-                recompute_throughput_factors(&mut inner);
             }
             wake_eligible_waiters_locked(&mut inner);
             job.event_tx
@@ -1112,7 +911,7 @@ impl CoordinatorState {
                     active_jobs: active,
                     toolchains: w.toolchains.clone(),
                     glibc_version: w.glibc_version,
-                    speed_score: w.last_speed_score * w.throughput_factor,
+                    speed_score: w.last_speed_score,
                     auto_install_toolchains: w.auto_install_toolchains,
                     last_heartbeat_ms_ago: u64::try_from(w.last_heartbeat.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
@@ -1146,76 +945,18 @@ fn glibc_at_least(worker: Option<&GlibcVersion>, client: Option<&GlibcVersion>) 
     }
 }
 
-fn recompute_throughput_factors(inner: &mut RegistryInner) {
-    let sampled_count = inner
-        .workers
-        .values()
-        .filter(|w| w.job_ms_ewma.is_some())
-        .count();
-    if sampled_count == 0 {
-        inner.cluster_job_ms_ewma = None;
-    }
-    let cluster_ewma = inner
-        .cluster_job_ms_ewma
-        .filter(|v| v.is_finite() && *v > 0.0);
-    if sampled_count < 2 {
-        for w in inner.workers.values_mut() {
-            w.throughput_factor = 1.0;
-        }
-        return;
-    }
-    let Some(cluster_ewma) = cluster_ewma else {
-        for w in inner.workers.values_mut() {
-            w.throughput_factor = 1.0;
-        }
-        return;
-    };
-    for w in inner.workers.values_mut() {
-        w.throughput_factor = match w.job_ms_ewma {
-            Some(w_ewma) if w_ewma.is_finite() && w_ewma > 0.0 => {
-                (cluster_ewma / w_ewma).clamp(0.25, 2.0)
-            }
-            _ => 1.0,
-        };
-    }
-}
-
-fn worker_effective_cpu_speed_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> f64 {
-    let base = if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
-        w.last_speed_score
-    } else {
-        1.0
-    };
-    let rtt_ms = if w.last_rtt_ms.is_finite() && w.last_rtt_ms > 0.0 {
-        w.last_rtt_ms
-    } else {
-        0.0
-    };
-    let denom_ms = ref_duration_ms.max(200.0);
-    base / (1.0 + (2.0 * rtt_ms) / denom_ms)
-}
-
-fn worker_effective_speed_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> f64 {
-    let tf = if w.throughput_factor.is_finite() && w.throughput_factor > 0.0 {
-        w.throughput_factor
-    } else {
-        1.0
-    };
-    worker_effective_cpu_speed_for(w, ref_duration_ms) * tf
-}
-
-fn worker_weight_for(w: &WorkerSessionEntry, ref_duration_ms: f64) -> (f64, usize) {
+fn worker_slot_rank(w: &WorkerSessionEntry) -> (f64, usize) {
     let max_jobs = w.max_concurrent_jobs.max(1) as usize;
     let free = max_jobs.saturating_sub(w.active_jobs.len());
     let ratio = (free as f64) / (max_jobs as f64);
-    (
-        worker_effective_speed_for(w, ref_duration_ms) * (0.5 + 0.5 * ratio),
-        free,
-    )
+    (ratio, free)
 }
 
-fn worker_weight(w: &WorkerSessionEntry) -> (f64, usize) {
-    worker_weight_for(w, DEFAULT_JOB_DURATION_REF_MS)
+fn worker_shard_slot_rank(w: &WorkerSessionEntry) -> (f64, usize) {
+    let cap = w.max_concurrent_jobs.min(w.cpu_cores).max(1) as usize;
+    let free = cap.saturating_sub(w.active_jobs.len());
+    let ratio = (free as f64) / (cap as f64);
+    (ratio, free)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1301,9 +1042,9 @@ fn sorted_free_workers(inner: &RegistryInner) -> Vec<(String, usize)> {
         })
         .collect();
     entries.sort_by(|(a, _), (b, _)| {
-        let (wa, fa) = worker_weight(a);
-        let (wb, fb) = worker_weight(b);
-        wb.total_cmp(&wa)
+        let (ra, fa) = worker_slot_rank(a);
+        let (rb, fb) = worker_slot_rank(b);
+        rb.total_cmp(&ra)
             .then_with(|| fb.cmp(&fa))
             .then_with(|| a.worker_id.cmp(&b.worker_id))
     });
@@ -1445,19 +1186,13 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_sharded_assignment_respects_queue_budget_speed_floor_and_cgu_cap() {
+    fn coordinator_sharded_assignment_respects_queue_budget_and_cgu_cap() {
         let (_dir, state) = test_state();
         let req = sharding_request();
 
-        // 1. Heterogeneous speed floor:
-        // W_0 = 10.0, W_1 = 5.0 -> 1.6667 * 5.0 = 8.33 < 10.0 -> None
+        // 1. Two idle sharding-capable workers shard regardless of speed_score.
         let (s0, _rx0) = register_test_worker(&state, "w0", 4, 4, 10.0, true);
         let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 5.0, true);
-        assert!(state.try_assign_sharded_job(&req, None).is_none());
-
-        // Update W_1 to 7.0 -> 1.6667 * 7.0 = 11.67 > 10.0 -> Some(K = 2)
-        state.unregister_worker_session("w1", s1);
-        let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 7.0, true);
 
         // 2. Non-empty wait_queue blocks sharding (None).
         {
@@ -1478,7 +1213,6 @@ mod tests {
         assert_eq!(assigned.shards[0].job_id, assigned.parent_job_id);
         assert_ne!(assigned.shards[1].job_id, assigned.parent_job_id);
 
-        // 4. Sharded finish_job does NOT update worker.job_ms_ewma or cluster_job_ms_ewma.
         state.finish_job(
             s0,
             &assigned.shards[0].job_id,
@@ -1506,15 +1240,9 @@ mod tests {
                 env_dep_lines: Vec::new(),
             }),
         );
-        {
-            let inner = state.inner.lock().unwrap();
-            assert!(inner.cluster_job_ms_ewma.is_none());
-            assert!(inner.workers["w0"].job_ms_ewma.is_none());
-            assert!(inner.workers["w1"].job_ms_ewma.is_none());
-        }
         state.unregister_worker_session("w-nocgu", s_no_cgu);
 
-        // 5. explicit_codegen_units = Some(2) caps 4 idle workers to K = 2.
+        // 4. explicit_codegen_units = Some(2) caps 4 idle workers to K = 2.
         let (s2, _rx2) = register_test_worker(&state, "w2", 4, 4, 8.0, true);
         let (s3, _rx3) = register_test_worker(&state, "w3", 4, 4, 9.0, true);
         let capped = state
@@ -1522,13 +1250,13 @@ mod tests {
             .expect("4 workers with cgu=2 should assign K=2");
         assert_eq!(capped.shard_total, 2);
         assert_eq!(capped.shards[0].worker_id, "w0");
-        assert_eq!(capped.shards[1].worker_id, "w3");
+        assert_eq!(capped.shards[1].worker_id, "w1");
         for shard in &capped.shards {
-            let sid = if shard.worker_id == "w0" { s0 } else { s3 };
+            let sid = if shard.worker_id == "w0" { s0 } else { s1 };
             state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
         }
 
-        // 6. Worker budget cap (max_concurrent_jobs = 4, cpu_cores = 2, active_jobs.len() == 2)
+        // 5. Worker budget cap (max_concurrent_jobs = 4, cpu_cores = 2, active_jobs.len() == 2)
         // excludes worker from sharding.
         state.unregister_worker_session("w1", s1);
         state.unregister_worker_session("w2", s2);
@@ -1540,7 +1268,6 @@ mod tests {
             w.active_jobs.insert("j1".to_string());
             w.active_jobs.insert("j2".to_string());
         }
-        // Only w0 has budget (w-capped is at 2/min(4,2)), so < 2 eligible workers -> None.
         assert!(state.try_assign_sharded_job(&req, None).is_none());
 
         // Free one slot on w-capped (1/2) -> now 2 eligible workers -> Some(K=2).
@@ -1553,25 +1280,14 @@ mod tests {
                 .active_jobs
                 .remove("j2");
         }
-
-        // 7. Local-First check returns None when aggregate sharded speed < local_speed_score * 0.75.
-        // Here w0=10.0, w-capped=10.0 -> effective_shard_speedup(2)*10.0 = 16.6667.
-        // With local_speed_score = 30.0 (threshold = 22.5), 16.67 < 22.5 -> None.
-        let mut local_faster_req = sharding_request();
-        local_faster_req.local_idle_slots = 2;
-        local_faster_req.local_speed_score = 30.0;
-        assert!(state.try_assign_sharded_job(&local_faster_req, None).is_none());
-
-        // With local_speed_score = 20.0 (threshold = 15.0), 16.67 >= 15.0 -> Some(K=2).
-        local_faster_req.local_speed_score = 20.0;
         let ok = state
-            .try_assign_sharded_job(&local_faster_req, None)
-            .expect("should pass local-first when agg_speed >= 0.75 * local_speed_score");
+            .try_assign_sharded_job(&req, None)
+            .expect("freeing one slot should allow sharding across w0 and w-capped");
         assert_eq!(ok.shard_total, 2);
     }
 
     #[test]
-    fn coordinator_client_shards_respects_exclude_worker_local_speed_anchor_and_caps() {
+    fn coordinator_client_shards_respects_exclude_worker_and_caps() {
         let dir = TempDir::new().unwrap();
         let mut cfg = Config {
             data_dir: Some(dir.path().to_path_buf()),
@@ -1591,21 +1307,11 @@ mod tests {
                 .is_none()
         );
 
-        // 2. Straggler floor anchored on local_speed_score = 10.0:
-        // W_1 = 5.0 -> 1.6667 * 5.0 = 8.33 < 10.0 -> None.
+        // 2. Any eligible idle remote worker is assigned without speed-floor rejection.
         let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 5.0, true);
-        assert!(
-            state
-                .try_assign_client_shards(&req, Some("w-local"), 4, None)
-                .is_none()
-        );
-
-        // Update W_1 = 7.0 -> 1.6667 * 7.0 = 11.67 > 10.0 -> Some(shard_total = 2, shard_index = 1).
-        state.unregister_worker_session("w1", s1);
-        let (s1, _rx1) = register_test_worker(&state, "w1", 4, 4, 7.0, true);
         let assigned = state
             .try_assign_client_shards(&req, Some("w-local"), 4, None)
-            .expect("w1=7.0 should exceed local_speed=10.0 floor at K=2");
+            .expect("eligible idle worker w1 should be assigned");
         assert_eq!(assigned.shard_total, 2);
         assert_eq!(assigned.shards.len(), 1);
         assert_eq!(assigned.shards[0].shard_index, 1);
@@ -1776,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_wan_worker_not_penalized_as_slow_for_multi_second_crates() {
+    fn coordinator_slot_pool_assigns_by_free_ratio_regardless_of_rtt_or_speed() {
         let dir = TempDir::new().unwrap();
         let cfg = Config {
             data_dir: Some(dir.path().to_path_buf()),
@@ -1784,86 +1490,51 @@ mod tests {
         };
         let state = CoordinatorState::open(&cfg).unwrap();
 
-        // Fast WAN worker (speed=6.4, rtt=135ms) vs local (speed=5.5).
-        // For ref=1500ms: eff = 6.4 / (1 + 270/1500) = 5.42 >= 5.5 * 0.75 = 4.125.
-        let (s_wan, _rx_wan) = register_test_worker(&state, "w-fast-wan", 20, 20, 6.4, true);
+        // High-RTT / low-speed worker is never rejected by PreferLocal while idle.
+        let (s_wan, _rx_wan) = register_test_worker(&state, "w-wan", 4, 4, 1.0, true);
         state.update_heartbeat(
-            "w-fast-wan",
+            "w-wan",
             s_wan,
             WorkerHeartbeat {
                 active_jobs: 0,
-                speed_score: 6.4,
-                rtt_ms: 135.0,
-                ping_seq: 0,
-            },
-        );
-
-        // 1. Cold crate (estimated_duration_ms = 0) with idle local cores dispatches remotely, NOT slow spillover.
-        let mut req_cold = sharding_request();
-        req_cold.estimated_duration_ms = 0;
-        req_cold.local_idle_slots = 4;
-        req_cold.local_speed_score = 5.5;
-        match state.try_assign_job(&req_cold, None) {
-            AssignDecision::Assigned(a) => {
-                assert_eq!(a.worker_id, "w-fast-wan");
-                assert!(!a.is_slow_spillover, "fast WAN worker must not be slow spillover");
-                state.finish_job(s_wan, &a.job_id, JobEvent::Failed("cleanup".to_string()));
-            }
-            other => panic!("expected Assigned on w-fast-wan for cold crate, got {other:?}"),
-        }
-
-        // 2. Multi-second crate (4000ms) dispatches remotely even if throughput_factor dipped from heavy jobs.
-        {
-            let mut inner = state.inner.lock().unwrap();
-            inner.workers.get_mut("w-fast-wan").unwrap().throughput_factor = 0.4;
-        }
-        let mut req_heavy = sharding_request();
-        req_heavy.estimated_duration_ms = 4_000;
-        req_heavy.local_idle_slots = 4;
-        req_heavy.local_speed_score = 5.5;
-        match state.try_assign_job(&req_heavy, None) {
-            AssignDecision::Assigned(a) => {
-                assert_eq!(a.worker_id, "w-fast-wan");
-                assert!(!a.is_slow_spillover);
-                state.finish_job(s_wan, &a.job_id, JobEvent::Failed("cleanup".to_string()));
-            }
-            other => panic!("expected Assigned on w-fast-wan for heavy crate, got {other:?}"),
-        }
-
-        // 3. Short crate (150ms < 2 * 135ms = 270ms) with idle local cores stays local.
-        let mut req_short = sharding_request();
-        req_short.estimated_duration_ms = 150;
-        req_short.local_idle_slots = 4;
-        req_short.local_speed_score = 5.5;
-        assert!(matches!(
-            state.try_assign_job(&req_short, None),
-            AssignDecision::PreferLocal(_)
-        ));
-
-        // 4. Genuinely slow WAN worker (speed=1.0, rtt=200ms) spilling when local is full IS slow spillover.
-        state.unregister_worker_session("w-fast-wan", s_wan);
-        let (s_slow, _rx_slow) = register_test_worker(&state, "w-slow-wan", 4, 4, 1.0, true);
-        state.update_heartbeat(
-            "w-slow-wan",
-            s_slow,
-            WorkerHeartbeat {
-                active_jobs: 0,
                 speed_score: 1.0,
-                rtt_ms: 200.0,
+                rtt_ms: 2_500.0,
                 ping_seq: 0,
             },
         );
-        let mut req_spill = sharding_request();
-        req_spill.estimated_duration_ms = 0;
-        req_spill.local_idle_slots = 0;
-        req_spill.local_speed_score = 4.0;
-        match state.try_assign_job(&req_spill, None) {
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 50;
+        req.local_idle_slots = 4;
+        req.local_speed_score = 10.0;
+        let j1 = match state.try_assign_job(&req, None) {
             AssignDecision::Assigned(a) => {
-                assert_eq!(a.worker_id, "w-slow-wan");
-                assert!(a.is_slow_spillover, "genuinely slow worker must stay slow spillover");
-                state.finish_job(s_slow, &a.job_id, JobEvent::Failed("cleanup".to_string()));
+                assert_eq!(a.worker_id, "w-wan");
+                a.job_id
             }
-            other => panic!("expected Assigned on w-slow-wan when local full, got {other:?}"),
-        }
+            other => panic!("expected Assigned on w-wan, got {other:?}"),
+        };
+
+        // Second worker with 2/2 free (ratio 1.0) is picked ahead of w-wan (3/4 free, ratio 0.75).
+        let (s_b, _rx_b) = register_test_worker(&state, "w-b", 2, 2, 0.5, true);
+        let j2 = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-b");
+                a.job_id
+            }
+            other => panic!("expected Assigned on w-b (higher free ratio), got {other:?}"),
+        };
+
+        // Now w-wan is 3/4 free (0.75) vs w-b 1/2 free (0.50) -> next job goes to w-wan.
+        let j3 = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-wan");
+                a.job_id
+            }
+            other => panic!("expected Assigned on w-wan (0.75 > 0.50), got {other:?}"),
+        };
+
+        state.finish_job(s_wan, &j1, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_b, &j2, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_wan, &j3, JobEvent::Failed("cleanup".to_string()));
     }
 }

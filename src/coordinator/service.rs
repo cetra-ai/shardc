@@ -1768,12 +1768,6 @@ async fn run_execute_task(
                     drop(waiter);
                     break job;
                 }
-                AssignDecision::PreferLocal(reason) => {
-                    drop(waiter);
-                    let _ = send_execute_event(&tx, execute_event::Event::TryLocalReason(reason))
-                        .await;
-                    return;
-                }
                 AssignDecision::Busy => {
                     if req.local_idle_slots > 0 {
                         drop(waiter);
@@ -1865,9 +1859,7 @@ async fn run_execute_task(
             }
         };
 
-        if !send_accepted_event(&tx, assigned.job_id.clone(), assigned.is_slow_spillover, false)
-            .await
-        {
+        if !send_accepted_event(&tx, assigned.job_id.clone(), false, false).await {
             state
                 .cancel_job(&assigned.job_id, "client disconnected")
                 .await;
@@ -1879,14 +1871,13 @@ async fn run_execute_task(
             worker_id,
             worker_tx,
             mut event_rx,
-            is_slow_spillover,
         } = assigned;
 
         let assign_msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
                 job_id: job_id.clone(),
                 request: Some(req.clone()),
-                disable_pipelining: is_slow_spillover,
+                disable_pipelining: false,
                 shard_spec: None,
             })),
         };
@@ -1920,9 +1911,6 @@ async fn run_execute_task(
 
             match ev {
                 Some(JobEvent::PipelinedMetadata(pm)) => {
-                    if is_slow_spillover {
-                        continue;
-                    }
                     let Some(meta) = pm.metadata else {
                         continue;
                     };
@@ -3135,13 +3123,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coordinator_speed_weighted_scheduler_prefers_faster_worker() {
+    async fn coordinator_slot_pool_scheduler_balances_by_free_slot_ratio() {
         let coord = spawn_test_coordinator().await;
         let mut exec = exec_client(coord.channel.clone());
 
-        let (slow_tx, mut slow_rx) = connect_mock_worker_opts(
+        let (wa_tx, mut wa_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
-            "w-slow",
+            "w-a",
             2,
             0.5,
             false,
@@ -3149,9 +3137,9 @@ mod tests {
             None,
         )
         .await;
-        let (fast_tx, mut fast_rx) = connect_mock_worker_opts(
+        let (wb_tx, mut wb_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
-            "w-fast",
+            "w-b",
             2,
             4.0,
             false,
@@ -3166,46 +3154,47 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(status.workers.len(), 2);
-        assert_eq!(status.workers[0].worker_id, "w-fast");
-        assert!((status.workers[0].speed_score - 4.0).abs() < f64::EPSILON);
-        assert_eq!(status.workers[1].worker_id, "w-slow");
-        assert!((status.workers[1].speed_score - 0.5).abs() < f64::EPSILON);
+        assert_eq!(status.workers[0].worker_id, "w-a");
+        assert!((status.workers[0].speed_score - 0.5).abs() < f64::EPSILON);
+        assert_eq!(status.workers[1].worker_id, "w-b");
+        assert!((status.workers[1].speed_score - 4.0).abs() < f64::EPSILON);
 
-        // Job 1 & 2 should both land on w-fast (weights: 4.0 and 3.0 vs w-slow's 0.5).
+        // Job 1 lands on w-a (both 2/2 free, ratio 1.0, tie-break "w-a" < "w-b").
         let mut s1 = exec
             .execute(make_rs_request(&coord, b"pub fn j1() {}", true))
             .await
             .unwrap()
             .into_inner();
-        let j1 = match fast_rx.message().await.unwrap().unwrap().msg {
+        let j1 = match wa_rx.message().await.unwrap().unwrap().msg {
             Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected AssignJob on w-fast, got {other:?}"),
+            other => panic!("expected AssignJob on w-a, got {other:?}"),
         };
 
+        // Job 2 lands on w-b (2/2 free ratio 1.0 > w-a's 1/2 ratio 0.5).
         let mut s2 = exec
             .execute(make_rs_request(&coord, b"pub fn j2() {}", true))
             .await
             .unwrap()
             .into_inner();
-        let j2 = match fast_rx.message().await.unwrap().unwrap().msg {
+        let j2 = match wb_rx.message().await.unwrap().unwrap().msg {
             Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected 2nd AssignJob on w-fast, got {other:?}"),
+            other => panic!("expected 2nd AssignJob on w-b, got {other:?}"),
         };
 
-        // Job 3 overflows to w-slow while w-fast is 2/2 busy.
+        // Job 3 lands on w-a (both 1/2 free, tie-break "w-a" < "w-b").
         let mut s3 = exec
             .execute(make_rs_request(&coord, b"pub fn j3() {}", true))
             .await
             .unwrap()
             .into_inner();
-        let j3 = match slow_rx.message().await.unwrap().unwrap().msg {
+        let j3 = match wa_rx.message().await.unwrap().unwrap().msg {
             Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected overflow AssignJob on w-slow, got {other:?}"),
+            other => panic!("expected 3rd AssignJob on w-a, got {other:?}"),
         };
 
-        send_success_completion(&coord, &fast_tx, j1).await;
-        send_success_completion(&coord, &fast_tx, j2).await;
-        send_success_completion(&coord, &slow_tx, j3).await;
+        send_success_completion(&coord, &wa_tx, j1).await;
+        send_success_completion(&coord, &wb_tx, j2).await;
+        send_success_completion(&coord, &wa_tx, j3).await;
 
         assert!(matches!(
             recv_terminal_event(&mut s1).await,
@@ -3458,7 +3447,7 @@ mod tests {
         let (_stall_tx, mut stall_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
             "w-stall",
-            1,
+            2,
             5.0,
             false,
             vec![sample_toolchain()],
@@ -3663,11 +3652,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coordinator_prefers_local_when_remote_slower_by_rtt_and_spills_when_local_full() {
+    async fn coordinator_assigns_high_rtt_worker_even_when_local_cores_idle() {
         let coord = spawn_test_coordinator().await;
         let mut exec = exec_client(coord.channel.clone());
 
-        // 1. High-RTT worker: speed=3.2, rtt_ms=120.0 -> effective = 3.2 / 2.2 ~= 1.45.
         let (wan_tx, mut wan_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
             "w-wan",
@@ -3683,7 +3671,7 @@ mod tests {
                 msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
                     active_jobs: 0,
                     speed_score: 3.2,
-                    rtt_ms: 120.0,
+                    rtt_ms: 2_500.0,
                     ping_seq: 0,
                 })),
             })
@@ -3700,7 +3688,7 @@ mod tests {
             if status
                 .workers
                 .iter()
-                .any(|w| w.worker_id == "w-wan" && (w.rtt_ms - 120.0).abs() < f64::EPSILON)
+                .any(|w| w.worker_id == "w-wan" && (w.rtt_ms - 2_500.0).abs() < f64::EPSILON)
             {
                 wan_rtt_visible = true;
                 break;
@@ -3709,28 +3697,12 @@ mod tests {
         }
         assert!(wan_rtt_visible, "w-wan rtt_ms did not appear in cluster status");
 
-        // Fast local (4.4, 4 idle slots) prefers local over high-RTT worker.
-        let mut req_prefer_local = make_rs_request(&coord, b"pub fn local_rtt() {}", true);
-        req_prefer_local.local_idle_slots = 4;
-        req_prefer_local.local_speed_score = 4.4;
-        let mut s1 = exec.execute(req_prefer_local).await.unwrap().into_inner();
-        assert!(matches!(
-            recv_terminal_event(&mut s1).await,
-            execute_event::Event::TryLocalReason(_)
-        ));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), wan_rx.message())
-                .await
-                .is_err(),
-            "w-wan should not be assigned when local cores are idle and faster"
-        );
-
-        // 2. Same worker with local_idle_slots = 0 spills to remote and completes.
-        let mut req_spill = make_rs_request(&coord, b"pub fn spill_rtt() {}", true);
-        req_spill.local_idle_slots = 0;
-        req_spill.local_speed_score = 4.4;
-        let mut s2 = exec.execute(req_spill).await.unwrap().into_inner();
-        let j_wan = match tokio::time::timeout(Duration::from_secs(2), wan_rx.message())
+        // Even with local_idle_slots > 0 and high RTT, idle worker w-wan is assigned directly.
+        let mut req1 = make_rs_request(&coord, b"pub fn wan_assigned() {}", true);
+        req1.local_idle_slots = 4;
+        req1.local_speed_score = 10.0;
+        let mut s1 = exec.execute(req1).await.unwrap().into_inner();
+        let j1 = match tokio::time::timeout(Duration::from_secs(2), wan_rx.message())
             .await
             .unwrap()
             .unwrap()
@@ -3738,74 +3710,22 @@ mod tests {
             .msg
         {
             Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected AssignJob on w-wan when local full, got {other:?}"),
+            other => panic!("expected AssignJob on w-wan, got {other:?}"),
         };
-        send_success_completion(&coord, &wan_tx, j_wan).await;
+
+        // While w-wan is 1/1 busy and local_idle_slots > 0, second job immediately returns TryLocalReason.
+        let mut req2 = make_rs_request(&coord, b"pub fn local_overflow() {}", true);
+        req2.local_idle_slots = 4;
+        req2.local_speed_score = 10.0;
+        let mut s2 = exec.execute(req2).await.unwrap().into_inner();
         assert!(matches!(
             recv_terminal_event(&mut s2).await,
-            execute_event::Event::Completed(r) if r.exit_code == 0
+            execute_event::Event::TryLocalReason(_)
         ));
 
-        // 3. Fast low-RTT LAN worker (speed=4.4, rtt=0.5ms -> effective ~= 4.38 >= 4.4 * 0.75 = 3.30)
-        // dispatches remotely even when local cores are idle.
-        let (lan_tx, mut lan_rx) = connect_mock_worker_opts(
-            coord.channel.clone(),
-            "w-lan",
-            1,
-            4.4,
-            false,
-            vec![sample_toolchain()],
-            None,
-        )
-        .await;
-        lan_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
-                    active_jobs: 0,
-                    speed_score: 4.4,
-                    rtt_ms: 0.5,
-                    ping_seq: 0,
-                })),
-            })
-            .await
-            .unwrap();
-
-        let mut lan_rtt_visible = false;
-        for _ in 0..40 {
-            let status = exec
-                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-                .await
-                .unwrap()
-                .into_inner();
-            if status
-                .workers
-                .iter()
-                .any(|w| w.worker_id == "w-lan" && (w.rtt_ms - 0.5).abs() < f64::EPSILON)
-            {
-                lan_rtt_visible = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(lan_rtt_visible, "w-lan rtt_ms did not appear in cluster status");
-
-        let mut req_lan = make_rs_request(&coord, b"pub fn lan_remote() {}", true);
-        req_lan.local_idle_slots = 4;
-        req_lan.local_speed_score = 4.4;
-        let mut s3 = exec.execute(req_lan).await.unwrap().into_inner();
-        let j_lan = match tokio::time::timeout(Duration::from_secs(2), lan_rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .msg
-        {
-            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected AssignJob on w-lan within 25% margin, got {other:?}"),
-        };
-        send_success_completion(&coord, &lan_tx, j_lan).await;
+        send_success_completion(&coord, &wan_tx, j1).await;
         assert!(matches!(
-            recv_terminal_event(&mut s3).await,
+            recv_terminal_event(&mut s1).await,
             execute_event::Event::Completed(r) if r.exit_code == 0
         ));
     }
@@ -4252,56 +4172,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coordinator_throughput_ewma_shifts_routing_from_slow_worker_to_fast_worker() {
+    async fn coordinator_keeps_reported_speed_score_stable_and_enables_pipelining() {
         let coord = spawn_test_coordinator().await;
         let mut exec = exec_client(coord.channel.clone());
 
-        // 1. Single worker cluster keeps throughput_factor == 1.0 across varying job durations.
         let (wa_tx, mut wa_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
             "w-a",
             2,
-            4.0,
+            1.0,
             false,
             vec![sample_toolchain()],
             None,
         )
         .await;
-
-        for (idx, dur) in [100u64, 4000u64].into_iter().enumerate() {
-            let req = make_rs_request(&coord, format!("pub fn single_{idx}() {{}}").as_bytes(), true);
-            let mut s = exec.execute(req).await.unwrap().into_inner();
-            let job_id = match tokio::time::timeout(Duration::from_secs(2), wa_rx.message())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap()
-                .msg
-            {
-                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-                other => panic!("expected AssignJob on w-a, got {other:?}"),
-            };
-            send_success_completion_with_duration(&coord, &wa_tx, job_id, dur).await;
-            assert!(matches!(
-                recv_terminal_event(&mut s).await,
-                execute_event::Event::Completed(r) if r.exit_code == 0
-            ));
-        }
-
-        let single_status = exec
-            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(single_status.workers.len(), 1);
-        assert!(
-            (single_status.workers[0].speed_score - 4.0).abs() < 1e-9,
-            "single worker must keep throughput_factor == 1.0, got speed_score={}",
-            single_status.workers[0].speed_score
-        );
-
-        // 2. Connect second worker w-b with identical initial speed_score = 4.0.
-        //    (Tie-breaker prefers "w-a" < "w-b" when effective speeds are equal.)
         let (wb_tx, mut wb_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
             "w-b",
@@ -4313,10 +4197,13 @@ mod tests {
         )
         .await;
 
-        // Fill all 4 cluster slots concurrently (2 on w-a, 2 on w-b).
+        // Fill all 4 cluster slots (2 on w-a, 2 on w-b) and verify pipelining is never disabled
+        // and slow_spillover is never set.
         let mut streams = Vec::new();
         for idx in 0..4usize {
-            let req = make_rs_request(&coord, format!("pub fn multi_{idx}() {{}}").as_bytes(), true);
+            let mut req = make_rs_request(&coord, format!("pub fn multi_{idx}() {{}}").as_bytes(), true);
+            req.local_idle_slots = 0;
+            req.local_speed_score = 10.0;
             streams.push(exec.execute(req).await.unwrap().into_inner());
         }
 
@@ -4330,7 +4217,10 @@ mod tests {
                 .unwrap()
                 .msg
             {
-                Some(coordinator_to_worker::Msg::AssignJob(aj)) => wa_jobs.push(aj.job_id),
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => {
+                    assert!(!aj.disable_pipelining);
+                    wa_jobs.push(aj.job_id);
+                }
                 other => panic!("expected AssignJob on w-a, got {other:?}"),
             }
             match tokio::time::timeout(Duration::from_secs(2), wb_rx.message())
@@ -4340,12 +4230,15 @@ mod tests {
                 .unwrap()
                 .msg
             {
-                Some(coordinator_to_worker::Msg::AssignJob(aj)) => wb_jobs.push(aj.job_id),
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => {
+                    assert!(!aj.disable_pipelining);
+                    wb_jobs.push(aj.job_id);
+                }
                 other => panic!("expected AssignJob on w-b, got {other:?}"),
             }
         }
 
-        // w-a is slow (4000ms), w-b is fast (100ms).
+        // Complete with very different durations: speed_score must stay untouched (no throughput_factor distortion).
         for j in wa_jobs {
             send_success_completion_with_duration(&coord, &wa_tx, j, 4000).await;
         }
@@ -4353,287 +4246,33 @@ mod tests {
             send_success_completion_with_duration(&coord, &wb_tx, j, 100).await;
         }
         for s in &mut streams {
-            assert!(matches!(
-                recv_terminal_event(s).await,
-                execute_event::Event::Completed(r) if r.exit_code == 0
-            ));
+            let mut saw_completed = false;
+            while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), s.message())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                assert!(!ev.slow_spillover);
+                if let Some(execute_event::Event::Completed(r)) = ev.event {
+                    assert_eq!(r.exit_code, 0);
+                    saw_completed = true;
+                    break;
+                }
+            }
+            assert!(saw_completed);
         }
 
-        let multi_status = exec
+        let status = exec
             .get_cluster_status(GetClusterStatusRequest { host_triple: None })
             .await
             .unwrap()
             .into_inner();
-        let wa_summary = multi_status
-            .workers
-            .iter()
-            .find(|w| w.worker_id == "w-a")
-            .unwrap();
-        let wb_summary = multi_status
-            .workers
-            .iter()
-            .find(|w| w.worker_id == "w-b")
-            .unwrap();
-        assert!(
-            wb_summary.speed_score > 4.0 && wa_summary.speed_score < 4.0,
-            "expected w-b boosted and w-a penalized, got w-a={}, w-b={}",
-            wa_summary.speed_score,
-            wb_summary.speed_score
-        );
-
-        // 3. With both workers idle, routing now prefers fast w-b over slow w-a.
-        let req_next = make_rs_request(&coord, b"pub fn route_fast() {}", true);
-        let mut s_next = exec.execute(req_next).await.unwrap().into_inner();
-        let fast_job_id = match tokio::time::timeout(Duration::from_secs(2), wb_rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .msg
-        {
-            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected AssignJob routed to fast w-b, got {other:?}"),
-        };
-        send_success_completion_with_duration(&coord, &wb_tx, fast_job_id, 100).await;
-        assert!(matches!(
-            recv_terminal_event(&mut s_next).await,
-            execute_event::Event::Completed(r) if r.exit_code == 0
-        ));
-
-        // 4. Disconnecting w-a drops sampled worker count to 1, resetting w-b's throughput_factor to 1.0.
+        let wa_summary = status.workers.iter().find(|w| w.worker_id == "w-a").unwrap();
+        let wb_summary = status.workers.iter().find(|w| w.worker_id == "w-b").unwrap();
+        assert!((wa_summary.speed_score - 1.0).abs() < 1e-9);
+        assert!((wb_summary.speed_score - 4.0).abs() < 1e-9);
         drop(wa_tx);
-        let mut reset_observed = false;
-        for _ in 0..40 {
-            let status = exec
-                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-                .await
-                .unwrap()
-                .into_inner();
-            if status.workers.len() == 1
-                && status.workers[0].worker_id == "w-b"
-                && (status.workers[0].speed_score - 4.0).abs() < 1e-9
-            {
-                reset_observed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            reset_observed,
-            "w-b speed_score did not reset to 4.0 after w-a disconnected"
-        );
         drop(wb_tx);
-    }
-
-    #[tokio::test]
-    async fn coordinator_marks_slow_spillover_and_suppresses_pipelined_metadata() {
-        let coord = spawn_test_coordinator().await;
-        let mut exec = exec_client(coord.channel.clone());
-
-        // 1. Slow/high-RTT worker: speed_score=1.0, rtt_ms=200.0 -> effective = 1.0 / 3.0 = 0.333 < 4.0 * 0.75 = 3.0.
-        let (slow_tx, mut slow_rx) = connect_mock_worker_opts(
-            coord.channel.clone(),
-            "w-slow-spill",
-            1,
-            1.0,
-            false,
-            vec![sample_toolchain()],
-            None,
-        )
-        .await;
-        slow_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
-                    active_jobs: 0,
-                    speed_score: 1.0,
-                    rtt_ms: 200.0,
-                    ping_seq: 0,
-                })),
-            })
-            .await
-            .unwrap();
-
-        let mut slow_rtt_visible = false;
-        for _ in 0..40 {
-            let status = exec
-                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-                .await
-                .unwrap()
-                .into_inner();
-            if status
-                .workers
-                .iter()
-                .any(|w| w.worker_id == "w-slow-spill" && (w.rtt_ms - 200.0).abs() < f64::EPSILON)
-            {
-                slow_rtt_visible = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            slow_rtt_visible,
-            "w-slow-spill rtt_ms did not appear in cluster status"
-        );
-
-        let mut req_slow = make_rs_request(&coord, b"pub fn slow_spill() {}", true);
-        req_slow.local_idle_slots = 0;
-        req_slow.local_speed_score = 4.0;
-        let mut s_slow = exec.execute(req_slow).await.unwrap().into_inner();
-
-        let assign_slow = match tokio::time::timeout(Duration::from_secs(2), slow_rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .msg
-        {
-            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
-            other => panic!("expected AssignJob on w-slow-spill, got {other:?}"),
-        };
-        assert!(
-            assign_slow.disable_pipelining,
-            "slow spillover AssignJob must set disable_pipelining = true"
-        );
-
-        let accepted_ev = tokio::time::timeout(Duration::from_secs(2), s_slow.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            accepted_ev.event,
-            Some(execute_event::Event::AcceptedJobId(ref id)) if id == &assign_slow.job_id
-        ));
-        assert!(
-            accepted_ev.slow_spillover,
-            "AcceptedJobId ExecuteEvent must set slow_spillover = true"
-        );
-
-        // Even if the slow worker emits JobPipelinedMetadata, Coordinator suppresses it.
-        let rmeta_bytes = b"suppressed-rmeta-bytes".to_vec();
-        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
-        slow_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
-                    JobPipelinedMetadata {
-                        job_id: assign_slow.job_id.clone(),
-                        metadata: Some(OutputFile {
-                            rel_path: "libpipe.rmeta".to_string(),
-                            digest: rmeta_digest.clone(),
-                            size_bytes: rmeta_bytes.len() as u64,
-                            is_executable: false,
-                        }),
-                        json_artifact_line: b"{\"$message_type\":\"artifact\",\"artifact\":\"/__many_rusts__/emit/libpipe.rmeta\",\"emit\":\"metadata\"}\n".to_vec(),
-                        inline_blob: Some(encode_inline_blob(rmeta_digest, rmeta_bytes)),
-                    },
-                )),
-            })
-            .await
-            .unwrap();
-
-        send_success_completion(&coord, &slow_tx, assign_slow.job_id).await;
-
-        let next_ev = tokio::time::timeout(Duration::from_secs(2), s_slow.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(
-                next_ev.event,
-                Some(execute_event::Event::Completed(ref r)) if r.exit_code == 0
-            ),
-            "expected Completed directly (with PipelinedMetadata suppressed), got {:?}",
-            next_ev.event
-        );
-
-        // 2. Fast worker: speed_score=4.5, rtt_ms=1.0 -> effective ~= 4.455 >= 3.0 -> NOT slow spillover.
-        let (fast_tx, mut fast_rx) = connect_mock_worker_opts(
-            coord.channel.clone(),
-            "w-fast-spill",
-            1,
-            4.5,
-            false,
-            vec![sample_toolchain()],
-            None,
-        )
-        .await;
-        fast_tx
-            .send(WorkerToCoordinator {
-                msg: Some(worker_to_coordinator::Msg::Heartbeat(WorkerHeartbeat {
-                    active_jobs: 0,
-                    speed_score: 4.5,
-                    rtt_ms: 1.0,
-                    ping_seq: 0,
-                })),
-            })
-            .await
-            .unwrap();
-
-        let mut fast_rtt_visible = false;
-        for _ in 0..40 {
-            let status = exec
-                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-                .await
-                .unwrap()
-                .into_inner();
-            if status
-                .workers
-                .iter()
-                .any(|w| w.worker_id == "w-fast-spill" && (w.rtt_ms - 1.0).abs() < f64::EPSILON)
-            {
-                fast_rtt_visible = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            fast_rtt_visible,
-            "w-fast-spill rtt_ms did not appear in cluster status"
-        );
-
-        let mut req_fast = make_rs_request(&coord, b"pub fn fast_spill() {}", true);
-        req_fast.local_idle_slots = 0;
-        req_fast.local_speed_score = 4.0;
-        let mut s_fast = exec.execute(req_fast).await.unwrap().into_inner();
-
-        let assign_fast = match tokio::time::timeout(Duration::from_secs(2), fast_rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .msg
-        {
-            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
-            other => panic!("expected AssignJob on w-fast-spill, got {other:?}"),
-        };
-        assert!(
-            !assign_fast.disable_pipelining,
-            "fast worker AssignJob must keep disable_pipelining = false"
-        );
-
-        let accepted_fast = tokio::time::timeout(Duration::from_secs(2), s_fast.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            accepted_fast.event,
-            Some(execute_event::Event::AcceptedJobId(ref id)) if id == &assign_fast.job_id
-        ));
-        assert!(
-            !accepted_fast.slow_spillover,
-            "fast worker AcceptedJobId ExecuteEvent must set slow_spillover = false"
-        );
-
-        send_success_completion(&coord, &fast_tx, assign_fast.job_id).await;
-        assert!(matches!(
-            recv_terminal_event(&mut s_fast).await,
-            execute_event::Event::Completed(r) if r.exit_code == 0
-        ));
-
-        drop(slow_tx);
-        drop(fast_tx);
     }
 
     #[tokio::test]
@@ -4712,11 +4351,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coordinator_prefers_local_for_short_crate_under_high_rtt_and_offloads_heavy_crate() {
+    async fn coordinator_offloads_crates_and_reports_remote_duration_ms() {
         let coord = spawn_test_coordinator().await;
         let mut exec = exec_client(coord.channel.clone());
 
-        // Fast WAN worker: speed=10.0, rtt_ms=50.0 -> effective = 10.0 / 1.5 ~= 6.67 >= 4.0 * 0.75 = 3.0.
         let (wan_tx, mut wan_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
             "w-wan-short",
@@ -4739,49 +4377,29 @@ mod tests {
             .await
             .unwrap();
 
-        let mut wan_visible = false;
-        for _ in 0..40 {
-            let status = exec
-                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-                .await
-                .unwrap()
-                .into_inner();
-            if status
-                .workers
-                .iter()
-                .any(|w| w.worker_id == "w-wan-short" && (w.rtt_ms - 50.0).abs() < f64::EPSILON)
-            {
-                wan_visible = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(wan_visible, "w-wan-short rtt_ms did not appear in cluster status");
-
-        // 1. Short crate (80ms < 2 * 50ms = 100ms) with idle local cores -> PreferLocal mentioning est_ms & rtt_ms.
+        // 1. Short crate still dispatches to idle remote worker (no PreferLocal rejection).
         let mut req_short = make_rs_request(&coord, b"pub fn short_crate() {}", false);
         req_short.local_idle_slots = 4;
         req_short.local_speed_score = 4.0;
         req_short.estimated_duration_ms = 80;
         let mut s_short = exec.execute(req_short).await.unwrap().into_inner();
-        match recv_terminal_event(&mut s_short).await {
-            execute_event::Event::TryLocalReason(reason) => {
-                assert!(
-                    reason.contains("est_ms=80") && reason.contains("rtt_ms=50.0ms"),
-                    "unexpected TryLocalReason: {reason}"
-                );
-            }
-            other => panic!("expected TryLocalReason for short crate, got {other:?}"),
-        }
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), wan_rx.message())
-                .await
-                .is_err(),
-            "short crate must not be dispatched to WAN worker when local cores are idle"
-        );
+        let j_short = match tokio::time::timeout(Duration::from_secs(2), wan_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob for short crate, got {other:?}"),
+        };
+        send_success_completion_with_duration(&coord, &wan_tx, j_short, 42).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_short).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
 
-        // 2. Heavy crate (150ms >= 2 * 50ms = 100ms) with idle local cores -> offloaded to w-wan-short
-        //    and Completed ExecuteEvent carries remote_duration_ms.
+        // 2. Heavy crate offloads to w-wan-short and Completed ExecuteEvent carries remote_duration_ms.
         let mut req_heavy = make_rs_request(&coord, b"pub fn heavy_crate() {}", false);
         req_heavy.local_idle_slots = 4;
         req_heavy.local_speed_score = 4.0;
@@ -4828,28 +4446,6 @@ mod tests {
             }
         }
         assert_eq!(cached_remote_ms, Some(0));
-
-        // 4. Short crate when local cores are saturated (local_idle_slots = 0) still spills to remote.
-        let mut req_spill = make_rs_request(&coord, b"pub fn short_spill() {}", true);
-        req_spill.local_idle_slots = 0;
-        req_spill.local_speed_score = 4.0;
-        req_spill.estimated_duration_ms = 80;
-        let mut s_spill = exec.execute(req_spill).await.unwrap().into_inner();
-        let j_spill = match tokio::time::timeout(Duration::from_secs(2), wan_rx.message())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .msg
-        {
-            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected AssignJob when local_idle_slots=0, got {other:?}"),
-        };
-        send_success_completion_with_duration(&coord, &wan_tx, j_spill, 42).await;
-        assert!(matches!(
-            recv_terminal_event(&mut s_spill).await,
-            execute_event::Event::Completed(r) if r.exit_code == 0
-        ));
     }
 
     #[tokio::test]
