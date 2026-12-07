@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -198,21 +198,6 @@ fn count_files_in_dir(dir: &Path) -> usize {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .count()
-}
-
-fn count_unique_workspace_input_blobs(ws_root: &Path) -> u64 {
-    let mut digests = HashSet::new();
-    for entry in WalkDir::new(ws_root)
-        .into_iter()
-        .filter_entry(|e| e.file_name() != "target")
-        .filter_map(|e| e.ok())
-    {
-        if entry.file_type().is_file() {
-            let bytes = fs::read(entry.path()).unwrap();
-            digests.insert(blake3::hash(&bytes).to_hex().to_string());
-        }
-    }
-    digests.len() as u64
 }
 
 fn assert_output_ok(out: &Output, context: &str) {
@@ -484,6 +469,7 @@ impl TestCoordinator {
 struct RealWorkerHandle {
     _owned_dir: Option<TempDir>,
     worker_cas_blobs_dir: PathBuf,
+    worker_cas_trees_dir: PathBuf,
     worker_id_file: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
@@ -550,7 +536,9 @@ impl RealWorkerHandle {
         fs::create_dir_all(dest_plugin.parent().unwrap()).unwrap();
         fs::copy(prebuilt_plugin, &dest_plugin).expect("copying prebuilt plugin to worker dir");
 
-        let worker_cas_blobs_dir = worker_cfg.worker_cas_dir().join("blobs");
+        let worker_cas_dir = worker_cfg.worker_cas_dir();
+        let worker_cas_blobs_dir = worker_cas_dir.join("blobs");
+        let worker_cas_trees_dir = worker_cas_dir.join("trees");
         let worker_id_file = worker_cfg.worker_id_file_path();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -560,6 +548,7 @@ impl RealWorkerHandle {
         let handle = Self {
             _owned_dir: owned_dir,
             worker_cas_blobs_dir,
+            worker_cas_trees_dir,
             worker_id_file,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
@@ -590,6 +579,11 @@ impl RealWorkerHandle {
             .wait_for_worker_cgu_sharding_ready(&resolved_id, tc)
             .await;
         handle
+    }
+
+    fn cas_entry_file_count(&self) -> usize {
+        count_files_in_dir(&self.worker_cas_blobs_dir)
+            + count_files_in_dir(&self.worker_cas_trees_dir)
     }
 
     async fn shutdown(mut self) {
@@ -831,9 +825,6 @@ pub extern "C" fn cdylib_compute(x: u64) -> u64 {{
         ),
     );
 
-    let member_input_blobs = count_unique_workspace_input_blobs(&ws.path().join("app"))
-        + count_unique_workspace_input_blobs(&ws.path().join("my_cdylib"));
-
     // Run stock unsharded `cargo build --release` first to capture exact stock `file!()` output.
     let mut stock_cmd = Command::new("cargo");
     stock_cmd.current_dir(ws.path()).args(["build", "--release"]);
@@ -906,17 +897,17 @@ pub extern "C" fn cdylib_compute(x: u64) -> u64 {{
         expected_client_plugin.display()
     );
 
-    let w1_blobs_after_build = count_files_in_dir(&w1.worker_cas_blobs_dir);
-    let w2_blobs_after_build = count_files_in_dir(&w2.worker_cas_blobs_dir);
+    let w1_blobs_after_build = w1.cas_entry_file_count();
+    let w2_blobs_after_build = w2.cas_entry_file_count();
     assert!(
         w1_blobs_after_build > 0 || w2_blobs_after_build > 0,
-        "expected at least one worker's CAS blobs dir to be non-empty (w1={w1_blobs_after_build}, w2={w2_blobs_after_build})"
+        "expected at least one worker's CAS blobs/trees dir to be non-empty (w1={w1_blobs_after_build}, w2={w2_blobs_after_build})"
     );
 
     let st_after_build = coord.status().await;
     assert!(
-        st_after_build.cas_blob_count > member_input_blobs,
-        "expected coordinator cas_blob_count ({}) > member input blobs ({member_input_blobs}), proving remote shards produced outputs",
+        st_after_build.cas_blob_count > 2,
+        "expected coordinator cas_blob_count ({}) > 2 (one TreeBundle per crate + outputs), proving remote shards produced outputs",
         st_after_build.cas_blob_count
     );
 
@@ -1028,12 +1019,12 @@ fn main() {{
     assert_eq!(run_binary_stdout(&cold_bin).await, "656");
 
     assert_eq!(
-        count_files_in_dir(&w3.worker_cas_blobs_dir),
+        w3.cas_entry_file_count(),
         0,
         "cold build below threshold must not dispatch to w3"
     );
     assert_eq!(
-        count_files_in_dir(&w4.worker_cas_blobs_dir),
+        w4.cas_entry_file_count(),
         0,
         "cold build below threshold must not dispatch to w4"
     );
@@ -1113,17 +1104,16 @@ fn main() {{
     assert_output_ok(&seeded_build, "seeded sharded cargo build --release");
     assert_eq!(run_binary_stdout(&cold_bin).await, "656");
 
-    let w3_blobs = count_files_in_dir(&w3.worker_cas_blobs_dir);
-    let w4_blobs = count_files_in_dir(&w4.worker_cas_blobs_dir);
+    let w3_blobs = w3.cas_entry_file_count();
+    let w4_blobs = w4.cas_entry_file_count();
     assert!(
         w3_blobs > 0 || w4_blobs > 0,
         "seeded sharded build must dispatch to remote worker(s) (w3={w3_blobs}, w4={w4_blobs})"
     );
     let st_seeded = coord2.status().await;
-    let ws2_unique_inputs_after = count_unique_workspace_input_blobs(ws2.path());
     assert!(
-        st_seeded.cas_blob_count > ws2_unique_inputs_after,
-        "expected coordinator cas_blob_count ({}) > ws2 input blobs ({ws2_unique_inputs_after})",
+        st_seeded.cas_blob_count > 1,
+        "expected coordinator cas_blob_count ({}) > 1",
         st_seeded.cas_blob_count
     );
 
@@ -1230,17 +1220,16 @@ fn main() {{
         client_plugins_dir.display()
     );
 
-    // Worker CAS blobs must be non-empty, proving Shard 1 actually compiled and returned # env-dep:.
-    let worker_blobs = count_files_in_dir(&worker.worker_cas_blobs_dir);
+    // Worker CAS blobs/trees must be non-empty, proving Shard 1 actually compiled and returned # env-dep:.
+    let worker_blobs = worker.cas_entry_file_count();
     assert!(
         worker_blobs > 0,
-        "expected remote worker CAS blobs dir to be non-empty (got {worker_blobs})"
+        "expected remote worker CAS blobs/trees dir to be non-empty (got {worker_blobs})"
     );
     let st = coord.status().await;
-    let unique_input_blobs_after = count_unique_workspace_input_blobs(ws.path());
     assert!(
-        st.cas_blob_count > unique_input_blobs_after,
-        "expected coordinator cas_blob_count ({}) > input blobs ({unique_input_blobs_after})",
+        st.cas_blob_count > 1,
+        "expected coordinator cas_blob_count ({}) > 1",
         st.cas_blob_count
     );
     assert_eq!(st.total_active_jobs, 0);
@@ -1590,7 +1579,7 @@ fn main() {{
         assert_output_ok(&build, "Subtest C colocated_worker local build");
 
         assert_eq!(
-            count_files_in_dir(&colocated_worker.worker_cas_blobs_dir),
+            colocated_worker.cas_entry_file_count(),
             0,
             "co-located worker must be excluded so zero AssignJobs are dispatched to it"
         );

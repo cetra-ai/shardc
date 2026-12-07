@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -17,24 +17,27 @@ use tokio::task::JoinSet;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
 
-use crate::action_key::compute_action_key;
+use crate::action_key::{compute_action_key, request_has_tree_bundles};
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks, encode_inline_blob};
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, FileHashCache, ProbeCache,
     prune_expired_dag_files,
 };
+use crate::client::classify::lexical_normalize;
+use crate::client::collect::TreeBundleSpec;
 use crate::config::Config;
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, ClusterStatus, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
-    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind,
+    ActionResult, BlobChunk, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
+    ExecuteShardsRequest, FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
+    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind,
     MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, RemapOverride,
     ShardObjectsEvent, execute_event, execute_shards_event,
 };
+use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
 const MAX_BLOB_DIGEST_BYTES: usize = 1024;
@@ -46,6 +49,20 @@ const CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SPAWN_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR: usize = 65_536;
+const TREE_BUNDLE_META_CACHE_MAX_ENTRIES: usize = 4_096;
+const TREE_BUNDLE_BYTE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const TREE_BUNDLE_BYTE_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BATCH_UPLOAD_BLOBS: usize = 64;
+const MAX_BATCH_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PackedTreeMeta {
+    pub digest: String,
+    pub byte_len: u64,
+    pub total_file_bytes: u64,
+    pub entry_count: u32,
+    pub saw_tracked_path: bool,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum DaemonRequest {
@@ -66,6 +83,8 @@ pub enum DaemonRequest {
         coordinator_url: String,
         request: SerializedExecuteRequest,
         input_blob_paths: HashMap<String, PathBuf>,
+        #[serde(default)]
+        tree_bundle_specs: HashMap<String, TreeBundleSpec>,
         colocated_worker: bool,
         #[serde(default)]
         crate_time_key: Option<String>,
@@ -74,6 +93,8 @@ pub enum DaemonRequest {
         coordinator_url: String,
         request: SerializedExecuteRequest,
         input_blob_paths: HashMap<String, PathBuf>,
+        #[serde(default)]
+        tree_bundle_specs: HashMap<String, TreeBundleSpec>,
         crate_time_key: Option<String>,
         exclude_worker_id: Option<String>,
         max_remote_shards: u32,
@@ -93,6 +114,18 @@ pub enum DaemonRequest {
     HasMatchingHostWorker {
         coordinator_url: String,
         host_triple: String,
+    },
+    HasTreeBundleWorker {
+        coordinator_url: String,
+    },
+    InvalidateClusterStatus {
+        coordinator_url: String,
+    },
+    PackTreeBundle {
+        root: PathBuf,
+        exclusions: TreePackExclusions,
+        track_rel_path: Option<String>,
+        max_bytes: u64,
     },
     Shutdown,
 }
@@ -132,7 +165,10 @@ pub enum ClientShardsEvent {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     },
-    Unavailable(String),
+    Unavailable {
+        reason: String,
+        retry_without_tree_bundles: bool,
+    },
     Done,
 }
 
@@ -145,6 +181,8 @@ pub enum RemoteDaemonOutcomeWire {
     },
     Fallback {
         reason: String,
+        #[serde(default)]
+        retry_without_tree_bundles: bool,
     },
 }
 
@@ -181,11 +219,18 @@ pub enum DaemonResponse {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
     },
-    ExecuteShardsUnavailable { reason: String },
+    ExecuteShardsUnavailable {
+        reason: String,
+        #[serde(default)]
+        retry_without_tree_bundles: bool,
+    },
     ExecuteShardsDone,
     CrateTimeRecorded,
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
     MatchingHostWorker { has_worker: bool },
+    TreeBundleWorker { supported: bool },
+    ClusterStatusInvalidated,
+    PackedTreeBundle { result: Option<PackedTreeMeta> },
     ShutdownAck,
     Error { message: String },
 }
@@ -218,6 +263,7 @@ pub enum RemoteDaemonOutcome {
     },
     Fallback {
         reason: String,
+        retry_without_tree_bundles: bool,
     },
 }
 
@@ -449,6 +495,7 @@ struct ClusterHostSnapshot {
     host_triples: HashSet<String>,
     has_unprobed_auto_install: bool,
     min_worker_rtt_ms: u64,
+    has_tree_bundle_worker: bool,
 }
 
 impl ClusterHostSnapshot {
@@ -456,7 +503,11 @@ impl ClusterHostSnapshot {
         let mut host_triples = HashSet::new();
         let mut has_unprobed_auto_install = false;
         let mut min_rtt: Option<f64> = None;
+        let mut has_tree_bundle_worker = false;
         for w in &status.workers {
+            if w.supports_tree_bundles {
+                has_tree_bundle_worker = true;
+            }
             if w.toolchains.is_empty() && w.auto_install_toolchains {
                 has_unprobed_auto_install = true;
             }
@@ -474,6 +525,7 @@ impl ClusterHostSnapshot {
             host_triples,
             has_unprobed_auto_install,
             min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
+            has_tree_bundle_worker,
         }
     }
 
@@ -483,16 +535,268 @@ impl ClusterHostSnapshot {
 }
 
 #[derive(Clone)]
+struct CachedTreeMeta {
+    fingerprint: String,
+    digest: String,
+    byte_len: u64,
+    total_file_bytes: u64,
+    entry_count: u32,
+}
+
+struct MetaLru {
+    map: HashMap<(PathBuf, [u8; 32]), (CachedTreeMeta, u64)>,
+    order: BTreeMap<u64, (PathBuf, [u8; 32])>,
+    next_seq: u64,
+    max_entries: usize,
+}
+
+impl MetaLru {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
+            max_entries,
+        }
+    }
+
+    fn get(&mut self, key: &(PathBuf, [u8; 32])) -> Option<CachedTreeMeta> {
+        let (meta, seq) = self.map.get_mut(key)?;
+        self.order.remove(seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        *seq = self.next_seq;
+        self.order.insert(self.next_seq, key.clone());
+        Some(meta.clone())
+    }
+
+    fn insert(&mut self, key: (PathBuf, [u8; 32]), val: CachedTreeMeta) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some((old_val, old_seq)) = self.map.get_mut(&key) {
+            self.order.remove(old_seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+            *old_val = val;
+            *old_seq = self.next_seq;
+            self.order.insert(self.next_seq, key);
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            let Some((&oldest_seq, _)) = self.order.iter().next() else {
+                break;
+            };
+            if let Some(oldest_key) = self.order.remove(&oldest_seq) {
+                self.map.remove(&oldest_key);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.order.insert(self.next_seq, key.clone());
+        self.map.insert(key, (val, self.next_seq));
+    }
+}
+
+struct ByteLru {
+    map: HashMap<String, (Arc<Vec<u8>>, u64)>,
+    order: BTreeMap<u64, String>,
+    next_seq: u64,
+    current_bytes: usize,
+    max_bytes: usize,
+}
+
+impl ByteLru {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
+            current_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, digest: &str) -> Option<Arc<Vec<u8>>> {
+        let (bytes, seq) = self.map.get_mut(digest)?;
+        self.order.remove(seq);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        *seq = self.next_seq;
+        self.order.insert(self.next_seq, digest.to_string());
+        Some(Arc::clone(bytes))
+    }
+
+    fn insert(&mut self, digest: String, bytes: Arc<Vec<u8>>) {
+        let entry_len = bytes.len();
+        if entry_len > self.max_bytes {
+            return;
+        }
+        if let Some((old_bytes, old_seq)) = self.map.get_mut(&digest) {
+            self.current_bytes = self
+                .current_bytes
+                .saturating_sub(old_bytes.len())
+                .saturating_add(entry_len);
+            self.order.remove(old_seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+            *old_bytes = bytes;
+            *old_seq = self.next_seq;
+            self.order.insert(self.next_seq, digest);
+            return;
+        }
+        while self.current_bytes.saturating_add(entry_len) > self.max_bytes {
+            let Some((&oldest_seq, _)) = self.order.iter().next() else {
+                break;
+            };
+            if let Some(oldest_digest) = self.order.remove(&oldest_seq)
+                && let Some((evicted, _)) = self.map.remove(&oldest_digest)
+            {
+                self.current_bytes = self.current_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.current_bytes = self.current_bytes.saturating_add(entry_len);
+        self.order.insert(self.next_seq, digest.clone());
+        self.map.insert(digest, (bytes, self.next_seq));
+    }
+}
+
+struct TreeBundleCache {
+    meta_cache: std::sync::Mutex<MetaLru>,
+    byte_cache: std::sync::Mutex<ByteLru>,
+    #[cfg(test)]
+    meta_hits: AtomicU64,
+    #[cfg(test)]
+    pack_calls: AtomicU64,
+}
+
+impl TreeBundleCache {
+    fn new(max_meta_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            meta_cache: std::sync::Mutex::new(MetaLru::new(max_meta_entries)),
+            byte_cache: std::sync::Mutex::new(ByteLru::new(max_bytes)),
+            #[cfg(test)]
+            meta_hits: AtomicU64::new(0),
+            #[cfg(test)]
+            pack_calls: AtomicU64::new(0),
+        }
+    }
+
+    fn exclusions_hash(exclusions: &TreePackExclusions) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(&[
+            u8::from(exclusions.skip_standard_dirs),
+            u8::from(exclusions.skip_cargo_markers),
+        ]);
+        h.update(&(exclusions.excluded_abs_dirs.len() as u64).to_le_bytes());
+        for dir in &exclusions.excluded_abs_dirs {
+            let raw = dir.as_os_str().as_encoded_bytes();
+            h.update(&(raw.len() as u64).to_le_bytes());
+            h.update(raw);
+        }
+        *h.finalize().as_bytes()
+    }
+
+    fn get_meta(&self, key: &(PathBuf, [u8; 32])) -> Option<CachedTreeMeta> {
+        self.meta_cache
+            .lock()
+            .expect("tree bundle meta_cache mutex poisoned")
+            .get(key)
+    }
+
+    fn insert_meta(&self, key: (PathBuf, [u8; 32]), meta: CachedTreeMeta) {
+        self.meta_cache
+            .lock()
+            .expect("tree bundle meta_cache mutex poisoned")
+            .insert(key, meta);
+    }
+
+    fn get_bytes(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
+        self.byte_cache
+            .lock()
+            .expect("tree bundle byte_cache mutex poisoned")
+            .get(digest)
+    }
+
+    fn insert_bytes(&self, digest: String, bytes: Arc<Vec<u8>>) {
+        self.byte_cache
+            .lock()
+            .expect("tree bundle byte_cache mutex poisoned")
+            .insert(digest, bytes);
+    }
+}
+
+fn pack_tree_bundle_with_cache(
+    tree_cache: &TreeBundleCache,
+    root: &Path,
+    exclusions: &TreePackExclusions,
+    track_rel_path: Option<&str>,
+    max_bytes: u64,
+) -> anyhow::Result<Option<PackedTreeMeta>> {
+    let root_norm = lexical_normalize(root);
+    let Some(pre_fp) =
+        fingerprint_directory(&root_norm, exclusions, track_rel_path, max_bytes)?
+    else {
+        return Ok(None);
+    };
+
+    let meta_key = (root_norm.clone(), TreeBundleCache::exclusions_hash(exclusions));
+    if !pre_fp.is_racy
+        && let Some(cached) = tree_cache.get_meta(&meta_key)
+        && cached.fingerprint == pre_fp.fingerprint
+    {
+        #[cfg(test)]
+        tree_cache.meta_hits.fetch_add(1, Ordering::Relaxed);
+        return Ok(Some(PackedTreeMeta {
+            digest: cached.digest,
+            byte_len: cached.byte_len,
+            total_file_bytes: cached.total_file_bytes,
+            entry_count: cached.entry_count,
+            saw_tracked_path: pre_fp.saw_tracked_path,
+        }));
+    }
+
+    #[cfg(test)]
+    tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
+    let Some(packed) = pack_directory(&root_norm, exclusions, track_rel_path, max_bytes)? else {
+        return Ok(None);
+    };
+
+    let byte_len = packed.bytes.len() as u64;
+    if let Some(post_fp) = fingerprint_directory(&root_norm, exclusions, None, max_bytes)?
+        && post_fp.fingerprint == pre_fp.fingerprint
+        && !post_fp.is_racy
+    {
+        tree_cache.insert_meta(
+            meta_key,
+            CachedTreeMeta {
+                fingerprint: pre_fp.fingerprint,
+                digest: packed.digest.clone(),
+                byte_len,
+                total_file_bytes: packed.total_file_bytes,
+                entry_count: packed.entry_count,
+            },
+        );
+    }
+
+    if byte_len <= TREE_BUNDLE_BYTE_CACHE_MAX_ENTRY_BYTES as u64 {
+        tree_cache.insert_bytes(packed.digest.clone(), Arc::new(packed.bytes));
+    }
+
+    Ok(Some(PackedTreeMeta {
+        digest: packed.digest,
+        byte_len,
+        total_file_bytes: packed.total_file_bytes,
+        entry_count: packed.entry_count,
+        saw_tracked_path: packed.saw_tracked_path,
+    }))
+}
+
+#[derive(Clone)]
 enum UploadOutcome {
     Transport(String),
     Other(String),
 }
 
-type InFlightUploadMap = Arc<
-    std::sync::Mutex<
-        HashMap<(String, String), watch::Receiver<Option<Result<(), UploadOutcome>>>>,
-    >,
->;
+type UploadOutcomeRx = watch::Receiver<Option<Result<(), UploadOutcome>>>;
+
+type InFlightUploadMap = Arc<std::sync::Mutex<HashMap<(String, String), UploadOutcomeRx>>>;
 
 struct DaemonState {
     jobserver: EpochJobserver,
@@ -513,6 +817,8 @@ struct DaemonState {
     crate_times: Arc<CrateTimeStore>,
     in_flight_uploads: InFlightUploadMap,
     upload_sem: Arc<Semaphore>,
+    tree_cache: Arc<TreeBundleCache>,
+    batch_cas_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 impl DaemonState {
@@ -632,6 +938,9 @@ impl DaemonState {
             if let Ok(mut guard) = self.cluster_host_snapshots.lock() {
                 guard.remove(coordinator_url);
             }
+            if let Ok(mut guard) = self.batch_cas_unsupported.lock() {
+                guard.remove(coordinator_url);
+            }
         }
     }
 
@@ -655,6 +964,21 @@ impl DaemonState {
                 .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
                 .map(|snap| snap.matches(host_triple))
         })
+    }
+
+    fn cached_has_tree_bundle_worker(&self, coordinator_url: &str) -> Option<bool> {
+        self.cluster_host_snapshots.lock().ok().and_then(|guard| {
+            guard
+                .get(coordinator_url)
+                .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
+                .map(|snap| snap.has_tree_bundle_worker)
+        })
+    }
+
+    fn invalidate_cluster_status(&self, coordinator_url: &str) {
+        if let Ok(mut guard) = self.cluster_host_snapshots.lock() {
+            guard.remove(coordinator_url);
+        }
     }
 
     fn cached_min_worker_rtt_ms(&self, coordinator_url: &str) -> u64 {
@@ -883,6 +1207,11 @@ pub async fn run_daemon_with_shutdown(
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
         in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+        tree_cache: Arc::new(TreeBundleCache::new(
+            TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
+            TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
+        )),
+        batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
     });
 
     let tick_interval = idle_timeout
@@ -1129,6 +1458,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             coordinator_url,
             request,
             input_blob_paths,
+            tree_bundle_specs,
             colocated_worker,
             crate_time_key,
         } => {
@@ -1192,6 +1522,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 exec_req,
                 &action_key,
                 &input_blob_paths,
+                &tree_bundle_specs,
                 local_claim,
                 Some(event_tx),
             );
@@ -1298,9 +1629,15 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                         write_binary_blobs(&mut write_half, &output_blobs).await?;
                     }
                 }
-                SelectOutcome::Finished(RemotePipelineOutcome::Fallback { reason }) => {
+                SelectOutcome::Finished(RemotePipelineOutcome::Fallback {
+                    reason,
+                    retry_without_tree_bundles,
+                }) => {
                     let resp = DaemonResponse::ExecuteRemoteResult {
-                        outcome: RemoteDaemonOutcomeWire::Fallback { reason },
+                        outcome: RemoteDaemonOutcomeWire::Fallback {
+                            reason,
+                            retry_without_tree_bundles,
+                        },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
                 }
@@ -1311,6 +1648,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             coordinator_url,
             request,
             input_blob_paths,
+            tree_bundle_specs,
             crate_time_key,
             exclude_worker_id,
             max_remote_shards,
@@ -1349,6 +1687,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     &coordinator_url,
                     exec_req,
                     &input_blob_paths,
+                    &tree_bundle_specs,
                     exclude_worker_id,
                     max_remote_shards,
                     explicit_codegen_units,
@@ -1429,41 +1768,85 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 state.cached_has_matching_host_worker(&coordinator_url, &host_triple)
             {
                 cached
+            } else if let Some(status) =
+                fetch_cluster_status_for_probe(&state, &coordinator_url).await
+            {
+                let snap = ClusterHostSnapshot::from_status(&status);
+                let matched = snap.matches(&host_triple);
+                state.record_cluster_status(&coordinator_url, &status);
+                matched
             } else {
-                let fut = async {
-                    let (channel_gen, channel) =
-                        state.get_or_connect_channel(&coordinator_url).await?;
-                    let mut client = ExecutionServiceClient::new(channel)
-                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-                    match client
-                        .get_cluster_status(GetClusterStatusRequest { host_triple: None })
-                        .await
-                    {
-                        Ok(resp) => Ok::<_, anyhow::Error>(resp.into_inner()),
-                        Err(status) => {
-                            if is_transport_status(&status) {
-                                state.evict_channel(&coordinator_url, channel_gen).await;
-                            }
-                            Err(status.into())
-                        }
-                    }
-                };
-                match tokio::time::timeout(CLUSTER_HOSTS_PROBE_TIMEOUT, fut).await {
-                    Ok(Ok(status)) => {
-                        let snap = ClusterHostSnapshot::from_status(&status);
-                        let matched = snap.matches(&host_triple);
-                        state.record_cluster_status(&coordinator_url, &status);
-                        matched
-                    }
-                    _ => false,
-                }
+                false
             };
             write_json_frame(
                 &mut write_half,
                 &DaemonResponse::MatchingHostWorker { has_worker },
             )
             .await?;
+        }
+
+        DaemonRequest::HasTreeBundleWorker { coordinator_url } => {
+            let supported =
+                if let Some(cached) = state.cached_has_tree_bundle_worker(&coordinator_url) {
+                    cached
+                } else if let Some(status) =
+                    fetch_cluster_status_for_probe(&state, &coordinator_url).await
+                {
+                    let snap = ClusterHostSnapshot::from_status(&status);
+                    let supported = snap.has_tree_bundle_worker;
+                    state.record_cluster_status(&coordinator_url, &status);
+                    supported
+                } else {
+                    false
+                };
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::TreeBundleWorker { supported },
+            )
+            .await?;
+        }
+
+        DaemonRequest::InvalidateClusterStatus { coordinator_url } => {
+            state.invalidate_cluster_status(&coordinator_url);
+            write_json_frame(&mut write_half, &DaemonResponse::ClusterStatusInvalidated).await?;
+        }
+
+        DaemonRequest::PackTreeBundle {
+            root,
+            exclusions,
+            track_rel_path,
+            max_bytes,
+        } => {
+            let tree_cache = Arc::clone(&state.tree_cache);
+            let packed_res = tokio::task::spawn_blocking(move || {
+                pack_tree_bundle_with_cache(
+                    &tree_cache,
+                    &root,
+                    &exclusions,
+                    track_rel_path.as_deref(),
+                    max_bytes,
+                )
+            })
+            .await
+            .context("PackTreeBundle blocking task failed")?;
+            match packed_res {
+                Ok(result) => {
+                    write_json_frame(
+                        &mut write_half,
+                        &DaemonResponse::PackedTreeBundle { result },
+                    )
+                    .await?;
+                }
+                Err(err) => {
+                    write_json_frame(
+                        &mut write_half,
+                        &DaemonResponse::Error {
+                            message: format!("PackTreeBundle failed: {err:#}"),
+                        },
+                    )
+                    .await?;
+                }
+            }
         }
 
         DaemonRequest::Shutdown => {
@@ -1477,6 +1860,34 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
     Ok(())
 }
 
+async fn fetch_cluster_status_for_probe(
+    state: &DaemonState,
+    coordinator_url: &str,
+) -> Option<ClusterStatus> {
+    let fut = async {
+        let (channel_gen, channel) = state.get_or_connect_channel(coordinator_url).await?;
+        let mut client = ExecutionServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        match client
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+        {
+            Ok(resp) => Ok::<_, anyhow::Error>(resp.into_inner()),
+            Err(status) => {
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url, channel_gen).await;
+                }
+                Err(status.into())
+            }
+        }
+    };
+    tokio::time::timeout(CLUSTER_HOSTS_PROBE_TIMEOUT, fut)
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
 enum RemotePipelineOutcome {
     Completed {
         result: ActionResult,
@@ -1487,6 +1898,7 @@ enum RemotePipelineOutcome {
     },
     Fallback {
         reason: String,
+        retry_without_tree_bundles: bool,
     },
 }
 
@@ -1516,60 +1928,115 @@ fn is_transport_status(status: &tonic::Status) -> bool {
         || msg.contains("h2 protocol error")
 }
 
+#[derive(Clone)]
+enum InputSource {
+    File(PathBuf),
+    Bundle(TreeBundleSpec),
+}
+
 struct ClassifiedInlineInputs {
-    small_paths: Vec<(String, PathBuf)>,
+    small_sources: Vec<(String, InputSource)>,
     non_inlined_digests: Vec<String>,
 }
 
 fn classify_inline_inputs_blocking(
-    entries: Vec<(String, PathBuf)>,
+    entries: Vec<(String, InputSource)>,
 ) -> Result<ClassifiedInlineInputs, String> {
-    let mut small_paths = Vec::new();
+    let mut small_sources = Vec::new();
     let mut non_inlined_digests = Vec::new();
     let mut inline_total = 0u64;
 
-    for (digest, path) in entries {
-        let meta = std::fs::metadata(&path).map_err(|e| {
-            format!(
-                "failed to stat input blob {} for {digest}: {e}",
-                path.display()
-            )
-        })?;
-        let size = meta.len();
+    for (digest, source) in entries {
+        let size = match &source {
+            InputSource::File(path) => {
+                let meta = std::fs::metadata(path).map_err(|e| {
+                    format!(
+                        "failed to stat input blob {} for {digest}: {e}",
+                        path.display()
+                    )
+                })?;
+                meta.len()
+            }
+            InputSource::Bundle(spec) => spec.byte_len,
+        };
         if size <= MAX_INLINE_INPUT_FILE_BYTES as u64
             && inline_total.saturating_add(size) <= MAX_INLINE_INPUT_TOTAL_BYTES as u64
         {
             inline_total += size;
-            small_paths.push((digest, path));
+            small_sources.push((digest, source));
         } else {
             non_inlined_digests.push(digest);
         }
     }
 
     Ok(ClassifiedInlineInputs {
-        small_paths,
+        small_sources,
         non_inlined_digests,
     })
 }
 
-fn read_inline_inputs_blocking(
-    small_paths: Vec<(String, PathBuf)>,
-) -> Result<Vec<InlineBlob>, String> {
-    let mut out = Vec::with_capacity(small_paths.len());
-    for (digest, path) in small_paths {
-        let data = std::fs::read(&path).map_err(|e| {
-            format!(
-                "failed to read inline input blob {} for {digest}: {e}",
-                path.display()
-            )
-        })?;
-        let actual = blake3::hash(&data).to_hex().to_string();
-        if actual != digest {
-            return Err(format!(
-                "TOCTOU digest mismatch for {}: expected {digest}, got {actual}",
-                path.display()
-            ));
+fn resolve_input_bytes_blocking(
+    digest: &str,
+    source: &InputSource,
+    tree_cache: &TreeBundleCache,
+) -> Result<Vec<u8>, String> {
+    match source {
+        InputSource::File(path) => {
+            let data = std::fs::read(path).map_err(|e| {
+                format!(
+                    "failed to read input blob {} for {digest}: {e}",
+                    path.display()
+                )
+            })?;
+            let actual = blake3::hash(&data).to_hex().to_string();
+            if actual != digest {
+                return Err(format!(
+                    "TOCTOU digest mismatch for {}: expected {digest}, got {actual}",
+                    path.display()
+                ));
+            }
+            Ok(data)
         }
+        InputSource::Bundle(spec) => {
+            if let Some(cached) = tree_cache.get_bytes(digest) {
+                return Ok((*cached).clone());
+            }
+            let packed = pack_directory(&spec.root, &spec.exclusions, None, spec.max_bytes)
+                .map_err(|e| {
+                    format!(
+                        "failed to re-pack tree bundle {}: {e:#}",
+                        spec.root.display()
+                    )
+                })?
+                .ok_or_else(|| {
+                    format!(
+                        "tree bundle {} exceeded max_bytes {} on re-pack",
+                        spec.root.display(),
+                        spec.max_bytes
+                    )
+                })?;
+            if packed.digest != digest {
+                return Err(format!(
+                    "TOCTOU tree bundle digest mismatch for {}: expected {digest}, got {}",
+                    spec.root.display(),
+                    packed.digest
+                ));
+            }
+            if packed.bytes.len() <= TREE_BUNDLE_BYTE_CACHE_MAX_ENTRY_BYTES {
+                tree_cache.insert_bytes(digest.to_string(), Arc::new(packed.bytes.clone()));
+            }
+            Ok(packed.bytes)
+        }
+    }
+}
+
+fn read_inline_inputs_blocking(
+    small_sources: Vec<(String, InputSource)>,
+    tree_cache: Arc<TreeBundleCache>,
+) -> Result<Vec<InlineBlob>, String> {
+    let mut out = Vec::with_capacity(small_sources.len());
+    for (digest, source) in small_sources {
+        let data = resolve_input_bytes_blocking(&digest, &source, &tree_cache)?;
         out.push(encode_inline_blob(digest, data));
     }
     Ok(out)
@@ -1584,20 +2051,65 @@ fn verify_inline_blobs(inline_blobs: Vec<InlineBlob>) -> Result<HashMap<String, 
     Ok(map)
 }
 
+fn collect_unique_input_sources(
+    state: &DaemonState,
+    coordinator_url: &str,
+    manifest: &[crate::proto::InputFile],
+    input_blob_paths: &HashMap<String, PathBuf>,
+    tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
+) -> Result<Vec<(String, InputSource)>, String> {
+    let mut seen_digests = HashSet::new();
+    let mut unique_entries = Vec::new();
+    for entry in manifest {
+        if (entry.kind == InputKind::Regular as i32
+            || entry.kind == InputKind::TreeBundle as i32)
+            && !entry.digest.is_empty()
+            && seen_digests.insert(entry.digest.clone())
+        {
+            if state.is_remote_digest_known(coordinator_url, &entry.digest) {
+                continue;
+            }
+            let source = if entry.kind == InputKind::TreeBundle as i32 {
+                let Some(spec) = tree_bundle_specs.get(&entry.digest).cloned() else {
+                    return Err(format!(
+                        "missing TreeBundleSpec for input digest {}",
+                        entry.digest
+                    ));
+                };
+                InputSource::Bundle(spec)
+            } else {
+                let Some(path) = input_blob_paths.get(&entry.digest).cloned() else {
+                    return Err(format!(
+                        "missing local path for input digest {}",
+                        entry.digest
+                    ));
+                };
+                InputSource::File(path)
+            };
+            unique_entries.push((entry.digest.clone(), source));
+        }
+    }
+    Ok(unique_entries)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_remote_pipeline(
     state: &DaemonState,
     coordinator_url: &str,
     mut req: ExecuteRequest,
     action_key: &str,
     input_blob_paths: &HashMap<String, PathBuf>,
+    tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
     mut local_claim: Option<LocalSlotClaim>,
     event_tx: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
 ) -> RemotePipelineOutcome {
+    let has_tree_bundles = request_has_tree_bundles(&req);
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
         Err(err) => {
             return RemotePipelineOutcome::Fallback {
                 reason: format!("coordinator connect failed: {err:#}"),
+                retry_without_tree_bundles: false,
             };
         }
     };
@@ -1609,31 +2121,28 @@ async fn execute_remote_pipeline(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
-    let mut seen_digests = HashSet::new();
-    let mut unique_entries = Vec::new();
-    for entry in &req.input_manifest {
-        if entry.kind == InputKind::Regular as i32
-            && !entry.digest.is_empty()
-            && seen_digests.insert(entry.digest.clone())
-        {
-            if state.is_remote_digest_known(coordinator_url, &entry.digest) {
-                continue;
-            }
-            let Some(path) = input_blob_paths.get(&entry.digest).cloned() else {
-                return RemotePipelineOutcome::Fallback {
-                    reason: format!("missing local path for input digest {}", entry.digest),
-                };
+    let unique_entries = match collect_unique_input_sources(
+        state,
+        coordinator_url,
+        &req.input_manifest,
+        input_blob_paths,
+        tree_bundle_specs,
+    ) {
+        Ok(v) => v,
+        Err(reason) => {
+            return RemotePipelineOutcome::Fallback {
+                reason,
+                retry_without_tree_bundles: false,
             };
-            unique_entries.push((entry.digest.clone(), path));
         }
-    }
+    };
 
     let ClassifiedInlineInputs {
-        small_paths,
+        small_sources,
         non_inlined_digests,
     } = if unique_entries.is_empty() {
         ClassifiedInlineInputs {
-            small_paths: Vec::new(),
+            small_sources: Vec::new(),
             non_inlined_digests: Vec::new(),
         }
     } else {
@@ -1641,10 +2150,16 @@ async fn execute_remote_pipeline(
             .await
         {
             Ok(Ok(res)) => res,
-            Ok(Err(reason)) => return RemotePipelineOutcome::Fallback { reason },
+            Ok(Err(reason)) => {
+                return RemotePipelineOutcome::Fallback {
+                    reason,
+                    retry_without_tree_bundles: false,
+                };
+            }
             Err(err) => {
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("classify_inline_inputs task failed: {err}"),
+                    retry_without_tree_bundles: false,
                 };
             }
         }
@@ -1652,14 +2167,24 @@ async fn execute_remote_pipeline(
 
     if non_inlined_digests.is_empty() {
         // 1-RTT fast path: all inputs fit inline, so skip GetActionResult, FindMissingBlobs, and UploadBlob.
-        if !small_paths.is_empty() {
-            match tokio::task::spawn_blocking(move || read_inline_inputs_blocking(small_paths)).await
+        if !small_sources.is_empty() {
+            let tree_cache = Arc::clone(&state.tree_cache);
+            match tokio::task::spawn_blocking(move || {
+                read_inline_inputs_blocking(small_sources, tree_cache)
+            })
+            .await
             {
                 Ok(Ok(inline_inputs)) => req.inline_inputs = inline_inputs,
-                Ok(Err(reason)) => return RemotePipelineOutcome::Fallback { reason },
+                Ok(Err(reason)) => {
+                    return RemotePipelineOutcome::Fallback {
+                        reason,
+                        retry_without_tree_bundles: false,
+                    };
+                }
                 Err(err) => {
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("read_inline_inputs task failed: {err}"),
+                        retry_without_tree_bundles: false,
                     };
                 }
             }
@@ -1688,6 +2213,7 @@ async fn execute_remote_pipeline(
                                     reason: format!(
                                         "action cache inline blob verification failed: {err:#}"
                                     ),
+                                    retry_without_tree_bundles: false,
                                 };
                             }
                         };
@@ -1722,6 +2248,7 @@ async fn execute_remote_pipeline(
                                     reason: format!(
                                         "action cache output download failed: {status}"
                                     ),
+                                    retry_without_tree_bundles: false,
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
@@ -1729,6 +2256,7 @@ async fn execute_remote_pipeline(
                                     reason: format!(
                                         "action cache output verification failed: {err:#}"
                                     ),
+                                    retry_without_tree_bundles: false,
                                 };
                             }
                         }
@@ -1740,20 +2268,31 @@ async fn execute_remote_pipeline(
                     }
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("GetActionResult failed: {status}"),
+                        retry_without_tree_bundles: false,
                     };
                 }
             }
         }
 
         // Step 3: Read small inline inputs and FindMissingBlobs + upload only for non-inlined inputs.
-        if !small_paths.is_empty() {
-            match tokio::task::spawn_blocking(move || read_inline_inputs_blocking(small_paths)).await
+        if !small_sources.is_empty() {
+            let tree_cache = Arc::clone(&state.tree_cache);
+            match tokio::task::spawn_blocking(move || {
+                read_inline_inputs_blocking(small_sources, tree_cache)
+            })
+            .await
             {
                 Ok(Ok(inline_inputs)) => req.inline_inputs = inline_inputs,
-                Ok(Err(reason)) => return RemotePipelineOutcome::Fallback { reason },
+                Ok(Err(reason)) => {
+                    return RemotePipelineOutcome::Fallback {
+                        reason,
+                        retry_without_tree_bundles: false,
+                    };
+                }
                 Err(err) => {
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("read_inline_inputs task failed: {err}"),
+                        retry_without_tree_bundles: false,
                     };
                 }
             }
@@ -1772,6 +2311,7 @@ async fn execute_remote_pipeline(
                 }
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("FindMissingBlobs failed: {status}"),
+                    retry_without_tree_bundles: false,
                 };
             }
         };
@@ -1788,8 +2328,10 @@ async fn execute_remote_pipeline(
         if let Err(err) = upload_missing_blobs_from_paths(
             state,
             coordinator_url,
+            channel_gen,
             &cas_client,
             input_blob_paths,
+            tree_bundle_specs,
             &missing,
         )
         .await
@@ -1799,10 +2341,14 @@ async fn execute_remote_pipeline(
                     state.evict_channel(coordinator_url, channel_gen).await;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("UploadBlob failed: {status}"),
+                        retry_without_tree_bundles: false,
                     };
                 }
                 UploadError::Other(reason) => {
-                    return RemotePipelineOutcome::Fallback { reason };
+                    return RemotePipelineOutcome::Fallback {
+                        reason,
+                        retry_without_tree_bundles: false,
+                    };
                 }
             }
         }
@@ -1817,8 +2363,11 @@ async fn execute_remote_pipeline(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
+                let retry_without_tree_bundles =
+                    has_tree_bundles && status.code() == Code::InvalidArgument;
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("Execute RPC failed: {status}"),
+                    retry_without_tree_bundles,
                 };
             }
         };
@@ -1833,8 +2382,11 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
+                    let retry_without_tree_bundles =
+                        has_tree_bundles && status.code() == Code::InvalidArgument;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("Execute stream error: {status}"),
+                        retry_without_tree_bundles,
                     };
                 }
             };
@@ -1954,6 +2506,7 @@ async fn execute_remote_pipeline(
                                     reason: format!(
                                         "executed inline blob verification failed: {err:#}"
                                     ),
+                                    retry_without_tree_bundles: false,
                                 };
                             }
                         };
@@ -1981,12 +2534,14 @@ async fn execute_remote_pipeline(
                                 );
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output {digest} missing from CAS"),
+                                    retry_without_tree_bundles: false,
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
                                 state.evict_channel(coordinator_url, channel_gen).await;
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output download failed: {status}"),
+                                    retry_without_tree_bundles: false,
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
@@ -1994,6 +2549,7 @@ async fn execute_remote_pipeline(
                                     reason: format!(
                                         "executed output verification failed: {err:#}"
                                     ),
+                                    retry_without_tree_bundles: false,
                                 };
                             }
                         }
@@ -2013,11 +2569,15 @@ async fn execute_remote_pipeline(
                     }
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator advised TryLocal: {reason}"),
+                        retry_without_tree_bundles: false,
                     };
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
+                    let retry_without_tree_bundles = has_tree_bundles
+                        && reason.to_ascii_lowercase().contains("no eligible");
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator unavailable: {reason}"),
+                        retry_without_tree_bundles,
                     };
                 }
                 None => {}
@@ -2030,8 +2590,10 @@ async fn execute_remote_pipeline(
             if let Err(err) = upload_missing_blobs_from_paths(
                 state,
                 coordinator_url,
+                channel_gen,
                 &cas_client,
                 input_blob_paths,
+                tree_bundle_specs,
                 missing_digests,
             )
             .await
@@ -2041,10 +2603,14 @@ async fn execute_remote_pipeline(
                         state.evict_channel(coordinator_url, channel_gen).await;
                         return RemotePipelineOutcome::Fallback {
                             reason: format!("retry UploadBlob failed: {status}"),
+                            retry_without_tree_bundles: false,
                         };
                     }
                     UploadError::Other(reason) => {
-                        return RemotePipelineOutcome::Fallback { reason };
+                        return RemotePipelineOutcome::Fallback {
+                            reason,
+                            retry_without_tree_bundles: false,
+                        };
                     }
                 }
             }
@@ -2061,12 +2627,29 @@ async fn execute_remote_pipeline(
 
         return RemotePipelineOutcome::Fallback {
             reason: "Execute stream ended without completion".to_string(),
+            retry_without_tree_bundles: false,
         };
     }
 
     RemotePipelineOutcome::Fallback {
         reason: "Execute failed after retry".to_string(),
+        retry_without_tree_bundles: false,
     }
+}
+
+async fn send_shards_unavailable(
+    write_half: &mut OwnedWriteHalf,
+    reason: String,
+    retry_without_tree_bundles: bool,
+) -> anyhow::Result<()> {
+    write_json_frame(
+        write_half,
+        &DaemonResponse::ExecuteShardsUnavailable {
+            reason,
+            retry_without_tree_bundles,
+        },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2075,6 +2658,7 @@ async fn run_execute_shards_uds(
     coordinator_url: &str,
     mut exec_req: ExecuteRequest,
     input_blob_paths: &HashMap<String, PathBuf>,
+    tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
     exclude_worker_id: Option<String>,
     max_remote_shards: u32,
     explicit_codegen_units: Option<u32>,
@@ -2082,29 +2666,20 @@ async fn run_execute_shards_uds(
     remap_overrides: Vec<WireRemapOverride>,
     write_half: &mut OwnedWriteHalf,
 ) -> anyhow::Result<()> {
-    let mut seen_digests = HashSet::new();
-    let mut unique_entries = Vec::new();
-    for entry in &exec_req.input_manifest {
-        if entry.kind == InputKind::Regular as i32
-            && !entry.digest.is_empty()
-            && seen_digests.insert(entry.digest.clone())
-        {
-            if state.is_remote_digest_known(coordinator_url, &entry.digest) {
-                continue;
-            }
-            let Some(path) = input_blob_paths.get(&entry.digest).cloned() else {
-                write_json_frame(
-                    write_half,
-                    &DaemonResponse::ExecuteShardsUnavailable {
-                        reason: format!("missing local path for input digest {}", entry.digest),
-                    },
-                )
-                .await?;
-                return Ok(());
-            };
-            unique_entries.push((entry.digest.clone(), path));
+    let has_tree_bundles = request_has_tree_bundles(&exec_req);
+    let unique_entries = match collect_unique_input_sources(
+        state,
+        coordinator_url,
+        &exec_req.input_manifest,
+        input_blob_paths,
+        tree_bundle_specs,
+    ) {
+        Ok(v) => v,
+        Err(reason) => {
+            send_shards_unavailable(write_half, reason, false).await?;
+            return Ok(());
         }
-    }
+    };
 
     if !unique_entries.is_empty() {
         let classified =
@@ -2113,44 +2688,38 @@ async fn run_execute_shards_uds(
             {
                 Ok(Ok(res)) => res,
                 Ok(Err(reason)) => {
-                    write_json_frame(
-                        write_half,
-                        &DaemonResponse::ExecuteShardsUnavailable { reason },
-                    )
-                    .await?;
+                    send_shards_unavailable(write_half, reason, false).await?;
                     return Ok(());
                 }
                 Err(err) => {
-                    write_json_frame(
+                    send_shards_unavailable(
                         write_half,
-                        &DaemonResponse::ExecuteShardsUnavailable {
-                            reason: format!("classify_inline_inputs task failed: {err}"),
-                        },
+                        format!("classify_inline_inputs task failed: {err}"),
+                        false,
                     )
                     .await?;
                     return Ok(());
                 }
             };
 
-        if !classified.small_paths.is_empty() {
-            let small_paths = classified.small_paths;
-            match tokio::task::spawn_blocking(move || read_inline_inputs_blocking(small_paths)).await
+        if !classified.small_sources.is_empty() {
+            let small_sources = classified.small_sources;
+            let tree_cache = Arc::clone(&state.tree_cache);
+            match tokio::task::spawn_blocking(move || {
+                read_inline_inputs_blocking(small_sources, tree_cache)
+            })
+            .await
             {
                 Ok(Ok(inline_inputs)) => exec_req.inline_inputs = inline_inputs,
                 Ok(Err(reason)) => {
-                    write_json_frame(
-                        write_half,
-                        &DaemonResponse::ExecuteShardsUnavailable { reason },
-                    )
-                    .await?;
+                    send_shards_unavailable(write_half, reason, false).await?;
                     return Ok(());
                 }
                 Err(err) => {
-                    write_json_frame(
+                    send_shards_unavailable(
                         write_half,
-                        &DaemonResponse::ExecuteShardsUnavailable {
-                            reason: format!("read_inline_inputs task failed: {err}"),
-                        },
+                        format!("read_inline_inputs task failed: {err}"),
+                        false,
                     )
                     .await?;
                     return Ok(());
@@ -2162,11 +2731,10 @@ async fn run_execute_shards_uds(
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
         Err(err) => {
-            write_json_frame(
+            send_shards_unavailable(
                 write_half,
-                &DaemonResponse::ExecuteShardsUnavailable {
-                    reason: format!("coordinator connect failed: {err:#}"),
-                },
+                format!("coordinator connect failed: {err:#}"),
+                false,
             )
             .await?;
             return Ok(());
@@ -2204,11 +2772,12 @@ async fn run_execute_shards_uds(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                write_json_frame(
+                let retry_without_tree_bundles =
+                    has_tree_bundles && status.code() == Code::InvalidArgument;
+                send_shards_unavailable(
                     write_half,
-                    &DaemonResponse::ExecuteShardsUnavailable {
-                        reason: format!("ExecuteShards RPC failed: {status}"),
-                    },
+                    format!("ExecuteShards RPC failed: {status}"),
+                    retry_without_tree_bundles,
                 )
                 .await?;
                 return Ok(());
@@ -2224,11 +2793,12 @@ async fn run_execute_shards_uds(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
-                    write_json_frame(
+                    let retry_without_tree_bundles =
+                        has_tree_bundles && status.code() == Code::InvalidArgument;
+                    send_shards_unavailable(
                         write_half,
-                        &DaemonResponse::ExecuteShardsUnavailable {
-                            reason: format!("ExecuteShards stream error: {status}"),
-                        },
+                        format!("ExecuteShards stream error: {status}"),
+                        retry_without_tree_bundles,
                     )
                     .await?;
                     return Ok(());
@@ -2265,13 +2835,10 @@ async fn run_execute_shards_uds(
                     let preloaded = match verify_inline_blobs(inline_outputs) {
                         Ok(map) => map,
                         Err(err) => {
-                            write_json_frame(
+                            send_shards_unavailable(
                                 write_half,
-                                &DaemonResponse::ExecuteShardsUnavailable {
-                                    reason: format!(
-                                        "shard inline output verification failed: {err:#}"
-                                    ),
-                                },
+                                format!("shard inline output verification failed: {err:#}"),
+                                false,
                             )
                             .await?;
                             return Ok(());
@@ -2282,14 +2849,10 @@ async fn run_execute_shards_uds(
                         Vec::with_capacity(obj_ev.artifacts.len() * 2);
                     for art in &obj_ev.artifacts {
                         let Some(ref obj) = art.object else {
-                            write_json_frame(
+                            send_shards_unavailable(
                                 write_half,
-                                &DaemonResponse::ExecuteShardsUnavailable {
-                                    reason: format!(
-                                        "shard artifact {} missing object file",
-                                        art.cgu_name
-                                    ),
-                                },
+                                format!("shard artifact {} missing object file", art.cgu_name),
+                                false,
                             )
                             .await?;
                             return Ok(());
@@ -2321,32 +2884,29 @@ async fn run_execute_shards_uds(
                                 coordinator_url,
                                 std::slice::from_ref(&digest),
                             );
-                            write_json_frame(
+                            send_shards_unavailable(
                                 write_half,
-                                &DaemonResponse::ExecuteShardsUnavailable {
-                                    reason: format!("shard output {digest} missing from CAS"),
-                                },
+                                format!("shard output {digest} missing from CAS"),
+                                false,
                             )
                             .await?;
                             return Ok(());
                         }
                         Err(OutputDownloadError::Transport(status)) => {
                             state.evict_channel(coordinator_url, channel_gen).await;
-                            write_json_frame(
+                            send_shards_unavailable(
                                 write_half,
-                                &DaemonResponse::ExecuteShardsUnavailable {
-                                    reason: format!("shard output download failed: {status}"),
-                                },
+                                format!("shard output download failed: {status}"),
+                                false,
                             )
                             .await?;
                             return Ok(());
                         }
                         Err(OutputDownloadError::Other(err)) => {
-                            write_json_frame(
+                            send_shards_unavailable(
                                 write_half,
-                                &DaemonResponse::ExecuteShardsUnavailable {
-                                    reason: format!("shard output verification failed: {err:#}"),
-                                },
+                                format!("shard output verification failed: {err:#}"),
+                                false,
                             )
                             .await?;
                             return Ok(());
@@ -2381,11 +2941,9 @@ async fn run_execute_shards_uds(
                     return Ok(());
                 }
                 Some(execute_shards_event::Event::UnavailableReason(reason)) => {
-                    write_json_frame(
-                        write_half,
-                        &DaemonResponse::ExecuteShardsUnavailable { reason },
-                    )
-                    .await?;
+                    let retry_without_tree_bundles = has_tree_bundles
+                        && reason.to_ascii_lowercase().contains("no eligible");
+                    send_shards_unavailable(write_half, reason, retry_without_tree_bundles).await?;
                     return Ok(());
                 }
                 None => {}
@@ -2398,8 +2956,10 @@ async fn run_execute_shards_uds(
             if let Err(err) = upload_missing_blobs_from_paths(
                 state,
                 coordinator_url,
+                channel_gen,
                 &cas_client,
                 input_blob_paths,
+                tree_bundle_specs,
                 missing_digests,
             )
             .await
@@ -2411,11 +2971,7 @@ async fn run_execute_shards_uds(
                     }
                     UploadError::Other(msg) => msg,
                 };
-                write_json_frame(
-                    write_half,
-                    &DaemonResponse::ExecuteShardsUnavailable { reason },
-                )
-                .await?;
+                send_shards_unavailable(write_half, reason, false).await?;
                 return Ok(());
             }
             state.mark_remote_digests_known(coordinator_url, missing_digests.iter().cloned());
@@ -2430,11 +2986,10 @@ async fn run_execute_shards_uds(
         }
 
         if retry_missing.is_some() {
-            write_json_frame(
+            send_shards_unavailable(
                 write_half,
-                &DaemonResponse::ExecuteShardsUnavailable {
-                    reason: "ExecuteShards missing blobs after upload retry".to_string(),
-                },
+                "ExecuteShards missing blobs after upload retry".to_string(),
+                false,
             )
             .await?;
             return Ok(());
@@ -2444,11 +2999,10 @@ async fn run_execute_shards_uds(
         return Ok(());
     }
 
-    write_json_frame(
+    send_shards_unavailable(
         write_half,
-        &DaemonResponse::ExecuteShardsUnavailable {
-            reason: "ExecuteShards failed after retry".to_string(),
-        },
+        "ExecuteShards failed after retry".to_string(),
+        false,
     )
     .await?;
     Ok(())
@@ -2492,93 +3046,10 @@ impl Drop for InFlightUploadGuard {
     }
 }
 
-async fn upload_single_blob_singleflight(
-    in_flight_uploads: InFlightUploadMap,
-    upload_sem: Arc<Semaphore>,
-    coordinator_url: String,
-    mut cas_client: CasServiceClient<Channel>,
-    digest: String,
-    path: PathBuf,
+async fn wait_upload_rx(
+    digest: &str,
+    mut rx: watch::Receiver<Option<Result<(), UploadOutcome>>>,
 ) -> Result<(), UploadError> {
-    let key = (coordinator_url, digest.clone());
-    let (mut rx, spawn_tx) = {
-        let mut map = in_flight_uploads
-            .lock()
-            .expect("in_flight_uploads mutex poisoned");
-        if let Some(existing_rx) = map.get(&key) {
-            (existing_rx.clone(), None)
-        } else {
-            let (tx, rx) = watch::channel::<Option<Result<(), UploadOutcome>>>(None);
-            map.insert(key.clone(), rx.clone());
-            (rx, Some(tx))
-        }
-    };
-
-    if let Some(tx) = spawn_tx {
-        let map_clone = Arc::clone(&in_flight_uploads);
-        let digest_clone = digest.clone();
-        tokio::spawn(async move {
-            let guard = InFlightUploadGuard {
-                map: map_clone,
-                key,
-                tx: Some(tx),
-            };
-            let Ok(_permit) = upload_sem.acquire_owned().await else {
-                guard.complete(Err(UploadOutcome::Other(
-                    "daemon CAS upload semaphore closed".to_string(),
-                )));
-                return;
-            };
-            let expected_digest = digest_clone.clone();
-            let chunks_res = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
-                let bytes = std::fs::read(&path).map_err(|e| {
-                    format!(
-                        "failed to read input blob {} for {expected_digest}: {e}",
-                        path.display()
-                    )
-                })?;
-                let actual = blake3::hash(&bytes).to_hex().to_string();
-                if actual != expected_digest {
-                    return Err(format!(
-                        "TOCTOU digest mismatch for {}: expected {expected_digest}, got {actual}",
-                        path.display()
-                    ));
-                }
-                encode_blob_chunks(&expected_digest, &bytes)
-                    .map_err(|e| format!("failed to encode chunks for {expected_digest}: {e}"))
-            })
-            .await;
-
-            let chunks = match chunks_res {
-                Ok(Ok(c)) => c,
-                Ok(Err(msg)) => {
-                    guard.complete(Err(UploadOutcome::Other(msg)));
-                    return;
-                }
-                Err(e) => {
-                    guard.complete(Err(UploadOutcome::Other(format!(
-                        "upload prep task failed: {e}"
-                    ))));
-                    return;
-                }
-            };
-
-            let outcome = match cas_client.upload_blob(tokio_stream::iter(chunks)).await {
-                Ok(_) => Ok(()),
-                Err(status) => {
-                    if is_transport_status(&status) {
-                        Err(UploadOutcome::Transport(status.to_string()))
-                    } else {
-                        Err(UploadOutcome::Other(format!(
-                            "UploadBlob failed for {digest_clone}: {status}"
-                        )))
-                    }
-                }
-            };
-            guard.complete(outcome);
-        });
-    }
-
     loop {
         if let Some(ref outcome) = *rx.borrow_and_update() {
             return match outcome {
@@ -2598,44 +3069,259 @@ async fn upload_single_blob_singleflight(
 async fn upload_missing_blobs_from_paths(
     state: &DaemonState,
     coordinator_url: &str,
+    channel_gen: u64,
     cas_client: &CasServiceClient<Channel>,
     input_blob_paths: &HashMap<String, PathBuf>,
+    tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
     missing_digests: &[String],
 ) -> Result<(), UploadError> {
+    if missing_digests.is_empty() {
+        return Ok(());
+    }
+
     let mut seen = HashSet::with_capacity(missing_digests.len());
-    let mut upload_items = Vec::with_capacity(missing_digests.len());
+    let mut upload_items: Vec<(String, InputSource)> = Vec::with_capacity(missing_digests.len());
     for digest in missing_digests {
         if seen.insert(digest.clone()) {
-            let Some(path) = input_blob_paths.get(digest).cloned() else {
+            let source = if let Some(spec) = tree_bundle_specs.get(digest).cloned() {
+                InputSource::Bundle(spec)
+            } else if let Some(path) = input_blob_paths.get(digest).cloned() {
+                InputSource::File(path)
+            } else {
                 return Err(UploadError::Other(format!(
                     "missing local path for input digest {digest}"
                 )));
             };
-            upload_items.push((digest.clone(), path));
+            upload_items.push((digest.clone(), source));
         }
     }
 
-    let mut join_set: JoinSet<Result<(), UploadError>> = JoinSet::new();
-    for (digest, path) in upload_items {
-        while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
-            join_set
-                .join_next()
-                .await
-                .expect("join_set non-empty")
-                .map_err(|e| UploadError::Other(format!("upload task failed: {e}")))??;
-        }
-
-        let in_flight = Arc::clone(&state.in_flight_uploads);
-        let upload_sem = Arc::clone(&state.upload_sem);
-        let coord_url = coordinator_url.to_string();
-        let client = cas_client.clone();
-        join_set.spawn(upload_single_blob_singleflight(
-            in_flight, upload_sem, coord_url, client, digest, path,
-        ));
+    struct OwnedUploadItem {
+        digest: String,
+        source: InputSource,
+        guard: InFlightUploadGuard,
+        rx: UploadOutcomeRx,
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        joined.map_err(|e| UploadError::Other(format!("upload task failed: {e}")))??;
+    let mut waiters: Vec<(String, UploadOutcomeRx)> = Vec::new();
+    let mut owned: Vec<OwnedUploadItem> = Vec::new();
+    {
+        let mut map = state
+            .in_flight_uploads
+            .lock()
+            .expect("in_flight_uploads mutex poisoned");
+        for (digest, source) in upload_items {
+            let key = (coordinator_url.to_string(), digest.clone());
+            if let Some(existing_rx) = map.get(&key) {
+                waiters.push((digest, existing_rx.clone()));
+            } else {
+                let (tx, rx) = watch::channel::<Option<Result<(), UploadOutcome>>>(None);
+                map.insert(key.clone(), rx.clone());
+                let guard = InFlightUploadGuard {
+                    map: Arc::clone(&state.in_flight_uploads),
+                    key,
+                    tx: Some(tx),
+                };
+                owned.push(OwnedUploadItem {
+                    digest,
+                    source,
+                    guard,
+                    rx,
+                });
+            }
+        }
+    }
+
+    if !owned.is_empty() {
+        let mut all_receivers: Vec<(String, UploadOutcomeRx)> =
+            Vec::with_capacity(waiters.len() + owned.len());
+        all_receivers.extend(waiters);
+
+        let est_sizes: Vec<u64> = {
+            let sources_for_stat: Vec<Option<PathBuf>> = owned
+                .iter()
+                .map(|item| match &item.source {
+                    InputSource::File(p) => Some(p.clone()),
+                    InputSource::Bundle(_) => None,
+                })
+                .collect();
+            let bundle_sizes: Vec<u64> = owned
+                .iter()
+                .map(|item| match &item.source {
+                    InputSource::File(_) => 0,
+                    InputSource::Bundle(spec) => spec.byte_len,
+                })
+                .collect();
+            let file_sizes = tokio::task::spawn_blocking(move || {
+                sources_for_stat
+                    .into_iter()
+                    .map(|opt| {
+                        opt.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                            .unwrap_or(0)
+                    })
+                    .collect::<Vec<u64>>()
+            })
+            .await
+            .unwrap_or_else(|_| vec![0; owned.len()]);
+            bundle_sizes
+                .into_iter()
+                .zip(file_sizes)
+                .map(|(b, f)| b.max(f))
+                .collect()
+        };
+
+        let mut batches: Vec<Vec<(String, InputSource, InFlightUploadGuard)>> = Vec::new();
+        let mut current_batch: Vec<(String, InputSource, InFlightUploadGuard)> = Vec::new();
+        let mut current_bytes: u64 = 0;
+
+        for (item, est_bytes) in owned.into_iter().zip(est_sizes) {
+            all_receivers.push((item.digest.clone(), item.rx));
+            if !current_batch.is_empty()
+                && (current_batch.len() >= MAX_BATCH_UPLOAD_BLOBS
+                    || current_bytes.saturating_add(est_bytes) > MAX_BATCH_UPLOAD_BYTES)
+            {
+                batches.push(std::mem::take(&mut current_batch));
+                current_bytes = 0;
+            }
+            current_bytes = current_bytes.saturating_add(est_bytes);
+            current_batch.push((item.digest, item.source, item.guard));
+        }
+        if !current_batch.is_empty() {
+            batches.push(current_batch);
+        }
+
+        for batch in batches {
+            let upload_sem = Arc::clone(&state.upload_sem);
+            let tree_cache = Arc::clone(&state.tree_cache);
+            let batch_cas_unsupported = Arc::clone(&state.batch_cas_unsupported);
+            let coord_url = coordinator_url.to_string();
+            let mut client = cas_client.clone();
+
+            tokio::spawn(async move {
+                let Ok(_permit) = upload_sem.acquire_owned().await else {
+                    for (_, _, guard) in batch {
+                        guard.complete(Err(UploadOutcome::Other(
+                            "daemon CAS upload semaphore closed".to_string(),
+                        )));
+                    }
+                    return;
+                };
+
+                let mut prep_inputs: Vec<(String, InputSource)> = Vec::with_capacity(batch.len());
+                let mut guards: Vec<(String, InFlightUploadGuard)> = Vec::with_capacity(batch.len());
+                for (digest, source, guard) in batch {
+                    prep_inputs.push((digest.clone(), source));
+                    guards.push((digest, guard));
+                }
+
+                let encoded_res = tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::with_capacity(prep_inputs.len());
+                    for (digest, source) in prep_inputs {
+                        let res = resolve_input_bytes_blocking(&digest, &source, &tree_cache)
+                            .and_then(|bytes| {
+                                encode_blob_chunks(&digest, &bytes).map_err(|e| {
+                                    format!("failed to encode chunks for {digest}: {e}")
+                                })
+                            });
+                        out.push(res);
+                    }
+                    out
+                })
+                .await;
+
+                let encoded_vec = match encoded_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        for (_, guard) in guards {
+                            guard.complete(Err(UploadOutcome::Other(format!(
+                                "upload prep task failed: {e}"
+                            ))));
+                        }
+                        return;
+                    }
+                };
+
+                let mut valid_blobs: Vec<(String, Vec<BlobChunk>, InFlightUploadGuard)> =
+                    Vec::with_capacity(guards.len());
+                for ((digest, guard), res) in guards.into_iter().zip(encoded_vec) {
+                    match res {
+                        Ok(chunks) => valid_blobs.push((digest, chunks, guard)),
+                        Err(msg) => guard.complete(Err(UploadOutcome::Other(msg))),
+                    }
+                }
+
+                if valid_blobs.is_empty() {
+                    return;
+                }
+
+                let use_batch = {
+                    let map = batch_cas_unsupported
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    map.get(&coord_url).copied() != Some(channel_gen)
+                };
+
+                if use_batch {
+                    let all_chunks: Vec<BlobChunk> = valid_blobs
+                        .iter()
+                        .flat_map(|(_, chunks, _)| chunks.iter().cloned())
+                        .collect();
+                    match client
+                        .batch_upload_blobs(tokio_stream::iter(all_chunks))
+                        .await
+                    {
+                        Ok(_) => {
+                            for (_, _, guard) in valid_blobs {
+                                guard.complete(Ok(()));
+                            }
+                            return;
+                        }
+                        Err(status) if status.code() == Code::Unimplemented => {
+                            let mut map = batch_cas_unsupported
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            map.insert(coord_url.clone(), channel_gen);
+                        }
+                        Err(status) => {
+                            let outcome = if is_transport_status(&status) {
+                                UploadOutcome::Transport(status.to_string())
+                            } else {
+                                UploadOutcome::Other(format!("BatchUploadBlobs failed: {status}"))
+                            };
+                            for (_, _, guard) in valid_blobs {
+                                guard.complete(Err(outcome.clone()));
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                for (digest, chunks, guard) in valid_blobs {
+                    let outcome = match client.upload_blob(tokio_stream::iter(chunks)).await {
+                        Ok(_) => Ok(()),
+                        Err(status) => {
+                            if is_transport_status(&status) {
+                                Err(UploadOutcome::Transport(status.to_string()))
+                            } else {
+                                Err(UploadOutcome::Other(format!(
+                                    "UploadBlob failed for {digest}: {status}"
+                                )))
+                            }
+                        }
+                    };
+                    guard.complete(outcome);
+                }
+            });
+        }
+
+        for (digest, rx) in all_receivers {
+            wait_upload_rx(&digest, rx).await?;
+        }
+        return Ok(());
+    }
+
+    for (digest, rx) in waiters {
+        wait_upload_rx(&digest, rx).await?;
     }
     Ok(())
 }
@@ -2879,9 +3565,13 @@ impl ClientShardsStream {
                 stdout,
                 stderr,
             }),
-            DaemonResponse::ExecuteShardsUnavailable { reason } => {
-                Ok(ClientShardsEvent::Unavailable(reason))
-            }
+            DaemonResponse::ExecuteShardsUnavailable {
+                reason,
+                retry_without_tree_bundles,
+            } => Ok(ClientShardsEvent::Unavailable {
+                reason,
+                retry_without_tree_bundles,
+            }),
             DaemonResponse::ExecuteShardsDone => Ok(ClientShardsEvent::Done),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response for ExecuteShards: {other:?}"),
@@ -3154,10 +3844,12 @@ impl DaemonClient {
         input_blob_paths: &HashMap<String, PathBuf>,
         colocated_worker: bool,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
+        let empty_specs = HashMap::new();
         self.execute_remote_streaming(
             coordinator_url,
             req,
             input_blob_paths,
+            &empty_specs,
             colocated_worker,
             None,
             None,
@@ -3165,11 +3857,13 @@ impl DaemonClient {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_remote_streaming(
         &self,
         coordinator_url: &str,
         req: &ExecuteRequest,
         input_blob_paths: &HashMap<String, PathBuf>,
+        tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
         colocated_worker: bool,
         crate_time_key: Option<&str>,
         on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
@@ -3190,6 +3884,7 @@ impl DaemonClient {
                     prost_bytes: req.encode_to_vec(),
                 },
                 input_blob_paths: input_blob_paths.clone(),
+                tree_bundle_specs: tree_bundle_specs.clone(),
                 colocated_worker,
                 crate_time_key: crate_time_key.map(ToOwned::to_owned),
             },
@@ -3263,8 +3958,14 @@ impl DaemonClient {
                             from_action_cache,
                         });
                     }
-                    RemoteDaemonOutcomeWire::Fallback { reason } => {
-                        return Ok(RemoteDaemonOutcome::Fallback { reason });
+                    RemoteDaemonOutcomeWire::Fallback {
+                        reason,
+                        retry_without_tree_bundles,
+                    } => {
+                        return Ok(RemoteDaemonOutcome::Fallback {
+                            reason,
+                            retry_without_tree_bundles,
+                        });
                     }
                 },
                 DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
@@ -3279,6 +3980,7 @@ impl DaemonClient {
         coordinator_url: &str,
         req: &ExecuteRequest,
         input_blob_paths: &HashMap<String, PathBuf>,
+        tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
         crate_time_key: Option<&str>,
         exclude_worker_id: Option<&str>,
         max_remote_shards: u32,
@@ -3302,6 +4004,7 @@ impl DaemonClient {
                     prost_bytes: req.encode_to_vec(),
                 },
                 input_blob_paths: input_blob_paths.clone(),
+                tree_bundle_specs: tree_bundle_specs.clone(),
                 crate_time_key: crate_time_key.map(ToOwned::to_owned),
                 exclude_worker_id: exclude_worker_id.map(ToOwned::to_owned),
                 max_remote_shards,
@@ -3399,6 +4102,84 @@ impl DaemonClient {
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::MatchingHostWorker { has_worker } => Ok(has_worker),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn has_tree_bundle_worker(&self, coordinator_url: &str) -> anyhow::Result<bool> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::HasTreeBundleWorker {
+                coordinator_url: coordinator_url.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::TreeBundleWorker { supported } => Ok(supported),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn invalidate_cluster_status(&self, coordinator_url: &str) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::InvalidateClusterStatus {
+                coordinator_url: coordinator_url.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::ClusterStatusInvalidated => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn pack_tree_bundle(
+        &self,
+        root: &Path,
+        exclusions: &TreePackExclusions,
+        track_rel_path: Option<&str>,
+        max_bytes: u64,
+    ) -> anyhow::Result<Option<PackedTreeMeta>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::PackTreeBundle {
+                root: root.to_path_buf(),
+                exclusions: exclusions.clone(),
+                track_rel_path: track_rel_path.map(ToOwned::to_owned),
+                max_bytes,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::PackedTreeBundle { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -3790,12 +4571,15 @@ esac
         let daemon_dir = tempfile::tempdir().unwrap();
         let daemon_state = make_daemon_state_for_test(daemon_dir.path());
         let coord_url = format!("http://{addr}");
+        let empty_specs = HashMap::new();
 
         upload_missing_blobs_from_paths(
             &daemon_state,
             &coord_url,
+            1,
             &cas_client,
             &blob_paths,
+            &empty_specs,
             &missing_digests,
         )
         .await
@@ -3816,8 +4600,10 @@ esac
         let toctou_res = upload_missing_blobs_from_paths(
             &daemon_state,
             &coord_url,
+            1,
             &cas_client,
             &blob_paths,
+            &empty_specs,
             &[first_digest],
         )
         .await;
@@ -3919,6 +4705,11 @@ esac
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            tree_cache: Arc::new(TreeBundleCache::new(
+                TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
+                TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
+            )),
+            batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -3989,6 +4780,11 @@ esac
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            tree_cache: Arc::new(TreeBundleCache::new(
+                TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
+                TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
+            )),
+            batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -4133,6 +4929,11 @@ esac
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            tree_cache: Arc::new(TreeBundleCache::new(
+                TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
+                TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
+            )),
+            batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -4325,7 +5126,18 @@ esac
         paths1.insert(src1_digest.clone(), src1_path);
         let req1 = make_req("crate_one", &src1_digest);
         let key1 = compute_action_key(&req1);
-        let out1 = execute_remote_pipeline(&state, &coord_url, req1, &key1, &paths1, None, None).await;
+        let empty_specs = HashMap::new();
+        let out1 = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req1,
+            &key1,
+            &paths1,
+            &empty_specs,
+            None,
+            None,
+        )
+        .await;
         match out1 {
             RemotePipelineOutcome::Completed {
                 result,
@@ -4339,7 +5151,7 @@ esac
                     assert!(state.is_remote_digest_known(&coord_url, out_digest));
                 }
             }
-            RemotePipelineOutcome::Fallback { reason } => panic!("run 1 fallback: {reason}"),
+            RemotePipelineOutcome::Fallback { reason, .. } => panic!("run 1 fallback: {reason}"),
         }
         assert!(state.is_remote_digest_known(&coord_url, &dep_digest));
         assert!(state.is_remote_digest_known(&coord_url, &src1_digest));
@@ -4353,10 +5165,20 @@ esac
         paths2.insert(src2_digest.clone(), src2_path);
         let req2 = make_req("crate_two", &src2_digest);
         let key2 = compute_action_key(&req2);
-        let out2 = execute_remote_pipeline(&state, &coord_url, req2, &key2, &paths2, None, None).await;
+        let out2 = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req2,
+            &key2,
+            &paths2,
+            &empty_specs,
+            None,
+            None,
+        )
+        .await;
         match out2 {
             RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
-            RemotePipelineOutcome::Fallback { reason } => panic!("run 2 fallback: {reason}"),
+            RemotePipelineOutcome::Fallback { reason, .. } => panic!("run 2 fallback: {reason}"),
         }
         assert!(state.is_remote_digest_known(&coord_url, &src2_digest));
 
@@ -4379,10 +5201,20 @@ esac
         paths3.insert(src3_digest.clone(), src3_path);
         let req3 = make_req("crate_three", &src3_digest);
         let key3 = compute_action_key(&req3);
-        let out3 = execute_remote_pipeline(&state, &coord_url, req3, &key3, &paths3, None, None).await;
+        let out3 = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req3,
+            &key3,
+            &paths3,
+            &empty_specs,
+            None,
+            None,
+        )
+        .await;
         match out3 {
             RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
-            RemotePipelineOutcome::Fallback { reason } => panic!("run 3 fallback: {reason}"),
+            RemotePipelineOutcome::Fallback { reason, .. } => panic!("run 3 fallback: {reason}"),
         }
         assert!(
             coord_state
@@ -4668,6 +5500,11 @@ esac
             crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            tree_cache: Arc::new(TreeBundleCache::new(
+                TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
+                TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
+            )),
+            batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -4756,8 +5593,17 @@ esac
             }
             saw_sharded_accepted
         });
+        let empty_specs = HashMap::new();
         let outcome = client
-            .execute_remote_streaming(&coord_url, &req, &HashMap::new(), false, Some(key), Some(ev_tx))
+            .execute_remote_streaming(
+                &coord_url,
+                &req,
+                &HashMap::new(),
+                &empty_specs,
+                false,
+                Some(key),
+                Some(ev_tx),
+            )
             .await
             .unwrap();
         assert!(matches!(outcome, RemoteDaemonOutcome::Completed { .. }));
@@ -4769,7 +5615,15 @@ esac
         is_sharded.store(false, Ordering::Release);
         was_sharded.store(false, Ordering::Release);
         let outcome2 = client
-            .execute_remote_streaming(&coord_url, &req, &HashMap::new(), false, Some(key), None)
+            .execute_remote_streaming(
+                &coord_url,
+                &req,
+                &HashMap::new(),
+                &empty_specs,
+                false,
+                Some(key),
+                None,
+            )
             .await
             .unwrap();
         assert!(matches!(outcome2, RemoteDaemonOutcome::Completed { .. }));
@@ -4826,10 +5680,20 @@ esac
         let req_nightly_disabled = make_with_distinct_input(2, "1.101.0-nightly", false);
         assert_eq!(compute_sharded_action_key(&req_nightly_disabled), None);
 
+        let empty_specs = HashMap::new();
         for req in [req_nightly_opt, req_stable, req_nightly_disabled] {
             let key = compute_action_key(&req);
-            let out = execute_remote_pipeline(&state, &coord_url, req, &key, &blob_paths, None, None)
-                .await;
+            let out = execute_remote_pipeline(
+                &state,
+                &coord_url,
+                req,
+                &key,
+                &blob_paths,
+                &empty_specs,
+                None,
+                None,
+            )
+            .await;
             assert!(matches!(out, RemotePipelineOutcome::Completed { .. }));
         }
 
@@ -5128,11 +5992,13 @@ esac
         let req = make_client_test_request("1.101.0-nightly", true);
 
         // 1. Accepted -> ShardObjects (inline + non-inline CAS download) -> drop UDS cancels gRPC stream.
+        let empty_specs = HashMap::new();
         let mut stream1 = client
             .open_execute_shards(
                 &coord_url,
                 &req,
                 &HashMap::new(),
+                &empty_specs,
                 Some("bin_app|bin|3|x86_64-unknown-linux-gnu|build"),
                 Some("worker-local"),
                 7,
@@ -5175,6 +6041,7 @@ esac
                 &coord_url,
                 &req,
                 &HashMap::new(),
+                &empty_specs,
                 None,
                 None,
                 7,
@@ -5324,7 +6191,9 @@ esac
             let paths = input_blob_paths.clone();
             let m = missing.clone();
             tasks.spawn(async move {
-                upload_missing_blobs_from_paths(&st, &url, &client, &paths, &m).await
+                let empty_specs = HashMap::new();
+                upload_missing_blobs_from_paths(&st, &url, 1, &client, &paths, &empty_specs, &m)
+                    .await
             });
         }
 
@@ -5337,6 +6206,439 @@ esac
 
         assert_eq!(upload_calls.load(Ordering::SeqCst), 1);
         assert!(state.in_flight_uploads.lock().unwrap().is_empty());
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_tree_bundle_cache_skips_reread_on_warm_and_repacks_on_byte_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_a = dir.path().join("pkg_a");
+        let pkg_b = dir.path().join("pkg_b");
+        std::fs::create_dir_all(pkg_a.join("src")).unwrap();
+        std::fs::create_dir_all(pkg_b.join("src")).unwrap();
+
+        let lib_a = pkg_a.join("src/lib.rs");
+        let bin_a = pkg_a.join("src/main.rs");
+        std::fs::write(&lib_a, "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(&bin_a, "fn main() {}\n").unwrap();
+        std::fs::write(
+            pkg_b.join("src/lib.rs"),
+            "pub fn b() -> &'static str { \"0123456789012345678901234567890123456789\" }\n",
+        )
+        .unwrap();
+
+        // Wait past the 1s racy-mtime window so meta_cache populates and hits.
+        std::thread::sleep(Duration::from_millis(1100));
+
+        // Use a small byte budget (128 bytes) so pkg_a (~97B) and pkg_b (~110B) each fit alone
+        // but packing pkg_b evicts pkg_a from byte_cache.
+        let cache = Arc::new(TreeBundleCache::new(4_096, 128));
+        let exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs: Vec::new(),
+        };
+
+        // 1. Cold pack with track_rel_path = "src/lib.rs" -> packs and caches meta + bytes.
+        let m1 = pack_tree_bundle_with_cache(
+            &cache,
+            &pkg_a,
+            &exclusions,
+            Some("src/lib.rs"),
+            64 * 1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(m1.saw_tracked_path);
+        assert_eq!(m1.entry_count, 2);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.meta_hits.load(Ordering::Relaxed), 0);
+        assert!(cache.get_bytes(&m1.digest).is_some());
+
+        // 2. Warm stat hit across different track_rel_path targets without re-reading files.
+        let m2 = pack_tree_bundle_with_cache(
+            &cache,
+            &pkg_a,
+            &exclusions,
+            Some("src/main.rs"),
+            64 * 1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(m2.saw_tracked_path);
+        assert_eq!(m2.digest, m1.digest);
+        assert_eq!(m2.entry_count, 2);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.meta_hits.load(Ordering::Relaxed), 1);
+
+        let m3 = pack_tree_bundle_with_cache(
+            &cache,
+            &pkg_a,
+            &exclusions,
+            Some("src/missing.rs"),
+            64 * 1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!m3.saw_tracked_path);
+        assert_eq!(m3.digest, m1.digest);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.meta_hits.load(Ordering::Relaxed), 2);
+
+        // 3. Evicting pkg_a from byte_cache by packing pkg_b still allows resolve_input_bytes_blocking
+        //    to re-pack cleanly via TreeBundleSpec.
+        let mb = pack_tree_bundle_with_cache(
+            &cache,
+            &pkg_b,
+            &exclusions,
+            Some("src/lib.rs"),
+            64 * 1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(mb.saw_tracked_path);
+        assert!(cache.get_bytes(&m1.digest).is_none());
+
+        let spec_a = TreeBundleSpec {
+            root: pkg_a.clone(),
+            exclusions: exclusions.clone(),
+            max_bytes: 64 * 1024,
+            byte_len: m1.byte_len,
+        };
+        let resolved_bytes = resolve_input_bytes_blocking(
+            &m1.digest,
+            &InputSource::Bundle(spec_a),
+            &cache,
+        )
+        .expect("evicted TreeBundleSpec should re-pack cleanly");
+        assert_eq!(
+            blake3::hash(&resolved_bytes).to_hex().as_str(),
+            m1.digest.as_str()
+        );
+        assert!(cache.get_bytes(&m1.digest).is_some());
+
+        // 4. Editing a file invalidates meta_cache and produces a new digest.
+        std::fs::write(&lib_a, "pub fn a() -> i32 { 99 }\n").unwrap();
+        let m4 = pack_tree_bundle_with_cache(
+            &cache,
+            &pkg_a,
+            &exclusions,
+            Some("src/lib.rs"),
+            64 * 1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(m4.saw_tracked_path);
+        assert_ne!(m4.digest, m1.digest);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn daemon_batch_upload_and_unimplemented_fallback() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsResponse, UploadBlobResponse,
+        };
+        use std::sync::atomic::AtomicBool;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct BatchMockCas {
+            batch_unimplemented: Arc<AtomicBool>,
+            batch_calls: Arc<AtomicUsize>,
+            upload_calls: Arc<AtomicUsize>,
+            stored_blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for BatchMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut total = 0u64;
+                let mut buf = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                        total = chunk.total_size;
+                    }
+                    let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    buf.extend_from_slice(&raw);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.stored_blobs
+                    .lock()
+                    .unwrap()
+                    .insert(digest.clone(), buf);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: total,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                if self.batch_unimplemented.load(Ordering::Acquire) {
+                    return Err(tonic::Status::unimplemented("batch CAS disabled"));
+                }
+                let mut stream = request.into_inner();
+                let mut uploaded = Vec::new();
+                let mut cur_digest = String::new();
+                let mut cur_total = 0u64;
+                let mut cur_offset = 0u64;
+                let mut cur_buf = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if cur_digest.is_empty() {
+                        cur_digest = chunk.digest;
+                        cur_total = chunk.total_size;
+                        cur_offset = 0;
+                        cur_buf.clear();
+                    }
+                    let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    cur_offset += raw.len() as u64;
+                    cur_buf.extend_from_slice(&raw);
+                    if cur_offset == cur_total {
+                        let d = std::mem::take(&mut cur_digest);
+                        let data = std::mem::take(&mut cur_buf);
+                        self.stored_blobs.lock().unwrap().insert(d.clone(), data);
+                        uploaded.push(UploadBlobResponse {
+                            digest: d,
+                            committed_bytes: cur_total,
+                        });
+                    }
+                }
+                assert!(cur_digest.is_empty(), "incomplete blob in mock batch");
+                Ok(tonic::Response::new(BatchUploadBlobsResponse { uploaded }))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let batch_unimplemented = Arc::new(AtomicBool::new(false));
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let upload_calls = Arc::new(AtomicUsize::new(0));
+        let stored_blobs = Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let mock_cas = BatchMockCas {
+            batch_unimplemented: Arc::clone(&batch_unimplemented),
+            batch_calls: Arc::clone(&batch_calls),
+            upload_calls: Arc::clone(&upload_calls),
+            stored_blobs: Arc::clone(&stored_blobs),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true)
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        // 1. BatchUploadBlobs uploads 2 small blobs in 1 stream + 1 >32 MiB blob in its own 1-blob batch.
+        let b1 = b"small-blob-1".to_vec();
+        let d1 = blake3::hash(&b1).to_hex().to_string();
+        let p1 = dir.path().join("b1.bin");
+        std::fs::write(&p1, &b1).unwrap();
+
+        let b2 = b"small-blob-2".to_vec();
+        let d2 = blake3::hash(&b2).to_hex().to_string();
+        let p2 = dir.path().join("b2.bin");
+        std::fs::write(&p2, &b2).unwrap();
+
+        let big = vec![0u8; 33 * 1024 * 1024];
+        let d_big = blake3::hash(&big).to_hex().to_string();
+        let p_big = dir.path().join("big.bin");
+        std::fs::write(&p_big, &big).unwrap();
+
+        let mut paths = HashMap::new();
+        paths.insert(d1.clone(), p1);
+        paths.insert(d2.clone(), p2);
+        paths.insert(d_big.clone(), p_big);
+
+        let empty_specs = HashMap::new();
+        upload_missing_blobs_from_paths(
+            &state,
+            &coord_url,
+            1,
+            &cas_client,
+            &paths,
+            &empty_specs,
+            &[d1.clone(), d2.clone(), d_big.clone()],
+        )
+        .await
+        .map_err(|e| match e {
+            UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
+        })
+        .unwrap();
+
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(upload_calls.load(Ordering::SeqCst), 0);
+        {
+            let map = stored_blobs.lock().unwrap();
+            assert_eq!(map.get(&d1), Some(&b1));
+            assert_eq!(map.get(&d2), Some(&b2));
+            assert_eq!(map.get(&d_big).map(Vec::len), Some(big.len()));
+        }
+
+        // 2. Per-blob TOCTOU isolation: valid blob b3 in same batch succeeds for concurrent waiter
+        //    even though b_bad fails TOCTOU.
+        let b3 = b"valid-peer-blob".to_vec();
+        let d3 = blake3::hash(&b3).to_hex().to_string();
+        let p3 = dir.path().join("b3.bin");
+        std::fs::write(&p3, &b3).unwrap();
+
+        let d_bad = blake3::hash(b"original-content").to_hex().to_string();
+        let p_bad = dir.path().join("bad.bin");
+        std::fs::write(&p_bad, b"mutated-content").unwrap();
+
+        paths.insert(d3.clone(), p3);
+        paths.insert(d_bad.clone(), p_bad);
+
+        let st_a = Arc::clone(&state);
+        let url_a = coord_url.clone();
+        let cli_a = cas_client.clone();
+        let paths_a = paths.clone();
+        let d_bad_c = d_bad.clone();
+        let d3_c = d3.clone();
+        let job_a = tokio::spawn(async move {
+            let empty = HashMap::new();
+            upload_missing_blobs_from_paths(
+                &st_a,
+                &url_a,
+                1,
+                &cli_a,
+                &paths_a,
+                &empty,
+                &[d_bad_c, d3_c],
+            )
+            .await
+        });
+
+        let st_b = Arc::clone(&state);
+        let url_b = coord_url.clone();
+        let cli_b = cas_client.clone();
+        let paths_b = paths.clone();
+        let d3_c2 = d3.clone();
+        let job_b = tokio::spawn(async move {
+            let empty = HashMap::new();
+            upload_missing_blobs_from_paths(&st_b, &url_b, 1, &cli_b, &paths_b, &empty, &[d3_c2])
+                .await
+        });
+
+        let res_a = job_a.await.unwrap();
+        let res_b = job_b.await.unwrap();
+        assert!(matches!(res_a, Err(UploadError::Other(msg)) if msg.contains("TOCTOU")));
+        assert!(res_b.is_ok(), "concurrent waiter for valid blob d3 must succeed");
+        assert_eq!(stored_blobs.lock().unwrap().get(&d3), Some(&b3));
+
+        // 3. UNIMPLEMENTED fallback cached per channel_gen while preserving singleflight.
+        batch_unimplemented.store(true, Ordering::Release);
+        batch_calls.store(0, Ordering::SeqCst);
+        let b4 = b"fallback-singleflight-blob".to_vec();
+        let d4 = blake3::hash(&b4).to_hex().to_string();
+        let p4 = dir.path().join("b4.bin");
+        std::fs::write(&p4, &b4).unwrap();
+        paths.insert(d4.clone(), p4);
+
+        let mut tasks = JoinSet::new();
+        for _ in 0..4 {
+            let st = Arc::clone(&state);
+            let url = coord_url.clone();
+            let cli = cas_client.clone();
+            let ps = paths.clone();
+            let d4_c = d4.clone();
+            tasks.spawn(async move {
+                let empty = HashMap::new();
+                upload_missing_blobs_from_paths(&st, &url, 2, &cli, &ps, &empty, &[d4_c]).await
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            assert!(res.unwrap().is_ok());
+        }
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(upload_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stored_blobs.lock().unwrap().get(&d4), Some(&b4));
+
+        // Subsequent call on the same channel_gen=2 skips BatchUploadBlobs directly.
+        let b5 = b"cached-unsupported-blob".to_vec();
+        let d5 = blake3::hash(&b5).to_hex().to_string();
+        let p5 = dir.path().join("b5.bin");
+        std::fs::write(&p5, &b5).unwrap();
+        paths.insert(d5.clone(), p5);
+        assert!(
+            upload_missing_blobs_from_paths(
+                &state,
+                &coord_url,
+                2,
+                &cas_client,
+                &paths,
+                &empty_specs,
+                std::slice::from_ref(&d5),
+            )
+            .await
+            .is_ok()
+        );
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(upload_calls.load(Ordering::SeqCst), 2);
+        assert!(state.in_flight_uploads.lock().unwrap().is_empty());
+
         server_task.abort();
     }
 }

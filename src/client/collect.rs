@@ -10,11 +10,20 @@ use crate::client::daemon::DaemonClient;
 use crate::client::dag::{DagStore, ResolvedDeps};
 use crate::proto::{InputFile, InputKind};
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TreeBundleSpec {
+    pub root: PathBuf,
+    pub exclusions: crate::tree_bundle::TreePackExclusions,
+    pub max_bytes: u64,
+    pub byte_len: u64,
+}
+
 #[derive(Debug)]
 pub struct CollectedCargoInputs {
     pub input_manifest: Vec<InputFile>,
     pub blob_bytes: HashMap<String, Vec<u8>>,
     pub blob_paths: HashMap<String, PathBuf>,
+    pub tree_bundle_specs: HashMap<String, TreeBundleSpec>,
     pub client_src_root: PathBuf,
     pub rel_rs_canonical: String,
     pub has_so_inputs: bool,
@@ -418,6 +427,39 @@ where
     Some(saw_target_rs)
 }
 
+fn build_manifest_tree_exclusions(
+    mdir_norm: &Path,
+    classified: &ClassifiedRemote,
+    out_dir_env_norm: Option<&PathBuf>,
+    excluded_member_dirs: Vec<PathBuf>,
+) -> crate::tree_bundle::TreePackExclusions {
+    let mut candidates = Vec::new();
+    if let Some(p) = classified.derived_target_root.as_ref() {
+        candidates.push(lexical_normalize(p));
+    }
+    if let Some(p) = classified.cargo_target_dir.as_ref() {
+        candidates.push(lexical_normalize(p));
+    }
+    candidates.push(lexical_normalize(&classified.client_out_dir));
+    if let Some(p) = out_dir_env_norm {
+        candidates.push(p.clone());
+    }
+    candidates.extend(excluded_member_dirs);
+
+    let mut excluded_abs_dirs: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|p| p != mdir_norm && p.starts_with(mdir_norm))
+        .collect();
+    excluded_abs_dirs.sort();
+    excluded_abs_dirs.dedup();
+
+    crate::tree_bundle::TreePackExclusions {
+        skip_standard_dirs: true,
+        skip_cargo_markers: true,
+        excluded_abs_dirs,
+    }
+}
+
 pub fn collect_cargo_inputs(
     classified: &ClassifiedRemote,
     resolved_deps: &ResolvedDeps,
@@ -425,11 +467,32 @@ pub fn collect_cargo_inputs(
     out_dir_env: Option<&Path>,
     max_source_bytes: u64,
 ) -> Option<CollectedCargoInputs> {
+    collect_cargo_inputs_with_mode(
+        classified,
+        resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        max_source_bytes,
+        false,
+    )
+}
+
+pub fn collect_cargo_inputs_with_mode(
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    max_source_bytes: u64,
+    use_tree_bundles: bool,
+) -> Option<CollectedCargoInputs> {
     let out_dir_env_norm = out_dir_env.map(lexical_normalize);
     let mut input_manifest = Vec::new();
     let mut blob_bytes: HashMap<String, Vec<u8>> = HashMap::new();
     let mut blob_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut tree_bundle_specs: HashMap<String, TreeBundleSpec> = HashMap::new();
     let mut source_bytes: u64 = 0;
+    let mut src_file_bytes: u64 = 0;
+    let bundle_dirs = use_tree_bundles && manifest_dir.is_some();
 
     let (client_src_root, rel_rs_canonical) = if let Some(mdir) = manifest_dir {
         let mdir_norm = lexical_normalize(mdir);
@@ -437,27 +500,66 @@ pub fn collect_cargo_inputs(
         let rel_rs_canonical = all_normal_components(rel_rs)?;
         let excluded_member_dirs = workspace_excluded_member_dirs(&mdir_norm);
 
-        let saw_input_rs = walk_source_tree(
-            &mdir_norm,
-            "src",
-            |e| {
-                manifest_dir_filter_allows(
-                    e,
-                    classified,
-                    out_dir_env_norm.as_ref(),
-                    &excluded_member_dirs,
-                )
-            },
-            Some(&rel_rs_canonical),
-            &mut source_bytes,
-            max_source_bytes,
-            &mut input_manifest,
-            &mut blob_bytes,
-            &mut blob_paths,
-        )?;
+        if bundle_dirs {
+            let exclusions = build_manifest_tree_exclusions(
+                &mdir_norm,
+                classified,
+                out_dir_env_norm.as_ref(),
+                excluded_member_dirs,
+            );
+            let packed = crate::tree_bundle::pack_directory(
+                &mdir_norm,
+                &exclusions,
+                Some(&rel_rs_canonical),
+                max_source_bytes,
+            )
+            .ok()??;
+            if !packed.saw_tracked_path {
+                return None;
+            }
+            src_file_bytes = packed.total_file_bytes;
+            let byte_len = packed.bytes.len() as u64;
+            blob_bytes
+                .entry(packed.digest.clone())
+                .or_insert(packed.bytes);
+            tree_bundle_specs
+                .entry(packed.digest.clone())
+                .or_insert(TreeBundleSpec {
+                    root: mdir_norm.clone(),
+                    exclusions,
+                    max_bytes: max_source_bytes,
+                    byte_len,
+                });
+            input_manifest.push(InputFile {
+                canonical_path: "src".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: packed.digest,
+                symlink_target: String::new(),
+            });
+        } else {
+            let saw_input_rs = walk_source_tree(
+                &mdir_norm,
+                "src",
+                |e| {
+                    manifest_dir_filter_allows(
+                        e,
+                        classified,
+                        out_dir_env_norm.as_ref(),
+                        &excluded_member_dirs,
+                    )
+                },
+                Some(&rel_rs_canonical),
+                &mut source_bytes,
+                max_source_bytes,
+                &mut input_manifest,
+                &mut blob_bytes,
+                &mut blob_paths,
+            )?;
 
-        if !saw_input_rs {
-            return None;
+            if !saw_input_rs {
+                return None;
+            }
         }
         (mdir_norm, rel_rs_canonical)
     } else {
@@ -502,17 +604,54 @@ pub fn collect_cargo_inputs(
         match fs::symlink_metadata(odir) {
             Ok(meta) if meta.file_type().is_symlink() => return None,
             Ok(meta) if meta.is_dir() => {
-                walk_source_tree(
-                    odir,
-                    "out",
-                    |_| true,
-                    None,
-                    &mut source_bytes,
-                    max_source_bytes,
-                    &mut input_manifest,
-                    &mut blob_bytes,
-                    &mut blob_paths,
-                )?;
+                if bundle_dirs {
+                    let out_exclusions = crate::tree_bundle::TreePackExclusions {
+                        skip_standard_dirs: false,
+                        skip_cargo_markers: false,
+                        excluded_abs_dirs: Vec::new(),
+                    };
+                    let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
+                    let packed = crate::tree_bundle::pack_directory(
+                        odir,
+                        &out_exclusions,
+                        None,
+                        out_max_bytes,
+                    )
+                    .ok()??;
+                    if packed.entry_count > 0 {
+                        let byte_len = packed.bytes.len() as u64;
+                        blob_bytes
+                            .entry(packed.digest.clone())
+                            .or_insert(packed.bytes);
+                        tree_bundle_specs
+                            .entry(packed.digest.clone())
+                            .or_insert(TreeBundleSpec {
+                                root: odir.to_path_buf(),
+                                exclusions: out_exclusions,
+                                max_bytes: out_max_bytes,
+                                byte_len,
+                            });
+                        input_manifest.push(InputFile {
+                            canonical_path: "out".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: packed.digest,
+                            symlink_target: String::new(),
+                        });
+                    }
+                } else {
+                    walk_source_tree(
+                        odir,
+                        "out",
+                        |_| true,
+                        None,
+                        &mut source_bytes,
+                        max_source_bytes,
+                        &mut input_manifest,
+                        &mut blob_bytes,
+                        &mut blob_paths,
+                    )?;
+                }
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -594,6 +733,7 @@ pub fn collect_cargo_inputs(
         input_manifest,
         blob_bytes,
         blob_paths,
+        tree_bundle_specs,
         client_src_root,
         rel_rs_canonical,
         has_so_inputs: resolved_deps.has_so_inputs,
@@ -610,11 +750,35 @@ pub async fn collect_cargo_inputs_with_daemon(
     max_source_bytes: u64,
     daemon: &DaemonClient,
 ) -> Option<CollectedCargoInputs> {
+    collect_cargo_inputs_with_daemon_mode(
+        classified,
+        resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        max_source_bytes,
+        daemon,
+        false,
+    )
+    .await
+}
+
+pub async fn collect_cargo_inputs_with_daemon_mode(
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    max_source_bytes: u64,
+    daemon: &DaemonClient,
+    use_tree_bundles: bool,
+) -> Option<CollectedCargoInputs> {
     let out_dir_env_norm = out_dir_env.map(lexical_normalize);
     let mut input_manifest = Vec::new();
     let mut pending_files: Vec<PendingRegularFile> = Vec::new();
     let mut blob_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut tree_bundle_specs: HashMap<String, TreeBundleSpec> = HashMap::new();
     let mut source_bytes: u64 = 0;
+    let mut src_file_bytes: u64 = 0;
+    let bundle_dirs = use_tree_bundles && manifest_dir.is_some();
 
     let (client_src_root, rel_rs_canonical) = if let Some(mdir) = manifest_dir {
         let mdir_norm = lexical_normalize(mdir);
@@ -622,26 +786,63 @@ pub async fn collect_cargo_inputs_with_daemon(
         let rel_rs_canonical = all_normal_components(rel_rs)?;
         let excluded_member_dirs = workspace_excluded_member_dirs(&mdir_norm);
 
-        let saw_input_rs = walk_source_tree_pending(
-            &mdir_norm,
-            "src",
-            |e| {
-                manifest_dir_filter_allows(
-                    e,
-                    classified,
-                    out_dir_env_norm.as_ref(),
-                    &excluded_member_dirs,
+        if bundle_dirs {
+            let exclusions = build_manifest_tree_exclusions(
+                &mdir_norm,
+                classified,
+                out_dir_env_norm.as_ref(),
+                excluded_member_dirs,
+            );
+            let packed = daemon
+                .pack_tree_bundle(
+                    &mdir_norm,
+                    &exclusions,
+                    Some(&rel_rs_canonical),
+                    max_source_bytes,
                 )
-            },
-            Some(&rel_rs_canonical),
-            &mut source_bytes,
-            max_source_bytes,
-            &mut input_manifest,
-            &mut pending_files,
-        )?;
+                .await
+                .ok()??;
+            if !packed.saw_tracked_path {
+                return None;
+            }
+            src_file_bytes = packed.total_file_bytes;
+            tree_bundle_specs
+                .entry(packed.digest.clone())
+                .or_insert(TreeBundleSpec {
+                    root: mdir_norm.clone(),
+                    exclusions,
+                    max_bytes: max_source_bytes,
+                    byte_len: packed.byte_len,
+                });
+            input_manifest.push(InputFile {
+                canonical_path: "src".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: packed.digest,
+                symlink_target: String::new(),
+            });
+        } else {
+            let saw_input_rs = walk_source_tree_pending(
+                &mdir_norm,
+                "src",
+                |e| {
+                    manifest_dir_filter_allows(
+                        e,
+                        classified,
+                        out_dir_env_norm.as_ref(),
+                        &excluded_member_dirs,
+                    )
+                },
+                Some(&rel_rs_canonical),
+                &mut source_bytes,
+                max_source_bytes,
+                &mut input_manifest,
+                &mut pending_files,
+            )?;
 
-        if !saw_input_rs {
-            return None;
+            if !saw_input_rs {
+                return None;
+            }
         }
         (mdir_norm, rel_rs_canonical)
     } else {
@@ -675,16 +876,46 @@ pub async fn collect_cargo_inputs_with_daemon(
         match fs::symlink_metadata(odir) {
             Ok(meta) if meta.file_type().is_symlink() => return None,
             Ok(meta) if meta.is_dir() => {
-                walk_source_tree_pending(
-                    odir,
-                    "out",
-                    |_| true,
-                    None,
-                    &mut source_bytes,
-                    max_source_bytes,
-                    &mut input_manifest,
-                    &mut pending_files,
-                )?;
+                if bundle_dirs {
+                    let out_exclusions = crate::tree_bundle::TreePackExclusions {
+                        skip_standard_dirs: false,
+                        skip_cargo_markers: false,
+                        excluded_abs_dirs: Vec::new(),
+                    };
+                    let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
+                    let packed = daemon
+                        .pack_tree_bundle(odir, &out_exclusions, None, out_max_bytes)
+                        .await
+                        .ok()??;
+                    if packed.entry_count > 0 {
+                        tree_bundle_specs
+                            .entry(packed.digest.clone())
+                            .or_insert(TreeBundleSpec {
+                                root: odir.to_path_buf(),
+                                exclusions: out_exclusions,
+                                max_bytes: out_max_bytes,
+                                byte_len: packed.byte_len,
+                            });
+                        input_manifest.push(InputFile {
+                            canonical_path: "out".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: packed.digest,
+                            symlink_target: String::new(),
+                        });
+                    }
+                } else {
+                    walk_source_tree_pending(
+                        odir,
+                        "out",
+                        |_| true,
+                        None,
+                        &mut source_bytes,
+                        max_source_bytes,
+                        &mut input_manifest,
+                        &mut pending_files,
+                    )?;
+                }
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -780,6 +1011,7 @@ pub async fn collect_cargo_inputs_with_daemon(
         input_manifest,
         blob_bytes: HashMap::new(),
         blob_paths,
+        tree_bundle_specs,
         client_src_root,
         rel_rs_canonical,
         has_so_inputs: resolved_deps.has_so_inputs,
@@ -1062,5 +1294,183 @@ exclude = ["crates"]
         fs::write(&big_dep, vec![b'y'; 2048]).unwrap();
         let toctou = collect_cargo_inputs(&classified, &resolved_deps, Some(&pkg), None, 128);
         assert!(toctou.is_none());
+    }
+
+    #[test]
+    fn collect_tree_bundle_mode_packs_src_and_out_and_respects_budget() {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("out_gen");
+        let empty_out_dir = tmp.path().join("out_empty");
+        let symlink_out = tmp.path().join("out_symlink");
+        let target_dir = tmp.path().join("target");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&empty_out_dir).unwrap();
+        fs::create_dir_all(target_dir.join("debug/deps")).unwrap();
+        std::os::unix::fs::symlink(&out_dir, &symlink_out).unwrap();
+
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"tb_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn hi() -> i32 { 7 }\n").unwrap();
+        fs::write(pkg.join(".cargo-checksum.json"), "{}").unwrap();
+        fs::write(pkg.join(".cargo-ok"), "").unwrap();
+        fs::write(out_dir.join("gen.rs"), "pub const GEN: i32 = 42;\n").unwrap();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "tb_pkg".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            target_dir.join("debug/deps").to_string_lossy().into_owned(),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        // 1. `"src"` + non-empty `"out"` emit InputKind::TreeBundle and exclude cargo markers.
+        let collected = collect_cargo_inputs_with_mode(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            64 * 1024,
+            true,
+        )
+        .expect("tree bundle collection should succeed");
+
+        let src_entry = collected
+            .input_manifest
+            .iter()
+            .find(|e| e.canonical_path == "src")
+            .expect("expected src TreeBundle");
+        assert_eq!(src_entry.kind, InputKind::TreeBundle as i32);
+        let src_bytes = collected
+            .blob_bytes
+            .get(&src_entry.digest)
+            .expect("src bundle bytes present");
+        let src_decoded = crate::tree_bundle::decode_tree_bundle(src_bytes, 64 * 1024).unwrap();
+        let src_paths: Vec<&str> = src_decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert!(src_paths.contains(&"src/lib.rs"));
+        assert!(!src_paths.contains(&".cargo-checksum.json"));
+        assert!(!src_paths.contains(&".cargo-ok"));
+        assert!(collected.tree_bundle_specs.contains_key(&src_entry.digest));
+        // External OUT_DIR / target_dir outside pkg must not pollute excluded_abs_dirs.
+        assert!(
+            collected.tree_bundle_specs[&src_entry.digest]
+                .exclusions
+                .excluded_abs_dirs
+                .is_empty()
+        );
+
+        let out_entry = collected
+            .input_manifest
+            .iter()
+            .find(|e| e.canonical_path == "out")
+            .expect("expected out TreeBundle");
+        assert_eq!(out_entry.kind, InputKind::TreeBundle as i32);
+        assert!(collected.blob_bytes.contains_key(&out_entry.digest));
+        assert!(collected.tree_bundle_specs.contains_key(&out_entry.digest));
+
+        // 2. Empty `out` directory is omitted cleanly.
+        let collected_empty_out = collect_cargo_inputs_with_mode(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&empty_out_dir),
+            64 * 1024,
+            true,
+        )
+        .expect("empty out_dir should succeed");
+        assert!(
+            collected_empty_out
+                .input_manifest
+                .iter()
+                .all(|e| e.canonical_path != "out")
+        );
+
+        // 3. Symlinked OUT_DIR is rejected.
+        assert!(
+            collect_cargo_inputs_with_mode(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&symlink_out),
+                64 * 1024,
+                true,
+            )
+            .is_none()
+        );
+
+        // 4. src + out > max_source_bytes returns None (even when src alone fits).
+        let src_file_bytes = fs::metadata(pkg.join("Cargo.toml")).unwrap().len()
+            + fs::metadata(pkg.join("src/lib.rs")).unwrap().len();
+        let out_file_bytes = fs::metadata(out_dir.join("gen.rs")).unwrap().len();
+        assert!(
+            collect_cargo_inputs_with_mode(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                src_file_bytes + out_file_bytes - 1,
+                true,
+            )
+            .is_none()
+        );
+        assert!(
+            collect_cargo_inputs_with_mode(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                src_file_bytes + out_file_bytes,
+                true,
+            )
+            .is_some()
+        );
+
+        // 5. Standalone single-file mode (manifest_dir == None) keeps InputKind::Regular.
+        let single_args = vec![
+            "--crate-name".to_string(),
+            "single".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            target_dir.join("debug/deps").to_string_lossy().into_owned(),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(single_classified) =
+            classify_rustc_args(&single_args, &pkg, None, Some(&out_dir), Some(&target_dir), &[])
+        else {
+            panic!("expected RemoteEligible");
+        };
+        let single_collected = collect_cargo_inputs_with_mode(
+            &single_classified,
+            &empty_resolved_deps(),
+            None,
+            Some(&out_dir),
+            64 * 1024,
+            true,
+        )
+        .expect("single-file collection should succeed");
+        assert!(
+            single_collected
+                .input_manifest
+                .iter()
+                .all(|e| e.kind == InputKind::Regular as i32)
+        );
+        assert!(single_collected.tree_bundle_specs.is_empty());
     }
 }
