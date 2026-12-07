@@ -9,12 +9,16 @@ async-trait = "0.1.92"
 blake3 = "1.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
+flate2 = "1.1.11"
 glob = "0.3.4"
 libc = "0.2.191"
 prost = "0.14.6"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "http2", "system-proxy"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = "0.10.9"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }

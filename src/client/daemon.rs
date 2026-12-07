@@ -2301,6 +2301,7 @@ async fn execute_remote_pipeline(
         let missing = match cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: non_inlined_digests.clone(),
+                crates_io_hints: Vec::new(),
             })
             .await
         {
@@ -5117,6 +5118,7 @@ esac
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
             allow_cgu_sharding: false,
+            crates_io_hints: Vec::new(),
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -5268,6 +5270,7 @@ esac
             action_cache_entries: 0,
             action_cache_hits: 0,
             action_cache_misses: 0,
+            supports_crates_io_fetch: false,
         };
 
         let snap = ClusterHostSnapshot::from_status(&linux_only);
@@ -5541,6 +5544,7 @@ esac
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
             allow_cgu_sharding,
+            crates_io_hints: Vec::new(),
         }
     }
 

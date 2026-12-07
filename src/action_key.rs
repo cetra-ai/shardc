@@ -336,6 +336,7 @@ mod tests {
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
             allow_cgu_sharding: false,
+            crates_io_hints: Vec::new(),
         }
     }
 
@@ -720,5 +721,19 @@ mod tests {
         assert!(request_has_tree_bundles(&bundle_so_dylib));
         assert!(!request_requires_host_abi(&bundle_so_dylib));
         assert!(!request_needs_glibc(&bundle_so_dylib));
+    }
+
+    #[test]
+    fn action_key_ignores_crates_io_hints() {
+        let req1 = sample_request();
+        let mut req2 = sample_request();
+        req2.crates_io_hints = vec![crate::proto::CratesIoHint {
+            bundle_digest: "e".repeat(64),
+            crate_name: "serde".to_string(),
+            crate_version: "1.0.229".to_string(),
+            package_sha256: "f".repeat(64),
+        }];
+
+        assert_eq!(compute_action_key(&req1), compute_action_key(&req2));
     }
 }

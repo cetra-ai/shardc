@@ -753,6 +753,7 @@ fn make_nightly_rlib_request(
         inline_inputs: Vec::new(),
         estimated_duration_ms: 0,
         allow_cgu_sharding,
+        crates_io_hints: Vec::new(),
     }
 }
 

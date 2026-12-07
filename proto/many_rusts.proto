@@ -60,8 +60,16 @@ message InlineBlob {
 
 // --- CAS Service ---
 
+message CratesIoHint {
+  string bundle_digest = 1;  // 64-char lowercase BLAKE3 hex of canonical TreeBundle
+  string crate_name = 2;     // Cargo package name (CARGO_PKG_NAME, hyphenated)
+  string crate_version = 3;  // Cargo package version (CARGO_PKG_VERSION)
+  string package_sha256 = 4; // 64-char lowercase hex SHA-256 of .crate tarball
+}
+
 message FindMissingBlobsRequest {
   repeated string digests = 1;
+  repeated CratesIoHint crates_io_hints = 2;
 }
 
 message FindMissingBlobsResponse {
@@ -137,6 +145,7 @@ message ClusterStatus {
   uint64 action_cache_entries = 6;
   uint64 action_cache_hits = 7;
   uint64 action_cache_misses = 8;
+  bool supports_crates_io_fetch = 9;
 }
 
 message GetActionResultRequest {
@@ -169,6 +178,7 @@ message ExecuteRequest {
   repeated InlineBlob inline_inputs = 16; // non-keyed; verified against BLAKE3
   uint64 estimated_duration_ms = 17;      // non-keyed; 0 = unknown
   bool allow_cgu_sharding = 18;
+  repeated CratesIoHint crates_io_hints = 19; // non-keyed; never hashed into ActionKey
 }
 
 message MissingBlobsEvent {

@@ -2751,6 +2751,7 @@ mod tests {
             inline_inputs: Vec::new(),
             estimated_duration_ms: 0,
             allow_cgu_sharding: false,
+            crates_io_hints: Vec::new(),
         }
     }
 
@@ -2836,6 +2837,7 @@ mod tests {
         let missing = client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![EMPTY_BLAKE3_HEX.to_string(), multi_digest.clone()],
+                crates_io_hints: Vec::new(),
             })
             .await
             .unwrap()
@@ -2870,6 +2872,7 @@ mod tests {
         let missing_after = client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![EMPTY_BLAKE3_HEX.to_string(), multi_digest.clone()],
+                crates_io_hints: Vec::new(),
             })
             .await
             .unwrap()
@@ -5800,6 +5803,7 @@ mod tests {
         let missing_after = client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: vec![ok_digest, partial_digest],
+                crates_io_hints: Vec::new(),
             })
             .await
             .unwrap()

@@ -50,6 +50,9 @@ impl Default for ClientConfig {
     }
 }
 
+pub const DEFAULT_CRATES_IO_BASE_URL: &str = "https://static.crates.io/crates";
+pub const DEFAULT_COORDINATOR_MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct CoordinatorConfig {
@@ -63,6 +66,9 @@ pub struct CoordinatorConfig {
     pub queue_wait_ms: u64,
     pub cgu_shard_min_duration_ms: u64,
     pub cgu_max_shards: u32,
+    pub crates_io_fetch: bool,
+    pub crates_io_base_url: String,
+    pub max_source_bytes: u64,
 }
 
 impl Default for CoordinatorConfig {
@@ -78,6 +84,9 @@ impl Default for CoordinatorConfig {
             queue_wait_ms: 2000,
             cgu_shard_min_duration_ms: 2000,
             cgu_max_shards: 4,
+            crates_io_fetch: true,
+            crates_io_base_url: DEFAULT_CRATES_IO_BASE_URL.to_string(),
+            max_source_bytes: DEFAULT_COORDINATOR_MAX_SOURCE_BYTES,
         }
     }
 }
@@ -204,6 +213,19 @@ impl Config {
                 "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS must be in 2..=8, got {max_shards}"
             );
             config.coordinator.cgu_max_shards = max_shards;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH") {
+            config.coordinator.crates_io_fetch =
+                parse_env_bool("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH", &val)?;
+        }
+        if let Some(base_url) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_BASE_URL")
+            .filter(|s| !s.is_empty())
+        {
+            config.coordinator.crates_io_base_url = base_url;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES") {
+            config.coordinator.max_source_bytes =
+                parse_env_int("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES", &val)?;
         }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
@@ -835,6 +857,80 @@ max_cargo_jobs = 24
         assert_eq!(
             cfg.worker_id_file_path(),
             PathBuf::from("/var/lib/many-rusts/worker/worker_id")
+        );
+    }
+
+    #[test]
+    fn config_coordinator_crates_io_defaults_and_env_overrides() {
+        let cfg = Config::default();
+        assert!(cfg.coordinator.crates_io_fetch);
+        assert_eq!(
+            cfg.coordinator.crates_io_base_url,
+            "https://static.crates.io/crates"
+        );
+        assert_eq!(cfg.coordinator.max_source_bytes, 64 * 1024 * 1024);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            r#"
+[coordinator]
+crates_io_fetch = false
+crates_io_base_url = "https://mirror.example.test/crates"
+max_source_bytes = 1048576
+"#
+        )
+        .unwrap();
+
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(!toml_cfg.coordinator.crates_io_fetch);
+        assert_eq!(
+            toml_cfg.coordinator.crates_io_base_url,
+            "https://mirror.example.test/crates"
+        );
+        assert_eq!(toml_cfg.coordinator.max_source_bytes, 1_048_576);
+
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH", "true");
+        vars.insert(
+            "MANY_RUSTS_COORDINATOR_CRATES_IO_BASE_URL",
+            "http://127.0.0.1:8080/crates",
+        );
+        vars.insert("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES", "2097152");
+
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(env_cfg.coordinator.crates_io_fetch);
+        assert_eq!(
+            env_cfg.coordinator.crates_io_base_url,
+            "http://127.0.0.1:8080/crates"
+        );
+        assert_eq!(env_cfg.coordinator.max_source_bytes, 2_097_152);
+
+        // Empty base URL env override leaves TOML/default value intact.
+        let mut empty_url = HashMap::new();
+        empty_url.insert("MANY_RUSTS_COORDINATOR_CRATES_IO_BASE_URL", "");
+        let empty_url_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
+            empty_url.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            empty_url_cfg.coordinator.crates_io_base_url,
+            "https://mirror.example.test/crates"
+        );
+
+        let mut bad_bool = HashMap::new();
+        bad_bool.insert("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH", "maybe");
+        assert!(
+            Config::load_with_env(None, &|k| bad_bool.get(k).map(|v| (*v).to_string())).is_err()
+        );
+
+        let mut bad_int = HashMap::new();
+        bad_int.insert("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES", "not-an-int");
+        assert!(
+            Config::load_with_env(None, &|k| bad_int.get(k).map(|v| (*v).to_string())).is_err()
         );
     }
 }

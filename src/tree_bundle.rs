@@ -444,6 +444,52 @@ fn relative_path_from_to(base_rel: &Path, target_rel: &Path) -> String {
     }
 }
 
+/// Normalizes a relative symlink target inside a tree bundle relative to `rel_path`
+/// (e.g. `"sub/link"` with raw target `"./../src/lib.rs"` -> `Some("../src/lib.rs")`).
+/// Returns `None` if `raw_target` is absolute, contains NUL, escapes the bundle root,
+/// resolves to the bundle root itself, or fails `validate_bundle_symlink_target`.
+pub fn normalize_relative_symlink_target(rel_path: &Path, raw_target: &Path) -> Option<String> {
+    if raw_target.is_absolute() {
+        return None;
+    }
+    let rel_str = all_normal_components(rel_path)?;
+    let base_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    let mut stack: Vec<std::ffi::OsString> = base_rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    for comp in raw_target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop()?;
+            }
+            Component::Normal(s) => {
+                if s.to_str().is_none_or(|st| st.contains('\0')) {
+                    return None;
+                }
+                stack.push(s.to_os_string());
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    let mut resolved_rel = PathBuf::new();
+    for s in stack {
+        resolved_rel.push(s);
+    }
+    let target_str = relative_path_from_to(base_rel, &resolved_rel);
+    if validate_bundle_symlink_target(&rel_str, &target_str).is_err() {
+        return None;
+    }
+    Some(target_str)
+}
+
 fn resolve_bundle_symlink_target(
     entry_path: &Path,
     root_norm: &Path,
@@ -452,58 +498,20 @@ fn resolve_bundle_symlink_target(
 ) -> anyhow::Result<Option<String>> {
     let raw_target = fs::read_link(entry_path)
         .with_context(|| format!("failed to read symlink {}", entry_path.display()))?;
-    let base_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
-    let resolved_rel: PathBuf = if raw_target.is_absolute() {
-        let resolved = lexical_normalize(&raw_target);
-        let Ok(stripped) = resolved.strip_prefix(root_norm) else {
-            return Ok(None);
-        };
-        if all_normal_components(stripped).is_none() {
-            return Ok(None);
-        }
-        stripped.to_path_buf()
-    } else {
-        let mut stack: Vec<std::ffi::OsString> = base_rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s.to_os_string()),
-                _ => None,
-            })
-            .collect();
-        let mut escaped = false;
-        for comp in raw_target.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if stack.pop().is_none() {
-                        escaped = true;
-                        break;
-                    }
-                }
-                Component::Normal(s) => {
-                    if s.to_str().is_none_or(|st| st.contains('\0')) {
-                        escaped = true;
-                        break;
-                    }
-                    stack.push(s.to_os_string());
-                }
-                Component::RootDir | Component::Prefix(_) => {
-                    escaped = true;
-                    break;
-                }
-            }
-        }
-        if escaped || stack.is_empty() {
-            return Ok(None);
-        }
-        let mut p = PathBuf::new();
-        for s in stack {
-            p.push(s);
-        }
-        p
-    };
+    if !raw_target.is_absolute() {
+        return Ok(normalize_relative_symlink_target(rel_path, &raw_target));
+    }
 
-    let target_str = relative_path_from_to(base_rel, &resolved_rel);
+    let base_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    let resolved = lexical_normalize(&raw_target);
+    let Ok(stripped) = resolved.strip_prefix(root_norm) else {
+        return Ok(None);
+    };
+    if all_normal_components(stripped).is_none() {
+        return Ok(None);
+    }
+
+    let target_str = relative_path_from_to(base_rel, stripped);
     if validate_bundle_symlink_target(rel_str, &target_str).is_err() {
         return Ok(None);
     }
@@ -1445,5 +1453,46 @@ mod tests {
         );
 
         make_dirs_writable(&dest);
+    }
+
+    #[test]
+    fn normalize_relative_symlink_target_cases() {
+        assert_eq!(
+            normalize_relative_symlink_target(Path::new("sub/link"), Path::new("./../src/lib.rs"))
+                .as_deref(),
+            Some("../src/lib.rs")
+        );
+        assert_eq!(
+            normalize_relative_symlink_target(Path::new("src/sub/link"), Path::new(".."))
+                .as_deref(),
+            Some("..")
+        );
+        assert_eq!(
+            normalize_relative_symlink_target(Path::new("sub/link"), Path::new("a/./b"))
+                .as_deref(),
+            Some("a/b")
+        );
+
+        // Escapes bundle root -> None
+        assert!(
+            normalize_relative_symlink_target(Path::new("sub/link"), Path::new("../../outside"))
+                .is_none()
+        );
+        // Resolves to bundle root itself -> None
+        assert!(
+            normalize_relative_symlink_target(Path::new("sub/link"), Path::new("..")).is_none()
+        );
+        assert!(
+            normalize_relative_symlink_target(Path::new("sub/link"), Path::new(".")).is_none()
+        );
+        // Absolute target -> None
+        assert!(
+            normalize_relative_symlink_target(Path::new("sub/link"), Path::new("/etc/passwd"))
+                .is_none()
+        );
+        // NUL byte -> None
+        assert!(
+            normalize_relative_symlink_target(Path::new("sub/link"), Path::new("a\0b")).is_none()
+        );
     }
 }

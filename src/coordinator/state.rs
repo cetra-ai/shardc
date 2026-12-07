@@ -967,6 +967,7 @@ impl CoordinatorState {
             action_cache_entries,
             action_cache_hits: self.cache_hits(),
             action_cache_misses: self.cache_misses(),
+            supports_crates_io_fetch: false,
         })
     }
 }
@@ -1193,6 +1194,7 @@ mod tests {
             inline_inputs: Vec::new(),
             estimated_duration_ms: 5000,
             allow_cgu_sharding: true,
+            crates_io_hints: Vec::new(),
         }
     }
 
