@@ -333,19 +333,33 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<FindMissingBlobsRequest>,
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
-        let keys: Vec<CasBlobKey> = request
-            .into_inner()
+        let req = request.into_inner();
+        let keys: Vec<CasBlobKey> = req
             .digests
             .into_iter()
             .map(|d| CasBlobKey::new(d, false))
             .collect();
-        let missing_digests = self
+        let mut missing_digests: Vec<String> = self
             .state
             .cas
             .find_missing(&keys)
             .into_iter()
             .map(|k| k.digest)
             .collect();
+        if !missing_digests.is_empty()
+            && !req.crates_io_hints.is_empty()
+            && let Some(ref fetcher) = self.state.crates_io_fetcher
+        {
+            let fetched = fetcher
+                .fetch_missing(
+                    &self.state.cas,
+                    &missing_digests,
+                    &req.crates_io_hints,
+                    CAS_PIN_GRACE,
+                )
+                .await;
+            missing_digests.retain(|d| !fetched.contains(d));
+        }
         Ok(Response::new(FindMissingBlobsResponse { missing_digests }))
     }
 
@@ -843,6 +857,29 @@ fn pin_manifest_inputs(
     }
 }
 
+async fn pin_manifest_inputs_with_crates_io_fallback(
+    state: &CoordinatorState,
+    manifest: &[InputFile],
+    crates_io_hints: &[crate::proto::CratesIoHint],
+) -> Result<Vec<PinGuard>, Vec<String>> {
+    match pin_manifest_inputs(&state.cas, manifest) {
+        Ok(pins) => Ok(pins),
+        Err(missing_digests) => {
+            if !crates_io_hints.is_empty()
+                && let Some(ref fetcher) = state.crates_io_fetcher
+            {
+                let fetched = fetcher
+                    .fetch_missing(&state.cas, &missing_digests, crates_io_hints, CAS_PIN_GRACE)
+                    .await;
+                if !fetched.is_empty() {
+                    return pin_manifest_inputs(&state.cas, manifest);
+                }
+            }
+            Err(missing_digests)
+        }
+    }
+}
+
 #[tonic::async_trait]
 impl ExecutionService for ExecutionServiceImpl {
     async fn get_cluster_status(
@@ -1011,8 +1048,14 @@ async fn run_execute_shards_task(
         Vec::new()
     };
 
-    // 3. Pin all unique Regular and TreeBundle input_manifest digests; emit MissingBlobs if any absent.
-    let _input_pins = match pin_manifest_inputs(&state.cas, &base_req.input_manifest) {
+    // 3. Pin all unique Regular and TreeBundle input_manifest digests; try crates.io fetch before MissingBlobs.
+    let _input_pins = match pin_manifest_inputs_with_crates_io_fallback(
+        &state,
+        &base_req.input_manifest,
+        &base_req.crates_io_hints,
+    )
+    .await
+    {
         Ok(pins) => pins,
         Err(missing_digests) => {
             let _ = send_execute_shards_event(
@@ -1919,7 +1962,13 @@ async fn run_execute_task(
         Vec::new()
     };
 
-    let _pins_guard = match pin_manifest_inputs(&state.cas, &req.input_manifest) {
+    let _pins_guard = match pin_manifest_inputs_with_crates_io_fallback(
+        &state,
+        &req.input_manifest,
+        &req.crates_io_hints,
+    )
+    .await
+    {
         Ok(pins) => pins,
         Err(missing_digests) => {
             let _ = send_execute_event(
@@ -6028,5 +6077,326 @@ mod tests {
             }
             other => panic!("expected MissingBlobs on execute_shards, got {other:?}"),
         }
+    }
+
+    fn build_test_crate_tarball(
+        name: &str,
+        version: &str,
+    ) -> (Vec<u8>, String, String) {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join(format!("{name}-{version}"));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let cargo_toml = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n");
+        let lib_rs = format!("pub fn crate_{}() -> &'static str {{ \"{version}\" }}\n", name.replace('-', "_"));
+        std::fs::write(root.join("Cargo.toml"), &cargo_toml).unwrap();
+        std::fs::write(root.join("src/lib.rs"), &lib_rs).unwrap();
+
+        let packed = crate::tree_bundle::pack_directory(
+            &root,
+            &crate::tree_bundle::TreePackExclusions {
+                skip_standard_dirs: true,
+                skip_cargo_markers: true,
+                excluded_abs_dirs: Vec::new(),
+            },
+            None,
+            1024 * 1024,
+        )
+        .unwrap()
+        .unwrap();
+
+        let prefix = format!("{name}-{version}");
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        for (rel, data) in [
+            ("Cargo.toml", cargo_toml.as_bytes()),
+            ("src/lib.rs", lib_rs.as_bytes()),
+        ] {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_mode(0o644);
+            hdr.set_size(data.len() as u64);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, format!("{prefix}/{rel}"), data)
+                .unwrap();
+        }
+        let tarball_gz = builder.into_inner().unwrap().finish().unwrap();
+        let sha_bytes = Sha256::digest(&tarball_gz);
+        let mut sha_hex = String::with_capacity(64);
+        for b in sha_bytes {
+            let _ = write!(sha_hex, "{b:02x}");
+        }
+        (tarball_gz, sha_hex, packed.digest)
+    }
+
+    #[tokio::test]
+    async fn find_missing_blobs_execute_and_shards_fetch_crates_io_hints() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Disabled coordinator advertises supports_crates_io_fetch = false.
+        let disabled_coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.crates_io_fetch = false;
+        })
+        .await;
+        let mut disabled_exec = exec_client(disabled_coord.channel.clone());
+        let disabled_status = disabled_exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!disabled_status.supports_crates_io_fetch);
+
+        // 2. Prepare 3 distinct valid .crate tarballs and start mock mirror HTTP server.
+        let (gz1, sha1, dig1) = build_test_crate_tarball("foo", "1.0.0");
+        let (gz2, sha2, dig2) = build_test_crate_tarball("bar", "0.2.0");
+        let (gz3, sha3, dig3) = build_test_crate_tarball("baz", "0.3.0");
+
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        routes.insert("/foo/foo-1.0.0.crate".to_string(), gz1);
+        routes.insert("/bar/bar-0.2.0.crate".to_string(), gz2);
+        routes.insert("/baz/baz-0.3.0.crate".to_string(), gz3);
+        let routes = Arc::new(routes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let routes_srv = Arc::clone(&routes);
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let routes_conn = Arc::clone(&routes_srv);
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut filled = 0usize;
+                    loop {
+                        let Ok(Ok(n)) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sock.read(&mut buf[filled..]),
+                        )
+                        .await
+                        else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                        if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n")
+                            || filled == buf.len()
+                        {
+                            break;
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&buf[..filled]);
+                    let path = req_line
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    if let Some(body) = routes_conn.get(path) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        // 3. Enabled coordinator advertises supports_crates_io_fetch = true.
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.crates_io_fetch = true;
+            cfg.coordinator.crates_io_base_url = format!("http://{mock_addr}");
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+        let mut cas = cas_client(coord.channel.clone());
+        let status = exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(status.supports_crates_io_fetch);
+
+        // 4. FindMissingBlobs fetches hinted digest into CAS and omits it from missing_digests.
+        let unhinted_digest = "e".repeat(64);
+        let hint1 = crate::proto::CratesIoHint {
+            bundle_digest: dig1.clone(),
+            crate_name: "foo".to_string(),
+            crate_version: "1.0.0".to_string(),
+            package_sha256: sha1,
+        };
+        let fmb_resp = cas
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![dig1.clone(), unhinted_digest.clone()],
+                crates_io_hints: vec![hint1],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(fmb_resp.missing_digests, vec![unhinted_digest]);
+        assert!(
+            coord
+                .state
+                .cas
+                .pin(&CasBlobKey::new(&dig1, false), Duration::from_secs(60))
+                .is_ok()
+        );
+
+        // 5. Connect a bundle-capable + sharding-capable worker for Execute and ExecuteShards.
+        let mut shard_tc = sample_toolchain();
+        shard_tc.cgu_sharding_supported = true;
+        let mut w_client = worker_client(coord.channel.clone());
+        let (w_tx, w_rx) = mpsc::channel(32);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-crates-io".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![shard_tc],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: true,
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = w_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        match w_stream.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::Registered(_)) => {}
+            other => panic!("expected WorkerRegistered, got {other:?}"),
+        }
+
+        // 6. Execute fetches hinted missing TreeBundle before emitting MissingBlobsEvent.
+        let hint2 = crate::proto::CratesIoHint {
+            bundle_digest: dig2.clone(),
+            crate_name: "bar".to_string(),
+            crate_version: "0.2.0".to_string(),
+            package_sha256: sha2,
+        };
+        let mut exec_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: dig2.clone(),
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        exec_req.crates_io_hints = vec![hint2];
+        let mut exec_stream = exec.execute(exec_req).await.unwrap().into_inner();
+        match exec_stream.message().await.unwrap().unwrap().event {
+            Some(execute_event::Event::AcceptedJobId(_)) => {}
+            other => panic!("expected AcceptedJobId (not MissingBlobs), got {other:?}"),
+        }
+        let assigned_job = match tokio::time::timeout(Duration::from_secs(2), w_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        send_success_completion(&coord, &w_tx, assigned_job.job_id).await;
+        match recv_terminal_event(&mut exec_stream).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 7. ExecuteShards fetches hinted missing TreeBundle before emitting MissingBlobsEvent.
+        let hint3 = crate::proto::CratesIoHint {
+            bundle_digest: dig3.clone(),
+            crate_name: "baz".to_string(),
+            crate_version: "0.3.0".to_string(),
+            package_sha256: sha3,
+        };
+        let mut shards_base = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: dig3.clone(),
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        shards_base.estimated_duration_ms = 60_000;
+        shards_base.allow_cgu_sharding = true;
+        shards_base.crates_io_hints = vec![hint3];
+        let mut shards_stream = exec
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(shards_base),
+                exclude_worker_id: None,
+                max_remote_shards: 2,
+                explicit_codegen_units: Some(2),
+                inject_lto_off: false,
+                remap_overrides: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        match shards_stream.message().await.unwrap().unwrap().event {
+            Some(execute_shards_event::Event::ShardsAccepted(_)) => {}
+            other => panic!("expected ShardsAccepted (not MissingBlobs), got {other:?}"),
+        }
+        let assigned_shard =
+            match tokio::time::timeout(Duration::from_secs(2), w_stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg
+            {
+                Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+                other => panic!("expected AssignJob for shard, got {other:?}"),
+            };
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::ShardCompleted(
+                crate::proto::ShardCompleted {
+                    job_id: assigned_shard.job_id,
+                    shard_index: 1,
+                    all_cgu_names: Vec::new(),
+                    artifacts: Vec::new(),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 10,
+                    env_dep_lines: Vec::new(),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        while let Some(ev) = shards_stream.message().await.unwrap() {
+            if let Some(execute_shards_event::Event::ShardObjects(_)) = ev.event {
+                break;
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        srv_task.abort();
     }
 }

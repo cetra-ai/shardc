@@ -12,6 +12,7 @@ use crate::action_cache::ActionCache;
 use crate::action_key::{request_has_tree_bundles, request_needs_glibc, request_requires_host_abi};
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
+use crate::coordinator::crates_io::CratesIoFetcher;
 use crate::proto::{
     ActionResult, CancelJob, ClusterStatus, CoordinatorToWorker, ExecuteRequest, GlibcVersion,
     InlineBlob, JobPipelinedMetadata, ShardCompileError, ShardCompleted, ToolchainInfo,
@@ -161,6 +162,7 @@ pub struct CoordinatorState {
     pub hot_cache: Arc<HotChunkCache>,
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
+    pub crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
     inner: Mutex<RegistryInner>,
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
@@ -173,12 +175,37 @@ impl CoordinatorState {
         action_cache: Arc<ActionCache>,
         config: CoordinatorConfig,
     ) -> Arc<Self> {
+        let crates_io_fetcher = if config.crates_io_fetch {
+            match CratesIoFetcher::new(&config.crates_io_base_url, config.max_source_bytes) {
+                Ok(fetcher) => Some(Arc::new(fetcher)),
+                Err(err) => {
+                    tracing::warn!(
+                        base_url = %config.crates_io_base_url,
+                        error = %err,
+                        "disabling crates.io direct fetch due to invalid configuration"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self::with_crates_io_fetcher(cas, action_cache, config, crates_io_fetcher)
+    }
+
+    pub fn with_crates_io_fetcher(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+    ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
         Arc::new(Self {
             cas,
             hot_cache,
             action_cache,
             config,
+            crates_io_fetcher,
             inner: Mutex::new(RegistryInner::default()),
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
@@ -967,7 +994,7 @@ impl CoordinatorState {
             action_cache_entries,
             action_cache_hits: self.cache_hits(),
             action_cache_misses: self.cache_misses(),
-            supports_crates_io_fetch: false,
+            supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
         })
     }
 }
@@ -1806,6 +1833,45 @@ mod tests {
             s_legacy,
             &reg_client_shards.shards[0].job_id,
             JobEvent::Failed("cleanup".to_string()),
+        );
+    }
+
+    #[test]
+    fn cluster_status_reflects_crates_io_fetcher_state() {
+        let (_dir, state_enabled) = test_state();
+        assert!(
+            state_enabled
+                .cluster_status(None)
+                .unwrap()
+                .supports_crates_io_fetch
+        );
+
+        let dir_disabled = TempDir::new().unwrap();
+        let mut cfg_disabled = Config {
+            data_dir: Some(dir_disabled.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg_disabled.coordinator.crates_io_fetch = false;
+        let state_disabled = CoordinatorState::open(&cfg_disabled).unwrap();
+        assert!(
+            !state_disabled
+                .cluster_status(None)
+                .unwrap()
+                .supports_crates_io_fetch
+        );
+
+        let dir_bad_url = TempDir::new().unwrap();
+        let mut cfg_bad_url = Config {
+            data_dir: Some(dir_bad_url.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg_bad_url.coordinator.crates_io_base_url = "not-a-url".to_string();
+        let state_bad_url = CoordinatorState::open(&cfg_bad_url).unwrap();
+        assert!(
+            !state_bad_url
+                .cluster_status(None)
+                .unwrap()
+                .supports_crates_io_fetch
         );
     }
 }

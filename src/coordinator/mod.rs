@@ -1,3 +1,4 @@
+pub mod crates_io;
 pub mod service;
 pub mod state;
 
