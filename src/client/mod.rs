@@ -6,5 +6,6 @@ pub mod dag;
 pub mod daemon;
 pub mod env;
 pub mod hydrate;
+pub mod linker_script;
 pub mod rewrite;
 pub mod wrap;
