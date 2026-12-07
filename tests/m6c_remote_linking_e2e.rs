@@ -345,6 +345,7 @@ impl RealWorkerHandle {
         worker_cfg.worker.worker_id = worker_id.map(ToString::to_string);
         worker_cfg.worker.max_concurrent_jobs = max_concurrent_jobs;
         worker_cfg.worker.allow_root = true;
+        worker_cfg.worker.enable_cgu_sharding = false;
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task =
@@ -1110,6 +1111,7 @@ pub fn answer(_: TokenStream) -> TokenStream {
 fn find_nightly_with_rustc_dev_opt() -> Option<DiscoveredToolchain> {
     discover_toolchains().into_iter().find(|tc| {
         is_nightly_release(&tc.info.rustc_release)
+            && tc.rustup_toolchain_name.is_some()
             && sysroot_has_rustc_dev(&tc.rustc_bin, &tc.info.host_triple)
     })
 }
@@ -1438,6 +1440,24 @@ mod tests {
         .unwrap();
     assert_output_ok(&rebuild_out, "rebuild app_bin after clean");
     assert_is_executable_0755(&app_bin);
+
+    let rebuild_execs = proxy.recorded_executes().await;
+    let rebuild_req = rebuild_execs
+        .iter()
+        .find(|r| r.crate_name.as_deref() == Some("app_bin"))
+        .expect("expected ExecuteRequest for app_bin rebuild");
+    assert_eq!(rebuild_req.link_mode, LinkMode::WorkerNativeLibc as i32);
+    assert!(
+        rebuild_req.no_cache,
+        "rebuild app_bin must set no_cache=true"
+    );
+    for crate_name in ["lib_a", "lib_b"] {
+        let rlibs = find_crate_artifacts(&bwob_profile, crate_name, "rlib");
+        assert!(!rlibs.is_empty());
+        for p in &rlibs {
+            assert_is_stub(p);
+        }
+    }
 
     let st_after_rebuild = coord.status().await;
     assert_eq!(
@@ -1999,6 +2019,13 @@ async fn e2e_m6c_bwob_remote_bin_takes_precedence_over_m5b_and_falls_back_when_d
     proxy.clear_observations().await;
     let out_ext = run_cargo("app_ext").output().await.unwrap();
     assert_output_ok(&out_ext, "build disqualified app_ext");
+
+    if nightly_opt.is_some() {
+        assert!(
+            proxy.execute_shards_calls() >= 1,
+            "expected disqualified ShardableLocalLink app_ext to reach ExecuteShards as positive control for M5b"
+        );
+    }
 
     let execs_ext = proxy.recorded_executes().await;
     assert!(

@@ -2614,7 +2614,10 @@ fn find_missing_stub_inputs(
 
 /// Verifies client-side that an ActionResult's `linked_glibc` is compatible with the
 /// request's `max_worker_glibc` when `link_mode == LinkMode::WorkerNativeLibc`.
-fn linked_glibc_compatible_for_request(req: &ExecuteRequest, result: &ActionResult) -> bool {
+pub(crate) fn linked_glibc_compatible_for_request(
+    req: &ExecuteRequest,
+    result: &ActionResult,
+) -> bool {
     if req.link_mode != crate::proto::LinkMode::WorkerNativeLibc as i32 {
         return true;
     }

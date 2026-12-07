@@ -414,7 +414,13 @@ fn is_unsafe_link_arg_token(tok: &str) -> bool {
         || tok.ends_with(".lds")
         || matches!(
             tok,
-            "-static" | "-Bstatic" | "-static-pie" | "-static-libgcc"
+            "-static"
+                | "--static"
+                | "-Bstatic"
+                | "-dn"
+                | "-non_shared"
+                | "-static-pie"
+                | "-static-libgcc"
         )
         || tok.starts_with("-T")
         || tok.starts_with("--script")
@@ -2670,6 +2676,7 @@ mod tests {
             &["-C", "target-feature=+crt-static"],
             &["-C", "target_feature=+avx2,+crt-static"],
             &["-C", "link-arg=-static"],
+            &["-C", "link-arg=-Wl,--static"],
             &["-C", "link-arg=-static-pie"],
             &["-C", "link-arg=-static-libgcc"],
             &["-C", "link-arg=-Wl,--as-needed,-static"],

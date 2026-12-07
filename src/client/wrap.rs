@@ -439,16 +439,6 @@ fn is_native_linux_glibc_link_eligible(
         && !target_triple.contains("musl")
 }
 
-fn linked_glibc_compatible_for_request(req: &ExecuteRequest, result: &ActionResult) -> bool {
-    if req.link_mode != LinkMode::WorkerNativeLibc as i32 {
-        return true;
-    }
-    matches!(
-        (result.linked_glibc, req.max_worker_glibc),
-        (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_shardable_or_local_fallback(
     shardable_fallback: Option<ClassifiedLocalLink>,
@@ -4299,7 +4289,7 @@ async fn try_remote_execute(
         if resp.hit
             && let Some(result) = resp.result
             && result.exit_code == 0
-            && linked_glibc_compatible_for_request(req, &result)
+            && crate::client::daemon::linked_glibc_compatible_for_request(req, &result)
         {
             match finalize_remote_success(
                 &cas_client,
@@ -4382,7 +4372,7 @@ async fn try_remote_execute(
                 }
                 Some(execute_event::Event::Completed(result)) => {
                     if result.exit_code == 0 {
-                        if !linked_glibc_compatible_for_request(req, &result) {
+                        if !crate::client::daemon::linked_glibc_compatible_for_request(req, &result) {
                             tracing::warn!(
                                 "remote linked_glibc incompatible with client max_worker_glibc; falling back locally"
                             );
