@@ -30,8 +30,7 @@ use crate::client::daemon::{
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
 use crate::client::hydrate::{
-    LocalHydrationResult, LocalInvocationKind, format_missing_stubs_error,
-    hydrate_for_local_invocation,
+    LocalHydrationResult, LocalInvocationKind, hydrate_for_local_invocation,
 };
 use crate::client::rewrite::{
     EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
@@ -90,8 +89,16 @@ fn error_wrap_output(msg: String, stream_stdio: bool) -> WrapOutput {
     }
 }
 
-fn missing_stub_wrap_output(missing_stubs: &[(String, PathBuf)], stream_stdio: bool) -> WrapOutput {
-    error_wrap_output(format_missing_stubs_error(missing_stubs), stream_stdio)
+fn missing_stub_wrap_output(
+    missing_stubs: &[(String, PathBuf)],
+    dag_store: &DagStore,
+    stream_stdio: bool,
+) -> WrapOutput {
+    let cleanup = crate::client::hydrate::cleanup_stale_stubs(missing_stubs, dag_store);
+    error_wrap_output(
+        crate::client::hydrate::format_evicted_stubs_error(missing_stubs, &cleanup),
+        stream_stdio,
+    )
 }
 
 enum MaterializeError {
@@ -308,6 +315,35 @@ fn should_allow_cgu_sharding(
     client_cgu_sharding
         && !is_metadata_only
         && crate::worker::codegen_plugin::is_nightly_release(rustc_release)
+}
+
+/// Returns whether remote execution should wait in the extended BwoB remote queue rather than
+/// overflowing to local execution (`thin-client` mode or stub hydration above the local threshold).
+fn should_prefer_remote_queue(
+    bwob_enabled: bool,
+    bwob_local_overflow: bool,
+    stub_bytes_to_hydrate: u64,
+    bwob_max_local_hydrate_bytes: u64,
+) -> bool {
+    bwob_enabled && (!bwob_local_overflow || stub_bytes_to_hydrate > bwob_max_local_hydrate_bytes)
+}
+
+/// Returns whether speculative local hedging is permitted for a remote-eligible invocation.
+fn should_allow_speculative_hedge(
+    colocated_worker: bool,
+    speculative_hedge_delay_ms: u64,
+    bwob_enabled: bool,
+    bwob_local_overflow: bool,
+    stub_bytes_to_hydrate: u64,
+    has_direct_externs: bool,
+    any_direct_extern_stub: bool,
+) -> bool {
+    !colocated_worker
+        && speculative_hedge_delay_ms > 0
+        && stub_bytes_to_hydrate == 0
+        && !(bwob_enabled && !bwob_local_overflow)
+        && !(bwob_enabled && has_direct_externs)
+        && !any_direct_extern_stub
 }
 
 pub async fn run_wrap_with_env(
@@ -910,6 +946,13 @@ async fn run_wrap_inner(
         .collect();
 
     let bwob_enabled = config.resolved_bwob(false);
+    let stub_bytes_to_hydrate = resolved_deps.stub_bytes_to_hydrate;
+    let prefer_remote_queue = should_prefer_remote_queue(
+        bwob_enabled,
+        config.client.bwob_local_overflow,
+        stub_bytes_to_hydrate,
+        config.client.bwob_max_local_hydrate_bytes,
+    );
 
     if let Some(dc) = daemon {
         enum AttemptOutcome {
@@ -983,7 +1026,7 @@ async fn run_wrap_inner(
                 crates_io_hints,
                 omit_output_blobs: bwob_enabled,
                 session_id: String::new(),
-                prefer_remote_queue: false,
+                prefer_remote_queue,
             };
 
             let mapping = PathMapping {
@@ -999,15 +1042,20 @@ async fn run_wrap_inner(
             let mut stream_closed = false;
             let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
 
-            let attempt_outcome = if !config.client.colocated_worker
-                && config.client.speculative_hedge_delay_ms > 0
-                && !resolved_deps.has_stub_inputs()
-                && !(bwob_enabled && !classified.direct_externs.is_empty())
-                && !classified
-                    .direct_externs
-                    .iter()
-                    .any(|ext| read_stub_file(&ext.path).ok().flatten().is_some())
-            {
+            let allow_speculative_hedge = !resolved_deps.has_stub_inputs()
+                && should_allow_speculative_hedge(
+                    config.client.colocated_worker,
+                    config.client.speculative_hedge_delay_ms,
+                    bwob_enabled,
+                    config.client.bwob_local_overflow,
+                    stub_bytes_to_hydrate,
+                    !classified.direct_externs.is_empty(),
+                    classified
+                        .direct_externs
+                        .iter()
+                        .any(|ext| read_stub_file(&ext.path).ok().flatten().is_some()),
+                );
+            let attempt_outcome = if allow_speculative_hedge {
                 let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
                 let hedge_started = Arc::new(AtomicBool::new(false));
                 let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
@@ -1415,7 +1463,7 @@ async fn run_wrap_inner(
         crates_io_hints: Vec::new(),
         omit_output_blobs: bwob_enabled,
         session_id: String::new(),
-        prefer_remote_queue: false,
+        prefer_remote_queue,
     };
 
     let mapping = PathMapping {
@@ -1446,7 +1494,7 @@ async fn run_wrap_inner(
     {
         Ok(RemoteExecuteOutcome::Completed(out)) => Ok(out),
         Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs)) => {
-            Ok(missing_stub_wrap_output(&missing_stubs, stream_stdio))
+            Ok(missing_stub_wrap_output(&missing_stubs, &dag_store, stream_stdio))
         }
         Ok(RemoteExecuteOutcome::Fallback) => {
             run_local_with_dag(
@@ -2494,6 +2542,7 @@ fn try_finalize_remote(
         Ok(RemoteDaemonOutcome::MissingStubs { missing_stubs }) => {
             return FinalizeRemoteOutcome::Completed(missing_stub_wrap_output(
                 &missing_stubs,
+                dag_store,
                 stream_stdio,
             ));
         }
@@ -2531,7 +2580,7 @@ async fn run_local_with_dag(
         match hydrate_for_local_invocation(config, kind, args, cwd, dag_store, daemon).await {
             Ok(LocalHydrationResult::Hydrated { .. }) => {}
             Ok(LocalHydrationResult::MissingStubs { missing }) => {
-                return Ok(missing_stub_wrap_output(&missing, stream_stdio));
+                return Ok(missing_stub_wrap_output(&missing, dag_store, stream_stdio));
             }
             Err(err) => {
                 return Ok(error_wrap_output(
@@ -2898,7 +2947,7 @@ async fn try_client_assembler_sharding(
     {
         Ok(LocalHydrationResult::Hydrated { .. }) => {}
         Ok(LocalHydrationResult::MissingStubs { missing }) => {
-            return Ok(Some(missing_stub_wrap_output(&missing, stream_stdio)));
+            return Ok(Some(missing_stub_wrap_output(&missing, dag_store, stream_stdio)));
         }
         Err(err) => {
             return Ok(Some(error_wrap_output(
@@ -3202,7 +3251,11 @@ async fn try_client_assembler_sharding(
                 }));
             }
             Ok(ClientShardsEvent::MissingStubs { missing_stubs }) => {
-                return Ok(Some(missing_stub_wrap_output(&missing_stubs, stream_stdio)));
+                return Ok(Some(missing_stub_wrap_output(
+                    &missing_stubs,
+                    dag_store,
+                    stream_stdio,
+                )));
             }
             Ok(other) => {
                 tracing::debug!(?other, "unexpected initial ExecuteShards event; falling back locally");
@@ -3661,7 +3714,11 @@ async fn try_client_assembler_sharding(
                             reason,
                         )
                         .await;
-                        return Ok(Some(missing_stub_wrap_output(&missing_stubs, stream_stdio)));
+                        return Ok(Some(missing_stub_wrap_output(
+                            &missing_stubs,
+                            dag_store,
+                            stream_stdio,
+                        )));
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "ExecuteShards stream error; aborting Local Shard 0");
@@ -6406,7 +6463,7 @@ mod tests {
             let _ = serve_coordinator_on_listener(listener, Arc::clone(&state)).await;
         });
 
-        // Create a stub whose digest is NOT in Coordinator CAS.
+        // Create a paired .rlib + .rmeta stub whose digests are NOT in Coordinator CAS.
         let stub_path = deps_dir.join("libmissing_dep.rlib");
         let missing_bytes = b"not-in-coordinator-cas";
         let missing_digest = blake3::hash(missing_bytes).to_hex().to_string();
@@ -6417,6 +6474,21 @@ mod tests {
                 size_bytes: missing_bytes.len() as u64,
                 is_executable: false,
                 artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        let rmeta_stub_path = deps_dir.join("libmissing_dep.rmeta");
+        let missing_rmeta_bytes = b"not-in-coordinator-cas-rmeta";
+        let missing_rmeta_digest = blake3::hash(missing_rmeta_bytes).to_hex().to_string();
+        write_stub_atomic(
+            &rmeta_stub_path,
+            &StubMetadata {
+                digest: missing_rmeta_digest.clone(),
+                size_bytes: missing_rmeta_bytes.len() as u64,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rmeta,
                 linked_glibc: None,
             },
         )
@@ -6442,6 +6514,11 @@ mod tests {
         };
         cfg.client.coordinator_url = coord_url;
         cfg.client.bwob = Some(true);
+
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+        dag_store
+            .record_rmeta_pair(&missing_digest, "libmissing_dep.rmeta", &missing_rmeta_digest)
+            .unwrap();
 
         let env = base_test_env();
         let args = vec_args(&[
@@ -6475,10 +6552,86 @@ mod tests {
             "stderr should name missing digest: {stderr_str}"
         );
         assert!(
+            stderr_str.contains("removed 2 stale stub(s)"),
+            "stderr should report batch cleanup of rlib + rmeta: {stderr_str}"
+        );
+        assert!(
+            !stub_path.exists(),
+            "evicted .rlib stub must be removed on disk in single pass"
+        );
+        assert!(
+            !rmeta_stub_path.exists(),
+            "paired .rmeta stub must be removed on disk in single pass"
+        );
+        assert!(
             !marker.exists(),
             "rustc must NOT be executed against an unhydrated stub"
         );
 
         coord_task.abort();
+    }
+
+    #[test]
+    fn bwob_overflow_gate_and_thin_client_hedge_policy() {
+        const MIB: u64 = 1024 * 1024;
+        const DEFAULT_CAP: u64 = 4 * MIB;
+
+        // 1. bwob_local_overflow = true, 2 MiB <= 4 MiB -> prefer_remote_queue = false.
+        assert!(!should_prefer_remote_queue(true, true, 2 * MIB, DEFAULT_CAP));
+        assert!(!should_prefer_remote_queue(true, true, DEFAULT_CAP, DEFAULT_CAP));
+        assert!(!should_allow_speculative_hedge(
+            false,
+            20,
+            true,
+            true,
+            2 * MIB,
+            true,
+            false
+        ));
+
+        // 2. bwob_local_overflow = true, 5 MiB > 4 MiB -> prefer_remote_queue = true.
+        assert!(should_prefer_remote_queue(true, true, 5 * MIB, DEFAULT_CAP));
+        assert!(!should_allow_speculative_hedge(
+            false,
+            20,
+            true,
+            true,
+            5 * MIB,
+            true,
+            false
+        ));
+
+        // 3. Thin-client mode (bwob_local_overflow = false), 0 stub bytes ->
+        //    prefer_remote_queue = true AND speculative hedge suppressed even on 0-extern leaf!
+        assert!(should_prefer_remote_queue(true, false, 0, DEFAULT_CAP));
+        assert!(!should_allow_speculative_hedge(
+            false,
+            20,
+            true,
+            false,
+            0,
+            false,
+            false
+        ));
+
+        // 4. Control: BwoB enabled with local overflow and 0-extern leaf allows hedging;
+        //    BwoB disabled sets prefer_remote_queue = false and allows hedging when delay > 0.
+        assert!(!should_prefer_remote_queue(true, true, 0, DEFAULT_CAP));
+        assert!(should_allow_speculative_hedge(
+            false, 20, true, true, 0, false, false
+        ));
+        assert!(!should_prefer_remote_queue(false, false, 5 * MIB, DEFAULT_CAP));
+        assert!(should_allow_speculative_hedge(
+            false, 20, false, false, 0, false, false
+        ));
+        assert!(!should_allow_speculative_hedge(
+            true, 20, false, true, 0, false, false
+        ));
+        assert!(!should_allow_speculative_hedge(
+            false, 0, false, true, 0, false, false
+        ));
+        assert!(!should_allow_speculative_hedge(
+            false, 20, true, true, 0, false, true
+        ));
     }
 }

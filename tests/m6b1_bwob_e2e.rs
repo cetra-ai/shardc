@@ -1704,11 +1704,14 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
     assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
 
     let mut lib_a_digests = Vec::new();
+    let mut lib_a_snapshots: Vec<(PathBuf, Vec<u8>, SystemTime)> = Vec::new();
     for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
         let meta = assert_is_stub(p);
+        let mtime = fs::metadata(p).unwrap().modified().unwrap();
         let raw_stub_bytes = fs::read(p).unwrap();
         let raw_stub_digest = blake3::hash(&raw_stub_bytes).to_hex().to_string();
         lib_a_digests.push((meta.digest, raw_stub_digest));
+        lib_a_snapshots.push((p.clone(), raw_stub_bytes, mtime));
     }
 
     // Tear down coord1/worker1/daemon and spin up coord2 with a completely empty CAS.
@@ -1771,6 +1774,18 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
                 .contains_and_touch(&CasBlobKey::new(stub_bytes_digest, false)),
             "coord2 CAS must NEVER receive uploaded MRSTUB01 stub bytes {stub_bytes_digest}"
         );
+    }
+
+    // Case A cleaned up lib_a's stale stubs from target/bwob/; restore both contents AND
+    // original mtime so Cargo does not consider lib_a dirty and recompile it on coord2.
+    for (p, bytes, mtime) in &lib_a_snapshots {
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = fs::File::create(p).unwrap();
+        f.write_all(bytes).unwrap();
+        f.flush().unwrap();
+        f.set_times(FileTimes::new().set_modified(*mtime)).unwrap();
     }
 
     // Case B: Local-only binary app_bin must fail with missing-stub diagnostic
