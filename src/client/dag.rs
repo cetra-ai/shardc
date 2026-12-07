@@ -122,7 +122,15 @@ impl ResolvedDeps {
     }
 
     pub fn has_stub_inputs(&self) -> bool {
-        self.files.iter().any(|f| f.is_stub)
+        self.stub_bytes_to_hydrate > 0 || self.files.iter().any(|f| f.is_stub)
+    }
+}
+
+fn record_hydrate_stub_size(hydrate_stub_sizes: &mut HashMap<String, u64>, info: &DepFileInfo) {
+    if info.is_stub {
+        hydrate_stub_sizes
+            .entry(info.digest.clone())
+            .or_insert(info.size_bytes);
     }
 }
 
@@ -423,6 +431,7 @@ impl DagStore {
         let mut dir_list: Vec<SearchDir> = dep_search_dirs.to_vec();
         let mut extra_dep_dirs: Vec<SearchDir> = Vec::new();
         let mut accum = ResolvedDepAccum::new();
+        let mut hydrate_stub_sizes: HashMap<String, u64> = HashMap::new();
         let mut direct_dep_entries: Vec<DepEntry> = Vec::new();
         let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
         let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
@@ -436,6 +445,7 @@ impl DagStore {
             let dir_idx = resolve_or_insert_dir_idx(&mut dir_list, &mut extra_dep_dirs, &parent);
 
             let orig_info = Self::inspect_dep_file_memo(&mut info_memo, &ext.path)?;
+            record_hydrate_stub_size(&mut hydrate_stub_sizes, &orig_info);
             let orig_kind = ArtifactKind::from_path(&ext.path);
 
             if seen_direct_entries.insert((filename.clone(), orig_info.digest.clone())) {
@@ -475,6 +485,7 @@ impl DagStore {
                             Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
                             && rmeta_info.digest == rmeta_pair.digest
                         {
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                             accum.push(
                                 companion_path,
                                 format!("deps/{dir_idx}/{}", rmeta_pair.filename),
@@ -520,6 +531,7 @@ impl DagStore {
                             &pair.digest,
                         )
                     {
+                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             matched_path,
                             format!("deps/{dir_idx}/{}", pair.filename),
@@ -538,6 +550,7 @@ impl DagStore {
                         &entry.filename,
                         &entry.digest,
                     )?;
+                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         matched_path,
                         format!("deps/{dir_idx}/{}", entry.filename),
@@ -559,6 +572,7 @@ impl DagStore {
                             &rlib_pair.filename,
                             &rlib_pair.digest,
                         )?;
+                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                         accum.push(
                             rlib_path.clone(),
                             format!("deps/{dir_idx}/{}", rlib_pair.filename),
@@ -572,6 +586,7 @@ impl DagStore {
                                 Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
                                 && companion_info.digest == entry.digest
                             {
+                                record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
                                 accum.push(
                                     companion_path,
                                     format!("deps/{dir_idx}/{}", entry.filename),
@@ -597,6 +612,7 @@ impl DagStore {
                             &entry.filename,
                             &entry.digest,
                         )?;
+                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             matched_path.clone(),
                             format!("deps/{dir_idx}/{}", entry.filename),
@@ -612,6 +628,7 @@ impl DagStore {
                                 Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
                                 && rmeta_info.digest == rmeta_pair.digest
                             {
+                                record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                                 accum.push(
                                     companion_path,
                                     format!("deps/{dir_idx}/{}", rmeta_pair.filename),
@@ -632,6 +649,7 @@ impl DagStore {
                             &entry.filename,
                             &entry.digest,
                         )?;
+                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             matched_path,
                             format!("deps/{dir_idx}/{}", entry.filename),
@@ -646,6 +664,11 @@ impl DagStore {
             }
         }
 
+        let stub_bytes_to_hydrate = hydrate_stub_sizes
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+
         Some(ResolvedDeps {
             files: accum.files,
             direct_dep_entries,
@@ -653,7 +676,7 @@ impl DagStore {
             extra_dep_dirs,
             has_so_inputs: accum.has_so_inputs,
             has_dylib_inputs: accum.has_dylib_inputs,
-            stub_bytes_to_hydrate: 0,
+            stub_bytes_to_hydrate,
         })
     }
 
@@ -732,6 +755,7 @@ impl DagStore {
         let mut dir_list: Vec<SearchDir> = dep_search_dirs.to_vec();
         let mut extra_dep_dirs: Vec<SearchDir> = Vec::new();
         let mut accum = ResolvedDepAccum::new();
+        let mut hydrate_stub_sizes: HashMap<String, u64> = HashMap::new();
         let mut direct_dep_entries: Vec<DepEntry> = Vec::new();
         let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
         let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
@@ -783,6 +807,7 @@ impl DagStore {
             let dir_idx = resolve_or_insert_dir_idx(&mut dir_list, &mut extra_dep_dirs, &parent);
 
             let orig_info = info_memo.get(&ext.path)?.clone();
+            record_hydrate_stub_size(&mut hydrate_stub_sizes, &orig_info);
             let orig_kind = ArtifactKind::from_path(&ext.path);
 
             if seen_direct_entries.insert((filename.clone(), orig_info.digest.clone())) {
@@ -808,6 +833,7 @@ impl DagStore {
                     && let Some(rmeta_info) = info_memo.get(&companion_path).cloned()
                     && rmeta_info.digest == pair.digest
                 {
+                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                     accum.push(
                         companion_path,
                         format!("deps/{dir_idx}/{}", pair.filename),
@@ -971,6 +997,7 @@ impl DagStore {
             for (item, rmeta_match) in level_entries.into_iter().zip(resolved_rmetas) {
                 if prefer_rmeta {
                     if let Some((dir_idx, matched_path, pair, info)) = rmeta_match {
+                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             matched_path,
                             format!("deps/{dir_idx}/{}", pair.filename),
@@ -990,6 +1017,7 @@ impl DagStore {
                         &entry.filename,
                         &entry.digest,
                     )?;
+                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         matched_path,
                         format!("deps/{dir_idx}/{}", entry.filename),
@@ -1009,6 +1037,7 @@ impl DagStore {
                         &rlib_pair.filename,
                         &rlib_pair.digest,
                     )?;
+                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                     accum.push(
                         rlib_path.clone(),
                         format!("deps/{dir_idx}/{}", rlib_pair.filename),
@@ -1021,6 +1050,7 @@ impl DagStore {
                         if let Some(companion_info) = info_memo.get(&companion_path).cloned()
                             && companion_info.digest == item.entry.digest
                         {
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
                             accum.push(
                                 companion_path,
                                 format!("deps/{dir_idx}/{}", item.entry.filename),
@@ -1046,6 +1076,7 @@ impl DagStore {
                         &entry.filename,
                         &entry.digest,
                     )?;
+                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
                         matched_path.clone(),
                         format!("deps/{dir_idx}/{}", entry.filename),
@@ -1060,6 +1091,7 @@ impl DagStore {
                         if let Some(rmeta_info) = info_memo.get(&companion_path).cloned()
                             && rmeta_info.digest == rmeta_pair.digest
                         {
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                             accum.push(
                                 companion_path,
                                 format!("deps/{dir_idx}/{}", rmeta_pair.filename),
@@ -1078,6 +1110,11 @@ impl DagStore {
             frontier = next_frontier;
         }
 
+        let stub_bytes_to_hydrate = hydrate_stub_sizes
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+
         Some(ResolvedDeps {
             files: accum.files,
             direct_dep_entries,
@@ -1085,7 +1122,7 @@ impl DagStore {
             extra_dep_dirs,
             has_so_inputs: accum.has_so_inputs,
             has_dylib_inputs: accum.has_dylib_inputs,
-            stub_bytes_to_hydrate: 0,
+            stub_bytes_to_hydrate,
         })
     }
 }
@@ -1930,5 +1967,263 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn resolved_deps_computes_exact_stub_bytes_to_hydrate() {
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps0 = tmp.path().join("deps0");
+        let deps1 = tmp.path().join("deps1");
+
+        // Transitive leaf A (.rmeta stub, 35_000 bytes), also reachable via a duplicate filename
+        // sharing the exact same digest (must be deduplicated by digest).
+        let a_rmeta_digest = blake3::hash(b"transitive leaf a rmeta payload")
+            .to_hex()
+            .to_string();
+        let a_rmeta_size = 35_000u64;
+        let a_rmeta_path = deps0.join("liba-111.rmeta");
+        let a_dup_path = deps0.join("liba_dup-111.rmeta");
+        let a_stub = StubMetadata {
+            digest: a_rmeta_digest.clone(),
+            size_bytes: a_rmeta_size,
+            is_executable: false,
+            artifact_kind: StubArtifactKind::Rmeta,
+            linked_glibc: None,
+        };
+        write_stub_atomic(&a_rmeta_path, &a_stub).unwrap();
+        write_stub_atomic(&a_dup_path, &a_stub).unwrap();
+        dag.record(&a_rmeta_digest, &[]).unwrap();
+
+        // Transitive hydrated intermediary M (real .rmeta, 0 stub bytes) depending on liba_dup-111.rmeta.
+        let m_rmeta_path = deps0.join("libm-222.rmeta");
+        let m_rmeta_digest = write_and_hash(&m_rmeta_path, b"hydrated intermediary m rmeta");
+        dag.record(
+            &m_rmeta_digest,
+            &[DepEntry {
+                filename: "liba_dup-111.rmeta".to_string(),
+                digest: a_rmeta_digest.clone(),
+                artifact_kind: ArtifactKind::Rmeta,
+            }],
+        )
+        .unwrap();
+
+        // Direct extern B: .rlib is a stub (150_000 bytes), while sibling .rmeta is already hydrated.
+        let b_rlib_digest = blake3::hash(b"direct b rlib payload").to_hex().to_string();
+        let b_rlib_size = 150_000u64;
+        let b_rlib_path = deps1.join("libb-333.rlib");
+        write_stub_atomic(
+            &b_rlib_path,
+            &StubMetadata {
+                digest: b_rlib_digest.clone(),
+                size_bytes: b_rlib_size,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        let b_rmeta_path = deps1.join("libb-333.rmeta");
+        let b_rmeta_digest = write_and_hash(&b_rmeta_path, b"hydrated direct b rmeta payload");
+
+        let b_deps = vec![
+            DepEntry {
+                filename: "liba-111.rmeta".to_string(),
+                digest: a_rmeta_digest.clone(),
+                artifact_kind: ArtifactKind::Rmeta,
+            },
+            DepEntry {
+                filename: "libm-222.rmeta".to_string(),
+                digest: m_rmeta_digest.clone(),
+                artifact_kind: ArtifactKind::Rmeta,
+            },
+        ];
+        dag.record(&b_rlib_digest, &b_deps).unwrap();
+        dag.record(&b_rmeta_digest, &b_deps).unwrap();
+        dag.record_bidirectional_pair(
+            "libb-333.rlib",
+            &b_rlib_digest,
+            "libb-333.rmeta",
+            &b_rmeta_digest,
+        )
+        .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "b=".to_string(),
+            crate_name: "b".to_string(),
+            path: b_rlib_path.clone(),
+        }];
+        let search_dirs = vec![
+            SearchDir {
+                path: deps0.clone(),
+                idx: 0,
+            },
+            SearchDir {
+                path: deps1.clone(),
+                idx: 1,
+            },
+        ];
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused-daemon.sock"));
+
+        for resolved in [
+            dag.resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, true)
+                .expect("sync prefer_rmeta should resolve"),
+            dag.resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &daemon,
+                true,
+            )
+            .await
+            .expect("daemon prefer_rmeta should resolve"),
+        ] {
+            assert!(resolved.has_stub_inputs());
+            assert_eq!(
+                resolved.stub_bytes_to_hydrate,
+                b_rlib_size + a_rmeta_size,
+                "expected verbatim direct .rlib stub + deduplicated transitive .rmeta stub"
+            );
+        }
+
+        // Also verify when prefer_rmeta substitutes direct .rlib stub with its hydrated .rmeta
+        // and all transitive files are hydrated (zero `f.is_stub` in `resolved.files`),
+        // `stub_bytes_to_hydrate` and `has_stub_inputs()` still reflect the verbatim direct .rlib stub.
+        let c_rlib_digest = blake3::hash(b"direct c rlib payload").to_hex().to_string();
+        let c_rlib_size = 90_000u64;
+        let c_rlib_path = deps1.join("libc-444.rlib");
+        write_stub_atomic(
+            &c_rlib_path,
+            &StubMetadata {
+                digest: c_rlib_digest.clone(),
+                size_bytes: c_rlib_size,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        let c_rmeta_path = deps1.join("libc-444.rmeta");
+        let c_rmeta_digest = write_and_hash(&c_rmeta_path, b"hydrated direct c rmeta payload");
+        dag.record(&c_rlib_digest, &[]).unwrap();
+        dag.record(&c_rmeta_digest, &[]).unwrap();
+        dag.record_bidirectional_pair(
+            "libc-444.rlib",
+            &c_rlib_digest,
+            "libc-444.rmeta",
+            &c_rmeta_digest,
+        )
+        .unwrap();
+        let c_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "c=".to_string(),
+            crate_name: "c".to_string(),
+            path: c_rlib_path,
+        }];
+        for resolved in [
+            dag.resolve_transitive_closure_with_mode(&c_externs, &search_dirs, true)
+                .expect("sync prefer_rmeta should resolve"),
+            dag.resolve_transitive_closure_with_daemon_mode(&c_externs, &search_dirs, &daemon, true)
+                .await
+                .expect("daemon prefer_rmeta should resolve"),
+        ] {
+            assert!(resolved.files.iter().all(|f| !f.is_stub));
+            assert_eq!(resolved.stub_bytes_to_hydrate, c_rlib_size);
+            assert!(resolved.has_stub_inputs());
+        }
+
+        // Verify !prefer_rmeta (linking) includes companion .rmeta stub + upgraded transitive .rlib/.rmeta stubs.
+        let e_rlib_digest = blake3::hash(b"e rlib").to_hex().to_string();
+        let e_rmeta_digest = blake3::hash(b"e rmeta").to_hex().to_string();
+        let e_rlib_size = 70_000u64;
+        let e_rmeta_size = 12_000u64;
+        write_stub_atomic(
+            &deps0.join("libe-555.rlib"),
+            &StubMetadata {
+                digest: e_rlib_digest.clone(),
+                size_bytes: e_rlib_size,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        write_stub_atomic(
+            &deps0.join("libe-555.rmeta"),
+            &StubMetadata {
+                digest: e_rmeta_digest.clone(),
+                size_bytes: e_rmeta_size,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rmeta,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        dag.record(&e_rlib_digest, &[]).unwrap();
+        dag.record(&e_rmeta_digest, &[]).unwrap();
+        dag.record_bidirectional_pair("libe-555.rlib", &e_rlib_digest, "libe-555.rmeta", &e_rmeta_digest)
+            .unwrap();
+
+        let f_rlib_digest = blake3::hash(b"f rlib").to_hex().to_string();
+        let f_rmeta_digest = blake3::hash(b"f rmeta").to_hex().to_string();
+        let f_rlib_size = 80_000u64;
+        let f_rmeta_size = 15_000u64;
+        let f_rlib_path = deps1.join("libf-666.rlib");
+        write_stub_atomic(
+            &f_rlib_path,
+            &StubMetadata {
+                digest: f_rlib_digest.clone(),
+                size_bytes: f_rlib_size,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        write_stub_atomic(
+            &deps1.join("libf-666.rmeta"),
+            &StubMetadata {
+                digest: f_rmeta_digest.clone(),
+                size_bytes: f_rmeta_size,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rmeta,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        let f_deps = vec![DepEntry {
+            filename: "libe-555.rmeta".to_string(),
+            digest: e_rmeta_digest,
+            artifact_kind: ArtifactKind::Rmeta,
+        }];
+        dag.record(&f_rlib_digest, &f_deps).unwrap();
+        dag.record(&f_rmeta_digest, &f_deps).unwrap();
+        dag.record_bidirectional_pair("libf-666.rlib", &f_rlib_digest, "libf-666.rmeta", &f_rmeta_digest)
+            .unwrap();
+
+        let f_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "f=".to_string(),
+            crate_name: "f".to_string(),
+            path: f_rlib_path,
+        }];
+        for resolved in [
+            dag.resolve_transitive_closure_with_mode(&f_externs, &search_dirs, false)
+                .expect("sync linking should resolve"),
+            dag.resolve_transitive_closure_with_daemon_mode(&f_externs, &search_dirs, &daemon, false)
+                .await
+                .expect("daemon linking should resolve"),
+        ] {
+            assert_eq!(
+                resolved.stub_bytes_to_hydrate,
+                f_rlib_size + f_rmeta_size + e_rlib_size + e_rmeta_size
+            );
+            assert!(resolved.has_stub_inputs());
+        }
     }
 }

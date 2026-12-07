@@ -909,8 +909,119 @@ pub async fn hydrate_for_local_invocation(
     hydrate_targets_with_daemon_or_direct(config, &plan.targets, daemon).await
 }
 
-/// Formats a clear, actionable stderr diagnostic naming missing CAS stub file(s) and digest(s).
-pub fn format_missing_stubs_error(missing: &[(String, PathBuf)]) -> String {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaleStubCleanupReport {
+    pub deleted_paths: Vec<PathBuf>,
+}
+
+/// Deletes all missing `MRSTUB01` stub files discovered in a batch/manifest PLUS their
+/// paired sibling `.rlib`/`.rmeta` stubs (located via `DagStore` bidirectional pairing
+/// and stem matching in the same directory) in a single pass.
+///
+/// Exact safety invariants:
+/// 1. Skip entries where `path.as_os_str().is_empty()`.
+/// 2. For each primary `(digest, path)`, inspect via `read_stub_file(&path)`.
+///    - If `path` is NOT a valid `MRSTUB01` stub OR `stub.digest != *digest` (e.g., already
+///      hydrated or rebuilt concurrently with a new digest): do NOT delete `path` AND do NOT
+///      delete any stem-matched sibling of `path`!
+/// 3. When the primary stub DOES match `*digest`:
+///    - Schedule `path` for deletion.
+///    - Check `DagStore` pair records (`dag_store.load_rmeta_pair(digest)` and
+///      `dag_store.load_rlib_pair(digest)`) in `path.parent()`:
+///      - If a `DagStore` pair record exists, check `sibling = parent.join(&pair.filename)`:
+///        delete `sibling` ONLY when `read_stub_file(&sibling)` returns `Ok(Some(s))` AND
+///        `s.digest == pair.digest` (NEVER fall through to stem matching when a `DagStore`
+///        pair record existed with a mismatched/rebuilt digest!).
+///      - ONLY when NO `DagStore` pair record existed for that direction (e.g., `.rlib` ->
+///        `.rmeta` or `.rmeta` -> `.rlib`), check stem-matched sibling in `path.parent()`
+///        (`path.with_extension("rmeta")` if `.rlib`, `path.with_extension("rlib")` if `.rmeta`)
+///        and delete ONLY if `read_stub_file(&sibling)` returns `Ok(Some(_))`.
+/// 4. Deduplicate and sort `to_delete`, remove each via `fs::remove_file` (ignoring
+///    `io::ErrorKind::NotFound` for parallel `rustc` races; recording only paths actually
+///    removed or confirmed absent after matching), and return `deleted_paths` (deduped & sorted).
+pub fn cleanup_stale_stubs(
+    missing: &[(String, PathBuf)],
+    dag_store: &DagStore,
+) -> StaleStubCleanupReport {
+    let mut to_delete: Vec<PathBuf> = Vec::new();
+
+    for (digest, path) in missing {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(Some(stub)) = read_stub_file(path) else {
+            continue;
+        };
+        if stub.digest != *digest {
+            continue;
+        }
+
+        to_delete.push(path.clone());
+
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let ext = path.extension().and_then(|e| e.to_str());
+
+        if let Some(pair) = dag_store.load_rmeta_pair(digest).ok().flatten() {
+            let sibling = parent.join(&pair.filename);
+            if let Ok(Some(s)) = read_stub_file(&sibling)
+                && s.digest == pair.digest
+            {
+                to_delete.push(sibling);
+            }
+        } else if ext == Some("rlib") {
+            let sibling = path.with_extension("rmeta");
+            if let Ok(Some(_)) = read_stub_file(&sibling) {
+                to_delete.push(sibling);
+            }
+        }
+
+        if let Some(pair) = dag_store.load_rlib_pair(digest).ok().flatten() {
+            let sibling = parent.join(&pair.filename);
+            if let Ok(Some(s)) = read_stub_file(&sibling)
+                && s.digest == pair.digest
+            {
+                to_delete.push(sibling);
+            }
+        } else if ext == Some("rmeta") {
+            let sibling = path.with_extension("rlib");
+            if let Ok(Some(_)) = read_stub_file(&sibling) {
+                to_delete.push(sibling);
+            }
+        }
+    }
+
+    to_delete.sort();
+    to_delete.dedup();
+
+    let mut deleted_paths = Vec::with_capacity(to_delete.len());
+    for path in to_delete {
+        match std::fs::remove_file(&path) {
+            Ok(()) => deleted_paths.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => deleted_paths.push(path),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to remove stale CAS stub"
+                );
+            }
+        }
+    }
+
+    StaleStubCleanupReport { deleted_paths }
+}
+
+/// Formats a clear, actionable stderr diagnostic preserving the exact substring
+/// `"missing CAS stub"` (required by existing tests), listing each missing `(path, digest)`,
+/// listing `cleanup.deleted_paths` when non-empty (e.g. `"removed N stale stub(s): ..."`),
+/// and advising the user to re-run the build (so Cargo recompiles only the missing crate(s))
+/// or increase Coordinator `cas_max_bytes`.
+pub fn format_evicted_stubs_error(
+    missing: &[(String, PathBuf)],
+    cleanup: &StaleStubCleanupReport,
+) -> String {
     let mut msg = String::from(
         "many-rusts: missing CAS stub artifact(s) — cannot proceed because one or more BwoB stubs are missing from Coordinator CAS:\n",
     );
@@ -921,10 +1032,24 @@ pub fn format_missing_stubs_error(missing: &[(String, PathBuf)]) -> String {
             msg.push_str(&format!("  - {} (digest {digest})\n", path.display()));
         }
     }
+    if !cleanup.deleted_paths.is_empty() {
+        msg.push_str(&format!(
+            "removed {} stale stub(s):\n",
+            cleanup.deleted_paths.len()
+        ));
+        for p in &cleanup.deleted_paths {
+            msg.push_str(&format!("  - {}\n", p.display()));
+        }
+    }
     msg.push_str(
-        "hint: run `cargo clean` (or rebuild affected dependencies) to regenerate missing artifacts",
+        "hint: re-run the build so Cargo recompiles only the missing crate(s), or increase Coordinator `cas_max_bytes`",
     );
     msg
+}
+
+/// Formats a clear, actionable stderr diagnostic naming missing CAS stub file(s) and digest(s).
+pub fn format_missing_stubs_error(missing: &[(String, PathBuf)]) -> String {
+    format_evicted_stubs_error(missing, &StaleStubCleanupReport::default())
 }
 
 async fn connect_running_daemon(config: &Config) -> Option<DaemonClient> {
@@ -1030,8 +1155,9 @@ fn is_rustdoc_fast_probe(args: &[String]) -> bool {
 /// daemon via the shared non-spawning helper `connect_running_daemon(config)` (NEVER calling
 /// `connect_or_spawn`), calls `hydrate_for_local_invocation(config, LocalInvocationKind::Rustdoc,
 /// args, cwd, &dag_store, daemon.as_ref())`:
-/// - on `Ok(LocalHydrationResult::MissingStubs { missing })`: prints
-///   `format_missing_stubs_error(&missing)` to stderr and returns `Ok(1)` (NEVER spawns `real_rustdoc`!).
+/// - on `Ok(LocalHydrationResult::MissingStubs { missing })`: cleans up stale stubs via
+///   `cleanup_stale_stubs(&missing, &dag_store)`, prints
+///   `format_evicted_stubs_error(&missing, &cleanup)` to stderr, and returns `Ok(1)` (NEVER spawns `real_rustdoc`!).
 /// - on `Err(err)`: prints a clear hydration error to stderr and returns `Ok(1)` (NEVER spawns `real_rustdoc`!).
 /// - on `Ok(LocalHydrationResult::Hydrated { .. })` (or fast probe / disabled): spawns real
 ///   `rustdoc` with inherited stdio/env and returns its exit code.
@@ -1055,7 +1181,8 @@ pub async fn run_rustdoc_wrapper(
         {
             Ok(LocalHydrationResult::Hydrated { .. }) => {}
             Ok(LocalHydrationResult::MissingStubs { missing }) => {
-                eprintln!("{}", format_missing_stubs_error(&missing));
+                let cleanup = cleanup_stale_stubs(&missing, &dag_store);
+                eprintln!("{}", format_evicted_stubs_error(&missing, &cleanup));
                 return Ok(1);
             }
             Err(err) => {
@@ -1179,7 +1306,9 @@ pub async fn run_hydrate(
             Ok(0)
         }
         LocalHydrationResult::MissingStubs { missing } => {
-            eprintln!("{}", format_missing_stubs_error(&missing));
+            let dag_store = DagStore::new(config.client_dag_dir());
+            let cleanup = cleanup_stale_stubs(&missing, &dag_store);
+            eprintln!("{}", format_evicted_stubs_error(&missing, &cleanup));
             Ok(1)
         }
     }
@@ -1735,7 +1864,10 @@ mod tests {
         let exact_top_mtime = fs::metadata(&top_stub).unwrap().modified().unwrap();
         let exact_nested_mtime = fs::metadata(&nested_stub).unwrap().modified().unwrap();
 
-        let mut config = Config::default();
+        let mut config = Config {
+            data_dir: Some(dir.path().join("data")),
+            ..Default::default()
+        };
         config.client.coordinator_url = coord_url;
         config.client.daemon_socket = Some(dir.path().join("no-daemon.sock"));
 
@@ -1753,14 +1885,14 @@ mod tests {
             exact_nested_mtime
         );
 
-        // 2. Missing CAS blob returns non-zero (1).
+        // 2. Missing CAS blob returns non-zero (1) and cleans up the stale stub.
         let missing_stub = deps_dir.join("libmissing.rlib");
         write_stub_with_mtime(&missing_stub, b"not-in-cas-bytes", false, None);
         let missing_code = run_hydrate(&config, Some(&target_dir), dir.path())
             .await
             .unwrap();
         assert_ne!(missing_code, 0);
-        assert!(read_stub_file(&missing_stub).unwrap().is_some());
+        assert!(!missing_stub.exists());
 
         // 3. Symlinked root directory resolves and hydrates stubs, while nested symlinks are ignored.
         let sym_target_dir = dir.path().join("sym-target");
@@ -1807,5 +1939,127 @@ mod tests {
             "--",
             "--help",
         ])));
+    }
+
+    #[test]
+    fn cleanup_stale_stubs_deletes_missing_batch_and_paired_siblings_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let dag = DagStore::new(dir.path().join("dag"));
+
+        // 1. Evicted .rlib stub + paired .rmeta stub via DagStore pair record.
+        let p1_rlib = deps.join("libone-111.rlib");
+        let p1_rmeta = deps.join("libone-111.rmeta");
+        let p1_rlib_stub = write_stub_with_mtime(&p1_rlib, b"one-rlib-v1", false, None);
+        let p1_rmeta_stub = write_stub_with_mtime(&p1_rmeta, b"one-rmeta-v1", false, None);
+        dag.record_bidirectional_pair(
+            "libone-111.rlib",
+            &p1_rlib_stub.digest,
+            "libone-111.rmeta",
+            &p1_rmeta_stub.digest,
+        )
+        .unwrap();
+
+        // 2. Evicted .rlib stub + paired .rmeta stub via stem matching (no DagStore pair record).
+        let p2_rlib = deps.join("libtwo-222.rlib");
+        let p2_rmeta = deps.join("libtwo-222.rmeta");
+        let p2_rlib_stub = write_stub_with_mtime(&p2_rlib, b"two-rlib-v1", false, None);
+        let _p2_rmeta_stub = write_stub_with_mtime(&p2_rmeta, b"two-rmeta-v1", false, None);
+
+        // 3. Already-hydrated real .rlib (plus a real .rmeta sibling) — must NEVER be deleted.
+        let p3_rlib = deps.join("libthree-333.rlib");
+        let p3_rmeta = deps.join("libthree-333.rmeta");
+        let p3_old_digest = blake3::hash(b"three-old-stub").to_hex().to_string();
+        write_real_file(&p3_rlib, b"real hydrated libthree payload bytes");
+        write_real_file(&p3_rmeta, b"real hydrated libthree rmeta bytes");
+
+        // 4. Stub whose digest was replaced by a newer build (plus a newer sibling .rmeta) —
+        // must NEVER be deleted or trigger stem-matching on its sibling!
+        let p4_rlib = deps.join("libfour-444.rlib");
+        let p4_rmeta = deps.join("libfour-444.rmeta");
+        let p4_old_digest = blake3::hash(b"four-old-stub").to_hex().to_string();
+        let p4_new_rlib_stub = write_stub_with_mtime(&p4_rlib, b"four-rlib-v2-rebuilt", false, None);
+        let p4_new_rmeta_stub =
+            write_stub_with_mtime(&p4_rmeta, b"four-rmeta-v2-rebuilt", false, None);
+
+        // 5. Evicted .rlib stub with a DagStore pair record whose sibling .rmeta was rebuilt with
+        // a NEW digest — must delete the evicted .rlib, and must NEVER fall through to stem
+        // matching to delete the rebuilt .rmeta!
+        let p5_rlib = deps.join("libfive-555.rlib");
+        let p5_rmeta = deps.join("libfive-555.rmeta");
+        let p5_rlib_stub = write_stub_with_mtime(&p5_rlib, b"five-rlib-v1", false, None);
+        let p5_old_rmeta_digest = blake3::hash(b"five-rmeta-v1").to_hex().to_string();
+        dag.record_rmeta_pair(&p5_rlib_stub.digest, "libfive-555.rmeta", &p5_old_rmeta_digest)
+            .unwrap();
+        let p5_new_rmeta_stub =
+            write_stub_with_mtime(&p5_rmeta, b"five-rmeta-v2-rebuilt", false, None);
+
+        // 6. Evicted .rmeta stub + paired .rlib stub via stem matching (no DagStore pair record).
+        let p6_rmeta = deps.join("libsix-666.rmeta");
+        let p6_rlib = deps.join("libsix-666.rlib");
+        let p6_rmeta_stub = write_stub_with_mtime(&p6_rmeta, b"six-rmeta-v1", false, None);
+        let _p6_rlib_stub = write_stub_with_mtime(&p6_rlib, b"six-rlib-v1", false, None);
+
+        let missing = vec![
+            (p1_rlib_stub.digest.clone(), p1_rlib.clone()),
+            (p2_rlib_stub.digest.clone(), p2_rlib.clone()),
+            (p3_old_digest, p3_rlib.clone()),
+            (p4_old_digest, p4_rlib.clone()),
+            (p5_rlib_stub.digest.clone(), p5_rlib.clone()),
+            (p6_rmeta_stub.digest.clone(), p6_rmeta.clone()),
+            ("deadbeef".repeat(8), PathBuf::new()),
+        ];
+
+        let report = cleanup_stale_stubs(&missing, &dag);
+
+        let mut expected_deleted = vec![
+            p1_rlib.clone(),
+            p1_rmeta.clone(),
+            p2_rlib.clone(),
+            p2_rmeta.clone(),
+            p5_rlib.clone(),
+            p6_rmeta.clone(),
+            p6_rlib.clone(),
+        ];
+        expected_deleted.sort();
+        assert_eq!(report.deleted_paths, expected_deleted);
+
+        // All stale stubs + paired siblings removed in one pass.
+        assert!(!p1_rlib.exists());
+        assert!(!p1_rmeta.exists());
+        assert!(!p2_rlib.exists());
+        assert!(!p2_rmeta.exists());
+        assert!(!p5_rlib.exists());
+        assert!(!p6_rmeta.exists());
+        assert!(!p6_rlib.exists());
+
+        // Real hydrated files and rebuilt stubs remain untouched.
+        assert!(p3_rlib.exists());
+        assert!(p3_rmeta.exists());
+        assert_eq!(
+            read_stub_file(&p4_rlib).unwrap().unwrap().digest,
+            p4_new_rlib_stub.digest
+        );
+        assert_eq!(
+            read_stub_file(&p4_rmeta).unwrap().unwrap().digest,
+            p4_new_rmeta_stub.digest
+        );
+        assert_eq!(
+            read_stub_file(&p5_rmeta).unwrap().unwrap().digest,
+            p5_new_rmeta_stub.digest
+        );
+
+        // Diagnostic preserves "missing CAS stub", lists deleted stubs, and mentions cas_max_bytes.
+        let diag = format_evicted_stubs_error(&missing, &report);
+        assert!(diag.contains("missing CAS stub"));
+        assert!(diag.contains("removed 7 stale stub(s):"));
+        assert!(diag.contains("cas_max_bytes"));
+        assert!(diag.contains(&p1_rlib_stub.digest));
+
+        // format_missing_stubs_error delegates cleanly without a "removed ..." section.
+        let compat_diag = format_missing_stubs_error(&missing);
+        assert!(compat_diag.contains("missing CAS stub"));
+        assert!(!compat_diag.contains("removed "));
     }
 }
