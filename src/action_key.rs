@@ -77,19 +77,22 @@ pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool {
     !is_test && !crate_types.is_empty() && crate_types.iter().all(|ct| *ct == "proc-macro")
 }
 
-/// Returns `true` when any manifest input is a host-loaded dynamic library
+/// Returns `true` when any `deps/` manifest input is a host-loaded dynamic library
 /// (`.so` or `.dylib`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
 pub fn request_requires_host_abi(req: &ExecuteRequest) -> bool {
     req.input_manifest.iter().any(|f| {
         f.kind == crate::proto::InputKind::Regular as i32
+            && f.canonical_path.starts_with("deps/")
             && (f.canonical_path.ends_with(".so") || f.canonical_path.ends_with(".dylib"))
     })
 }
 
-/// Returns `true` when any manifest input is a Linux `.so` requiring glibc version matching.
+/// Returns `true` when any `deps/` manifest input is a Linux `.so` requiring glibc version matching.
 pub fn request_needs_glibc(req: &ExecuteRequest) -> bool {
     req.input_manifest.iter().any(|f| {
-        f.kind == crate::proto::InputKind::Regular as i32 && f.canonical_path.ends_with(".so")
+        f.kind == crate::proto::InputKind::Regular as i32
+            && f.canonical_path.starts_with("deps/")
+            && f.canonical_path.ends_with(".so")
     })
 }
 
@@ -139,6 +142,22 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
         write_str(&mut h, &entry.symlink_target);
     }
 
+    if req.link_mode != crate::proto::LinkMode::None as i32 {
+        write_i32(&mut h, req.link_mode);
+        if req.link_mode == crate::proto::LinkMode::WorkerNativeLibc as i32 {
+            match &req.max_worker_glibc {
+                Some(g) => {
+                    write_bool(&mut h, true);
+                    write_u32(&mut h, g.major);
+                    write_u32(&mut h, g.minor);
+                }
+                None => {
+                    write_bool(&mut h, false);
+                }
+            }
+        }
+    }
+
     h.finalize().to_hex().to_string()
 }
 
@@ -156,18 +175,24 @@ fn is_off_value(v: &str) -> bool {
 }
 
 pub fn analyze_cgu_sharding(req: &ExecuteRequest) -> CguShardingAnalysis {
-    if !req.allow_cgu_sharding || !req.rustc_release.contains("-nightly") {
-        return CguShardingAnalysis {
-            eligible: false,
-            inject_lto_off: false,
-            explicit_codegen_units: None,
-        };
+    let ineligible = || CguShardingAnalysis {
+        eligible: false,
+        inject_lto_off: false,
+        explicit_codegen_units: None,
+    };
+
+    if !req.allow_cgu_sharding
+        || !req.rustc_release.contains("-nightly")
+        || req.link_mode != crate::proto::LinkMode::None as i32
+    {
+        return ineligible();
     }
 
     let mut opt_level = "0".to_string();
     let mut explicit_lto: Option<String> = None;
     let mut linker_plugin_lto = false;
     let mut has_save_temps = false;
+    let mut is_test = false;
     let mut explicit_codegen_units: Option<u32> = None;
     let mut crate_types: Vec<String> = Vec::new();
     let mut emit_kinds: Vec<String> = Vec::new();
@@ -214,6 +239,11 @@ pub fn analyze_cgu_sharding(req: &ExecuteRequest) -> CguShardingAnalysis {
         }
         if arg == "-O" {
             apply_codegen("opt-level=2");
+            i += 1;
+            continue;
+        }
+        if arg == "--test" {
+            is_test = true;
             i += 1;
             continue;
         }
@@ -293,18 +323,15 @@ pub fn analyze_cgu_sharding(req: &ExecuteRequest) -> CguShardingAnalysis {
     let codegen_units_ok = !matches!(explicit_codegen_units, Some(0 | 1));
     let lto_ok = explicit_lto.as_deref().is_none_or(is_off_value);
 
-    if !crate_type_ok
+    if is_test
+        || !crate_type_ok
         || !emit_ok
         || has_save_temps
         || linker_plugin_lto
         || !codegen_units_ok
         || !lto_ok
     {
-        return CguShardingAnalysis {
-            eligible: false,
-            inject_lto_off: false,
-            explicit_codegen_units: None,
-        };
+        return ineligible();
     }
 
     let opt_level_optimized = matches!(opt_level.as_str(), "1" | "2" | "3" | "s" | "z");
@@ -824,5 +851,147 @@ mod tests {
 
         assert_eq!(compute_action_key(&mutated), base_key);
         assert_eq!(compute_sharded_action_key(&mutated), base_sharded);
+    }
+
+    #[test]
+    fn host_abi_and_glibc_scoped_strictly_to_deps_prefix() {
+        let mut deps_req = sample_request();
+        deps_req.input_manifest.push(InputFile {
+            canonical_path: "deps/0/libfoo.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: "1".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert!(request_requires_host_abi(&deps_req));
+        assert!(request_needs_glibc(&deps_req));
+
+        let mut native_req = sample_request();
+        native_req.input_manifest.push(InputFile {
+            canonical_path: "native/0/libfoo.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: "2".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert!(!request_requires_host_abi(&native_req));
+        assert!(!request_needs_glibc(&native_req));
+
+        let mut sysroot_req = sample_request();
+        sysroot_req.input_manifest.push(InputFile {
+            canonical_path: "sysroot/lib/libc.so.6".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: true,
+            digest: "3".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert!(!request_requires_host_abi(&sysroot_req));
+        assert!(!request_needs_glibc(&sysroot_req));
+    }
+
+    #[test]
+    fn action_key_unchanged_for_link_mode_none_and_keys_worker_native_libc_max_glibc() {
+        let base_none = sample_request();
+        let base_none_key = compute_action_key(&base_none);
+
+        let mut none_with_glibc = sample_request();
+        none_with_glibc.min_worker_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 31,
+        });
+        none_with_glibc.max_worker_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 39,
+        });
+        assert_eq!(compute_action_key(&none_with_glibc), base_none_key);
+
+        let mut link_235 = sample_request();
+        link_235.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+        link_235.max_worker_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+        let key_235 = compute_action_key(&link_235);
+        assert_ne!(key_235, base_none_key);
+
+        let mut link_239 = link_235.clone();
+        link_239.max_worker_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 39,
+        });
+        let key_239 = compute_action_key(&link_239);
+        assert_ne!(key_235, key_239);
+        assert_ne!(key_239, base_none_key);
+
+        let mut link_no_max = link_235.clone();
+        link_no_max.max_worker_glibc = None;
+        assert_ne!(compute_action_key(&link_no_max), key_235);
+
+        // min_worker_glibc is a scheduler constraint, not part of ActionKey.
+        let mut link_235_with_min = link_235.clone();
+        link_235_with_min.min_worker_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 31,
+        });
+        assert_eq!(compute_action_key(&link_235_with_min), key_235);
+
+        // request_is_proc_macro detects both flag spellings and rejects --test / mixed crate types.
+        let mut pm_space = sample_request();
+        pm_space.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        assert!(request_is_proc_macro(&pm_space));
+
+        let mut pm_eq = sample_request();
+        pm_eq.normalized_args = vec![
+            "--crate-type=proc-macro".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        assert!(request_is_proc_macro(&pm_eq));
+
+        let mut pm_test = pm_space.clone();
+        pm_test.normalized_args.push("--test".to_string());
+        assert!(!request_is_proc_macro(&pm_test));
+
+        let mut pm_mixed = sample_request();
+        pm_mixed.normalized_args = vec![
+            "--crate-type=bin,proc-macro".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        assert!(!request_is_proc_macro(&pm_mixed));
+    }
+
+    #[test]
+    fn cgu_sharding_rejects_link_mode_nonzero_and_test_flag() {
+        let mut base = sample_request();
+        base.rustc_release = "1.101.0-nightly".to_string();
+        base.allow_cgu_sharding = true;
+        base.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-O".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        assert!(analyze_cgu_sharding(&base).eligible);
+        assert!(compute_sharded_action_key(&base).is_some());
+
+        let mut with_link_mode = base.clone();
+        with_link_mode.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+        assert!(!analyze_cgu_sharding(&with_link_mode).eligible);
+        assert_eq!(compute_sharded_action_key(&with_link_mode), None);
+
+        let mut with_test = base.clone();
+        with_test.normalized_args.push("--test".to_string());
+        assert!(!analyze_cgu_sharding(&with_test).eligible);
+        assert_eq!(compute_sharded_action_key(&with_test), None);
+
+        // `--test` after `--` is a pass-through test runner arg, not rustc `--test`.
+        let mut test_after_sep = base;
+        test_after_sep.normalized_args.push("--".to_string());
+        test_after_sep.normalized_args.push("--test".to_string());
+        assert!(analyze_cgu_sharding(&test_after_sep).eligible);
+        assert!(compute_sharded_action_key(&test_after_sep).is_some());
     }
 }
