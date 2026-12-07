@@ -123,8 +123,108 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DepFileInfo {
+    /// BLAKE3 digest of the real artifact bytes (embedded digest when `is_stub == true`).
+    pub digest: String,
+    /// Uncompressed byte length of the real artifact (embedded `size_bytes` when `is_stub == true`).
+    pub size_bytes: u64,
+    /// `true` when the on-disk file is a valid `MRSTUB01` pointer stub.
+    pub is_stub: bool,
+    /// Executable permission of the real artifact (embedded `is_executable` when `is_stub == true`).
+    pub is_executable: bool,
+    /// Optional glibc `(major, minor)` recorded on stubbed host `.so` artifacts.
+    pub linked_glibc: Option<(u32, u32)>,
+}
+
+fn stream_remaining_to_hasher(
+    file: &mut std::fs::File,
+    path: &Path,
+    hasher: &mut blake3::Hasher,
+    total_read: &mut u64,
+) -> anyhow::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        *total_read += n as u64;
+    }
+    Ok(())
+}
+
+fn inspect_open_dep_file(
+    file: &mut std::fs::File,
+    before_meta: &std::fs::Metadata,
+    path: &Path,
+) -> anyhow::Result<DepFileInfo> {
+    let mut hasher = blake3::Hasher::new();
+    let mut total_read = 0u64;
+
+    if before_meta.len() == crate::stub::STUB_FILE_LEN as u64 {
+        let cap = crate::stub::STUB_FILE_LEN + 1;
+        let mut buf = Vec::with_capacity(cap);
+        let mut chunk = vec![0u8; cap];
+        while buf.len() < cap {
+            let remaining = cap - buf.len();
+            let n = file
+                .read(&mut chunk[..remaining])
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        if buf.len() == crate::stub::STUB_FILE_LEN
+            && let Ok(stub) = crate::stub::decode_stub(&buf)
+        {
+            return Ok(DepFileInfo {
+                digest: stub.digest,
+                size_bytes: stub.size_bytes,
+                is_stub: true,
+                is_executable: stub.is_executable,
+                linked_glibc: stub.linked_glibc,
+            });
+        }
+
+        hasher.update(&buf);
+        total_read = buf.len() as u64;
+    }
+
+    stream_remaining_to_hasher(file, path, &mut hasher, &mut total_read)?;
+    Ok(DepFileInfo {
+        digest: hasher.finalize().to_hex().to_string(),
+        size_bytes: total_read,
+        is_stub: false,
+        is_executable: (before_meta.permissions().mode() & 0o111) != 0,
+        linked_glibc: None,
+    })
+}
+
+/// Inspects a dependency/target artifact without using a daemon cache.
+/// NEVER call this on `src/`, `out/`, or `native/` files — use raw hashing for those.
+pub fn inspect_dep_file_uncached(path: &Path) -> anyhow::Result<DepFileInfo> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let before_meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat open file {}", path.display()))?;
+    anyhow::ensure!(
+        before_meta.is_file(),
+        "cannot inspect non-regular file {}",
+        path.display()
+    );
+    inspect_open_dep_file(&mut file, &before_meta, path)
+}
+
 struct FileHashCacheInner {
     entries: LruMap<FileStatStamp, String>,
+    dep_entries: LruMap<FileStatStamp, DepFileInfo>,
     #[cfg(test)]
     hits: u64,
 }
@@ -139,6 +239,7 @@ impl FileHashCache {
         Self {
             inner: Mutex::new(FileHashCacheInner {
                 entries: LruMap::new(),
+                dep_entries: LruMap::new(),
                 #[cfg(test)]
                 hits: 0,
             }),
@@ -206,6 +307,57 @@ impl FileHashCache {
                 .insert(after_key, digest.clone(), self.max_entries);
         }
         Ok(digest)
+    }
+
+    pub fn inspect_dep_file(&self, path: &Path) -> anyhow::Result<DepFileInfo> {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("failed to stat {}", path.display()))?;
+        anyhow::ensure!(
+            meta.is_file(),
+            "cannot inspect non-regular file {}",
+            path.display()
+        );
+        let key = FileStatStamp::from_metadata(&meta);
+        let racy = is_racy_mtime(&meta);
+
+        if !racy {
+            let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
+            if let Some(info) = inner.dep_entries.get_mut(&key) {
+                let info = info.clone();
+                #[cfg(test)]
+                {
+                    inner.hits += 1;
+                }
+                return Ok(info);
+            }
+        }
+
+        let mut file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let before_meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat open file {}", path.display()))?;
+        anyhow::ensure!(
+            before_meta.is_file(),
+            "cannot inspect non-regular file {}",
+            path.display()
+        );
+        let before_key = FileStatStamp::from_metadata(&before_meta);
+
+        let info = inspect_open_dep_file(&mut file, &before_meta, path)?;
+
+        let after_meta = file
+            .metadata()
+            .with_context(|| format!("failed to stat open file {} after read", path.display()))?;
+        let after_key = FileStatStamp::from_metadata(&after_meta);
+
+        if before_key == after_key && !is_racy_mtime(&after_meta) {
+            let mut inner = self.inner.lock().expect("file hash cache mutex poisoned");
+            inner
+                .dep_entries
+                .insert(after_key, info.clone(), self.max_entries);
+        }
+        Ok(info)
     }
 
     pub fn len(&self) -> usize {
@@ -776,6 +928,76 @@ mod tests {
         assert_eq!(h4, h2);
         assert_eq!(cache.len(), 1);
         assert!(cache.hits() >= 1);
+    }
+
+    #[test]
+    fn inspect_dep_file_reads_stubs_while_hash_file_stays_raw() {
+        use crate::stub::{STUB_FILE_LEN, STUB_MAGIC, StubArtifactKind, StubMetadata, encode_stub, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub_path = dir.path().join("libhost_pm.so");
+        let real_payload = b"real compiled proc-macro shared library bytes";
+        let real_digest = blake3::hash(real_payload).to_hex().to_string();
+        let stub_meta = StubMetadata {
+            digest: real_digest.clone(),
+            size_bytes: 987_654,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::So,
+            linked_glibc: Some((2, 35)),
+        };
+        write_stub_atomic(&stub_path, &stub_meta).unwrap();
+        let raw_stub_bytes = encode_stub(&stub_meta).unwrap();
+        let raw_stub_digest = blake3::hash(&raw_stub_bytes).to_hex().to_string();
+
+        // Backdate stub mtime so FileHashCache populates dep_entries / entries.
+        let past = SystemTime::now() - Duration::from_secs(5);
+        OpenOptions::new()
+            .write(true)
+            .open(&stub_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let cache = FileHashCache::new(50_000);
+        let info1 = cache.inspect_dep_file(&stub_path).unwrap();
+        assert_eq!(
+            info1,
+            DepFileInfo {
+                digest: real_digest.clone(),
+                size_bytes: 987_654,
+                is_stub: true,
+                is_executable: true,
+                linked_glibc: Some((2, 35)),
+            }
+        );
+        assert_eq!(cache.hits(), 0);
+
+        // Second inspect_dep_file hits dep_entries cache.
+        let info2 = cache.inspect_dep_file(&stub_path).unwrap();
+        assert_eq!(info2, info1);
+        assert_eq!(cache.hits(), 1);
+
+        // Uncached inspection matches.
+        assert_eq!(inspect_dep_file_uncached(&stub_path).unwrap(), info1);
+
+        // Raw hash_file MUST ignore MRSTUB01 and hash the 108 bytes on disk directly.
+        let raw_hash = cache.hash_file(&stub_path).unwrap();
+        assert_eq!(raw_hash, raw_stub_digest);
+        assert_ne!(raw_hash, real_digest);
+
+        // A 108-byte source/artifact starting with MRSTUB01 but invalid checksum is treated as raw.
+        let fake_stub_path = dir.path().join("fake_108.rlib");
+        let mut fake_bytes = [b'x'; STUB_FILE_LEN];
+        fake_bytes[..8].copy_from_slice(STUB_MAGIC);
+        std::fs::write(&fake_stub_path, fake_bytes).unwrap();
+        let fake_info = cache.inspect_dep_file(&fake_stub_path).unwrap();
+        assert!(!fake_info.is_stub);
+        assert_eq!(fake_info.size_bytes, STUB_FILE_LEN as u64);
+        assert_eq!(
+            fake_info.digest,
+            blake3::hash(&fake_bytes).to_hex().to_string()
+        );
+        assert_eq!(fake_info.linked_glibc, None);
     }
 
     #[tokio::test]
