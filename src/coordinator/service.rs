@@ -123,11 +123,15 @@ fn collect_inline_outputs_blocking(
     outputs: &[OutputFile],
     mut preloaded: HashMap<String, Vec<u8>>,
     skip_digests: &HashSet<String>,
+    omit_stub_eligible: bool,
 ) -> Vec<InlineBlob> {
     let mut seen = HashSet::with_capacity(outputs.len());
     let mut running_total = 0usize;
     let mut inline_blobs = Vec::new();
     for out in outputs {
+        if omit_stub_eligible && crate::stub::is_stub_eligible_output(&out.rel_path) {
+            continue;
+        }
         if out.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
             continue;
         }
@@ -231,6 +235,7 @@ async fn send_accepted_event(
 async fn try_lookup_single_key(
     state: &CoordinatorState,
     key: &str,
+    omit_output_blobs: bool,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
     let Some(result) = state.action_cache.get(key)? else {
         return Ok(None);
@@ -247,6 +252,7 @@ async fn try_lookup_single_key(
                     &outputs,
                     HashMap::new(),
                     &HashSet::new(),
+                    omit_output_blobs,
                 )
             })
             .await
@@ -264,15 +270,16 @@ async fn lookup_action_cache_entry(
     state: &CoordinatorState,
     primary_key: &str,
     secondary_key: Option<&str>,
+    omit_output_blobs: bool,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
-    if let Some(hit) = try_lookup_single_key(state, primary_key).await? {
+    if let Some(hit) = try_lookup_single_key(state, primary_key, omit_output_blobs).await? {
         state.record_cache_hit();
         return Ok(Some(hit));
     }
     if let Some(sec) = secondary_key
         && !sec.is_empty()
         && sec != primary_key
-        && let Some(hit) = try_lookup_single_key(state, sec).await?
+        && let Some(hit) = try_lookup_single_key(state, sec, omit_output_blobs).await?
     {
         state.record_cache_hit();
         return Ok(Some(hit));
@@ -903,6 +910,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &self.state,
             &req.action_key,
             req.secondary_action_key.as_deref(),
+            req.omit_output_blobs,
         )
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -1294,6 +1302,7 @@ async fn run_execute_shards_task(
                                         &shard_files_for_inline,
                                         verified_bytes,
                                         &HashSet::new(),
+                                        false,
                                     )
                                 })
                                 .await
@@ -1433,6 +1442,7 @@ async fn handle_w0_terminal_event(
     state: &CoordinatorState,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     no_cache: bool,
+    omit_output_blobs: bool,
     action_key: &str,
     secondary_key: Option<&str>,
     inject_lto_off: bool,
@@ -1517,6 +1527,7 @@ async fn handle_w0_terminal_event(
                     &outputs,
                     verified_inline_map,
                     &HashSet::new(),
+                    omit_output_blobs,
                 )
             })
             .await
@@ -1771,6 +1782,7 @@ async fn run_sharded_attempt(
                                         &shard_files_for_inline,
                                         verified_bytes,
                                         &HashSet::new(),
+                                        false,
                                     )
                                 })
                                 .await
@@ -1800,6 +1812,7 @@ async fn run_sharded_attempt(
                                             state,
                                             tx,
                                             req.no_cache,
+                                            req.omit_output_blobs,
                                             action_key,
                                             secondary_key,
                                             inject_lto_off,
@@ -1894,6 +1907,7 @@ async fn run_sharded_attempt(
                     state,
                     tx,
                     req.no_cache,
+                    req.omit_output_blobs,
                     action_key,
                     secondary_key,
                     inject_lto_off,
@@ -1918,7 +1932,14 @@ async fn run_execute_task(
     let secondary_key = compute_sharded_action_key(&req);
 
     if !req.no_cache {
-        match lookup_action_cache_entry(&state, &action_key, secondary_key.as_deref()).await {
+        match lookup_action_cache_entry(
+            &state,
+            &action_key,
+            secondary_key.as_deref(),
+            req.omit_output_blobs,
+        )
+        .await
+        {
             Ok(Some((cached, inline_blobs))) => {
                 let _ = send_completed_event(&tx, cached, inline_blobs, 0, false).await;
                 return;
@@ -2195,6 +2216,8 @@ async fn run_execute_task(
                         tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata has invalid digest");
                         continue;
                     }
+                    let omit_this_inline = req.omit_output_blobs
+                        && crate::stub::is_stub_eligible_output(&meta.rel_path);
                     let mut out_inline: Vec<InlineBlob> = Vec::new();
                     if let Some(inline) = pm.inline_blob {
                         if inline.digest != meta.digest {
@@ -2234,7 +2257,9 @@ async fn run_execute_task(
                                     if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
                                         state.hot_cache.insert(meta.digest.clone(), chunks);
                                     }
-                                    out_inline.push(blob);
+                                    if !omit_this_inline {
+                                        out_inline.push(blob);
+                                    }
                                 }
                             }
                             Ok(Err(err)) => {
@@ -2255,7 +2280,9 @@ async fn run_execute_task(
                                 continue;
                             }
                         }
-                        if meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+                        if !omit_this_inline
+                            && meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
+                        {
                             let cached_inline = if state
                                 .cas
                                 .touch_if_present(&CasBlobKey::new(meta.digest.clone(), false))
@@ -2376,6 +2403,7 @@ async fn run_execute_task(
                                 let cas = Arc::clone(&state.cas);
                                 let hot_cache = Arc::clone(&state.hot_cache);
                                 let outputs = result.outputs.clone();
+                                let omit_output_blobs = req.omit_output_blobs;
                                 let out_inline_blobs = tokio::task::spawn_blocking(move || {
                                     collect_inline_outputs_blocking(
                                         cas,
@@ -2383,6 +2411,7 @@ async fn run_execute_task(
                                         &outputs,
                                         verified_inline_map,
                                         &pipelined_inlined_digests,
+                                        omit_output_blobs,
                                     )
                                 })
                                 .await
@@ -4359,6 +4388,252 @@ mod tests {
         .unwrap();
         assert_eq!(comp_rlib_digest, rlib_digest);
         assert_eq!(comp_rlib_bytes, rlib_bytes);
+    }
+
+    #[tokio::test]
+    async fn omit_output_blobs_omits_stub_eligible_but_inlines_dep_info_on_execute_and_cache() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-bwob-omit",
+            2,
+            4.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let mut req = sample_execute_request(Vec::new(), None);
+        req.omit_output_blobs = true;
+        let action_key = compute_action_key(&req);
+
+        let mut exec_stream = exec.execute(req.clone()).await.unwrap().into_inner();
+        let assign = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let rmeta_bytes = b"bwob-pipelined-rmeta-bytes-".repeat(64);
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__many_rusts__/emit/libbwob.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "libbwob.rmeta".to_string(),
+                        digest: rmeta_digest.clone(),
+                        size_bytes: rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: json_line.clone(),
+                    inline_blob: Some(encode_inline_blob(
+                        rmeta_digest.clone(),
+                        rmeta_bytes.clone(),
+                    )),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+
+        let mut got_pipelined = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), exec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    got_pipelined = Some((pm, ev.inline_blobs));
+                    break;
+                }
+                other => panic!("expected PipelinedMetadata before Completed, got {other:?}"),
+            }
+        }
+        let (pm, pm_blobs) = got_pipelined.expect("expected PipelinedMetadata event");
+        let pm_meta = pm.metadata.unwrap();
+        assert_eq!(pm_meta.rel_path, "libbwob.rmeta");
+        assert_eq!(pm_meta.digest, rmeta_digest);
+        assert_eq!(pm_meta.size_bytes, rmeta_bytes.len() as u64);
+        assert_eq!(pm.json_artifact_line, json_line);
+        assert!(
+            pm_blobs.is_empty(),
+            "omit_output_blobs=true must omit stub-eligible .rmeta inline blob from PipelinedMetadata"
+        );
+        // Metadata must still be ingested into CAS and hot_cache for non-BwoB cache hits.
+        assert_eq!(
+            coord
+                .state
+                .cas
+                .read_bytes(&CasBlobKey::new(rmeta_digest.clone(), false))
+                .unwrap(),
+            rmeta_bytes
+        );
+        assert!(coord.state.hot_cache.get(&rmeta_digest).is_some());
+
+        let rlib_bytes = b"bwob-final-rlib-bytes".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let dep_bytes = b"/__many_rusts__/emit/libbwob.rlib: src/lib.rs\n".to_vec();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: json_line,
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libbwob.rmeta".to_string(),
+                            digest: rmeta_digest.clone(),
+                            size_bytes: rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libbwob.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libbwob.d".to_string(),
+                            digest: dep_digest.clone(),
+                            size_bytes: dep_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                }),
+                duration_ms: 5,
+                inline_outputs: vec![
+                    encode_inline_blob(rlib_digest.clone(), rlib_bytes.clone()),
+                    encode_inline_blob(dep_digest.clone(), dep_bytes.clone()),
+                ],
+            })),
+        })
+        .await
+        .unwrap();
+
+        let mut completed_ev = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), exec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                completed_ev = Some(ev);
+                break;
+            }
+        }
+        let completed_ev = completed_ev.expect("expected Completed event");
+        let res = match completed_ev.event {
+            Some(execute_event::Event::Completed(res)) => res,
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.outputs.len(), 3);
+        assert_eq!(completed_ev.inline_blobs.len(), 1);
+        let (comp_dep_digest, comp_dep_bytes) = decode_inline_blob(
+            completed_ev.inline_blobs[0].clone(),
+            MAX_INLINE_OUTPUT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(comp_dep_digest, dep_digest);
+        assert_eq!(comp_dep_bytes, dep_bytes);
+
+        // All outputs must be stored in Coordinator CAS and Action Cache.
+        assert_eq!(
+            coord
+                .state
+                .cas
+                .read_bytes(&CasBlobKey::new(rlib_digest.clone(), false))
+                .unwrap(),
+            rlib_bytes
+        );
+        assert_eq!(
+            coord
+                .state
+                .cas
+                .read_bytes(&CasBlobKey::new(dep_digest.clone(), false))
+                .unwrap(),
+            dep_bytes
+        );
+        assert!(coord.state.action_cache.get(&action_key).unwrap().is_some());
+
+        // GetActionResult with omit_output_blobs = true returns ONLY .d inline blob.
+        let gar_omit = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: action_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar_omit.hit);
+        assert_eq!(gar_omit.result.as_ref().unwrap().outputs.len(), 3);
+        assert_eq!(gar_omit.inline_blobs.len(), 1);
+        let (gar_omit_digest, gar_omit_bytes) = decode_inline_blob(
+            gar_omit.inline_blobs[0].clone(),
+            MAX_INLINE_OUTPUT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(gar_omit_digest, dep_digest);
+        assert_eq!(gar_omit_bytes, dep_bytes);
+
+        // GetActionResult with omit_output_blobs = false on the exact same action_key returns all 3 blobs.
+        let gar_full = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: action_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar_full.hit);
+        assert_eq!(gar_full.inline_blobs.len(), 3);
+        let mut full_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+        for blob in gar_full.inline_blobs {
+            let (d, bytes) = decode_inline_blob(blob, MAX_INLINE_OUTPUT_TOTAL_BYTES).unwrap();
+            full_blobs.insert(d, bytes);
+        }
+        assert_eq!(full_blobs.get(&rmeta_digest), Some(&rmeta_bytes));
+        assert_eq!(full_blobs.get(&rlib_digest), Some(&rlib_bytes));
+        assert_eq!(full_blobs.get(&dep_digest), Some(&dep_bytes));
+
+        // Second Execute with omit_output_blobs = true and no_cache = false hits Action Cache directly.
+        req.no_cache = false;
+        let mut cached_stream = exec.execute(req).await.unwrap().into_inner();
+        let cached_ev = tokio::time::timeout(Duration::from_secs(2), cached_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected cached Completed event");
+        assert!(matches!(
+            cached_ev.event,
+            Some(execute_event::Event::Completed(ref r)) if r.exit_code == 0 && r.outputs.len() == 3
+        ));
+        assert_eq!(cached_ev.inline_blobs.len(), 1);
+        let (cached_dep_digest, cached_dep_bytes) = decode_inline_blob(
+            cached_ev.inline_blobs[0].clone(),
+            MAX_INLINE_OUTPUT_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(cached_dep_digest, dep_digest);
+        assert_eq!(cached_dep_bytes, dep_bytes);
     }
 
     #[tokio::test]
