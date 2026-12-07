@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -12,20 +12,23 @@ use uuid::Uuid;
 
 use crate::action_key::request_requires_host_abi;
 use crate::cas::{
-    CasBlobKey, CasStore, PinGuard, decode_inline_blob, decompress_chunk, encode_blob_chunks,
+    CasBlobKey, CasStore, CasWriter, PinGuard, decode_inline_blob, decompress_chunk,
+    encode_blob_chunks,
 };
 use crate::config::Config;
 use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    CANONICAL_PREFIX, DeliverShardObjects, DownloadBlobRequest, ExecuteRequest,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind,
-    JobCompleted, JobExecutionError, JobPipelinedMetadata, MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted,
-    ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister,
-    WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
+    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BlobChunk, CANONICAL_PREFIX,
+    DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
+    JobPipelinedMetadata, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
+    ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
 };
+use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
     cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
@@ -41,6 +44,7 @@ use crate::worker::toolchain::{
     DiscoveredToolchain, detect_glibc_version, discover_toolchains, install_toolchain_blocking,
     merge_toolchain_into, try_install_rustc_dev_component,
 };
+use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
 
 struct ActiveJobGuard {
     counter: Arc<AtomicU32>,
@@ -61,15 +65,19 @@ impl Drop for ActiveJobGuard {
 
 const WORKER_CAS_POOL_SIZE: usize = 4;
 const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 16;
+const BATCH_DOWNLOAD_MAX_DIGESTS: usize = 64;
 
-type InFlightDownloadMap =
-    Arc<Mutex<HashMap<CasBlobKey, tokio::sync::watch::Receiver<Option<Result<(), String>>>>>>;
+type DownloadWatchRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+type InFlightDownloadMap = Arc<Mutex<HashMap<CasBlobKey, DownloadWatchRx>>>;
+type InFlightTreeDownloadMap = Arc<Mutex<HashMap<String, DownloadWatchRx>>>;
 
 pub(crate) struct WorkerCasPool {
     clients: Vec<CasServiceClient<Channel>>,
     next_idx: AtomicUsize,
     download_sem: Arc<Semaphore>,
     in_flight_downloads: InFlightDownloadMap,
+    in_flight_tree_downloads: InFlightTreeDownloadMap,
+    batch_download_supported: AtomicBool,
 }
 
 impl WorkerCasPool {
@@ -88,6 +96,8 @@ impl WorkerCasPool {
             next_idx: AtomicUsize::new(0),
             download_sem: Arc::new(Semaphore::new(MAX_WORKER_CONCURRENT_CAS_DOWNLOADS)),
             in_flight_downloads: Arc::new(Mutex::new(HashMap::new())),
+            in_flight_tree_downloads: Arc::new(Mutex::new(HashMap::new())),
+            batch_download_supported: AtomicBool::new(true),
         }
     }
 
@@ -903,7 +913,7 @@ pub async fn run_worker_with_shutdown(
                 auto_install_toolchains: config.worker.auto_install_toolchains,
                 speed_score: load_speed_score(&speed_score),
                 rtt_ms: 0.0,
-                supports_tree_bundles: false,
+                supports_tree_bundles: true,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -1989,7 +1999,13 @@ async fn run_assigned_job(
     let pull_res = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => None,
-        res = pull_missing_inputs_with_pool(&cas_pool, &sandbox_mgr.cas, &req.input_manifest, &req.inline_inputs) => Some(res),
+        res = pull_missing_inputs_with_pool(
+            &cas_pool,
+            &sandbox_mgr.cas,
+            &sandbox_mgr.tree_cache,
+            &req.input_manifest,
+            &req.inline_inputs,
+        ) => Some(res),
     };
     let input_pins = match pull_res {
         None => {
@@ -2503,6 +2519,81 @@ impl Drop for InFlightDownloadGuard {
     }
 }
 
+struct InFlightTreeDownloadGuard {
+    map: InFlightTreeDownloadMap,
+    digest: String,
+    tx: Option<tokio::sync::watch::Sender<Option<Result<(), String>>>>,
+}
+
+impl InFlightTreeDownloadGuard {
+    fn complete(mut self, res: Result<(), String>) {
+        {
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&self.digest);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+
+impl Drop for InFlightTreeDownloadGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = self
+                    .map
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&self.digest);
+            }
+            let _ = tx.send(Some(Err("download task aborted".to_string())));
+        }
+    }
+}
+
+struct OwnedDigestTarget {
+    digest: String,
+    regular_guards: Vec<(CasBlobKey, InFlightDownloadGuard)>,
+    tree_guard: Option<InFlightTreeDownloadGuard>,
+}
+
+impl OwnedDigestTarget {
+    fn complete_all(self, res: Result<(), String>) {
+        for (_key, guard) in self.regular_guards {
+            guard.complete(res.clone());
+        }
+        if let Some(guard) = self.tree_guard {
+            guard.complete(res);
+        }
+    }
+}
+
+enum BatchBlobSink {
+    SingleWriter(Box<CasWriter>),
+    MultiWriters(Vec<CasWriter>),
+    TreeBuffer { buf: Vec<u8> },
+}
+
+struct InlineIngestSummary {
+    regular_pins: Vec<PinGuard>,
+    tree_pins: Vec<TreePinGuard>,
+    missing_regular: Vec<CasBlobKey>,
+    missing_trees: Vec<String>,
+    ingested_regular: bool,
+}
+
+struct ActiveBatchBlob {
+    target: OwnedDigestTarget,
+    expected_total: u64,
+    expected_offset: u64,
+    chunk_idx: usize,
+    sink: BatchBlobSink,
+}
+
 async fn ensure_blob_in_cas_singleflight(
     cas_pool: &Arc<WorkerCasPool>,
     cas: &Arc<CasStore>,
@@ -2575,37 +2666,57 @@ async fn ensure_blob_in_cas_singleflight(
 async fn pull_missing_inputs(
     cas_client: &CasServiceClient<Channel>,
     cas: &Arc<CasStore>,
+    tree_cache: &Arc<WorkerTreeCache>,
     manifest: &[InputFile],
     inline_inputs: &[InlineBlob],
-) -> anyhow::Result<Vec<PinGuard>> {
+) -> anyhow::Result<(Vec<PinGuard>, Vec<TreePinGuard>)> {
     let pool = Arc::new(WorkerCasPool::from_single(cas_client.clone()));
-    pull_missing_inputs_with_pool(&pool, cas, manifest, inline_inputs).await
+    pull_missing_inputs_with_pool(&pool, cas, tree_cache, manifest, inline_inputs).await
 }
 
 async fn pull_missing_inputs_with_pool(
     cas_pool: &Arc<WorkerCasPool>,
     cas: &Arc<CasStore>,
+    tree_cache: &Arc<WorkerTreeCache>,
     manifest: &[InputFile],
     inline_inputs: &[InlineBlob],
-) -> anyhow::Result<Vec<PinGuard>> {
-    let mut seen = HashSet::new();
+) -> anyhow::Result<(Vec<PinGuard>, Vec<TreePinGuard>)> {
+    let mut seen_regular = HashSet::new();
     let mut keys = Vec::new();
+    let mut seen_trees = HashSet::new();
+    let mut tree_digests = Vec::new();
     for entry in manifest {
         let kind = InputKind::try_from(entry.kind)
             .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
-        if kind == InputKind::Regular {
-            CasStore::validate_digest(&entry.digest)?;
-            let key = CasBlobKey::new(&entry.digest, entry.is_executable);
-            if seen.insert(key.clone()) {
-                keys.push(key);
+        match kind {
+            InputKind::Regular => {
+                CasStore::validate_digest(&entry.digest)?;
+                let key = CasBlobKey::new(&entry.digest, entry.is_executable);
+                if seen_regular.insert(key.clone()) {
+                    keys.push(key);
+                }
             }
+            InputKind::TreeBundle => {
+                CasStore::validate_digest(&entry.digest)?;
+                if seen_trees.insert(entry.digest.clone()) {
+                    tree_digests.push(entry.digest.clone());
+                }
+            }
+            InputKind::Symlink => {}
         }
     }
 
-    let (mut pins, missing_keys) = if !inline_inputs.is_empty() {
+    let InlineIngestSummary {
+        mut regular_pins,
+        mut tree_pins,
+        missing_regular,
+        missing_trees,
+        ingested_regular,
+    } = if !inline_inputs.is_empty() {
         let cas_clone = Arc::clone(cas);
+        let tree_cache_clone = Arc::clone(tree_cache);
         let inline_owned = inline_inputs.to_vec();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<PinGuard>, Vec<CasBlobKey>)> {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<InlineIngestSummary> {
             let mut inline_map: HashMap<String, Vec<u8>> =
                 HashMap::with_capacity(inline_owned.len());
             for blob in inline_owned {
@@ -2615,6 +2726,7 @@ async fn pull_missing_inputs_with_pool(
 
             let mut pins = Vec::with_capacity(keys.len());
             let mut missing_keys = Vec::new();
+            let mut ingested_reg = false;
             for key in keys {
                 if let Some(data) = inline_map.get(&key.digest) {
                     let pin = match cas_clone.pin(&key, CAS_PIN_GRACE) {
@@ -2626,6 +2738,7 @@ async fn pull_missing_inputs_with_pool(
                                 data,
                                 CAS_PIN_GRACE,
                             )?;
+                            ingested_reg = true;
                             cas_clone.pin(&key, CAS_PIN_GRACE)?
                         }
                     };
@@ -2637,7 +2750,36 @@ async fn pull_missing_inputs_with_pool(
                     }
                 }
             }
-            Ok((pins, missing_keys))
+
+            let mut t_pins = Vec::with_capacity(tree_digests.len());
+            let mut missing_t = Vec::new();
+            for digest in tree_digests {
+                if let Some(data) = inline_map.get(&digest) {
+                    let pin = match tree_cache_clone.pin(&digest, CAS_PIN_GRACE) {
+                        Ok(pin) => pin,
+                        Err(_) => tree_cache_clone.put_bundle(
+                            &digest,
+                            data,
+                            CAS_PIN_GRACE,
+                            &cas_clone,
+                        )?,
+                    };
+                    t_pins.push(pin);
+                } else {
+                    match tree_cache_clone.pin(&digest, CAS_PIN_GRACE) {
+                        Ok(pin) => t_pins.push(pin),
+                        Err(_) => missing_t.push(digest),
+                    }
+                }
+            }
+
+            Ok(InlineIngestSummary {
+                regular_pins: pins,
+                tree_pins: t_pins,
+                missing_regular: missing_keys,
+                missing_trees: missing_t,
+                ingested_regular: ingested_reg,
+            })
         })
         .await
         .map_err(|e| anyhow::anyhow!("inline input ingest task failed: {e}"))??
@@ -2650,32 +2792,804 @@ async fn pull_missing_inputs_with_pool(
                 Err(_) => missing_keys.push(key),
             }
         }
-        (pins, missing_keys)
+        let mut t_pins = Vec::with_capacity(tree_digests.len());
+        let mut missing_t = Vec::new();
+        for digest in tree_digests {
+            match tree_cache.pin(&digest, CAS_PIN_GRACE) {
+                Ok(pin) => t_pins.push(pin),
+                Err(_) => missing_t.push(digest),
+            }
+        }
+        InlineIngestSummary {
+            regular_pins: pins,
+            tree_pins: t_pins,
+            missing_regular: missing_keys,
+            missing_trees: missing_t,
+            ingested_regular: false,
+        }
     };
 
-    let mut join_set: JoinSet<anyhow::Result<PinGuard>> = JoinSet::new();
-    for key in missing_keys {
-        while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
-            let pin = join_set
-                .join_next()
-                .await
-                .expect("join_set non-empty")
-                .map_err(|e| anyhow::anyhow!("input download task failed: {e}"))??;
-            pins.push(pin);
+    let had_missing_regular = !missing_regular.is_empty();
+
+    // Register singleflight guards sequentially (never holding both locks simultaneously).
+    let mut regular_waiters: Vec<(CasBlobKey, DownloadWatchRx)> = Vec::new();
+    let mut owned_regular: Vec<(CasBlobKey, InFlightDownloadGuard)> = Vec::new();
+    if !missing_regular.is_empty() {
+        let mut map = cas_pool
+            .in_flight_downloads
+            .lock()
+            .expect("in_flight_downloads mutex poisoned");
+        for key in missing_regular {
+            if let Ok(pin) = cas.pin(&key, CAS_PIN_GRACE) {
+                regular_pins.push(pin);
+                continue;
+            }
+            if let Some(existing_rx) = map.get(&key) {
+                regular_waiters.push((key, existing_rx.clone()));
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel::<Option<Result<(), String>>>(None);
+                map.insert(key.clone(), rx.clone());
+                owned_regular.push((
+                    key.clone(),
+                    InFlightDownloadGuard {
+                        map: Arc::clone(&cas_pool.in_flight_downloads),
+                        key: key.clone(),
+                        tx: Some(tx),
+                    },
+                ));
+                regular_waiters.push((key, rx));
+            }
         }
-        let pool = Arc::clone(cas_pool);
+    }
+
+    let mut tree_waiters: Vec<(String, DownloadWatchRx)> = Vec::new();
+    let mut owned_trees: Vec<(String, InFlightTreeDownloadGuard)> = Vec::new();
+    if !missing_trees.is_empty() {
+        let mut map = cas_pool
+            .in_flight_tree_downloads
+            .lock()
+            .expect("in_flight_tree_downloads mutex poisoned");
+        for digest in missing_trees {
+            if let Ok(pin) = tree_cache.pin(&digest, CAS_PIN_GRACE) {
+                tree_pins.push(pin);
+                continue;
+            }
+            if let Some(existing_rx) = map.get(&digest) {
+                tree_waiters.push((digest, existing_rx.clone()));
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel::<Option<Result<(), String>>>(None);
+                map.insert(digest.clone(), rx.clone());
+                owned_trees.push((
+                    digest.clone(),
+                    InFlightTreeDownloadGuard {
+                        map: Arc::clone(&cas_pool.in_flight_tree_downloads),
+                        digest: digest.clone(),
+                        tx: Some(tx),
+                    },
+                ));
+                tree_waiters.push((digest, rx));
+            }
+        }
+    }
+
+    // Group owned regular & tree guards by unique digest and chunk into batches of up to 64.
+    if !owned_regular.is_empty() || !owned_trees.is_empty() {
+        let mut target_idx_by_digest: HashMap<String, usize> = HashMap::new();
+        let mut targets: Vec<OwnedDigestTarget> = Vec::new();
+
+        for (key, guard) in owned_regular {
+            let idx = *target_idx_by_digest
+                .entry(key.digest.clone())
+                .or_insert_with(|| {
+                    let i = targets.len();
+                    targets.push(OwnedDigestTarget {
+                        digest: key.digest.clone(),
+                        regular_guards: Vec::new(),
+                        tree_guard: None,
+                    });
+                    i
+                });
+            targets[idx].regular_guards.push((key, guard));
+        }
+
+        for (digest, guard) in owned_trees {
+            let idx = *target_idx_by_digest
+                .entry(digest.clone())
+                .or_insert_with(|| {
+                    let i = targets.len();
+                    targets.push(OwnedDigestTarget {
+                        digest: digest.clone(),
+                        regular_guards: Vec::new(),
+                        tree_guard: None,
+                    });
+                    i
+                });
+            targets[idx].tree_guard = Some(guard);
+        }
+
+        while !targets.is_empty() {
+            let take = targets.len().min(BATCH_DOWNLOAD_MAX_DIGESTS);
+            let batch: Vec<OwnedDigestTarget> = targets.drain(..take).collect();
+            let pool_clone = Arc::clone(cas_pool);
+            let cas_clone = Arc::clone(cas);
+            let tree_cache_clone = Arc::clone(tree_cache);
+            tokio::spawn(async move {
+                let Ok(_permit) = pool_clone.download_sem.clone().acquire_owned().await else {
+                    for target in batch {
+                        target.complete_all(Err("worker CAS download semaphore closed".to_string()));
+                    }
+                    return;
+                };
+
+                // Complete any targets that were concurrently populated while waiting for a permit.
+                let mut remaining_batch = Vec::with_capacity(batch.len());
+                for mut target in batch {
+                    let mut still_needed_reg = Vec::with_capacity(target.regular_guards.len());
+                    for (key, guard) in target.regular_guards {
+                        if let Ok(_pin) = cas_clone.pin(&key, CAS_PIN_GRACE) {
+                            guard.complete(Ok(()));
+                        } else {
+                            still_needed_reg.push((key, guard));
+                        }
+                    }
+                    target.regular_guards = still_needed_reg;
+                    if let Some(tg) = target.tree_guard.take() {
+                        if let Ok(_pin) = tree_cache_clone.pin(&target.digest, CAS_PIN_GRACE) {
+                            tg.complete(Ok(()));
+                        } else {
+                            target.tree_guard = Some(tg);
+                        }
+                    }
+                    if !target.regular_guards.is_empty() || target.tree_guard.is_some() {
+                        remaining_batch.push(target);
+                    }
+                }
+
+                if remaining_batch.is_empty() {
+                    return;
+                }
+
+                if pool_clone.batch_download_supported.load(Ordering::Relaxed) {
+                    run_batch_download_or_fallback(
+                        &pool_clone,
+                        &cas_clone,
+                        &tree_cache_clone,
+                        remaining_batch,
+                    )
+                    .await;
+                } else {
+                    download_targets_individually(
+                        &pool_clone,
+                        &cas_clone,
+                        &tree_cache_clone,
+                        remaining_batch,
+                    )
+                    .await;
+                }
+            });
+        }
+    }
+
+    for (key, mut rx) in regular_waiters {
+        loop {
+            if let Some(ref outcome) = *rx.borrow_and_update() {
+                match outcome {
+                    Ok(()) => {
+                        regular_pins.push(cas.pin(&key, CAS_PIN_GRACE)?);
+                        break;
+                    }
+                    Err(msg) => anyhow::bail!("{msg}"),
+                }
+            }
+            if rx.changed().await.is_err() {
+                anyhow::bail!(
+                    "singleflight download channel closed unexpectedly for {}",
+                    key.digest
+                );
+            }
+        }
+    }
+
+    for (digest, mut rx) in tree_waiters {
+        loop {
+            if let Some(ref outcome) = *rx.borrow_and_update() {
+                match outcome {
+                    Ok(()) => {
+                        tree_pins.push(tree_cache.pin(&digest, CAS_PIN_GRACE)?);
+                        break;
+                    }
+                    Err(msg) => anyhow::bail!("{msg}"),
+                }
+            }
+            if rx.changed().await.is_err() {
+                anyhow::bail!(
+                    "singleflight tree download channel closed unexpectedly for {digest}"
+                );
+            }
+        }
+    }
+
+    if ingested_regular || had_missing_regular {
+        let tree_cache_clone = Arc::clone(tree_cache);
         let cas_clone = Arc::clone(cas);
-        join_set.spawn(async move {
-            ensure_blob_in_cas_singleflight(&pool, &cas_clone, &key).await
-        });
+        tokio::task::spawn_blocking(move || tree_cache_clone.evict_if_needed(&cas_clone))
+            .await
+            .map_err(|e| anyhow::anyhow!("tree cache eviction task failed: {e}"))?;
     }
 
-    while let Some(joined) = join_set.join_next().await {
-        let pin = joined.map_err(|e| anyhow::anyhow!("input download task failed: {e}"))??;
-        pins.push(pin);
-    }
+    Ok((regular_pins, tree_pins))
+}
 
-    Ok(pins)
+fn fail_batch_targets(
+    active: Option<ActiveBatchBlob>,
+    remaining: HashMap<String, OwnedDigestTarget>,
+    msg: &str,
+) {
+    if let Some(blob) = active {
+        blob.target.complete_all(Err(msg.to_string()));
+    }
+    for (_, target) in remaining {
+        target.complete_all(Err(msg.to_string()));
+    }
+}
+
+async fn run_batch_download_or_fallback(
+    pool: &Arc<WorkerCasPool>,
+    cas: &Arc<CasStore>,
+    tree_cache: &Arc<WorkerTreeCache>,
+    batch: Vec<OwnedDigestTarget>,
+) {
+    let digests: Vec<String> = batch.iter().map(|t| t.digest.clone()).collect();
+    let mut client = pool.next_client();
+    let mut stream = match client
+        .batch_download_blobs(BatchDownloadBlobsRequest { digests })
+        .await
+    {
+        Ok(resp) => resp.into_inner(),
+        Err(status) if status.code() == tonic::Code::Unimplemented => {
+            pool.batch_download_supported.store(false, Ordering::Relaxed);
+            download_targets_individually(pool, cas, tree_cache, batch).await;
+            return;
+        }
+        Err(status) => {
+            let msg = format!("BatchDownloadBlobs failed: {status}");
+            for target in batch {
+                target.complete_all(Err(msg.clone()));
+            }
+            return;
+        }
+    };
+
+    let first_event = match stream.message().await {
+        Ok(Some(ev)) => ev,
+        Ok(None) => {
+            for target in batch {
+                target.complete_all(Err("BatchDownloadBlobs returned empty stream".to_string()));
+            }
+            return;
+        }
+        Err(status) if status.code() == tonic::Code::Unimplemented => {
+            pool.batch_download_supported.store(false, Ordering::Relaxed);
+            download_targets_individually(pool, cas, tree_cache, batch).await;
+            return;
+        }
+        Err(status) => {
+            let msg = format!("BatchDownloadBlobs stream error: {status}");
+            for target in batch {
+                target.complete_all(Err(msg.clone()));
+            }
+            return;
+        }
+    };
+
+    let (event_tx, mut event_rx) =
+        mpsc::channel::<Option<Result<BatchDownloadBlobEvent, String>>>(8);
+    let cas_clone = Arc::clone(cas);
+    let tree_cache_clone = Arc::clone(tree_cache);
+    let blocking_handle = tokio::task::spawn_blocking(move || {
+        let mut remaining: HashMap<String, OwnedDigestTarget> =
+            batch.into_iter().map(|t| (t.digest.clone(), t)).collect();
+        let mut active: Option<ActiveBatchBlob> = None;
+
+        loop {
+            let ev = match event_rx.blocking_recv() {
+                Some(Some(Ok(ev))) => ev,
+                Some(Some(Err(err))) => {
+                    fail_batch_targets(active.take(), remaining, &err);
+                    return;
+                }
+                Some(None) => break,
+                None => {
+                    fail_batch_targets(
+                        active.take(),
+                        remaining,
+                        "BatchDownloadBlobs stream aborted",
+                    );
+                    return;
+                }
+            };
+
+            match ev.event {
+                None => {
+                    fail_batch_targets(
+                        active.take(),
+                        remaining,
+                        "BatchDownloadBlobs event missing payload",
+                    );
+                    return;
+                }
+                Some(batch_download_blob_event::Event::NotFoundDigest(digest)) => {
+                    if active.is_some() {
+                        fail_batch_targets(
+                            active.take(),
+                            remaining,
+                            &format!(
+                                "BatchDownloadBlobs received NotFoundDigest({digest}) mid-blob"
+                            ),
+                        );
+                        return;
+                    }
+                    let Some(target) = remaining.remove(&digest) else {
+                        fail_batch_targets(
+                            None,
+                            remaining,
+                            &format!("BatchDownloadBlobs unexpected NotFoundDigest({digest})"),
+                        );
+                        return;
+                    };
+                    target.complete_all(Err(format!(
+                        "blob not found in Coordinator CAS: {digest}"
+                    )));
+                }
+                Some(batch_download_blob_event::Event::Chunk(chunk)) => {
+                    if active.is_none() {
+                        if chunk.offset != 0 {
+                            fail_batch_targets(
+                                None,
+                                remaining,
+                                &format!(
+                                    "BatchDownloadBlobs chunk 0 offset must be 0, got {}",
+                                    chunk.offset
+                                ),
+                            );
+                            return;
+                        }
+                        let Some(target) = remaining.remove(&chunk.digest) else {
+                            fail_batch_targets(
+                                None,
+                                remaining,
+                                &format!(
+                                    "BatchDownloadBlobs unexpected chunk digest: {}",
+                                    chunk.digest
+                                ),
+                            );
+                            return;
+                        };
+                        if chunk.total_size > 0 && chunk.raw_len == 0 {
+                            let msg = format!(
+                                "BatchDownloadBlobs zero-progress chunk 0 for non-empty blob {}",
+                                target.digest
+                            );
+                            target.complete_all(Err(msg.clone()));
+                            fail_batch_targets(None, remaining, &msg);
+                            return;
+                        }
+                        if target.tree_guard.is_some()
+                            && chunk.total_size > MAX_TREE_BUNDLE_EXTRACT_BYTES
+                        {
+                            let msg = format!(
+                                "TreeBundle {} size {} exceeds MAX_TREE_BUNDLE_EXTRACT_BYTES ({})",
+                                target.digest, chunk.total_size, MAX_TREE_BUNDLE_EXTRACT_BYTES
+                            );
+                            target.complete_all(Err(msg.clone()));
+                            fail_batch_targets(None, remaining, &msg);
+                            return;
+                        }
+                        let sink_res: anyhow::Result<BatchBlobSink> = if target.tree_guard.is_some()
+                        {
+                            let cap = usize::try_from(chunk.total_size).unwrap_or(0);
+                            Ok(BatchBlobSink::TreeBuffer {
+                                buf: Vec::with_capacity(cap),
+                            })
+                        } else if target.regular_guards.len() == 1 {
+                            let key = &target.regular_guards[0].0;
+                            cas_clone
+                                .begin_write(key.digest.clone(), key.is_executable)
+                                .map(|w| BatchBlobSink::SingleWriter(Box::new(w)))
+                                .map_err(Into::into)
+                        } else {
+                            let mut writers = Vec::with_capacity(target.regular_guards.len());
+                            let mut err = None;
+                            for (key, _) in &target.regular_guards {
+                                match cas_clone.begin_write(key.digest.clone(), key.is_executable) {
+                                    Ok(w) => writers.push(w),
+                                    Err(e) => {
+                                        err = Some(anyhow::Error::from(e));
+                                        break;
+                                    }
+                                }
+                            }
+                            match err {
+                                Some(e) => Err(e),
+                                None => Ok(BatchBlobSink::MultiWriters(writers)),
+                            }
+                        };
+                        let sink = match sink_res {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                target.complete_all(Err(msg.clone()));
+                                fail_batch_targets(None, remaining, &msg);
+                                return;
+                            }
+                        };
+                        active = Some(ActiveBatchBlob {
+                            target,
+                            expected_total: chunk.total_size,
+                            expected_offset: 0,
+                            chunk_idx: 0,
+                            sink,
+                        });
+                    }
+
+                    let mut blob = active.take().expect("active initialized above");
+                    if blob.chunk_idx > 0 {
+                        if !chunk.digest.is_empty() && chunk.digest != blob.target.digest {
+                            let msg = format!(
+                                "BatchDownloadBlobs chunk {} digest mismatch: expected {}, got {}",
+                                blob.chunk_idx, blob.target.digest, chunk.digest
+                            );
+                            fail_batch_targets(Some(blob), remaining, &msg);
+                            return;
+                        }
+                        if chunk.total_size != 0 && chunk.total_size != blob.expected_total {
+                            let msg = format!(
+                                "BatchDownloadBlobs chunk {} total_size mismatch: expected {}, got {}",
+                                blob.chunk_idx, blob.expected_total, chunk.total_size
+                            );
+                            fail_batch_targets(Some(blob), remaining, &msg);
+                            return;
+                        }
+                        if blob.expected_total == 0 || chunk.raw_len == 0 {
+                            let msg = format!(
+                                "BatchDownloadBlobs unexpected empty or trailing chunk {} for {}",
+                                blob.chunk_idx, blob.target.digest
+                            );
+                            fail_batch_targets(Some(blob), remaining, &msg);
+                            return;
+                        }
+                    }
+
+                    if chunk.offset != blob.expected_offset {
+                        let msg = format!(
+                            "BatchDownloadBlobs non-contiguous offset at chunk {}: expected {}, got {}",
+                            blob.chunk_idx, blob.expected_offset, chunk.offset
+                        );
+                        fail_batch_targets(Some(blob), remaining, &msg);
+                        return;
+                    }
+
+                    let raw_len = match usize::try_from(chunk.raw_len) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            fail_batch_targets(
+                                Some(blob),
+                                remaining,
+                                "BatchDownloadBlobs chunk raw_len overflow",
+                            );
+                            return;
+                        }
+                    };
+                    let raw = match decompress_chunk(&chunk.zstd_data, raw_len) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            fail_batch_targets(Some(blob), remaining, &msg);
+                            return;
+                        }
+                    };
+
+                    let Some(next_offset) = blob.expected_offset.checked_add(raw.len() as u64) else {
+                        fail_batch_targets(
+                            Some(blob),
+                            remaining,
+                            "BatchDownloadBlobs size overflow",
+                        );
+                        return;
+                    };
+                    if next_offset > blob.expected_total {
+                        let msg = format!(
+                            "BatchDownloadBlobs chunk exceeds declared total_size {}: {} > {}",
+                            blob.expected_total, next_offset, blob.expected_total
+                        );
+                        fail_batch_targets(Some(blob), remaining, &msg);
+                        return;
+                    }
+
+                    let write_res: anyhow::Result<()> = match &mut blob.sink {
+                        BatchBlobSink::SingleWriter(w) => w.write_chunk(&raw).map_err(Into::into),
+                        BatchBlobSink::MultiWriters(ws) => {
+                            let mut res = Ok(());
+                            for w in ws {
+                                if let Err(e) = w.write_chunk(&raw) {
+                                    res = Err(e.into());
+                                    break;
+                                }
+                            }
+                            res
+                        }
+                        BatchBlobSink::TreeBuffer { buf } => {
+                            buf.extend_from_slice(&raw);
+                            Ok(())
+                        }
+                    };
+                    if let Err(e) = write_res {
+                        let msg = format!("{e:#}");
+                        fail_batch_targets(Some(blob), remaining, &msg);
+                        return;
+                    }
+
+                    blob.expected_offset = next_offset;
+                    blob.chunk_idx += 1;
+
+                    if blob.expected_offset == blob.expected_total {
+                        match blob.sink {
+                            BatchBlobSink::SingleWriter(w) => {
+                                let res = w
+                                    .commit(CAS_PIN_GRACE)
+                                    .map(|_| ())
+                                    .map_err(|e| format!("{e:#}"));
+                                blob.target.complete_all(res);
+                            }
+                            BatchBlobSink::MultiWriters(ws) => {
+                                for (w, (_key, guard)) in ws.into_iter().zip(blob.target.regular_guards)
+                                {
+                                    let res = w
+                                        .commit(CAS_PIN_GRACE)
+                                        .map(|_| ())
+                                        .map_err(|e| format!("{e:#}"));
+                                    guard.complete(res);
+                                }
+                                if let Some(tg) = blob.target.tree_guard {
+                                    tg.complete(Err(
+                                        "internal error: unexpected tree_guard on MultiWriters"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                            BatchBlobSink::TreeBuffer { buf } => {
+                                let tree_res = tree_cache_clone
+                                    .put_bundle(&blob.target.digest, &buf, CAS_PIN_GRACE, &cas_clone)
+                                    .map(|_pin| ())
+                                    .map_err(|e| format!("{e:#}"));
+                                if let Some(tg) = blob.target.tree_guard {
+                                    tg.complete(tree_res);
+                                }
+                                for (key, guard) in blob.target.regular_guards {
+                                    let reg_res = cas_clone
+                                        .put_bytes(
+                                            Some(&key.digest),
+                                            key.is_executable,
+                                            &buf,
+                                            CAS_PIN_GRACE,
+                                        )
+                                        .map(|_| ())
+                                        .map_err(|e| format!("{e:#}"));
+                                    guard.complete(reg_res);
+                                }
+                            }
+                        }
+                    } else {
+                        active = Some(blob);
+                    }
+                }
+            }
+        }
+
+        if let Some(blob) = active.take() {
+            let msg = format!(
+                "BatchDownloadBlobs stream truncated for {}: expected {} bytes, got {}",
+                blob.target.digest, blob.expected_total, blob.expected_offset
+            );
+            blob.target.complete_all(Err(msg));
+        }
+        for (_, target) in remaining {
+            let msg = format!(
+                "BatchDownloadBlobs stream ended without delivering {}",
+                target.digest
+            );
+            target.complete_all(Err(msg));
+        }
+    });
+
+    if event_tx.send(Some(Ok(first_event))).await.is_ok() {
+        loop {
+            match stream.message().await {
+                Ok(Some(ev)) => {
+                    if event_tx.send(Some(Ok(ev))).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = event_tx.send(None).await;
+                    break;
+                }
+                Err(status) => {
+                    let _ = event_tx
+                        .send(Some(Err(format!("BatchDownloadBlobs stream error: {status}"))))
+                        .await;
+                    break;
+                }
+            }
+        }
+    }
+    drop(event_tx);
+    let _ = blocking_handle.await;
+}
+
+async fn download_targets_individually(
+    pool: &Arc<WorkerCasPool>,
+    cas: &Arc<CasStore>,
+    tree_cache: &Arc<WorkerTreeCache>,
+    batch: Vec<OwnedDigestTarget>,
+) {
+    for target in batch {
+        for (key, guard) in target.regular_guards {
+            let client = pool.next_client();
+            let res = download_blob_into_cas(client, cas, &key)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            guard.complete(res);
+        }
+        if let Some(guard) = target.tree_guard {
+            let client = pool.next_client();
+            let res = download_tree_blob_single(client, tree_cache, cas, &target.digest)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            guard.complete(res);
+        }
+    }
+}
+
+async fn download_tree_blob_single(
+    mut cas_client: CasServiceClient<Channel>,
+    tree_cache: &Arc<WorkerTreeCache>,
+    blob_cas: &Arc<CasStore>,
+    digest: &str,
+) -> anyhow::Result<()> {
+    let mut stream = cas_client
+        .download_blob(DownloadBlobRequest {
+            digest: digest.to_string(),
+        })
+        .await?
+        .into_inner();
+
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<Result<BlobChunk, String>>>(4);
+    let tree_cache_clone = Arc::clone(tree_cache);
+    let blob_cas_clone = Arc::clone(blob_cas);
+    let digest_owned = digest.to_string();
+    let blocking_handle = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let mut chunk_idx = 0usize;
+        let mut expected_total = 0u64;
+        let mut expected_offset = 0u64;
+        let mut buf: Vec<u8> = Vec::new();
+
+        loop {
+            let chunk = match chunk_rx.blocking_recv() {
+                Some(Some(Ok(c))) => c,
+                Some(Some(Err(err))) => anyhow::bail!("{err}"),
+                Some(None) => break,
+                None => {
+                    anyhow::bail!("DownloadBlob stream aborted for {digest_owned}");
+                }
+            };
+
+            if chunk_idx == 0 {
+                if chunk.digest != digest_owned {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 digest mismatch: expected {digest_owned}, got {}",
+                        chunk.digest
+                    );
+                }
+                if chunk.offset != 0 {
+                    anyhow::bail!(
+                        "DownloadBlob chunk 0 offset must be 0, got {}",
+                        chunk.offset
+                    );
+                }
+                expected_total = chunk.total_size;
+                if expected_total > MAX_TREE_BUNDLE_EXTRACT_BYTES {
+                    anyhow::bail!(
+                        "TreeBundle {digest_owned} size {expected_total} exceeds MAX_TREE_BUNDLE_EXTRACT_BYTES ({MAX_TREE_BUNDLE_EXTRACT_BYTES})"
+                    );
+                }
+                if expected_total > 0 && chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob zero-progress chunk 0 for non-empty blob {digest_owned}"
+                    );
+                }
+                buf = Vec::with_capacity(usize::try_from(expected_total).unwrap_or(0));
+            } else {
+                if !chunk.digest.is_empty() && chunk.digest != digest_owned {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} digest mismatch: expected {digest_owned}, got {}",
+                        chunk.digest
+                    );
+                }
+                if chunk.total_size != 0 && chunk.total_size != expected_total {
+                    anyhow::bail!(
+                        "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {expected_total}, got {}",
+                        chunk.total_size
+                    );
+                }
+                if expected_total == 0 || chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob unexpected empty or trailing chunk {chunk_idx} for {digest_owned}"
+                    );
+                }
+            }
+
+            if chunk.offset != expected_offset {
+                anyhow::bail!(
+                    "DownloadBlob non-contiguous offset at chunk {chunk_idx}: expected {expected_offset}, got {}",
+                    chunk.offset
+                );
+            }
+
+            let raw_len = usize::try_from(chunk.raw_len)
+                .map_err(|_| anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))?;
+            let raw = decompress_chunk(&chunk.zstd_data, raw_len)?;
+
+            let next_offset = expected_offset
+                .checked_add(raw.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("DownloadBlob size overflow for {digest_owned}"))?;
+            if next_offset > expected_total {
+                anyhow::bail!(
+                    "DownloadBlob chunk exceeds declared total_size {expected_total}: {next_offset} > {expected_total}"
+                );
+            }
+
+            buf.extend_from_slice(&raw);
+            expected_offset = next_offset;
+            chunk_idx += 1;
+        }
+
+        if chunk_idx == 0 {
+            anyhow::bail!("empty DownloadBlob stream for {digest_owned}");
+        }
+        if expected_offset != expected_total {
+            anyhow::bail!(
+                "DownloadBlob truncated for {digest_owned}: expected {expected_total} bytes, got {expected_offset}"
+            );
+        }
+
+        tree_cache_clone.put_bundle(&digest_owned, &buf, CAS_PIN_GRACE, &blob_cas_clone)?;
+        Ok(())
+    });
+
+    loop {
+        match stream.message().await {
+            Ok(Some(chunk)) => {
+                if chunk_tx.send(Some(Ok(chunk))).await.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {
+                let _ = chunk_tx.send(None).await;
+                break;
+            }
+            Err(status) => {
+                let _ = chunk_tx.send(Some(Err(status.to_string()))).await;
+                let _ = blocking_handle.await;
+                return Err(status.into());
+            }
+        }
+    }
+    drop(chunk_tx);
+    blocking_handle
+        .await
+        .map_err(|e| anyhow::anyhow!("download_tree_blob_single task failed: {e}"))??;
+    Ok(())
 }
 
 async fn download_blob_into_cas(
@@ -2723,6 +3637,12 @@ async fn download_blob_into_cas(
                     );
                 }
                 expected_total = chunk.total_size;
+                if expected_total > 0 && chunk.raw_len == 0 {
+                    anyhow::bail!(
+                        "DownloadBlob zero-progress chunk 0 for non-empty blob {}",
+                        key_clone.digest
+                    );
+                }
             } else {
                 if !chunk.digest.is_empty() && chunk.digest != key_clone.digest {
                     anyhow::bail!(
@@ -3169,6 +4089,8 @@ mod tests {
             32 * 1024 * 1024,
         )
         .unwrap();
+        let worker_tree_cache =
+            WorkerTreeCache::open(&worker_dir.path().join("cas"), 32 * 1024 * 1024).unwrap();
 
         // Populate 20 blobs in coordinator CAS (> MAX_CONCURRENT_CAS_TRANSFERS),
         // with 1 already present in worker CAS and 1 duplicate entry in manifest.
@@ -3197,10 +4119,17 @@ mod tests {
         // Duplicate an entry in the manifest.
         manifest.push(manifest[3].clone());
 
-        let pins = pull_missing_inputs(&cas_client, &worker_cas, &manifest, &[])
-            .await
-            .unwrap();
+        let (pins, tree_pins) = pull_missing_inputs(
+            &cas_client,
+            &worker_cas,
+            &worker_tree_cache,
+            &manifest,
+            &[],
+        )
+        .await
+        .unwrap();
         assert_eq!(pins.len(), 20);
+        assert!(tree_pins.is_empty());
         for (digest, expected_data, is_exec) in &expected_blobs {
             let got = worker_cas
                 .read_bytes(&CasBlobKey::new(digest, *is_exec))
@@ -3672,6 +4601,8 @@ mod tests {
             32 * 1024 * 1024,
         )
         .unwrap();
+        let worker_tree_cache =
+            WorkerTreeCache::open(&worker_dir.path().join("cas"), 32 * 1024 * 1024).unwrap();
 
         let manifest = vec![InputFile {
             canonical_path: "deps/libshared.rlib".to_string(),
@@ -3685,18 +4616,23 @@ mod tests {
         for _ in 0..10 {
             let pool = Arc::clone(&cas_pool);
             let cas = Arc::clone(&worker_cas);
+            let tc = Arc::clone(&worker_tree_cache);
             let m = manifest.clone();
-            tasks.spawn(async move { pull_missing_inputs_with_pool(&pool, &cas, &m, &[]).await });
+            tasks.spawn(
+                async move { pull_missing_inputs_with_pool(&pool, &cas, &tc, &m, &[]).await },
+            );
         }
 
         let mut all_pins = Vec::new();
         while let Some(res) = tasks.join_next().await {
-            let pins = res.unwrap().unwrap();
+            let (pins, tree_pins) = res.unwrap().unwrap();
             assert_eq!(pins.len(), 1);
+            assert!(tree_pins.is_empty());
             all_pins.push(pins);
         }
 
         assert_eq!(download_calls.load(Ordering::SeqCst), 1);
+        assert!(!cas_pool.batch_download_supported.load(Ordering::Relaxed));
         let stored = worker_cas
             .read_bytes(&CasBlobKey::new(&digest, false))
             .unwrap();
@@ -3710,5 +4646,427 @@ mod tests {
         );
         drop(all_pins);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_batch_download_populates_cas_and_tree_cache_and_falls_back_on_unimplemented() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::cas::CasKeyMode;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsRequest, FindMissingBlobsResponse, UploadBlobResponse,
+            batch_download_blob_event,
+        };
+        use crate::tree_bundle::{TreeEntry, TreeEntryKind, encode_tree_bundle};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct BatchMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            batch_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for BatchMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("batch should handle this"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                let digests = request.into_inner().digests;
+                let blobs = Arc::clone(&self.blobs);
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    for d in digests {
+                        if let Some(data) = blobs.get(&d) {
+                            let chunks = encode_blob_chunks(&d, data).unwrap();
+                            for c in chunks {
+                                let _ = tx
+                                    .send(Ok(BatchDownloadBlobEvent {
+                                        event: Some(batch_download_blob_event::Event::Chunk(c)),
+                                    }))
+                                    .await;
+                            }
+                        } else {
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(
+                                        batch_download_blob_event::Event::NotFoundDigest(d),
+                                    ),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+        }
+
+        // 1. BatchDownloadBlobs populates Regular CAS (including 0-byte and multi-chunk >1 MiB)
+        //    and WorkerTreeCache, and handles NotFoundDigest cleanly.
+        let zero_bytes: Vec<u8> = Vec::new();
+        let zero_digest = blake3::hash(&zero_bytes).to_hex().to_string();
+        let large_bytes = vec![b'Z'; 1_500_000];
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+        let bundle_bytes = encode_tree_bundle(&mut [
+            TreeEntry {
+                rel_path: "lib.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"pub fn batch_ok() -> bool { true }\n".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "tool.sh".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: true,
+                    data: b"#!/bin/sh\necho ok\n".to_vec(),
+                },
+            },
+        ])
+        .unwrap();
+        let bundle_digest = blake3::hash(&bundle_bytes).to_hex().to_string();
+
+        let mut blob_map = HashMap::new();
+        blob_map.insert(zero_digest.clone(), zero_bytes.clone());
+        blob_map.insert(large_digest.clone(), large_bytes.clone());
+        blob_map.insert(bundle_digest.clone(), bundle_bytes.clone());
+
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let batch_mock = BatchMockCas {
+            blobs: Arc::new(blob_map),
+            batch_calls: Arc::clone(&batch_calls),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(batch_mock))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
+
+        let worker_dir = tempfile::tempdir().unwrap();
+        let worker_cas = CasStore::open(
+            worker_dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let worker_tree_cache =
+            WorkerTreeCache::open(&worker_dir.path().join("cas"), 32 * 1024 * 1024).unwrap();
+
+        let manifest = vec![
+            InputFile {
+                canonical_path: "deps/empty.txt".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: zero_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/large.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: large_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "src".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: bundle_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+
+        let (pins, tree_pins) = pull_missing_inputs_with_pool(
+            &cas_pool,
+            &worker_cas,
+            &worker_tree_cache,
+            &manifest,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(tree_pins.len(), 1);
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker_cas
+                .read_bytes(&CasBlobKey::new(&zero_digest, false))
+                .unwrap(),
+            zero_bytes
+        );
+        assert_eq!(
+            worker_cas
+                .read_bytes(&CasBlobKey::new(&large_digest, false))
+                .unwrap(),
+            large_bytes
+        );
+        assert!(
+            worker_tree_cache
+                .tree_path(&bundle_digest)
+                .unwrap()
+                .join("lib.rs")
+                .is_file()
+        );
+        drop(pins);
+        drop(tree_pins);
+
+        // Requesting present + missing digest delivers NotFoundDigest cleanly.
+        let missing_digest = "f".repeat(64);
+        let manifest_missing = vec![
+            InputFile {
+                canonical_path: "deps/empty.txt".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: zero_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "deps/missing.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: missing_digest,
+                symlink_target: String::new(),
+            },
+        ];
+        let err = pull_missing_inputs_with_pool(
+            &cas_pool,
+            &worker_cas,
+            &worker_tree_cache,
+            &manifest_missing,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not found"));
+        server_task.abort();
+
+        // 2. UNIMPLEMENTED fallback on first stream message preserves singleflight deduplication
+        //    (LegacyMockCas download_calls == 1 per unique blob across concurrent pulls).
+        #[derive(Clone)]
+        struct LegacyMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            download_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for LegacyMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let d = request.into_inner().digest;
+                let Some(data) = self.blobs.get(&d) else {
+                    return Err(tonic::Status::not_found("missing"));
+                };
+                self.download_calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let chunks = encode_blob_chunks(&d, data)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("legacy"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                let (tx, rx) = mpsc::channel(1);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Err(tonic::Status::unimplemented("legacy stream")))
+                        .await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+        }
+
+        let reg_payload = b"legacy-fallback-regular-blob".to_vec();
+        let reg_digest = blake3::hash(&reg_payload).to_hex().to_string();
+        let mut legacy_map = HashMap::new();
+        legacy_map.insert(reg_digest.clone(), reg_payload.clone());
+        legacy_map.insert(bundle_digest.clone(), bundle_bytes);
+
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_mock = LegacyMockCas {
+            blobs: Arc::new(legacy_map),
+            download_calls: Arc::clone(&legacy_calls),
+        };
+        let legacy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let legacy_addr = legacy_listener.local_addr().unwrap();
+        let legacy_incoming = TcpIncoming::from(legacy_listener).with_nodelay(Some(true));
+        let legacy_server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(legacy_mock))
+                .serve_with_incoming(legacy_incoming)
+                .await;
+        });
+
+        let legacy_ch = Endpoint::from_shared(format!("http://{legacy_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let legacy_client = CasServiceClient::new(legacy_ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let legacy_pool = Arc::new(WorkerCasPool::from_single(legacy_client));
+
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let legacy_cas = CasStore::open(
+            legacy_dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            32 * 1024 * 1024,
+        )
+        .unwrap();
+        let legacy_tc =
+            WorkerTreeCache::open(&legacy_dir.path().join("cas"), 32 * 1024 * 1024).unwrap();
+
+        let legacy_manifest = vec![
+            InputFile {
+                canonical_path: "deps/liblegacy.rlib".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: reg_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "src".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: bundle_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+
+        let mut join_set = JoinSet::new();
+        for _ in 0..8 {
+            let pool = Arc::clone(&legacy_pool);
+            let cas = Arc::clone(&legacy_cas);
+            let tc = Arc::clone(&legacy_tc);
+            let m = legacy_manifest.clone();
+            join_set.spawn(
+                async move { pull_missing_inputs_with_pool(&pool, &cas, &tc, &m, &[]).await },
+            );
+        }
+        while let Some(res) = join_set.join_next().await {
+            let (p, tp) = res.unwrap().unwrap();
+            assert_eq!(p.len(), 1);
+            assert_eq!(tp.len(), 1);
+        }
+
+        // 1 download for Regular + 1 download for TreeBundle == 2 total (1 per unique blob).
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 2);
+        assert!(!legacy_pool.batch_download_supported.load(Ordering::Relaxed));
+        assert_eq!(
+            legacy_cas
+                .read_bytes(&CasBlobKey::new(&reg_digest, false))
+                .unwrap(),
+            reg_payload
+        );
+        assert!(
+            legacy_tc
+                .tree_path(&bundle_digest)
+                .unwrap()
+                .join("tool.sh")
+                .is_file()
+        );
+        assert!(legacy_pool.in_flight_downloads.lock().unwrap().is_empty());
+        assert!(
+            legacy_pool
+                .in_flight_tree_downloads
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        legacy_server.abort();
     }
 }

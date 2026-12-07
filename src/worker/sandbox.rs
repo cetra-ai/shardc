@@ -1,5 +1,6 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::CString;
+use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
@@ -12,10 +13,13 @@ use walkdir::WalkDir;
 
 use crate::cas::{CasBlobKey, CasKeyMode, CasStore, PinGuard};
 use crate::proto::{InputFile, InputKind};
+use crate::tree_bundle::{validate_bundle_rel_path, validate_bundle_symlink_target};
+use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
 
 #[derive(Debug)]
 pub struct SandboxManager {
     pub cas: Arc<CasStore>,
+    pub tree_cache: Arc<WorkerTreeCache>,
     pub cas_dir: PathBuf,
     pub work_dir: PathBuf,
     pub copy_mode: bool,
@@ -28,6 +32,7 @@ pub struct MaterializedSandbox {
     pub emit_dir: PathBuf,
     pub tmp_dir: PathBuf,
     _pins: Vec<PinGuard>,
+    _tree_pins: Vec<TreePinGuard>,
 }
 
 impl Drop for MaterializedSandbox {
@@ -49,7 +54,7 @@ impl Drop for ProbeCleanup {
     }
 }
 
-fn make_dirs_writable(root: &Path) {
+pub(crate) fn make_dirs_writable(root: &Path) {
     // Only chmod directories (never follow symlinks and never chmod hardlinked CAS files).
     for entry in WalkDir::new(root)
         .follow_links(false)
@@ -105,6 +110,9 @@ impl SandboxManager {
 
         let cas = CasStore::open(cas_dir.clone(), CasKeyMode::DigestAndExec, cas_max_bytes)
             .with_context(|| format!("failed to open worker CAS at {}", cas_dir.display()))?;
+        let tree_cache = WorkerTreeCache::open(&cas_dir, cas_max_bytes).with_context(|| {
+            format!("failed to open worker tree cache at {}", cas_dir.display())
+        })?;
 
         // Clean stale entries in work_dir left by prior crashes.
         for entry in fs::read_dir(&work_dir)
@@ -158,6 +166,7 @@ impl SandboxManager {
 
         Ok(Self {
             cas,
+            tree_cache,
             cas_dir,
             work_dir,
             copy_mode,
@@ -170,6 +179,51 @@ impl SandboxManager {
         manifest: &[InputFile],
     ) -> anyhow::Result<MaterializedSandbox> {
         validate_job_id(job_id)?;
+
+        // Pre-scan manifest to validate TreeBundle prefixes and reject Regular/Symlink collisions.
+        let mut tree_roots: HashSet<&str> = HashSet::new();
+        for entry in manifest {
+            let kind = InputKind::try_from(entry.kind)
+                .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
+            if kind == InputKind::TreeBundle {
+                if entry.canonical_path != "src" && entry.canonical_path != "out" {
+                    anyhow::bail!(
+                        "TreeBundle canonical_path must be \"src\" or \"out\", got {:?}",
+                        entry.canonical_path
+                    );
+                }
+                if !entry.symlink_target.is_empty() || entry.is_executable {
+                    anyhow::bail!(
+                        "TreeBundle entry {:?} must have empty symlink_target and is_executable=false",
+                        entry.canonical_path
+                    );
+                }
+                if !tree_roots.insert(entry.canonical_path.as_str()) {
+                    anyhow::bail!("duplicate TreeBundle entry for {:?}", entry.canonical_path);
+                }
+            }
+        }
+        if !tree_roots.is_empty() {
+            for entry in manifest {
+                let kind = InputKind::try_from(entry.kind)
+                    .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
+                if matches!(kind, InputKind::Regular | InputKind::Symlink) {
+                    for &root in &tree_roots {
+                        if entry.canonical_path == root
+                            || (entry.canonical_path.len() > root.len()
+                                && entry.canonical_path.starts_with(root)
+                                && entry.canonical_path.as_bytes()[root.len()] == b'/')
+                        {
+                            anyhow::bail!(
+                                "manifest entry {:?} collides with TreeBundle prefix {:?}",
+                                entry.canonical_path,
+                                root
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         let job_dir_raw = self.work_dir.join(job_id);
         fs::create_dir(&job_dir_raw)
@@ -188,6 +242,7 @@ impl SandboxManager {
             emit_dir: emit_dir.clone(),
             tmp_dir: tmp_dir.clone(),
             _pins: Vec::new(),
+            _tree_pins: Vec::new(),
         };
 
         fs::create_dir(&src_dir)?;
@@ -275,7 +330,153 @@ impl SandboxManager {
                     })?;
                 }
                 InputKind::TreeBundle => {
-                    anyhow::bail!("tree bundle materialization not yet implemented");
+                    if entry.canonical_path != "src" && entry.canonical_path != "out" {
+                        anyhow::bail!(
+                            "TreeBundle canonical_path must be \"src\" or \"out\", got {:?}",
+                            entry.canonical_path
+                        );
+                    }
+                    let pin = self
+                        .tree_cache
+                        .pin(&entry.digest, Duration::from_secs(60))
+                        .with_context(|| {
+                            format!(
+                                "failed to pin input tree bundle {} for {}",
+                                entry.digest, entry.canonical_path
+                            )
+                        })?;
+                    let cached_tree_dir = self.tree_cache.tree_path(&entry.digest)?;
+                    sandbox._tree_pins.push(pin);
+
+                    for entry_res in WalkDir::new(&cached_tree_dir).follow_links(false) {
+                        let walk_entry = entry_res.map_err(std::io::Error::other)?;
+                        if walk_entry.depth() == 0 {
+                            continue;
+                        }
+                        let rel = walk_entry
+                            .path()
+                            .strip_prefix(&cached_tree_dir)
+                            .with_context(|| {
+                                format!(
+                                    "failed to strip tree cache prefix {} from {}",
+                                    cached_tree_dir.display(),
+                                    walk_entry.path().display()
+                                )
+                            })?;
+                        let rel_str = rel.to_str().ok_or_else(|| {
+                            anyhow::anyhow!("non-UTF-8 path in cached tree: {}", rel.display())
+                        })?;
+                        validate_bundle_rel_path(rel_str)?;
+                        let dest_path = dest.join(rel);
+                        let ft = walk_entry.file_type();
+                        if ft.is_dir() {
+                            match fs::symlink_metadata(&dest_path) {
+                                Ok(m) if !m.file_type().is_dir() => {
+                                    anyhow::bail!(
+                                        "destination path {} exists and is not a directory",
+                                        dest_path.display()
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    fs::create_dir_all(&dest_path).with_context(|| {
+                                        format!(
+                                            "failed to create tree directory {}",
+                                            dest_path.display()
+                                        )
+                                    })?;
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        } else if ft.is_symlink() {
+                            let target = fs::read_link(walk_entry.path()).with_context(|| {
+                                format!(
+                                    "failed to read cached tree symlink {}",
+                                    walk_entry.path().display()
+                                )
+                            })?;
+                            let target_str = target.to_str().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "non-UTF-8 symlink target in cached tree: {}",
+                                    walk_entry.path().display()
+                                )
+                            })?;
+                            validate_bundle_symlink_target(rel_str, target_str)?;
+                            if dest_path.exists() || fs::symlink_metadata(&dest_path).is_ok() {
+                                anyhow::bail!(
+                                    "destination already exists: {}",
+                                    dest_path.display()
+                                );
+                            }
+                            if let Some(parent) = dest_path.parent()
+                                && !parent.is_dir()
+                            {
+                                fs::create_dir_all(parent).with_context(|| {
+                                    format!(
+                                        "failed to create parent dirs for {}",
+                                        dest_path.display()
+                                    )
+                                })?;
+                            }
+                            symlink(target_str, &dest_path).with_context(|| {
+                                format!(
+                                    "failed to create symlink {} -> {}",
+                                    dest_path.display(),
+                                    target_str
+                                )
+                            })?;
+                        } else if ft.is_file() {
+                            if dest_path.exists() || fs::symlink_metadata(&dest_path).is_ok() {
+                                anyhow::bail!(
+                                    "destination already exists: {}",
+                                    dest_path.display()
+                                );
+                            }
+                            if let Some(parent) = dest_path.parent()
+                                && !parent.is_dir()
+                            {
+                                fs::create_dir_all(parent).with_context(|| {
+                                    format!(
+                                        "failed to create parent dirs for {}",
+                                        dest_path.display()
+                                    )
+                                })?;
+                            }
+                            if self.copy_mode {
+                                fs::copy(walk_entry.path(), &dest_path).with_context(|| {
+                                    format!(
+                                        "failed to copy cached tree file {} to {}",
+                                        walk_entry.path().display(),
+                                        dest_path.display()
+                                    )
+                                })?;
+                                let meta =
+                                    walk_entry.metadata().map_err(std::io::Error::other)?;
+                                let mode = if (meta.permissions().mode() & 0o111) != 0 {
+                                    0o555
+                                } else {
+                                    0o444
+                                };
+                                fs::set_permissions(
+                                    &dest_path,
+                                    fs::Permissions::from_mode(mode),
+                                )?;
+                            } else {
+                                fs::hard_link(walk_entry.path(), &dest_path).with_context(|| {
+                                    format!(
+                                        "failed to hardlink cached tree file {} to {}",
+                                        walk_entry.path().display(),
+                                        dest_path.display()
+                                    )
+                                })?;
+                            }
+                        } else {
+                            anyhow::bail!(
+                                "unexpected file type in cached tree at {}",
+                                walk_entry.path().display()
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -730,5 +931,197 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sandbox_materialize_tree_bundle_hardlinks_symlinks_and_copy_mode() {
+        use crate::tree_bundle::{TreeEntry, TreeEntryKind, encode_tree_bundle};
+
+        let mut src_entries = vec![
+            TreeEntry {
+                rel_path: "lib.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"pub fn lib_fn() -> u32 { 7 }\n".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "bin/run.sh".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: true,
+                    data: b"#!/bin/sh\nexit 0\n".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "sub/link.rs".to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: "../lib.rs".to_string(),
+                },
+            },
+        ];
+        let src_bundle = encode_tree_bundle(&mut src_entries).unwrap();
+        let src_digest = blake3::hash(&src_bundle).to_hex().to_string();
+
+        let mut out_entries = vec![TreeEntry {
+            rel_path: "generated.rs".to_string(),
+            kind: TreeEntryKind::Regular {
+                is_executable: false,
+                data: b"pub const GEN: u32 = 99;\n".to_vec(),
+            },
+        }];
+        let out_bundle = encode_tree_bundle(&mut out_entries).unwrap();
+        let out_digest = blake3::hash(&out_bundle).to_hex().to_string();
+
+        for copy_mode in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let mut mgr = SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                4 * 1024 * 1024,
+                true,
+            )
+            .unwrap();
+            mgr.copy_mode = copy_mode;
+
+            let _p_src = mgr
+                .tree_cache
+                .put_bundle(&src_digest, &src_bundle, Duration::from_secs(60), &mgr.cas)
+                .unwrap();
+            let _p_out = mgr
+                .tree_cache
+                .put_bundle(&out_digest, &out_bundle, Duration::from_secs(60), &mgr.cas)
+                .unwrap();
+
+            let cached_src_lib = mgr.tree_cache.tree_path(&src_digest).unwrap().join("lib.rs");
+            let cached_src_ino = fs::metadata(&cached_src_lib).unwrap().ino();
+
+            let sb = mgr
+                .materialize(
+                    "job-tree-ok",
+                    &[
+                        InputFile {
+                            canonical_path: "src".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: src_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                        InputFile {
+                            canonical_path: "out".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: out_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                    ],
+                )
+                .unwrap();
+
+            let mat_lib_meta = fs::metadata(sb.src_dir.join("lib.rs")).unwrap();
+            let mat_exec_meta = fs::metadata(sb.src_dir.join("bin/run.sh")).unwrap();
+            let mat_out_meta = fs::metadata(sb.job_dir.join("out/generated.rs")).unwrap();
+
+            assert_eq!(mat_lib_meta.mode() & 0o777, 0o444);
+            assert_eq!(mat_exec_meta.mode() & 0o777, 0o555);
+            assert_eq!(mat_out_meta.mode() & 0o777, 0o444);
+            if mgr.copy_mode {
+                assert_ne!(mat_lib_meta.ino(), cached_src_ino);
+            } else {
+                assert_eq!(mat_lib_meta.ino(), cached_src_ino);
+            }
+            assert_eq!(
+                fs::read_link(sb.src_dir.join("sub/link.rs")).unwrap(),
+                PathBuf::from("../lib.rs")
+            );
+            assert_eq!(
+                fs::read(sb.job_dir.join("out/generated.rs")).unwrap(),
+                b"pub const GEN: u32 = 99;\n"
+            );
+
+            // Reject invalid prefix ("deps"), duplicate "src", and colliding Regular/Symlink entries.
+            assert!(
+                mgr.materialize(
+                    "job-bad-deps",
+                    &[InputFile {
+                        canonical_path: "deps".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: src_digest.clone(),
+                        symlink_target: String::new(),
+                    }],
+                )
+                .is_err()
+            );
+            assert!(
+                mgr.materialize(
+                    "job-dup-src",
+                    &[
+                        InputFile {
+                            canonical_path: "src".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: src_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                        InputFile {
+                            canonical_path: "src".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: out_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                    ],
+                )
+                .is_err()
+            );
+            let reg_digest = mgr
+                .cas
+                .put_bytes(None, false, b"collide", Duration::from_secs(60))
+                .unwrap();
+            assert!(
+                mgr.materialize(
+                    "job-collide-reg",
+                    &[
+                        InputFile {
+                            canonical_path: "src".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: src_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                        InputFile {
+                            canonical_path: "src/extra.rs".to_string(),
+                            kind: InputKind::Regular as i32,
+                            is_executable: false,
+                            digest: reg_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                    ],
+                )
+                .is_err()
+            );
+            assert!(
+                mgr.materialize(
+                    "job-collide-sym",
+                    &[
+                        InputFile {
+                            canonical_path: "out/link".to_string(),
+                            kind: InputKind::Symlink as i32,
+                            is_executable: false,
+                            digest: String::new(),
+                            symlink_target: "generated.rs".to_string(),
+                        },
+                        InputFile {
+                            canonical_path: "out".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: out_digest.clone(),
+                            symlink_target: String::new(),
+                        },
+                    ],
+                )
+                .is_err()
+            );
+        }
     }
 }
