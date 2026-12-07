@@ -39,13 +39,21 @@ pub fn cargo_args_specify_jobs(args: &[String]) -> bool {
 }
 
 /// Computes the amplified `CARGO_BUILD_JOBS` value from live cluster cores and
-/// local machine cores, respecting `colocated_worker` and `max_cargo_jobs`.
+/// local machine cores, respecting `colocated_worker`, `max_cargo_jobs`, and `thin_client`.
 pub fn compute_cargo_build_jobs(
     cluster_cores: u32,
     local_cores: u32,
     max_cargo_jobs: u32,
     colocated_worker: bool,
+    thin_client: bool,
 ) -> Option<u32> {
+    if thin_client {
+        return if cluster_cores > 0 {
+            Some(cluster_cores.min(max_cargo_jobs).max(1))
+        } else {
+            None
+        };
+    }
     if colocated_worker {
         if cluster_cores > local_cores {
             Some(cluster_cores.max(local_cores).min(max_cargo_jobs).max(1))
@@ -471,11 +479,13 @@ pub async fn run_cargo(
                 )
                 .unwrap_or(u32::MAX);
 
+                let thin_client = bwob_enabled && !config.client.bwob_local_overflow;
                 if let Some(jobs) = compute_cargo_build_jobs(
                     cluster_cores,
                     local_cores,
                     config.client.max_cargo_jobs,
                     config.client.colocated_worker,
+                    thin_client,
                 ) {
                     cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
                 }
@@ -520,13 +530,23 @@ mod tests {
 
     #[test]
     fn compute_cargo_build_jobs_pooling_and_colocated_formulas() {
-        assert_eq!(compute_cargo_build_jobs(0, 16, 64, false), None);
-        assert_eq!(compute_cargo_build_jobs(0, 16, 64, true), None);
-        assert_eq!(compute_cargo_build_jobs(16, 16, 64, false), Some(32));
-        assert_eq!(compute_cargo_build_jobs(16, 16, 64, true), None);
-        assert_eq!(compute_cargo_build_jobs(32, 16, 64, true), Some(32));
-        assert_eq!(compute_cargo_build_jobs(64, 16, 40, false), Some(40));
-        assert_eq!(compute_cargo_build_jobs(64, 16, 40, true), Some(40));
+        assert_eq!(compute_cargo_build_jobs(0, 16, 64, false, false), None);
+        assert_eq!(compute_cargo_build_jobs(0, 16, 64, true, false), None);
+        assert_eq!(compute_cargo_build_jobs(16, 16, 64, false, false), Some(32));
+        assert_eq!(compute_cargo_build_jobs(16, 16, 64, true, false), None);
+        assert_eq!(compute_cargo_build_jobs(32, 16, 64, true, false), Some(32));
+        assert_eq!(compute_cargo_build_jobs(64, 16, 40, false, false), Some(40));
+        assert_eq!(compute_cargo_build_jobs(64, 16, 40, true, false), Some(40));
+    }
+
+    #[test]
+    fn compute_cargo_build_jobs_thin_client_caps_at_cluster_cores() {
+        assert_eq!(compute_cargo_build_jobs(8, 16, 64, false, true), Some(8));
+        assert_eq!(compute_cargo_build_jobs(8, 16, 64, true, true), Some(8));
+        assert_eq!(compute_cargo_build_jobs(64, 16, 40, false, true), Some(40));
+        assert_eq!(compute_cargo_build_jobs(64, 16, 40, true, true), Some(40));
+        assert_eq!(compute_cargo_build_jobs(0, 16, 64, false, true), None);
+        assert_eq!(compute_cargo_build_jobs(0, 16, 64, true, true), None);
     }
 
     #[test]
