@@ -1593,7 +1593,8 @@ fn pre_hash_direct_externs(dag_ctx: &DagLocalContext) -> Option<Vec<DepEntry>> {
         if filename.is_empty() || filename.contains('\0') {
             return None;
         }
-        let digest = match DagStore::hash_file(path) {
+        let digest = match crate::client::cache::inspect_dep_file_uncached(path).map(|i| i.digest)
+        {
             Ok(d) => d,
             Err(err) => {
                 tracing::warn!(
@@ -1638,9 +1639,15 @@ fn record_emitted_rmeta_pairs(
     for (path, kind, rlib_digest) in emitted {
         if *kind == ArtifactKind::Rlib
             && let Some(stem) = path.file_stem()
+            && let Some(rlib_filename) = path.file_name().and_then(|f| f.to_str())
             && let Some((rmeta_filename, rmeta_digest)) =
                 rmetas.get(&(path.parent().map(Path::to_path_buf), stem.to_os_string()))
-            && let Err(err) = dag_store.record_rmeta_pair(rlib_digest, rmeta_filename, rmeta_digest)
+            && let Err(err) = dag_store.record_bidirectional_pair(
+                rlib_filename,
+                rlib_digest,
+                rmeta_filename,
+                rmeta_digest,
+            )
         {
             tracing::warn!(
                 error = %err,
@@ -1648,7 +1655,7 @@ fn record_emitted_rmeta_pairs(
                 %rlib_digest,
                 %rmeta_filename,
                 %rmeta_digest,
-                "failed to record .rlib -> .rmeta pair in DAG store"
+                "failed to record bidirectional .rlib <-> .rmeta pair in DAG store"
             );
         }
     }
@@ -1684,17 +1691,18 @@ fn maybe_record_local_json_artifact(
         return None;
     }
 
-    let digest = match DagStore::hash_file(&artifact_path) {
-        Ok(d) => d,
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                path = %artifact_path.display(),
-                "failed to hash local emitted artifact for DAG"
-            );
-            return None;
-        }
-    };
+    let digest =
+        match crate::client::cache::inspect_dep_file_uncached(&artifact_path).map(|i| i.digest) {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %artifact_path.display(),
+                    "failed to hash local emitted artifact for DAG"
+                );
+                return None;
+            }
+        };
     if let Err(err) = dag_store.record(&digest, entries) {
         tracing::warn!(
             error = %err,

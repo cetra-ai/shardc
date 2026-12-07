@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::cas::CasStore;
+use crate::client::cache::DepFileInfo;
 use crate::client::classify::{DirectExtern, SearchDir};
 use crate::client::daemon::DaemonClient;
 use crate::proto::CANONICAL_PREFIX;
@@ -52,6 +52,12 @@ pub struct RmetaPair {
     pub digest: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RlibPair {
+    pub filename: String,
+    pub digest: String,
+}
+
 fn is_valid_dep_filename(filename: &str) -> bool {
     !filename.is_empty()
         && filename != "."
@@ -62,6 +68,10 @@ fn is_valid_dep_filename(filename: &str) -> bool {
 
 fn is_valid_rmeta_filename(filename: &str) -> bool {
     is_valid_dep_filename(filename) && filename.ends_with(".rmeta")
+}
+
+fn is_valid_rlib_filename(filename: &str) -> bool {
+    is_valid_dep_filename(filename) && filename.ends_with(".rlib")
 }
 
 fn resolve_or_insert_dir_idx(
@@ -88,8 +98,11 @@ pub struct ResolvedDepFile {
     pub local_path: PathBuf,
     pub canonical_path: String,
     pub digest: String,
+    pub size_bytes: u64,
     pub is_executable: bool,
     pub is_so: bool,
+    pub is_stub: bool,
+    pub linked_glibc: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +119,91 @@ impl ResolvedDeps {
     pub fn has_host_dylib_inputs(&self) -> bool {
         self.has_so_inputs || self.has_dylib_inputs
     }
+
+    pub fn has_stub_inputs(&self) -> bool {
+        self.files.iter().any(|f| f.is_stub)
+    }
+}
+
+struct ResolvedDepAccum {
+    files: Vec<ResolvedDepFile>,
+    seen_canonical: HashSet<String>,
+    has_so_inputs: bool,
+    has_dylib_inputs: bool,
+}
+
+impl ResolvedDepAccum {
+    fn new() -> Self {
+        Self {
+            files: Vec::new(),
+            seen_canonical: HashSet::new(),
+            has_so_inputs: false,
+            has_dylib_inputs: false,
+        }
+    }
+
+    fn push(
+        &mut self,
+        local_path: PathBuf,
+        canonical_path: String,
+        info: &DepFileInfo,
+        kind: ArtifactKind,
+    ) {
+        let is_so = matches!(kind, ArtifactKind::So);
+        if is_so {
+            self.has_so_inputs = true;
+        }
+        if matches!(kind, ArtifactKind::Dylib) {
+            self.has_dylib_inputs = true;
+        }
+        let is_executable = info.is_executable || kind.is_host_dylib();
+        if self.seen_canonical.insert(canonical_path.clone()) {
+            self.files.push(ResolvedDepFile {
+                local_path,
+                canonical_path,
+                digest: info.digest.clone(),
+                size_bytes: info.size_bytes,
+                is_executable,
+                is_so,
+                is_stub: info.is_stub,
+                linked_glibc: info.linked_glibc,
+            });
+        }
+    }
+}
+
+fn find_matching_dep_in_dirs_memo(
+    info_memo: &HashMap<PathBuf, DepFileInfo>,
+    dir_list: &[SearchDir],
+    filename: &str,
+    expected_digest: &str,
+) -> Option<(usize, PathBuf, DepFileInfo)> {
+    for dir in dir_list {
+        let candidate = dir.path.join(filename);
+        if let Some(info) = info_memo.get(&candidate)
+            && info.digest == expected_digest
+        {
+            return Some((dir.idx, candidate, info.clone()));
+        }
+    }
+    None
+}
+
+fn find_matching_dep_in_dirs_sync(
+    info_memo: &mut HashMap<PathBuf, DepFileInfo>,
+    dir_list: &[SearchDir],
+    filename: &str,
+    expected_digest: &str,
+) -> Option<(usize, PathBuf, DepFileInfo)> {
+    for dir in dir_list {
+        let candidate = dir.path.join(filename);
+        if let Some(info) = DagStore::inspect_dep_file_memo(info_memo, &candidate)
+            && info.digest == expected_digest
+        {
+            return Some((dir.idx, candidate, info));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -129,19 +227,23 @@ impl DagStore {
             .join(format!("{output_digest}.json")))
     }
 
-    pub fn record(&self, output_digest: &str, deps: &[DepEntry]) -> anyhow::Result<()> {
-        let final_path = self.entry_path(output_digest)?;
+    fn write_json_atomic<T: Serialize>(final_path: &Path, val: &T) -> anyhow::Result<()> {
         let parent = final_path
             .parent()
-            .ok_or_else(|| anyhow::anyhow!("dag entry path missing parent"))?;
+            .ok_or_else(|| anyhow::anyhow!("dag path missing parent: {}", final_path.display()))?;
         fs::create_dir_all(parent)?;
 
-        let json_bytes = serde_json::to_vec(deps)?;
+        let json_bytes = serde_json::to_vec(val)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&json_bytes)?;
         tmp.as_file_mut().flush()?;
-        tmp.persist(&final_path).map_err(|e| e.error)?;
+        tmp.persist(final_path).map_err(|e| e.error)?;
         Ok(())
+    }
+
+    pub fn record(&self, output_digest: &str, deps: &[DepEntry]) -> anyhow::Result<()> {
+        let final_path = self.entry_path(output_digest)?;
+        Self::write_json_atomic(&final_path, &deps)
     }
 
     pub fn load(&self, output_digest: &str) -> anyhow::Result<Option<Vec<DepEntry>>> {
@@ -176,21 +278,11 @@ impl DagStore {
             is_valid_rmeta_filename(rmeta_filename),
             "invalid rmeta pair filename: {rmeta_filename:?}"
         );
-        let parent = final_path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("rmeta pair path missing parent"))?;
-        fs::create_dir_all(parent)?;
-
         let pair = RmetaPair {
             filename: rmeta_filename.to_string(),
             digest: rmeta_digest.to_string(),
         };
-        let json_bytes = serde_json::to_vec(&pair)?;
-        let mut tmp = NamedTempFile::new_in(parent)?;
-        tmp.write_all(&json_bytes)?;
-        tmp.as_file_mut().flush()?;
-        tmp.persist(&final_path).map_err(|e| e.error)?;
-        Ok(())
+        Self::write_json_atomic(&final_path, &pair)
     }
 
     pub fn load_rmeta_pair(&self, rlib_digest: &str) -> anyhow::Result<Option<RmetaPair>> {
@@ -207,6 +299,74 @@ impl DagStore {
             return Ok(None);
         }
         Ok(Some(pair))
+    }
+
+    fn rlib_pair_path(&self, rmeta_digest: &str) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(rmeta_digest)?;
+        let ab = &rmeta_digest[0..2];
+        let cd = &rmeta_digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{rmeta_digest}.rlib.json")))
+    }
+
+    pub fn record_rlib_pair(
+        &self,
+        rmeta_digest: &str,
+        rlib_filename: &str,
+        rlib_digest: &str,
+    ) -> anyhow::Result<()> {
+        let final_path = self.rlib_pair_path(rmeta_digest)?;
+        CasStore::validate_digest(rlib_digest)?;
+        anyhow::ensure!(
+            is_valid_rlib_filename(rlib_filename),
+            "invalid rlib pair filename: {rlib_filename:?}"
+        );
+        let pair = RlibPair {
+            filename: rlib_filename.to_string(),
+            digest: rlib_digest.to_string(),
+        };
+        Self::write_json_atomic(&final_path, &pair)
+    }
+
+    pub fn load_rlib_pair(&self, rmeta_digest: &str) -> anyhow::Result<Option<RlibPair>> {
+        let path = self.rlib_pair_path(rmeta_digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let pair: RlibPair = serde_json::from_slice(&bytes)?;
+        if CasStore::validate_digest(&pair.digest).is_err()
+            || !is_valid_rlib_filename(&pair.filename)
+        {
+            return Ok(None);
+        }
+        Ok(Some(pair))
+    }
+
+    pub fn record_bidirectional_pair(
+        &self,
+        rlib_filename: &str,
+        rlib_digest: &str,
+        rmeta_filename: &str,
+        rmeta_digest: &str,
+    ) -> anyhow::Result<()> {
+        CasStore::validate_digest(rlib_digest)?;
+        CasStore::validate_digest(rmeta_digest)?;
+        anyhow::ensure!(
+            is_valid_rlib_filename(rlib_filename),
+            "invalid rlib pair filename: {rlib_filename:?}"
+        );
+        anyhow::ensure!(
+            is_valid_rmeta_filename(rmeta_filename),
+            "invalid rmeta pair filename: {rmeta_filename:?}"
+        );
+        self.record_rmeta_pair(rlib_digest, rmeta_filename, rmeta_digest)?;
+        self.record_rlib_pair(rmeta_digest, rlib_filename, rlib_digest)?;
+        Ok(())
     }
 
     fn valid_rmeta_pair_for_rlib(&self, rlib_digest: &str) -> Option<RmetaPair> {
@@ -229,13 +389,16 @@ impl DagStore {
         Ok(hasher.finalize().to_hex().to_string())
     }
 
-    fn hash_file_memo(memo: &mut HashMap<PathBuf, String>, path: &Path) -> Option<String> {
-        if let Some(digest) = memo.get(path) {
-            return Some(digest.clone());
+    fn inspect_dep_file_memo(
+        memo: &mut HashMap<PathBuf, DepFileInfo>,
+        path: &Path,
+    ) -> Option<DepFileInfo> {
+        if let Some(info) = memo.get(path) {
+            return Some(info.clone());
         }
-        let digest = Self::hash_file(path).ok()?;
-        memo.insert(path.to_path_buf(), digest.clone());
-        Some(digest)
+        let info = crate::client::cache::inspect_dep_file_uncached(path).ok()?;
+        memo.insert(path.to_path_buf(), info.clone());
+        Some(info)
     }
 
     pub fn resolve_transitive_closure(
@@ -252,19 +415,16 @@ impl DagStore {
         dep_search_dirs: &[SearchDir],
         prefer_rmeta: bool,
     ) -> Option<ResolvedDeps> {
-        let mut hash_memo: HashMap<PathBuf, String> = HashMap::new();
-        let mut seen_canonical: HashSet<String> = HashSet::new();
+        let mut info_memo: HashMap<PathBuf, DepFileInfo> = HashMap::new();
         let mut visited_digests: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
 
         let mut dir_list: Vec<SearchDir> = dep_search_dirs.to_vec();
         let mut extra_dep_dirs: Vec<SearchDir> = Vec::new();
-        let mut files: Vec<ResolvedDepFile> = Vec::new();
+        let mut accum = ResolvedDepAccum::new();
         let mut direct_dep_entries: Vec<DepEntry> = Vec::new();
         let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
         let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
-        let mut has_so_inputs = false;
-        let mut has_dylib_inputs = false;
 
         for ext in direct_externs {
             let filename = ext.path.file_name()?.to_str()?.to_string();
@@ -274,18 +434,26 @@ impl DagStore {
             let parent = ext.path.parent()?.to_path_buf();
             let dir_idx = resolve_or_insert_dir_idx(&mut dir_list, &mut extra_dep_dirs, &parent);
 
-            let digest = Self::hash_file_memo(&mut hash_memo, &ext.path)?;
-            let kind = ArtifactKind::from_path(&ext.path);
+            let orig_info = Self::inspect_dep_file_memo(&mut info_memo, &ext.path)?;
+            let orig_kind = ArtifactKind::from_path(&ext.path);
+
+            if seen_direct_entries.insert((filename.clone(), orig_info.digest.clone())) {
+                direct_dep_entries.push(DepEntry {
+                    filename: filename.clone(),
+                    digest: orig_info.digest.clone(),
+                    artifact_kind: orig_kind,
+                });
+            }
 
             let substituted = if prefer_rmeta
-                && kind == ArtifactKind::Rlib
-                && let Some(pair) = self.valid_rmeta_pair_for_rlib(&digest)
+                && orig_kind == ArtifactKind::Rlib
+                && let Some(pair) = self.valid_rmeta_pair_for_rlib(&orig_info.digest)
             {
                 let rmeta_path = parent.join(&pair.filename);
-                if Self::hash_file_memo(&mut hash_memo, &rmeta_path)
-                    .is_some_and(|d| d == pair.digest)
+                if let Some(rmeta_info) = Self::inspect_dep_file_memo(&mut info_memo, &rmeta_path)
+                    && rmeta_info.digest == pair.digest
                 {
-                    Some((pair.filename, rmeta_path, pair.digest))
+                    Some((pair.filename, rmeta_path, rmeta_info))
                 } else {
                     None
                 }
@@ -293,55 +461,44 @@ impl DagStore {
                 None
             };
 
-            let (used_filename, used_path, used_digest, used_kind, is_executable, is_so) =
-                if let Some((rmeta_filename, rmeta_path, rmeta_digest)) = substituted {
-                    (
-                        rmeta_filename,
-                        rmeta_path,
-                        rmeta_digest,
-                        ArtifactKind::Rmeta,
-                        false,
-                        false,
-                    )
+            let (used_filename, used_path, used_info, used_kind) =
+                if let Some((rmeta_filename, rmeta_path, rmeta_info)) = substituted {
+                    (rmeta_filename, rmeta_path, rmeta_info, ArtifactKind::Rmeta)
                 } else {
-                    let is_so = matches!(kind, ArtifactKind::So);
-                    let is_executable = kind.is_host_dylib()
-                        || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
-                    if is_so {
-                        has_so_inputs = true;
+                    if !prefer_rmeta
+                        && orig_kind == ArtifactKind::Rlib
+                        && let Some(rmeta_pair) = self.load_rmeta_pair(&orig_info.digest).ok().flatten()
+                    {
+                        let companion_path = parent.join(&rmeta_pair.filename);
+                        if let Some(rmeta_info) =
+                            Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
+                            && rmeta_info.digest == rmeta_pair.digest
+                        {
+                            accum.push(
+                                companion_path,
+                                format!("deps/{dir_idx}/{}", rmeta_pair.filename),
+                                &rmeta_info,
+                                ArtifactKind::Rmeta,
+                            );
+                        }
                     }
-                    if matches!(kind, ArtifactKind::Dylib) {
-                        has_dylib_inputs = true;
-                    }
-                    (filename, ext.path.clone(), digest, kind, is_executable, is_so)
+                    (filename, ext.path.clone(), orig_info, orig_kind)
                 };
-
-            if seen_direct_entries.insert((used_filename.clone(), used_digest.clone())) {
-                direct_dep_entries.push(DepEntry {
-                    filename: used_filename.clone(),
-                    digest: used_digest.clone(),
-                    artifact_kind: used_kind,
-                });
-            }
 
             direct_extern_canonical.insert(
                 ext.path.clone(),
                 format!("{CANONICAL_PREFIX}/deps/{dir_idx}/{used_filename}"),
             );
 
-            let canonical_path = format!("deps/{dir_idx}/{used_filename}");
-            if seen_canonical.insert(canonical_path.clone()) {
-                files.push(ResolvedDepFile {
-                    local_path: used_path,
-                    canonical_path,
-                    digest: used_digest.clone(),
-                    is_executable,
-                    is_so,
-                });
-            }
+            accum.push(
+                used_path,
+                format!("deps/{dir_idx}/{used_filename}"),
+                &used_info,
+                used_kind,
+            );
 
-            if visited_digests.insert(used_digest.clone()) {
-                queue.push_back(used_digest);
+            if visited_digests.insert(used_info.digest.clone()) {
+                queue.push_back(used_info.digest);
             }
         }
 
@@ -352,90 +509,154 @@ impl DagStore {
                     return None;
                 }
 
-                let mut substituted: Option<(usize, PathBuf, RmetaPair)> = None;
-                if prefer_rmeta
-                    && entry.artifact_kind == ArtifactKind::Rlib
-                    && let Some(pair) = self.valid_rmeta_pair_for_rlib(&entry.digest)
-                {
-                    for dir in &dir_list {
-                        let candidate = dir.path.join(&pair.filename);
-                        if let Some(candidate_digest) = Self::hash_file_memo(&mut hash_memo, &candidate)
-                            && candidate_digest == pair.digest
-                        {
-                            substituted = Some((dir.idx, candidate, pair));
-                            break;
+                if prefer_rmeta {
+                    if entry.artifact_kind == ArtifactKind::Rlib
+                        && let Some(pair) = self.valid_rmeta_pair_for_rlib(&entry.digest)
+                        && let Some((dir_idx, matched_path, info)) = find_matching_dep_in_dirs_sync(
+                            &mut info_memo,
+                            &dir_list,
+                            &pair.filename,
+                            &pair.digest,
+                        )
+                    {
+                        accum.push(
+                            matched_path,
+                            format!("deps/{dir_idx}/{}", pair.filename),
+                            &info,
+                            ArtifactKind::Rmeta,
+                        );
+                        if visited_digests.insert(pair.digest.clone()) {
+                            queue.push_back(pair.digest);
                         }
+                        continue;
                     }
-                }
 
-                if let Some((dir_idx, matched_path, pair)) = substituted {
-                    let canonical_path = format!("deps/{dir_idx}/{}", pair.filename);
-                    if seen_canonical.insert(canonical_path.clone()) {
-                        files.push(ResolvedDepFile {
-                            local_path: matched_path,
-                            canonical_path,
-                            digest: pair.digest.clone(),
-                            is_executable: false,
-                            is_so: false,
-                        });
-                    }
-                    if visited_digests.insert(pair.digest.clone()) {
-                        queue.push_back(pair.digest);
+                    let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
+                        &mut info_memo,
+                        &dir_list,
+                        &entry.filename,
+                        &entry.digest,
+                    )?;
+                    accum.push(
+                        matched_path,
+                        format!("deps/{dir_idx}/{}", entry.filename),
+                        &info,
+                        entry.artifact_kind,
+                    );
+                    if visited_digests.insert(entry.digest.clone()) {
+                        queue.push_back(entry.digest);
                     }
                     continue;
                 }
 
-                let mut matched: Option<(usize, PathBuf)> = None;
-                for dir in &dir_list {
-                    let candidate = dir.path.join(&entry.filename);
-                    if let Some(candidate_digest) = Self::hash_file_memo(&mut hash_memo, &candidate)
-                        && candidate_digest == entry.digest
-                    {
-                        matched = Some((dir.idx, candidate));
-                        break;
+                match entry.artifact_kind {
+                    ArtifactKind::Rmeta => {
+                        let rlib_pair = self.load_rlib_pair(&entry.digest).ok().flatten()?;
+                        let (dir_idx, rlib_path, rlib_info) = find_matching_dep_in_dirs_sync(
+                            &mut info_memo,
+                            &dir_list,
+                            &rlib_pair.filename,
+                            &rlib_pair.digest,
+                        )?;
+                        accum.push(
+                            rlib_path.clone(),
+                            format!("deps/{dir_idx}/{}", rlib_pair.filename),
+                            &rlib_info,
+                            ArtifactKind::Rlib,
+                        );
+
+                        if let Some(dir_path) = rlib_path.parent() {
+                            let companion_path = dir_path.join(&entry.filename);
+                            if let Some(companion_info) =
+                                Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
+                                && companion_info.digest == entry.digest
+                            {
+                                accum.push(
+                                    companion_path,
+                                    format!("deps/{dir_idx}/{}", entry.filename),
+                                    &companion_info,
+                                    ArtifactKind::Rmeta,
+                                );
+                            }
+                        }
+
+                        let next_digest = if self.load(&rlib_pair.digest).ok().flatten().is_some() {
+                            rlib_pair.digest
+                        } else {
+                            entry.digest
+                        };
+                        if visited_digests.insert(next_digest.clone()) {
+                            queue.push_back(next_digest);
+                        }
                     }
-                }
-                let (dir_idx, matched_path) = matched?;
+                    ArtifactKind::Rlib => {
+                        let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
+                            &mut info_memo,
+                            &dir_list,
+                            &entry.filename,
+                            &entry.digest,
+                        )?;
+                        accum.push(
+                            matched_path.clone(),
+                            format!("deps/{dir_idx}/{}", entry.filename),
+                            &info,
+                            ArtifactKind::Rlib,
+                        );
 
-                let is_so = matches!(entry.artifact_kind, ArtifactKind::So);
-                let is_executable = entry.artifact_kind.is_host_dylib()
-                    || ((fs::metadata(&matched_path).ok()?.permissions().mode() & 0o111) != 0);
-                if is_so {
-                    has_so_inputs = true;
-                }
-                if matches!(entry.artifact_kind, ArtifactKind::Dylib) {
-                    has_dylib_inputs = true;
-                }
+                        if let Some(rmeta_pair) = self.load_rmeta_pair(&entry.digest).ok().flatten()
+                            && let Some(dir_path) = matched_path.parent()
+                        {
+                            let companion_path = dir_path.join(&rmeta_pair.filename);
+                            if let Some(rmeta_info) =
+                                Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
+                                && rmeta_info.digest == rmeta_pair.digest
+                            {
+                                accum.push(
+                                    companion_path,
+                                    format!("deps/{dir_idx}/{}", rmeta_pair.filename),
+                                    &rmeta_info,
+                                    ArtifactKind::Rmeta,
+                                );
+                            }
+                        }
 
-                let canonical_path = format!("deps/{dir_idx}/{}", entry.filename);
-                if seen_canonical.insert(canonical_path.clone()) {
-                    files.push(ResolvedDepFile {
-                        local_path: matched_path,
-                        canonical_path,
-                        digest: entry.digest.clone(),
-                        is_executable,
-                        is_so,
-                    });
-                }
-
-                if visited_digests.insert(entry.digest.clone()) {
-                    queue.push_back(entry.digest);
+                        if visited_digests.insert(entry.digest.clone()) {
+                            queue.push_back(entry.digest);
+                        }
+                    }
+                    ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
+                        let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
+                            &mut info_memo,
+                            &dir_list,
+                            &entry.filename,
+                            &entry.digest,
+                        )?;
+                        accum.push(
+                            matched_path,
+                            format!("deps/{dir_idx}/{}", entry.filename),
+                            &info,
+                            entry.artifact_kind,
+                        );
+                        if visited_digests.insert(entry.digest.clone()) {
+                            queue.push_back(entry.digest);
+                        }
+                    }
                 }
             }
         }
 
         Some(ResolvedDeps {
-            files,
+            files: accum.files,
             direct_dep_entries,
             direct_extern_canonical,
             extra_dep_dirs,
-            has_so_inputs,
-            has_dylib_inputs,
+            has_so_inputs: accum.has_so_inputs,
+            has_dylib_inputs: accum.has_dylib_inputs,
         })
     }
 
-    async fn batch_hash_paths(
-        memo: &mut HashMap<PathBuf, String>,
+    async fn batch_inspect_paths(
+        memo: &mut HashMap<PathBuf, DepFileInfo>,
         paths: &[PathBuf],
         daemon: &DaemonClient,
     ) {
@@ -450,35 +671,36 @@ impl DagStore {
             return;
         }
 
-        match daemon.hash_files(&pending).await {
-            Ok(digests) if digests.len() == pending.len() => {
-                for (path, maybe_digest) in pending.into_iter().zip(digests) {
-                    if let Some(digest) = maybe_digest {
-                        memo.insert(path, digest);
+        match daemon.inspect_dep_files(&pending).await {
+            Ok(entries) if entries.len() == pending.len() => {
+                for (path, maybe_info) in pending.into_iter().zip(entries) {
+                    if let Some(info) = maybe_info {
+                        memo.insert(path, info);
                     }
                 }
             }
             _ => {
-                let hashed = tokio::task::spawn_blocking(move || {
+                let inspected = tokio::task::spawn_blocking(move || {
                     pending
                         .into_iter()
                         .filter_map(|path| {
-                            let digest = Self::hash_file(&path).ok()?;
-                            Some((path, digest))
+                            let info =
+                                crate::client::cache::inspect_dep_file_uncached(&path).ok()?;
+                            Some((path, info))
                         })
                         .collect::<Vec<_>>()
                 })
                 .await
                 .unwrap_or_default();
-                for (path, digest) in hashed {
-                    memo.insert(path, digest);
+                for (path, info) in inspected {
+                    memo.insert(path, info);
                 }
             }
         }
     }
 
     /// Resolves the transitive dependency closure using level-by-level BFS batch
-    /// hashing via `daemon.hash_files`, never scanning `target/deps`.
+    /// inspection via `daemon.inspect_dep_files`, never scanning `target/deps`.
     pub async fn resolve_transitive_closure_with_daemon(
         &self,
         direct_externs: &[DirectExtern],
@@ -501,26 +723,23 @@ impl DagStore {
         daemon: &DaemonClient,
         prefer_rmeta: bool,
     ) -> Option<ResolvedDeps> {
-        let mut hash_memo: HashMap<PathBuf, String> = HashMap::new();
-        let mut seen_canonical: HashSet<String> = HashSet::new();
+        let mut info_memo: HashMap<PathBuf, DepFileInfo> = HashMap::new();
         let mut visited_digests: HashSet<String> = HashSet::new();
         let mut frontier: Vec<String> = Vec::new();
 
         let mut dir_list: Vec<SearchDir> = dep_search_dirs.to_vec();
         let mut extra_dep_dirs: Vec<SearchDir> = Vec::new();
-        let mut files: Vec<ResolvedDepFile> = Vec::new();
+        let mut accum = ResolvedDepAccum::new();
         let mut direct_dep_entries: Vec<DepEntry> = Vec::new();
         let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
         let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
-        let mut has_so_inputs = false;
-        let mut has_dylib_inputs = false;
 
         let direct_paths: Vec<PathBuf> = direct_externs.iter().map(|e| e.path.clone()).collect();
-        Self::batch_hash_paths(&mut hash_memo, &direct_paths, daemon).await;
+        Self::batch_inspect_paths(&mut info_memo, &direct_paths, daemon).await;
 
         let mut direct_rmeta_candidates: Vec<Option<(RmetaPair, PathBuf)>> =
             vec![None; direct_externs.len()];
-        if prefer_rmeta {
+        {
             let mut rmeta_batch: Vec<PathBuf> = Vec::new();
             let mut seen_rmeta: HashSet<PathBuf> = HashSet::new();
             for (idx, ext) in direct_externs.iter().enumerate() {
@@ -530,14 +749,19 @@ impl DagStore {
                 let Some(parent) = ext.path.parent() else {
                     continue;
                 };
-                let Some(rlib_digest) = hash_memo.get(&ext.path) else {
+                let Some(orig_info) = info_memo.get(&ext.path) else {
                     continue;
                 };
-                let Some(pair) = self.valid_rmeta_pair_for_rlib(rlib_digest) else {
+                let pair = if prefer_rmeta {
+                    self.valid_rmeta_pair_for_rlib(&orig_info.digest)
+                } else {
+                    self.load_rmeta_pair(&orig_info.digest).ok().flatten()
+                };
+                let Some(pair) = pair else {
                     continue;
                 };
                 let rmeta_path = parent.join(&pair.filename);
-                if !hash_memo.contains_key(&rmeta_path)
+                if !info_memo.contains_key(&rmeta_path)
                     && rmeta_path.is_file()
                     && seen_rmeta.insert(rmeta_path.clone())
                 {
@@ -545,7 +769,7 @@ impl DagStore {
                 }
                 direct_rmeta_candidates[idx] = Some((pair, rmeta_path));
             }
-            Self::batch_hash_paths(&mut hash_memo, &rmeta_batch, daemon).await;
+            Self::batch_inspect_paths(&mut info_memo, &rmeta_batch, daemon).await;
         }
 
         for (idx, ext) in direct_externs.iter().enumerate() {
@@ -556,62 +780,56 @@ impl DagStore {
             let parent = ext.path.parent()?.to_path_buf();
             let dir_idx = resolve_or_insert_dir_idx(&mut dir_list, &mut extra_dep_dirs, &parent);
 
-            let digest = hash_memo.get(&ext.path)?.clone();
-            let kind = ArtifactKind::from_path(&ext.path);
+            let orig_info = info_memo.get(&ext.path)?.clone();
+            let orig_kind = ArtifactKind::from_path(&ext.path);
 
-            let (used_filename, used_path, used_digest, used_kind, is_executable, is_so) =
-                if let Some((pair, rmeta_path)) = direct_rmeta_candidates[idx].take()
-                    && hash_memo
-                        .get(&rmeta_path)
-                        .is_some_and(|d| d == &pair.digest)
-                {
-                    (
-                        pair.filename,
-                        rmeta_path,
-                        pair.digest,
-                        ArtifactKind::Rmeta,
-                        false,
-                        false,
-                    )
-                } else {
-                    let is_so = matches!(kind, ArtifactKind::So);
-                    let is_executable = kind.is_host_dylib()
-                        || ((fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111) != 0);
-                    if is_so {
-                        has_so_inputs = true;
-                    }
-                    if matches!(kind, ArtifactKind::Dylib) {
-                        has_dylib_inputs = true;
-                    }
-                    (filename, ext.path.clone(), digest, kind, is_executable, is_so)
-                };
-
-            if seen_direct_entries.insert((used_filename.clone(), used_digest.clone())) {
+            if seen_direct_entries.insert((filename.clone(), orig_info.digest.clone())) {
                 direct_dep_entries.push(DepEntry {
-                    filename: used_filename.clone(),
-                    digest: used_digest.clone(),
-                    artifact_kind: used_kind,
+                    filename: filename.clone(),
+                    digest: orig_info.digest.clone(),
+                    artifact_kind: orig_kind,
                 });
             }
+
+            let candidate = direct_rmeta_candidates[idx].take();
+            let (used_filename, used_path, used_info, used_kind) = if prefer_rmeta {
+                if let Some((pair, rmeta_path)) = candidate
+                    && let Some(rmeta_info) = info_memo.get(&rmeta_path).cloned()
+                    && rmeta_info.digest == pair.digest
+                {
+                    (pair.filename, rmeta_path, rmeta_info, ArtifactKind::Rmeta)
+                } else {
+                    (filename, ext.path.clone(), orig_info, orig_kind)
+                }
+            } else {
+                if let Some((pair, companion_path)) = candidate
+                    && let Some(rmeta_info) = info_memo.get(&companion_path).cloned()
+                    && rmeta_info.digest == pair.digest
+                {
+                    accum.push(
+                        companion_path,
+                        format!("deps/{dir_idx}/{}", pair.filename),
+                        &rmeta_info,
+                        ArtifactKind::Rmeta,
+                    );
+                }
+                (filename, ext.path.clone(), orig_info, orig_kind)
+            };
 
             direct_extern_canonical.insert(
                 ext.path.clone(),
                 format!("{CANONICAL_PREFIX}/deps/{dir_idx}/{used_filename}"),
             );
 
-            let canonical_path = format!("deps/{dir_idx}/{used_filename}");
-            if seen_canonical.insert(canonical_path.clone()) {
-                files.push(ResolvedDepFile {
-                    local_path: used_path,
-                    canonical_path,
-                    digest: used_digest.clone(),
-                    is_executable,
-                    is_so,
-                });
-            }
+            accum.push(
+                used_path,
+                format!("deps/{dir_idx}/{used_filename}"),
+                &used_info,
+                used_kind,
+            );
 
-            if visited_digests.insert(used_digest.clone()) {
-                frontier.push(used_digest);
+            if visited_digests.insert(used_info.digest.clone()) {
+                frontier.push(used_info.digest);
             }
         }
 
@@ -619,6 +837,7 @@ impl DagStore {
             struct LevelEntry {
                 entry: DepEntry,
                 rmeta_pair: Option<RmetaPair>,
+                rlib_pair: Option<RlibPair>,
             }
             let mut level_entries: Vec<LevelEntry> = Vec::new();
             let mut first_batch: Vec<PathBuf> = Vec::new();
@@ -630,121 +849,227 @@ impl DagStore {
                     if !is_valid_dep_filename(&entry.filename) {
                         return None;
                     }
-                    let rmeta_pair = if prefer_rmeta && entry.artifact_kind == ArtifactKind::Rlib {
-                        self.valid_rmeta_pair_for_rlib(&entry.digest)
+                    let (rmeta_pair, rlib_pair, target_filename) = if prefer_rmeta {
+                        let rmeta_pair = if entry.artifact_kind == ArtifactKind::Rlib {
+                            self.valid_rmeta_pair_for_rlib(&entry.digest)
+                        } else {
+                            None
+                        };
+                        let target_filename = match rmeta_pair.as_ref() {
+                            Some(pair) => pair.filename.clone(),
+                            None => entry.filename.clone(),
+                        };
+                        (rmeta_pair, None, target_filename)
                     } else {
-                        None
-                    };
-                    let target_filename = match rmeta_pair.as_ref() {
-                        Some(pair) => &pair.filename,
-                        None => &entry.filename,
+                        match entry.artifact_kind {
+                            ArtifactKind::Rmeta => {
+                                let rlib_pair = self.load_rlib_pair(&entry.digest).ok().flatten()?;
+                                let target_filename = rlib_pair.filename.clone();
+                                (None, Some(rlib_pair), target_filename)
+                            }
+                            ArtifactKind::Rlib => {
+                                let rmeta_pair =
+                                    self.load_rmeta_pair(&entry.digest).ok().flatten();
+                                (rmeta_pair, None, entry.filename.clone())
+                            }
+                            ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
+                                (None, None, entry.filename.clone())
+                            }
+                        }
                     };
                     for dir in &dir_list {
-                        let candidate = dir.path.join(target_filename);
-                        if !hash_memo.contains_key(&candidate)
+                        let candidate = dir.path.join(&target_filename);
+                        if !info_memo.contains_key(&candidate)
                             && candidate.is_file()
                             && seen_first.insert(candidate.clone())
                         {
                             first_batch.push(candidate);
                         }
                     }
-                    level_entries.push(LevelEntry { entry, rmeta_pair });
+                    level_entries.push(LevelEntry {
+                        entry,
+                        rmeta_pair,
+                        rlib_pair,
+                    });
                 }
             }
 
-            Self::batch_hash_paths(&mut hash_memo, &first_batch, daemon).await;
+            Self::batch_inspect_paths(&mut info_memo, &first_batch, daemon).await;
 
-            let mut fallback_batch: Vec<PathBuf> = Vec::new();
-            let mut seen_fallback: HashSet<PathBuf> = HashSet::new();
-            let mut resolved_rmetas: Vec<Option<(usize, PathBuf, RmetaPair)>> =
+            let mut second_batch: Vec<PathBuf> = Vec::new();
+            let mut seen_second: HashSet<PathBuf> = HashSet::new();
+            let mut resolved_rmetas: Vec<Option<(usize, PathBuf, RmetaPair, DepFileInfo)>> =
                 Vec::with_capacity(level_entries.len());
 
             for item in &level_entries {
-                let mut rmeta_match = None;
-                if let Some(ref pair) = item.rmeta_pair {
-                    for dir in &dir_list {
-                        let candidate = dir.path.join(&pair.filename);
-                        if hash_memo
-                            .get(&candidate)
-                            .is_some_and(|d| d == &pair.digest)
-                        {
-                            rmeta_match = Some((dir.idx, candidate, pair.clone()));
-                            break;
-                        }
-                    }
-                    if rmeta_match.is_none() {
-                        for dir in &dir_list {
-                            let candidate = dir.path.join(&item.entry.filename);
-                            if !hash_memo.contains_key(&candidate)
-                                && candidate.is_file()
-                                && seen_fallback.insert(candidate.clone())
-                            {
-                                fallback_batch.push(candidate);
+                if prefer_rmeta {
+                    let mut rmeta_match = None;
+                    if let Some(ref pair) = item.rmeta_pair {
+                        if let Some((dir_idx, candidate, info)) = find_matching_dep_in_dirs_memo(
+                            &info_memo,
+                            &dir_list,
+                            &pair.filename,
+                            &pair.digest,
+                        ) {
+                            rmeta_match = Some((dir_idx, candidate, pair.clone(), info));
+                        } else {
+                            for dir in &dir_list {
+                                let candidate = dir.path.join(&item.entry.filename);
+                                if !info_memo.contains_key(&candidate)
+                                    && candidate.is_file()
+                                    && seen_second.insert(candidate.clone())
+                                {
+                                    second_batch.push(candidate);
+                                }
                             }
                         }
                     }
+                    resolved_rmetas.push(rmeta_match);
+                } else {
+                    resolved_rmetas.push(None);
+                    if let Some(ref rlib_pair) = item.rlib_pair {
+                        if let Some((_dir_idx, rlib_path, _)) = find_matching_dep_in_dirs_memo(
+                            &info_memo,
+                            &dir_list,
+                            &rlib_pair.filename,
+                            &rlib_pair.digest,
+                        ) && let Some(dir_path) = rlib_path.parent()
+                        {
+                            let companion = dir_path.join(&item.entry.filename);
+                            if !info_memo.contains_key(&companion)
+                                && companion.is_file()
+                                && seen_second.insert(companion.clone())
+                            {
+                                second_batch.push(companion);
+                            }
+                        }
+                    } else if let Some(ref rmeta_pair) = item.rmeta_pair
+                        && let Some((_dir_idx, rlib_path, _)) = find_matching_dep_in_dirs_memo(
+                            &info_memo,
+                            &dir_list,
+                            &item.entry.filename,
+                            &item.entry.digest,
+                        )
+                        && let Some(dir_path) = rlib_path.parent()
+                    {
+                        let companion = dir_path.join(&rmeta_pair.filename);
+                        if !info_memo.contains_key(&companion)
+                            && companion.is_file()
+                            && seen_second.insert(companion.clone())
+                        {
+                            second_batch.push(companion);
+                        }
+                    }
                 }
-                resolved_rmetas.push(rmeta_match);
             }
 
-            Self::batch_hash_paths(&mut hash_memo, &fallback_batch, daemon).await;
+            Self::batch_inspect_paths(&mut info_memo, &second_batch, daemon).await;
 
             let mut next_frontier = Vec::new();
             for (item, rmeta_match) in level_entries.into_iter().zip(resolved_rmetas) {
-                if let Some((dir_idx, matched_path, pair)) = rmeta_match {
-                    let canonical_path = format!("deps/{dir_idx}/{}", pair.filename);
-                    if seen_canonical.insert(canonical_path.clone()) {
-                        files.push(ResolvedDepFile {
-                            local_path: matched_path,
-                            canonical_path,
-                            digest: pair.digest.clone(),
-                            is_executable: false,
-                            is_so: false,
-                        });
+                if prefer_rmeta {
+                    if let Some((dir_idx, matched_path, pair, info)) = rmeta_match {
+                        accum.push(
+                            matched_path,
+                            format!("deps/{dir_idx}/{}", pair.filename),
+                            &info,
+                            ArtifactKind::Rmeta,
+                        );
+                        if visited_digests.insert(pair.digest.clone()) {
+                            next_frontier.push(pair.digest);
+                        }
+                        continue;
                     }
-                    if visited_digests.insert(pair.digest.clone()) {
-                        next_frontier.push(pair.digest);
+
+                    let entry = item.entry;
+                    let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_memo(
+                        &info_memo,
+                        &dir_list,
+                        &entry.filename,
+                        &entry.digest,
+                    )?;
+                    accum.push(
+                        matched_path,
+                        format!("deps/{dir_idx}/{}", entry.filename),
+                        &info,
+                        entry.artifact_kind,
+                    );
+                    if visited_digests.insert(entry.digest.clone()) {
+                        next_frontier.push(entry.digest);
                     }
                     continue;
                 }
 
-                let entry = item.entry;
-                let mut matched: Option<(usize, PathBuf)> = None;
-                for dir in &dir_list {
-                    let candidate = dir.path.join(&entry.filename);
-                    if hash_memo
-                        .get(&candidate)
-                        .is_some_and(|candidate_digest| *candidate_digest == entry.digest)
-                    {
-                        matched = Some((dir.idx, candidate));
-                        break;
+                if let Some(rlib_pair) = item.rlib_pair {
+                    let (dir_idx, rlib_path, rlib_info) = find_matching_dep_in_dirs_memo(
+                        &info_memo,
+                        &dir_list,
+                        &rlib_pair.filename,
+                        &rlib_pair.digest,
+                    )?;
+                    accum.push(
+                        rlib_path.clone(),
+                        format!("deps/{dir_idx}/{}", rlib_pair.filename),
+                        &rlib_info,
+                        ArtifactKind::Rlib,
+                    );
+
+                    if let Some(dir_path) = rlib_path.parent() {
+                        let companion_path = dir_path.join(&item.entry.filename);
+                        if let Some(companion_info) = info_memo.get(&companion_path).cloned()
+                            && companion_info.digest == item.entry.digest
+                        {
+                            accum.push(
+                                companion_path,
+                                format!("deps/{dir_idx}/{}", item.entry.filename),
+                                &companion_info,
+                                ArtifactKind::Rmeta,
+                            );
+                        }
                     }
-                }
-                let (dir_idx, matched_path) = matched?;
 
-                let is_so = matches!(entry.artifact_kind, ArtifactKind::So);
-                let is_executable = entry.artifact_kind.is_host_dylib()
-                    || ((fs::metadata(&matched_path).ok()?.permissions().mode() & 0o111) != 0);
-                if is_so {
-                    has_so_inputs = true;
-                }
-                if matches!(entry.artifact_kind, ArtifactKind::Dylib) {
-                    has_dylib_inputs = true;
-                }
+                    let next_digest = if self.load(&rlib_pair.digest).ok().flatten().is_some() {
+                        rlib_pair.digest
+                    } else {
+                        item.entry.digest
+                    };
+                    if visited_digests.insert(next_digest.clone()) {
+                        next_frontier.push(next_digest);
+                    }
+                } else {
+                    let entry = item.entry;
+                    let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_memo(
+                        &info_memo,
+                        &dir_list,
+                        &entry.filename,
+                        &entry.digest,
+                    )?;
+                    accum.push(
+                        matched_path.clone(),
+                        format!("deps/{dir_idx}/{}", entry.filename),
+                        &info,
+                        entry.artifact_kind,
+                    );
 
-                let canonical_path = format!("deps/{dir_idx}/{}", entry.filename);
-                if seen_canonical.insert(canonical_path.clone()) {
-                    files.push(ResolvedDepFile {
-                        local_path: matched_path,
-                        canonical_path,
-                        digest: entry.digest.clone(),
-                        is_executable,
-                        is_so,
-                    });
-                }
+                    if let Some(rmeta_pair) = item.rmeta_pair
+                        && let Some(dir_path) = matched_path.parent()
+                    {
+                        let companion_path = dir_path.join(&rmeta_pair.filename);
+                        if let Some(rmeta_info) = info_memo.get(&companion_path).cloned()
+                            && rmeta_info.digest == rmeta_pair.digest
+                        {
+                            accum.push(
+                                companion_path,
+                                format!("deps/{dir_idx}/{}", rmeta_pair.filename),
+                                &rmeta_info,
+                                ArtifactKind::Rmeta,
+                            );
+                        }
+                    }
 
-                if visited_digests.insert(entry.digest.clone()) {
-                    next_frontier.push(entry.digest);
+                    if visited_digests.insert(entry.digest.clone()) {
+                        next_frontier.push(entry.digest);
+                    }
                 }
             }
 
@@ -752,12 +1077,12 @@ impl DagStore {
         }
 
         Some(ResolvedDeps {
-            files,
+            files: accum.files,
             direct_dep_entries,
             direct_extern_canonical,
             extra_dep_dirs,
-            has_so_inputs,
-            has_dylib_inputs,
+            has_so_inputs: accum.has_so_inputs,
+            has_dylib_inputs: accum.has_dylib_inputs,
         })
     }
 }
@@ -765,6 +1090,7 @@ impl DagStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn write_and_hash(path: &Path, data: &[u8]) -> String {
@@ -1195,9 +1521,9 @@ mod tests {
             assert_eq!(
                 resolved.direct_dep_entries,
                 vec![DepEntry {
-                    filename: "libb-222.rmeta".to_string(),
-                    digest: b_rmeta_digest.clone(),
-                    artifact_kind: ArtifactKind::Rmeta,
+                    filename: "libb-222.rlib".to_string(),
+                    digest: b_rlib_digest.clone(),
+                    artifact_kind: ArtifactKind::Rlib,
                 }]
             );
             let mut canonicals: Vec<String> = resolved
@@ -1310,6 +1636,296 @@ mod tests {
                 .get(&b_rlib_path)
                 .map(String::as_str),
             Some("/__many_rusts__/deps/1/libb-222.rlib")
+        );
+    }
+
+    #[tokio::test]
+    async fn dag_prefer_rmeta_preserves_unsubstituted_rlib_direct_edges() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+
+        let a_rmeta_path = deps.join("liba-111.rmeta");
+        let a_rlib_path = deps.join("liba-111.rlib");
+        let a_rmeta_digest = write_and_hash(&a_rmeta_path, b"crate a rmeta");
+        let a_rlib_digest = write_and_hash(&a_rlib_path, b"crate a rlib");
+
+        dag.record(&a_rmeta_digest, &[]).unwrap();
+        dag.record(&a_rlib_digest, &[]).unwrap();
+        dag.record_bidirectional_pair("liba-111.rlib", &a_rlib_digest, "liba-111.rmeta", &a_rmeta_digest)
+            .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "a=".to_string(),
+            crate_name: "a".to_string(),
+            path: a_rlib_path.clone(),
+        }];
+        let search_dirs = vec![SearchDir {
+            path: deps.clone(),
+            idx: 0,
+        }];
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused-daemon.sock"));
+
+        for resolved in [
+            dag.resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, true)
+                .unwrap(),
+            dag.resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &daemon,
+                true,
+            )
+            .await
+            .unwrap(),
+        ] {
+            assert_eq!(
+                resolved
+                    .direct_extern_canonical
+                    .get(&a_rlib_path)
+                    .map(String::as_str),
+                Some("/__many_rusts__/deps/0/liba-111.rmeta")
+            );
+            assert_eq!(resolved.files.len(), 1);
+            assert_eq!(resolved.files[0].canonical_path, "deps/0/liba-111.rmeta");
+            assert_eq!(
+                resolved.direct_dep_entries,
+                vec![DepEntry {
+                    filename: "liba-111.rlib".to_string(),
+                    digest: a_rlib_digest.clone(),
+                    artifact_kind: ArtifactKind::Rlib,
+                }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dag_bidirectional_pair_upgrades_transitive_rmeta_and_includes_companion_rmeta() {
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps0 = tmp.path().join("deps0");
+        let deps1 = tmp.path().join("deps1");
+
+        // Validate atomic bidirectional validation (rejects bad inputs with zero partial writes).
+        let valid_d1 = blake3::hash(b"valid-1").to_hex().to_string();
+        let valid_d2 = blake3::hash(b"valid-2").to_hex().to_string();
+        assert!(
+            dag.record_bidirectional_pair("libx.rmeta", &valid_d1, "libx.rmeta", &valid_d2)
+                .is_err()
+        );
+        assert!(dag.load_rmeta_pair(&valid_d1).unwrap().is_none());
+        assert!(dag.load_rlib_pair(&valid_d2).unwrap().is_none());
+
+        assert!(
+            dag.record_bidirectional_pair("libx.rlib", &valid_d1, "libx.rlib", &valid_d2)
+                .is_err()
+        );
+        assert!(dag.load_rmeta_pair(&valid_d1).unwrap().is_none());
+        assert!(dag.load_rlib_pair(&valid_d2).unwrap().is_none());
+
+        // Crate A: stubbed liba.rlib + stubbed liba.rmeta with bidirectional pair.
+        let a_rlib_bytes = b"real crate a rlib bytes";
+        let a_rmeta_bytes = b"real crate a rmeta bytes";
+        let a_rlib_digest = blake3::hash(a_rlib_bytes).to_hex().to_string();
+        let a_rmeta_digest = blake3::hash(a_rmeta_bytes).to_hex().to_string();
+        let a_rlib_path = deps0.join("liba-111.rlib");
+        let a_rmeta_path = deps0.join("liba-111.rmeta");
+        write_stub_atomic(
+            &a_rlib_path,
+            &StubMetadata {
+                digest: a_rlib_digest.clone(),
+                size_bytes: 100_001,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        write_stub_atomic(
+            &a_rmeta_path,
+            &StubMetadata {
+                digest: a_rmeta_digest.clone(),
+                size_bytes: 20_001,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rmeta,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        dag.record(&a_rlib_digest, &[]).unwrap();
+        dag.record(&a_rmeta_digest, &[]).unwrap();
+        dag.record_bidirectional_pair(
+            "liba-111.rlib",
+            &a_rlib_digest,
+            "liba-111.rmeta",
+            &a_rmeta_digest,
+        )
+        .unwrap();
+        assert_eq!(
+            dag.load_rlib_pair(&a_rmeta_digest).unwrap(),
+            Some(RlibPair {
+                filename: "liba-111.rlib".to_string(),
+                digest: a_rlib_digest.clone(),
+            })
+        );
+
+        // Crate B: depends on liba-111.rmeta (pipelining), emitted as stubbed libb.rlib + companion libb.rmeta.
+        let b_rlib_digest = blake3::hash(b"real crate b rlib bytes").to_hex().to_string();
+        let b_rmeta_digest = blake3::hash(b"real crate b rmeta bytes")
+            .to_hex()
+            .to_string();
+        let b_rlib_path = deps1.join("libb-222.rlib");
+        let b_rmeta_path = deps1.join("libb-222.rmeta");
+        write_stub_atomic(
+            &b_rlib_path,
+            &StubMetadata {
+                digest: b_rlib_digest.clone(),
+                size_bytes: 100_002,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+        write_stub_atomic(
+            &b_rmeta_path,
+            &StubMetadata {
+                digest: b_rmeta_digest.clone(),
+                size_bytes: 20_002,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rmeta,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        let b_deps = vec![DepEntry {
+            filename: "liba-111.rmeta".to_string(),
+            digest: a_rmeta_digest.clone(),
+            artifact_kind: ArtifactKind::Rmeta,
+        }];
+        dag.record(&b_rlib_digest, &b_deps).unwrap();
+        dag.record(&b_rmeta_digest, &b_deps).unwrap();
+        dag.record_bidirectional_pair(
+            "libb-222.rlib",
+            &b_rlib_digest,
+            "libb-222.rmeta",
+            &b_rmeta_digest,
+        )
+        .unwrap();
+
+        // Crate C links against B (prefer_rmeta = false) in both sync and daemon modes.
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "b=".to_string(),
+            crate_name: "b".to_string(),
+            path: b_rlib_path.clone(),
+        }];
+        let search_dirs = vec![
+            SearchDir {
+                path: deps0.clone(),
+                idx: 0,
+            },
+            SearchDir {
+                path: deps1.clone(),
+                idx: 1,
+            },
+        ];
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused-daemon.sock"));
+
+        for resolved in [
+            dag.resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, false)
+                .expect("sync linking resolution should upgrade transitive rmeta and include companions"),
+            dag.resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &daemon,
+                false,
+            )
+            .await
+            .expect("daemon linking resolution should upgrade transitive rmeta and include companions"),
+        ] {
+            assert!(resolved.has_stub_inputs());
+            let by_canon: HashMap<&str, &ResolvedDepFile> = resolved
+                .files
+                .iter()
+                .map(|f| (f.canonical_path.as_str(), f))
+                .collect();
+            assert_eq!(by_canon.len(), 4);
+
+            let a_rlib = by_canon["deps/0/liba-111.rlib"];
+            assert!(a_rlib.is_stub);
+            assert_eq!(a_rlib.digest, a_rlib_digest);
+            assert_eq!(a_rlib.size_bytes, 100_001);
+
+            let a_rmeta = by_canon["deps/0/liba-111.rmeta"];
+            assert!(a_rmeta.is_stub);
+            assert_eq!(a_rmeta.digest, a_rmeta_digest);
+            assert_eq!(a_rmeta.size_bytes, 20_001);
+
+            let b_rlib = by_canon["deps/1/libb-222.rlib"];
+            assert!(b_rlib.is_stub);
+            assert_eq!(b_rlib.digest, b_rlib_digest);
+            assert_eq!(b_rlib.size_bytes, 100_002);
+
+            let b_rmeta = by_canon["deps/1/libb-222.rmeta"];
+            assert!(b_rmeta.is_stub);
+            assert_eq!(b_rmeta.digest, b_rmeta_digest);
+            assert_eq!(b_rmeta.size_bytes, 20_002);
+        }
+
+        // Deleting liba-111.rlib must fail prefer_rmeta = false rather than silently returning only .rmeta.
+        fs::remove_file(&a_rlib_path).unwrap();
+        assert!(
+            dag.resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, false)
+                .is_none()
+        );
+        assert!(
+            dag.resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &daemon,
+                false,
+            )
+            .await
+            .is_none()
+        );
+
+        // Missing RlibPair for a transitive .rmeta entry must also fail prefer_rmeta = false.
+        let unlinked_rmeta_path = deps0.join("libu-999.rmeta");
+        let unlinked_rmeta_digest = write_and_hash(&unlinked_rmeta_path, b"unpaired rmeta");
+        dag.record(&unlinked_rmeta_digest, &[]).unwrap();
+        let d_rlib_path = deps1.join("libd-888.rlib");
+        let d_rlib_digest = write_and_hash(&d_rlib_path, b"crate d rlib");
+        dag.record(
+            &d_rlib_digest,
+            &[DepEntry {
+                filename: "libu-999.rmeta".to_string(),
+                digest: unlinked_rmeta_digest,
+                artifact_kind: ArtifactKind::Rmeta,
+            }],
+        )
+        .unwrap();
+        let d_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "d=".to_string(),
+            crate_name: "d".to_string(),
+            path: d_rlib_path,
+        }];
+        assert!(
+            dag.resolve_transitive_closure_with_mode(&d_externs, &search_dirs, false)
+                .is_none()
+        );
+        assert!(
+            dag.resolve_transitive_closure_with_daemon_mode(&d_externs, &search_dirs, &daemon, false)
+                .await
+                .is_none()
         );
     }
 }

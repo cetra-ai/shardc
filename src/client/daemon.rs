@@ -20,8 +20,8 @@ use tonic::transport::{Channel, Endpoint};
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks, encode_inline_blob};
 use crate::client::cache::{
-    CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, FileHashCache, ProbeCache,
-    prune_expired_dag_files,
+    CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
+    ProbeCache, prune_expired_dag_files,
 };
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
@@ -77,6 +77,9 @@ pub enum DaemonRequest {
         client_env: HashMap<String, String>,
     },
     HashFiles {
+        paths: Vec<PathBuf>,
+    },
+    InspectDepFiles {
         paths: Vec<PathBuf>,
     },
     ExecuteRemote {
@@ -195,6 +198,7 @@ pub enum DaemonResponse {
         glibc: Option<(u32, u32)>,
     },
     HashedFiles { digests: Vec<Option<String>> },
+    InspectedDepFiles { entries: Vec<Option<DepFileInfo>> },
     ExecuteRemotePipelinedMetadata {
         rel_path: String,
         digest: String,
@@ -1467,6 +1471,23 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             .await
             .context("HashFiles blocking task failed")?;
             write_json_frame(&mut write_half, &DaemonResponse::HashedFiles { digests }).await?;
+        }
+
+        DaemonRequest::InspectDepFiles { paths } => {
+            let hash_cache = state.hash_cache.clone();
+            let entries = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .map(|path| hash_cache.inspect_dep_file(&path).ok())
+                    .collect::<Vec<Option<DepFileInfo>>>()
+            })
+            .await
+            .context("InspectDepFiles blocking task failed")?;
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::InspectedDepFiles { entries },
+            )
+            .await?;
         }
 
         DaemonRequest::ExecuteRemote {
@@ -3893,6 +3914,35 @@ impl DaemonClient {
         }
     }
 
+    pub async fn inspect_dep_files(
+        &self,
+        paths: &[PathBuf],
+    ) -> anyhow::Result<Vec<Option<DepFileInfo>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::InspectDepFiles {
+                paths: paths.to_vec(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::InspectedDepFiles { entries } => Ok(entries),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn execute_remote(
         &self,
         coordinator_url: &str,
@@ -4461,6 +4511,73 @@ esac
             .unwrap();
         let expected_hash = blake3::hash(payload).to_hex().to_string();
         assert_eq!(hashes, vec![Some(expected_hash), None]);
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_inspect_dep_files_returns_stub_and_real_metadata() {
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let deps_dir = dir.path().join("deps");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+
+        let real_file = deps_dir.join("libreal-111.rlib");
+        let real_bytes = b"real rlib archive bytes";
+        std::fs::write(&real_file, real_bytes).unwrap();
+        let real_digest = blake3::hash(real_bytes).to_hex().to_string();
+
+        let stub_file = deps_dir.join("libstub-222.so");
+        let stub_real_digest = blake3::hash(b"remote proc macro so").to_hex().to_string();
+        let stub_meta = StubMetadata {
+            digest: stub_real_digest.clone(),
+            size_bytes: 55_123,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::So,
+            linked_glibc: Some((2, 34)),
+        };
+        write_stub_atomic(&stub_file, &stub_meta).unwrap();
+
+        let missing_file = deps_dir.join("missing.rlib");
+
+        let socket_path = dir.path().join("inspect.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        assert!(client.inspect_dep_files(&[]).await.unwrap().is_empty());
+
+        let entries = client
+            .inspect_dep_files(&[real_file, stub_file, missing_file])
+            .await
+            .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                Some(DepFileInfo {
+                    digest: real_digest,
+                    size_bytes: real_bytes.len() as u64,
+                    is_stub: false,
+                    is_executable: false,
+                    linked_glibc: None,
+                }),
+                Some(DepFileInfo {
+                    digest: stub_real_digest,
+                    size_bytes: 55_123,
+                    is_stub: true,
+                    is_executable: true,
+                    linked_glibc: Some((2, 34)),
+                }),
+                None,
+            ]
+        );
 
         client.shutdown().await.unwrap();
         daemon_task.await.unwrap().unwrap();
