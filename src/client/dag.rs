@@ -124,6 +124,40 @@ impl ResolvedDeps {
     pub fn has_stub_inputs(&self) -> bool {
         self.stub_bytes_to_hydrate > 0 || self.files.iter().any(|f| f.is_stub)
     }
+
+    /// Computes `min_worker_glibc = max(G_built)` across all `deps/` `.so` inputs in `self.files`.
+    /// Returns `None` when `!self.has_so_inputs`.
+    /// For each `f` where `f.is_so`, resolves `let ver = f.linked_glibc.or_else(|| fallback_client_glibc.map(|g| (g.major, g.minor)))?;`
+    /// — failing closed (`return None`) if ANY `.so` has neither a recorded `linked_glibc` nor a
+    /// `fallback_client_glibc` (never silently ignoring an unknown `.so`!).
+    pub fn min_worker_glibc(
+        &self,
+        fallback_client_glibc: Option<crate::proto::GlibcVersion>,
+    ) -> Option<crate::proto::GlibcVersion> {
+        if !self.has_so_inputs {
+            return None;
+        }
+        let mut max_ver: Option<(u32, u32)> = None;
+        for f in &self.files {
+            if !f.is_so {
+                continue;
+            }
+            let ver = f
+                .linked_glibc
+                .or_else(|| fallback_client_glibc.map(|g| (g.major, g.minor)))?;
+            max_ver = Some(match max_ver {
+                Some(cur) => cur.max(ver),
+                None => ver,
+            });
+        }
+        max_ver.map(|(major, minor)| crate::proto::GlibcVersion { major, minor })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct LinkedGlibcRecord {
+    major: u32,
+    minor: u32,
 }
 
 fn record_hydrate_stub_size(hydrate_stub_sizes: &mut HashMap<String, u64>, info: &DepFileInfo) {
@@ -153,6 +187,7 @@ impl ResolvedDepAccum {
 
     fn push(
         &mut self,
+        dag_store: &DagStore,
         local_path: PathBuf,
         canonical_path: String,
         info: &DepFileInfo,
@@ -167,6 +202,12 @@ impl ResolvedDepAccum {
         }
         let is_executable = info.is_executable || kind.is_host_dylib();
         if self.seen_canonical.insert(canonical_path.clone()) {
+            let linked_glibc = if is_so {
+                info.linked_glibc
+                    .or_else(|| dag_store.load_linked_glibc(&info.digest).ok().flatten())
+            } else {
+                info.linked_glibc
+            };
             self.files.push(ResolvedDepFile {
                 local_path,
                 canonical_path,
@@ -175,7 +216,7 @@ impl ResolvedDepAccum {
                 is_executable,
                 is_so,
                 is_stub: info.is_stub,
-                linked_glibc: info.linked_glibc,
+                linked_glibc,
             });
         }
     }
@@ -356,6 +397,41 @@ impl DagStore {
         Ok(Some(pair))
     }
 
+    fn linked_glibc_path(&self, digest: &str) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(digest)?;
+        let ab = &digest[0..2];
+        let cd = &digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{digest}.glibc.json")))
+    }
+
+    /// Atomically persists `<digest>.glibc.json` recording the glibc version `(major, minor)`
+    /// against which a `.so` artifact (`digest`) was linked (`G_built`).
+    /// Automatically covered by `prune_expired_dag_files` (which sweeps all `*.json` files).
+    pub fn record_linked_glibc(&self, digest: &str, glibc: (u32, u32)) -> anyhow::Result<()> {
+        let final_path = self.linked_glibc_path(digest)?;
+        let record = LinkedGlibcRecord {
+            major: glibc.0,
+            minor: glibc.1,
+        };
+        Self::write_json_atomic(&final_path, &record)
+    }
+
+    /// Loads the persisted `(major, minor)` glibc version for `digest`, or `Ok(None)` if absent.
+    pub fn load_linked_glibc(&self, digest: &str) -> anyhow::Result<Option<(u32, u32)>> {
+        let path = self.linked_glibc_path(digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let record: LinkedGlibcRecord = serde_json::from_slice(&bytes)?;
+        Ok(Some((record.major, record.minor)))
+    }
+
     pub fn record_bidirectional_pair(
         &self,
         rlib_filename: &str,
@@ -487,6 +563,7 @@ impl DagStore {
                         {
                             record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                             accum.push(
+                                self,
                                 companion_path,
                                 format!("deps/{dir_idx}/{}", rmeta_pair.filename),
                                 &rmeta_info,
@@ -503,6 +580,7 @@ impl DagStore {
             );
 
             accum.push(
+                self,
                 used_path,
                 format!("deps/{dir_idx}/{used_filename}"),
                 &used_info,
@@ -533,6 +611,7 @@ impl DagStore {
                     {
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
+                            self,
                             matched_path,
                             format!("deps/{dir_idx}/{}", pair.filename),
                             &info,
@@ -552,6 +631,7 @@ impl DagStore {
                     )?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
+                        self,
                         matched_path,
                         format!("deps/{dir_idx}/{}", entry.filename),
                         &info,
@@ -574,6 +654,7 @@ impl DagStore {
                         )?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                         accum.push(
+                            self,
                             rlib_path.clone(),
                             format!("deps/{dir_idx}/{}", rlib_pair.filename),
                             &rlib_info,
@@ -588,6 +669,7 @@ impl DagStore {
                             {
                                 record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
                                 accum.push(
+                                    self,
                                     companion_path,
                                     format!("deps/{dir_idx}/{}", entry.filename),
                                     &companion_info,
@@ -614,6 +696,7 @@ impl DagStore {
                         )?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
+                            self,
                             matched_path.clone(),
                             format!("deps/{dir_idx}/{}", entry.filename),
                             &info,
@@ -630,6 +713,7 @@ impl DagStore {
                             {
                                 record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                                 accum.push(
+                                    self,
                                     companion_path,
                                     format!("deps/{dir_idx}/{}", rmeta_pair.filename),
                                     &rmeta_info,
@@ -651,6 +735,7 @@ impl DagStore {
                         )?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
+                            self,
                             matched_path,
                             format!("deps/{dir_idx}/{}", entry.filename),
                             &info,
@@ -835,6 +920,7 @@ impl DagStore {
                 {
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                     accum.push(
+                        self,
                         companion_path,
                         format!("deps/{dir_idx}/{}", pair.filename),
                         &rmeta_info,
@@ -850,6 +936,7 @@ impl DagStore {
             );
 
             accum.push(
+                self,
                 used_path,
                 format!("deps/{dir_idx}/{used_filename}"),
                 &used_info,
@@ -999,6 +1086,7 @@ impl DagStore {
                     if let Some((dir_idx, matched_path, pair, info)) = rmeta_match {
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
+                            self,
                             matched_path,
                             format!("deps/{dir_idx}/{}", pair.filename),
                             &info,
@@ -1019,6 +1107,7 @@ impl DagStore {
                     )?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
+                        self,
                         matched_path,
                         format!("deps/{dir_idx}/{}", entry.filename),
                         &info,
@@ -1039,6 +1128,7 @@ impl DagStore {
                     )?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                     accum.push(
+                        self,
                         rlib_path.clone(),
                         format!("deps/{dir_idx}/{}", rlib_pair.filename),
                         &rlib_info,
@@ -1052,6 +1142,7 @@ impl DagStore {
                         {
                             record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
                             accum.push(
+                                self,
                                 companion_path,
                                 format!("deps/{dir_idx}/{}", item.entry.filename),
                                 &companion_info,
@@ -1078,6 +1169,7 @@ impl DagStore {
                     )?;
                     record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                     accum.push(
+                        self,
                         matched_path.clone(),
                         format!("deps/{dir_idx}/{}", entry.filename),
                         &info,
@@ -1093,6 +1185,7 @@ impl DagStore {
                         {
                             record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                             accum.push(
+                                self,
                                 companion_path,
                                 format!("deps/{dir_idx}/{}", rmeta_pair.filename),
                                 &rmeta_info,
@@ -2225,5 +2318,181 @@ mod tests {
             );
             assert!(resolved.has_stub_inputs());
         }
+    }
+
+    #[tokio::test]
+    async fn dag_store_linked_glibc_roundtrip_and_resolved_min_worker_glibc() {
+        use crate::proto::GlibcVersion;
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps = tmp.path().join("deps");
+
+        // 1. Roundtrip & absent & invalid digest check.
+        let sample_digest = blake3::hash(b"sample-so").to_hex().to_string();
+        assert_eq!(dag.load_linked_glibc(&sample_digest).unwrap(), None);
+        assert!(dag.record_linked_glibc("bad-digest", (2, 35)).is_err());
+        assert!(dag.load_linked_glibc("bad-digest").is_err());
+        dag.record_linked_glibc(&sample_digest, (2, 35)).unwrap();
+        assert_eq!(dag.load_linked_glibc(&sample_digest).unwrap(), Some((2, 35)));
+
+        // 2. No .so inputs -> min_worker_glibc returns None (even with fallback).
+        let rlib_path = deps.join("liba-111.rlib");
+        let rlib_digest = write_and_hash(&rlib_path, b"plain rlib");
+        dag.record(&rlib_digest, &[]).unwrap();
+        let search_dirs = vec![SearchDir {
+            path: deps.clone(),
+            idx: 0,
+        }];
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused-daemon.sock"));
+        let rlib_only = dag
+            .resolve_transitive_closure_with_mode(
+                &[DirectExtern {
+                    arg_idx: 0,
+                    attached_eq: false,
+                    prefix_with_eq: "a=".to_string(),
+                    crate_name: "a".to_string(),
+                    path: rlib_path.clone(),
+                }],
+                &search_dirs,
+                false,
+            )
+            .unwrap();
+        assert!(!rlib_only.has_so_inputs);
+        assert_eq!(
+            rlib_only.min_worker_glibc(Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            })),
+            None
+        );
+
+        // 3. Two .so inputs: one stub (linked_glibc = 2.35) and one real .so (linked_glibc = 2.38 via DagStore)
+        //    -> min_worker_glibc == 2.38 in both sync and daemon modes.
+        let stub_so_digest = blake3::hash(b"stub proc macro 2.35").to_hex().to_string();
+        let stub_so_path = deps.join("libpm_stub-111.so");
+        write_stub_atomic(
+            &stub_so_path,
+            &StubMetadata {
+                digest: stub_so_digest.clone(),
+                size_bytes: 4096,
+                is_executable: true,
+                artifact_kind: StubArtifactKind::So,
+                linked_glibc: Some((2, 35)),
+            },
+        )
+        .unwrap();
+        dag.record(&stub_so_digest, &[]).unwrap();
+
+        let real_so_path = deps.join("libpm_real-222.so");
+        let real_so_digest = write_and_hash(&real_so_path, b"hydrated real proc macro 2.38");
+        dag.record(&real_so_digest, &[]).unwrap();
+        dag.record_linked_glibc(&real_so_digest, (2, 38)).unwrap();
+
+        let consumer_path = deps.join("libconsumer-333.rlib");
+        let consumer_digest = write_and_hash(&consumer_path, b"consumer rlib");
+        dag.record(
+            &consumer_digest,
+            &[
+                DepEntry {
+                    filename: "libpm_stub-111.so".to_string(),
+                    digest: stub_so_digest,
+                    artifact_kind: ArtifactKind::So,
+                },
+                DepEntry {
+                    filename: "libpm_real-222.so".to_string(),
+                    digest: real_so_digest,
+                    artifact_kind: ArtifactKind::So,
+                },
+            ],
+        )
+        .unwrap();
+
+        let consumer_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "consumer=".to_string(),
+            crate_name: "consumer".to_string(),
+            path: consumer_path.clone(),
+        }];
+        for resolved in [
+            dag.resolve_transitive_closure_with_mode(&consumer_externs, &search_dirs, false)
+                .unwrap(),
+            dag.resolve_transitive_closure_with_daemon_mode(
+                &consumer_externs,
+                &search_dirs,
+                &daemon,
+                false,
+            )
+            .await
+            .unwrap(),
+        ] {
+            assert!(resolved.has_so_inputs);
+            assert_eq!(
+                resolved.min_worker_glibc(None),
+                Some(GlibcVersion {
+                    major: 2,
+                    minor: 38,
+                })
+            );
+        }
+
+        // 4. Unknown .so (no stub linked_glibc, no DagStore sidecar):
+        //    - fails closed (None) when fallback_client_glibc is None
+        //    - uses fallback_client_glibc when Some(...)
+        let unknown_so_path = deps.join("libpm_unknown-444.so");
+        let unknown_so_digest = write_and_hash(&unknown_so_path, b"legacy real proc macro");
+        dag.record(&unknown_so_digest, &[]).unwrap();
+
+        let mixed_path = deps.join("libmixed-555.rlib");
+        let mixed_digest = write_and_hash(&mixed_path, b"mixed consumer rlib");
+        dag.record(
+            &mixed_digest,
+            &[
+                DepEntry {
+                    filename: "libpm_stub-111.so".to_string(),
+                    digest: blake3::hash(b"stub proc macro 2.35").to_hex().to_string(),
+                    artifact_kind: ArtifactKind::So,
+                },
+                DepEntry {
+                    filename: "libpm_unknown-444.so".to_string(),
+                    digest: unknown_so_digest,
+                    artifact_kind: ArtifactKind::So,
+                },
+            ],
+        )
+        .unwrap();
+        let mixed_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "mixed=".to_string(),
+            crate_name: "mixed".to_string(),
+            path: mixed_path,
+        }];
+        let mixed_resolved = dag
+            .resolve_transitive_closure_with_mode(&mixed_externs, &search_dirs, false)
+            .unwrap();
+        assert_eq!(mixed_resolved.min_worker_glibc(None), None);
+        assert_eq!(
+            mixed_resolved.min_worker_glibc(Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+            })),
+            Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+            })
+        );
+        assert_eq!(
+            mixed_resolved.min_worker_glibc(Some(GlibcVersion {
+                major: 2,
+                minor: 31,
+            })),
+            Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            })
+        );
     }
 }
