@@ -10,6 +10,9 @@ pub enum Invocation {
         rustc_path: PathBuf,
         args: Vec<String>,
     },
+    Rustdoc {
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, clap::Parser)]
@@ -19,6 +22,10 @@ pub struct Cli {
     pub config: Option<PathBuf>,
     #[arg(long, global = false)]
     pub no_cache: bool,
+    #[arg(long, global = false, conflicts_with = "no_bwob")]
+    pub bwob: bool,
+    #[arg(long, global = false, conflicts_with = "bwob")]
+    pub no_bwob: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -67,6 +74,9 @@ pub enum Command {
         #[arg(long)]
         idle_timeout: Option<u64>,
     },
+    Hydrate {
+        path: Option<PathBuf>,
+    },
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
@@ -76,6 +86,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "status",
     "cargo",
     "daemon",
+    "hydrate",
     "help",
 ];
 
@@ -89,6 +100,17 @@ pub fn parse_invocation(
     raw_args: &[String],
     wrapper_mode_env: bool,
 ) -> Result<Invocation, clap::Error> {
+    if raw_args
+        .first()
+        .and_then(|a| Path::new(a).file_name())
+        .and_then(|n| n.to_str())
+        == Some("many-rusts-rustdoc")
+    {
+        return Ok(Invocation::Rustdoc {
+            args: raw_args[1..].to_vec(),
+        });
+    }
+
     if wrapper_mode_env && raw_args.len() >= 2 {
         return Ok(Invocation::Wrapper {
             rustc_path: PathBuf::from(&raw_args[1]),
@@ -138,7 +160,9 @@ mod tests {
                 assert_eq!(rustc_path, PathBuf::from("/usr/bin/rustc"));
                 assert_eq!(args, vec!["--crate-name", "foo"]);
             }
-            Invocation::Command(_) => panic!("expected wrapper invocation"),
+            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+                panic!("expected wrapper invocation")
+            }
         }
 
         let inv2 = parse_invocation(
@@ -151,7 +175,9 @@ mod tests {
                 assert_eq!(rustc_path, PathBuf::from("clippy-driver"));
                 assert_eq!(args, vec!["--crate-name", "bar"]);
             }
-            Invocation::Command(_) => panic!("expected wrapper invocation"),
+            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+                panic!("expected wrapper invocation")
+            }
         }
 
         // Non-driver name that is an existing executable file on disk also enters wrapper mode.
@@ -176,7 +202,9 @@ mod tests {
                 assert_eq!(rustc_path, exe);
                 assert_eq!(args, vec!["--version"]);
             }
-            Invocation::Command(_) => panic!("expected wrapper invocation"),
+            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+                panic!("expected wrapper invocation")
+            }
         }
     }
 
@@ -212,7 +240,9 @@ mod tests {
                     other => panic!("expected Cargo subcommand, got {other:?}"),
                 }
             }
-            Invocation::Wrapper { .. } => panic!("expected Command invocation"),
+            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => {
+                panic!("expected Command invocation")
+            }
         }
     }
 
@@ -225,7 +255,7 @@ mod tests {
                 Command::Cargo { args } => assert_eq!(args, vec!["--help"]),
                 other => panic!("expected Cargo, got {other:?}"),
             },
-            Invocation::Wrapper { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
         }
 
         let inv_wrap =
@@ -235,7 +265,7 @@ mod tests {
                 Command::Wrap { args } => assert_eq!(args, vec!["rustc", "-V"]),
                 other => panic!("expected Wrap, got {other:?}"),
             },
-            Invocation::Wrapper { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
         }
     }
 
@@ -247,7 +277,9 @@ mod tests {
                 assert_eq!(rustc_path, PathBuf::from("status"));
                 assert!(args.is_empty());
             }
-            Invocation::Command(_) => panic!("expected wrapper invocation"),
+            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+                panic!("expected wrapper invocation")
+            }
         }
     }
 
@@ -276,7 +308,7 @@ mod tests {
                 }
                 other => panic!("expected Daemon, got {other:?}"),
             },
-            Invocation::Wrapper { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
         }
     }
 
@@ -318,7 +350,7 @@ mod tests {
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
-            Invocation::Wrapper { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
         }
 
         let inv_default =
@@ -335,7 +367,74 @@ mod tests {
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
-            Invocation::Wrapper { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
+        }
+    }
+
+    #[test]
+    fn cli_dispatches_many_rusts_rustdoc_before_wrapper_mode_and_parses_bwob_hydrate() {
+        let rustdoc_inv = parse_invocation(
+            &args(&["/some/dir/many-rusts-rustdoc", "--test", "src/lib.rs"]),
+            true,
+        )
+        .unwrap();
+        match rustdoc_inv {
+            Invocation::Rustdoc { args } => {
+                assert_eq!(args, vec!["--test", "src/lib.rs"]);
+            }
+            other => panic!("expected Invocation::Rustdoc, got {other:?}"),
+        }
+
+        let no_bwob_inv =
+            parse_invocation(&args(&["many-rusts", "--no-bwob", "cargo", "build"]), false).unwrap();
+        match no_bwob_inv {
+            Invocation::Command(cli) => {
+                assert!(!cli.bwob);
+                assert!(cli.no_bwob);
+                assert!(matches!(cli.command, Command::Cargo { .. }));
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let bwob_inv =
+            parse_invocation(&args(&["many-rusts", "--bwob", "cargo", "build"]), false).unwrap();
+        match bwob_inv {
+            Invocation::Command(cli) => {
+                assert!(cli.bwob);
+                assert!(!cli.no_bwob);
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let conflict_err = parse_invocation(
+            &args(&["many-rusts", "--bwob", "--no-bwob", "cargo", "build"]),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(conflict_err.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let hydrate_path_inv =
+            parse_invocation(&args(&["many-rusts", "hydrate", "target/bwob"]), false).unwrap();
+        match hydrate_path_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Hydrate { path } => {
+                    assert_eq!(path, Some(PathBuf::from("target/bwob")));
+                }
+                other => panic!("expected Command::Hydrate, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let hydrate_default_inv =
+            parse_invocation(&args(&["many-rusts", "hydrate"]), false).unwrap();
+        match hydrate_default_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Hydrate { path } => {
+                    assert!(path.is_none());
+                }
+                other => panic!("expected Command::Hydrate, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }
 }

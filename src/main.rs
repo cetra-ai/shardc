@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use many_rusts::cli::{Cli, Command, Invocation, parse_invocation};
 use many_rusts::client::cargo_cmd::run_cargo;
 use many_rusts::client::daemon::run_daemon;
+use many_rusts::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
 use many_rusts::client::wrap::{run_status, run_wrap};
 use many_rusts::config::Config;
 use many_rusts::coordinator::run_coordinator;
@@ -32,6 +33,7 @@ fn run() -> anyhow::Result<i32> {
     let is_wrapper = matches!(
         invocation,
         Invocation::Wrapper { .. }
+            | Invocation::Rustdoc { .. }
             | Invocation::Command(Cli {
                 command: Command::Wrap { .. } | Command::Cargo { .. },
                 ..
@@ -49,10 +51,19 @@ fn run() -> anyhow::Result<i32> {
             let config = Config::load(None)?;
             rt.block_on(run_wrap(&config, &rustc_path, &args, &cwd))
         }
+        Invocation::Rustdoc { args } => {
+            let config = Config::load(None)?;
+            rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
+        }
         Invocation::Command(cli) => {
             let mut config = Config::load(cli.config.as_deref())?;
             if cli.no_cache {
                 config.client.no_cache = true;
+            }
+            if cli.bwob {
+                config.client.bwob = Some(true);
+            } else if cli.no_bwob {
+                config.client.bwob = Some(false);
             }
             match cli.command {
                 Command::Coordinator { listen, data_dir } => {
@@ -120,6 +131,9 @@ fn run() -> anyhow::Result<i32> {
                 } => {
                     rt.block_on(run_daemon(&config, socket.as_deref(), idle_timeout))?;
                     Ok(0)
+                }
+                Command::Hydrate { path } => {
+                    rt.block_on(run_hydrate(&config, path.as_deref(), &cwd))
                 }
             }
         }

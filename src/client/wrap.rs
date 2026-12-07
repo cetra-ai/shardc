@@ -29,6 +29,10 @@ use crate::client::daemon::{
 };
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
+use crate::client::hydrate::{
+    LocalHydrationResult, LocalInvocationKind, format_missing_stubs_error,
+    hydrate_for_local_invocation,
+};
 use crate::client::rewrite::{
     EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
     rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
@@ -44,6 +48,9 @@ use crate::proto::{
     InputKind, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION,
     execute_event,
 };
+use crate::stub::{
+    StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
+};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL,
     ENV_CGU_SHARD, ENV_CGU_SHARD_DIR, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
@@ -58,6 +65,33 @@ pub struct WrapOutput {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+fn error_wrap_output(msg: String, stream_stdio: bool) -> WrapOutput {
+    let mut bytes = msg.into_bytes();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    if stream_stdio {
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(&bytes);
+        let _ = stderr.flush();
+        WrapOutput {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    } else {
+        WrapOutput {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: bytes,
+        }
+    }
+}
+
+fn missing_stub_wrap_output(missing_stubs: &[(String, PathBuf)], stream_stdio: bool) -> WrapOutput {
+    error_wrap_output(format_missing_stubs_error(missing_stubs), stream_stdio)
 }
 
 enum MaterializeError {
@@ -525,6 +559,7 @@ async fn run_wrap_inner(
                     cwd,
                     client_env,
                     inherit_os_env,
+                    stream_stdio,
                     &dag_store,
                     dag_ctx_opt,
                     dc,
@@ -874,6 +909,8 @@ async fn run_wrap_inner(
         .map(|d| (d.idx, d.path.clone()))
         .collect();
 
+    let bwob_enabled = config.resolved_bwob(false);
+
     if let Some(dc) = daemon {
         enum AttemptOutcome {
             Completed(WrapOutput),
@@ -944,7 +981,7 @@ async fn run_wrap_inner(
                 estimated_duration_ms: 0,
                 allow_cgu_sharding,
                 crates_io_hints,
-                omit_output_blobs: false,
+                omit_output_blobs: bwob_enabled,
             };
 
             let mapping = PathMapping {
@@ -962,6 +999,12 @@ async fn run_wrap_inner(
 
             let attempt_outcome = if !config.client.colocated_worker
                 && config.client.speculative_hedge_delay_ms > 0
+                && !resolved_deps.has_stub_inputs()
+                && !(bwob_enabled && !classified.direct_externs.is_empty())
+                && !classified
+                    .direct_externs
+                    .iter()
+                    .any(|ext| read_stub_file(&ext.path).ok().flatten().is_some())
             {
                 let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
                 let hedge_started = Arc::new(AtomicBool::new(false));
@@ -1060,6 +1103,7 @@ async fn run_wrap_inner(
                                 &resolved_deps.direct_dep_entries,
                                 pipelined_emitted.as_ref(),
                                 stream_stdio,
+                                bwob_enabled,
                             ) {
                                 FinalizeRemoteOutcome::Completed(out) => {
                                     if let Some(tx) = hedge_cancel_tx.take() {
@@ -1241,6 +1285,7 @@ async fn run_wrap_inner(
                                 &resolved_deps.direct_dep_entries,
                                 pipelined_emitted.as_ref(),
                                 stream_stdio,
+                                bwob_enabled,
                             ) {
                                 FinalizeRemoteOutcome::Completed(out) => {
                                     break AttemptOutcome::Completed(out);
@@ -1366,7 +1411,7 @@ async fn run_wrap_inner(
         estimated_duration_ms: 0,
         allow_cgu_sharding,
         crates_io_hints: Vec::new(),
-        omit_output_blobs: false,
+        omit_output_blobs: bwob_enabled,
     };
 
     let mapping = PathMapping {
@@ -1384,6 +1429,8 @@ async fn run_wrap_inner(
         &req,
         &action_key,
         &collected.blob_bytes,
+        &collected.stub_input_paths,
+        bwob_enabled,
         &mapping,
         manifest_dir,
         cwd,
@@ -1393,8 +1440,11 @@ async fn run_wrap_inner(
     )
     .await
     {
-        Ok(Some(out)) => Ok(out),
-        Ok(None) => {
+        Ok(RemoteExecuteOutcome::Completed(out)) => Ok(out),
+        Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs)) => {
+            Ok(missing_stub_wrap_output(&missing_stubs, stream_stdio))
+        }
+        Ok(RemoteExecuteOutcome::Fallback) => {
             run_local_with_dag(
                 config,
                 rustc_path,
@@ -2299,13 +2349,24 @@ fn handle_pipelined_metadata(
     let dest_parent = dest.parent()?;
     fs::create_dir_all(dest_parent).ok()?;
 
-    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent).ok()?;
-    tmp.write_all(&delivery.data).ok()?;
-    tmp.as_file().flush().ok()?;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o644))
-        .ok()?;
-    tmp.persist(&dest).ok()?;
+    if delivery.is_stub {
+        let meta = StubMetadata {
+            digest: delivery.digest.clone(),
+            size_bytes: delivery.size_bytes,
+            is_executable: false,
+            artifact_kind: StubArtifactKind::from_path(&rel_path),
+            linked_glibc: None,
+        };
+        write_stub_atomic(&dest, &meta).ok()?;
+    } else {
+        let mut tmp = tempfile::NamedTempFile::new_in(dest_parent).ok()?;
+        tmp.write_all(&delivery.data).ok()?;
+        tmp.as_file().flush().ok()?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .ok()?;
+        tmp.persist(&dest).ok()?;
+    }
 
     if let Err(err) = dag_store.record(&delivery.digest, direct_dep_entries) {
         tracing::warn!(
@@ -2349,6 +2410,7 @@ fn try_finalize_remote(
     direct_dep_entries: &[DepEntry],
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
+    emit_stubs: bool,
 ) -> FinalizeRemoteOutcome {
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
@@ -2366,6 +2428,7 @@ fn try_finalize_remote(
                     direct_dep_entries,
                     pipelined_emitted,
                     stream_stdio,
+                    emit_stubs,
                 ) {
                     Ok(out) => return FinalizeRemoteOutcome::Completed(out),
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -2425,10 +2488,10 @@ fn try_finalize_remote(
             }
         }
         Ok(RemoteDaemonOutcome::MissingStubs { missing_stubs }) => {
-            tracing::warn!(
-                count = missing_stubs.len(),
-                "daemon remote execution reported missing stub inputs; falling back"
-            );
+            return FinalizeRemoteOutcome::Completed(missing_stub_wrap_output(
+                &missing_stubs,
+                stream_stdio,
+            ));
         }
         Err(err) => {
             tracing::warn!(
@@ -2455,6 +2518,26 @@ async fn run_local_with_dag(
     suppress_emitted_metadata_path: Option<&str>,
     crate_time_key: Option<&str>,
 ) -> anyhow::Result<WrapOutput> {
+    if !config.client.disable && !is_fast_probe(args) {
+        let kind = if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
+            LocalInvocationKind::ClippyDriver
+        } else {
+            LocalInvocationKind::Rustc
+        };
+        match hydrate_for_local_invocation(config, kind, args, cwd, dag_store, daemon).await {
+            Ok(LocalHydrationResult::Hydrated { .. }) => {}
+            Ok(LocalHydrationResult::MissingStubs { missing }) => {
+                return Ok(missing_stub_wrap_output(&missing, stream_stdio));
+            }
+            Err(err) => {
+                return Ok(error_wrap_output(
+                    format!("many-rusts: pre-local hydration failed: {err:#}"),
+                    stream_stdio,
+                ));
+            }
+        }
+    }
+
     let intercept_json = (!config.client.disable
         && dag_ctx.is_some_and(|ctx| ctx.json_artifacts_requested))
         || suppress_emitted_metadata_path.is_some();
@@ -2771,6 +2854,7 @@ async fn try_client_assembler_sharding(
     cwd: &Path,
     client_env: &HashMap<String, String>,
     inherit_os_env: bool,
+    stream_stdio: bool,
     dag_store: &DagStore,
     dag_ctx_opt: Option<&DagLocalContext>,
     dc: &DaemonClient,
@@ -2796,6 +2880,28 @@ async fn try_client_assembler_sharding(
             "split-debuginfo mode unsupported for remote client-assembler sharding; falling back locally"
         );
         return Ok(None);
+    }
+
+    match hydrate_for_local_invocation(
+        config,
+        LocalInvocationKind::Rustc,
+        args,
+        cwd,
+        dag_store,
+        Some(dc),
+    )
+    .await
+    {
+        Ok(LocalHydrationResult::Hydrated { .. }) => {}
+        Ok(LocalHydrationResult::MissingStubs { missing }) => {
+            return Ok(Some(missing_stub_wrap_output(&missing, stream_stdio)));
+        }
+        Err(err) => {
+            return Ok(Some(error_wrap_output(
+                format!("many-rusts: pre-local hydration failed: {err:#}"),
+                stream_stdio,
+            )));
+        }
     }
 
     // 2. Resolve transitive DAG dependencies.
@@ -3090,11 +3196,7 @@ async fn try_client_assembler_sharding(
                 }));
             }
             Ok(ClientShardsEvent::MissingStubs { missing_stubs }) => {
-                tracing::warn!(
-                    count = missing_stubs.len(),
-                    "ExecuteShards reported missing stub inputs; falling back"
-                );
-                return Ok(None);
+                return Ok(Some(missing_stub_wrap_output(&missing_stubs, stream_stdio)));
             }
             Ok(other) => {
                 tracing::debug!(?other, "unexpected initial ExecuteShards event; falling back locally");
@@ -3553,7 +3655,7 @@ async fn try_client_assembler_sharding(
                             reason,
                         )
                         .await;
-                        return Ok(None);
+                        return Ok(Some(missing_stub_wrap_output(&missing_stubs, stream_stdio)));
                     }
                     Err(err) => {
                         tracing::debug!(error = %err, "ExecuteShards stream error; aborting Local Shard 0");
@@ -3775,19 +3877,46 @@ async fn verify_driver_and_probe(
     })
 }
 
+enum RemoteExecuteOutcome {
+    Completed(WrapOutput),
+    MissingStubs(Vec<(String, PathBuf)>),
+    Fallback,
+}
+
+fn find_missing_stubs_direct(
+    missing: &[String],
+    blobs: &HashMap<String, Vec<u8>>,
+    stub_input_paths: &HashMap<String, PathBuf>,
+) -> Vec<(String, PathBuf)> {
+    let mut by_digest: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for digest in missing {
+        if !blobs.contains_key(digest)
+            && let Some(path) = stub_input_paths.get(digest)
+        {
+            by_digest
+                .entry(digest.clone())
+                .or_insert_with(|| path.clone());
+        }
+    }
+    by_digest.into_iter().collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_remote_execute(
     config: &Config,
     req: &ExecuteRequest,
     action_key: &str,
     blobs: &HashMap<String, Vec<u8>>,
+    stub_input_paths: &HashMap<String, PathBuf>,
+    bwob_enabled: bool,
     mapping: &PathMapping,
     manifest_dir: Option<&Path>,
     cwd: &Path,
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
-) -> anyhow::Result<Option<WrapOutput>> {
+) -> anyhow::Result<RemoteExecuteOutcome> {
     let endpoint = Endpoint::from_shared(config.client.coordinator_url.clone())?
         .connect_timeout(Duration::from_secs(2))
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
@@ -3808,7 +3937,7 @@ async fn try_remote_execute(
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.to_string(),
                 secondary_action_key,
-                omit_output_blobs: false,
+                omit_output_blobs: bwob_enabled,
             })
             .await?
             .into_inner();
@@ -3824,10 +3953,11 @@ async fn try_remote_execute(
                 client_env,
                 dag_store,
                 direct_dep_entries,
+                bwob_enabled,
             )
             .await
             {
-                Ok(out) => return Ok(Some(out)),
+                Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
                 Err(MaterializeError::NotFound(digest)) => {
                     tracing::warn!(
                         %digest,
@@ -3839,14 +3969,26 @@ async fn try_remote_execute(
                         key = %mismatch.key,
                         "cached remote output failed # env-dep verification; falling back locally"
                     );
-                    return Ok(None);
+                    return Ok(RemoteExecuteOutcome::Fallback);
                 }
                 Err(MaterializeError::Other(err)) => return Err(err),
             }
         }
     }
 
-    let all_digests: Vec<String> = blobs.keys().cloned().collect();
+    let mut all_digests: Vec<String> = Vec::with_capacity(blobs.len() + stub_input_paths.len());
+    let mut seen_digests: HashSet<&str> =
+        HashSet::with_capacity(blobs.len() + stub_input_paths.len());
+    for d in blobs.keys() {
+        if seen_digests.insert(d.as_str()) {
+            all_digests.push(d.clone());
+        }
+    }
+    for d in stub_input_paths.keys() {
+        if seen_digests.insert(d.as_str()) {
+            all_digests.push(d.clone());
+        }
+    }
     if !all_digests.is_empty() {
         let missing = cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
@@ -3856,6 +3998,10 @@ async fn try_remote_execute(
             .await?
             .into_inner()
             .missing_digests;
+        let missing_stubs = find_missing_stubs_direct(&missing, blobs, stub_input_paths);
+        if !missing_stubs.is_empty() {
+            return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
+        }
         upload_missing_blobs(&mut cas_client, blobs, &missing).await?;
     }
 
@@ -3868,6 +4014,11 @@ async fn try_remote_execute(
                 Some(execute_event::Event::AcceptedJobId(_)) => {}
                 Some(execute_event::Event::PipelinedMetadata(_)) => {}
                 Some(execute_event::Event::MissingBlobs(missing)) => {
+                    let missing_stubs =
+                        find_missing_stubs_direct(&missing.digests, blobs, stub_input_paths);
+                    if !missing_stubs.is_empty() {
+                        return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
+                    }
                     retry_missing = Some(missing.digests);
                     break;
                 }
@@ -3881,23 +4032,24 @@ async fn try_remote_execute(
                             client_env,
                             dag_store,
                             direct_dep_entries,
+                            bwob_enabled,
                         )
                         .await
                         {
-                            Ok(out) => return Ok(Some(out)),
+                            Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
                             Err(MaterializeError::NotFound(digest)) => {
                                 tracing::warn!(
                                     %digest,
                                     "executed output missing from CAS; falling back locally"
                                 );
-                                return Ok(None);
+                                return Ok(RemoteExecuteOutcome::Fallback);
                             }
                             Err(MaterializeError::EnvDepMismatch(mismatch)) => {
                                 tracing::warn!(
                                     key = %mismatch.key,
                                     "remote output failed # env-dep verification; falling back locally"
                                 );
-                                return Ok(None);
+                                return Ok(RemoteExecuteOutcome::Fallback);
                             }
                             Err(MaterializeError::Other(err)) => return Err(err),
                         }
@@ -3909,9 +4061,9 @@ async fn try_remote_execute(
                                 exit_code = result.exit_code,
                                 "remote compile error matched local fallback heuristic; falling back"
                             );
-                            return Ok(None);
+                            return Ok(RemoteExecuteOutcome::Fallback);
                         }
-                        return Ok(Some(WrapOutput {
+                        return Ok(RemoteExecuteOutcome::Completed(WrapOutput {
                             exit_code: result.exit_code,
                             stdout: result.stdout,
                             stderr,
@@ -3920,11 +4072,11 @@ async fn try_remote_execute(
                 }
                 Some(execute_event::Event::TryLocalReason(reason)) => {
                     tracing::warn!(%reason, "coordinator advised TryLocal");
-                    return Ok(None);
+                    return Ok(RemoteExecuteOutcome::Fallback);
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
                     tracing::warn!(%reason, "coordinator unavailable for job");
-                    return Ok(None);
+                    return Ok(RemoteExecuteOutcome::Fallback);
                 }
                 None => {}
             }
@@ -3937,10 +4089,10 @@ async fn try_remote_execute(
             continue;
         }
 
-        return Ok(None);
+        return Ok(RemoteExecuteOutcome::Fallback);
     }
 
-    Ok(None)
+    Ok(RemoteExecuteOutcome::Fallback)
 }
 
 async fn upload_missing_blobs(
@@ -4163,44 +4315,67 @@ fn materialize_remote_outputs(
     direct_dep_entries: &[DepEntry],
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
+    emit_stubs: bool,
 ) -> Result<WrapOutput, MaterializeError> {
+    enum StagedContent<'a> {
+        Stub(StubMetadata),
+        Real {
+            data: std::borrow::Cow<'a, [u8]>,
+            is_executable: bool,
+        },
+    }
+
     struct StagedOutput<'a> {
         rel_path: PathBuf,
-        data: std::borrow::Cow<'a, [u8]>,
-        is_executable: bool,
+        content: StagedContent<'a>,
         digest: &'a str,
         kind: ArtifactKind,
     }
 
     let mut staged: Vec<StagedOutput<'_>> = Vec::with_capacity(result.outputs.len());
 
-    // Validate and rewrite every `.d` `# env-dep:` BEFORE persisting any file.
+    // Validate digests and rewrite every `.d` `# env-dep:` BEFORE persisting any file or stub.
     for output in &result.outputs {
         let rel_path = validate_output_rel_path(&output.rel_path)?;
-        let raw = output_blobs
-            .get(&output.digest)
-            .ok_or_else(|| MaterializeError::NotFound(output.digest.clone()))?;
-        if raw.len() as u64 != output.size_bytes {
-            return Err(MaterializeError::Other(anyhow::anyhow!(
-                "output blob {} size mismatch: expected {}, got {}",
-                output.digest,
-                output.size_bytes,
-                raw.len()
-            )));
-        }
-        let data = if output.rel_path.ends_with(".d") {
-            std::borrow::Cow::Owned(
-                rewrite_dep_info_and_verify_env(raw, mapping, client_env)
-                    .map_err(MaterializeError::EnvDepMismatch)?,
-            )
-        } else {
-            std::borrow::Cow::Borrowed(raw.as_slice())
-        };
         let kind = ArtifactKind::from_path(&rel_path);
+        let content = if emit_stubs && is_stub_eligible_output(&output.rel_path) {
+            CasStore::validate_digest(&output.digest)
+                .map_err(|e| MaterializeError::Other(e.into()))?;
+            StagedContent::Stub(StubMetadata {
+                digest: output.digest.clone(),
+                size_bytes: output.size_bytes,
+                is_executable: output.is_executable,
+                artifact_kind: StubArtifactKind::from_path(&rel_path),
+                linked_glibc: None,
+            })
+        } else {
+            let raw = output_blobs
+                .get(&output.digest)
+                .ok_or_else(|| MaterializeError::NotFound(output.digest.clone()))?;
+            if raw.len() as u64 != output.size_bytes {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "output blob {} size mismatch: expected {}, got {}",
+                    output.digest,
+                    output.size_bytes,
+                    raw.len()
+                )));
+            }
+            let data = if output.rel_path.ends_with(".d") {
+                std::borrow::Cow::Owned(
+                    rewrite_dep_info_and_verify_env(raw, mapping, client_env)
+                        .map_err(MaterializeError::EnvDepMismatch)?,
+                )
+            } else {
+                std::borrow::Cow::Borrowed(raw.as_slice())
+            };
+            StagedContent::Real {
+                data,
+                is_executable: output.is_executable,
+            }
+        };
         staged.push(StagedOutput {
             rel_path,
-            data,
-            is_executable: output.is_executable,
+            content,
             digest: &output.digest,
             kind,
         });
@@ -4214,24 +4389,34 @@ fn materialize_remote_outputs(
             continue;
         }
         let dest = mapping.emit_root.join(&entry.rel_path);
-        let dest_parent = dest
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
-        fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
+        match &entry.content {
+            StagedContent::Stub(meta) => {
+                write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
+            }
+            StagedContent::Real {
+                data,
+                is_executable,
+            } => {
+                let dest_parent = dest.parent().ok_or_else(|| {
+                    anyhow::anyhow!("output path {} has no parent", dest.display())
+                })?;
+                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
 
-        let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
-            .map_err(|e| MaterializeError::Other(e.into()))?;
-        tmp.write_all(&entry.data)
-            .map_err(|e| MaterializeError::Other(e.into()))?;
-        tmp.as_file()
-            .flush()
-            .map_err(|e| MaterializeError::Other(e.into()))?;
-        let mode = if entry.is_executable { 0o755 } else { 0o644 };
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))
-            .map_err(|e| MaterializeError::Other(e.into()))?;
-        tmp.persist(&dest)
-            .map_err(|e| MaterializeError::Other(e.error.into()))?;
+                let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
+                    .map_err(|e| MaterializeError::Other(e.into()))?;
+                tmp.write_all(data)
+                    .map_err(|e| MaterializeError::Other(e.into()))?;
+                tmp.as_file()
+                    .flush()
+                    .map_err(|e| MaterializeError::Other(e.into()))?;
+                let mode = if *is_executable { 0o755 } else { 0o644 };
+                tmp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(mode))
+                    .map_err(|e| MaterializeError::Other(e.into()))?;
+                tmp.persist(&dest)
+                    .map_err(|e| MaterializeError::Other(e.error.into()))?;
+            }
+        }
     }
 
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
@@ -4276,6 +4461,7 @@ fn materialize_remote_outputs(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_remote_success(
     cas_client: &CasServiceClient<Channel>,
     result: &ActionResult,
@@ -4284,6 +4470,7 @@ async fn finalize_remote_success(
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
+    omit_stub_eligible: bool,
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
@@ -4294,6 +4481,9 @@ async fn finalize_remote_success(
 
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
     for output in &result.outputs {
+        if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+            continue;
+        }
         if let Some(existing) = output_blobs.get(&output.digest) {
             if existing.len() as u64 != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
@@ -4330,6 +4520,7 @@ async fn finalize_remote_success(
         direct_dep_entries,
         None,
         false,
+        omit_stub_eligible,
     )
 }
 
@@ -4957,6 +5148,7 @@ mod tests {
             &env,
             &dag_store,
             &[],
+            false,
         )
         .await;
         assert!(matches!(fin_res, Err(MaterializeError::EnvDepMismatch(_))));
@@ -6033,5 +6225,235 @@ mod tests {
         assert_eq!(hints[0].crate_name, "my-dep");
         assert_eq!(hints[0].crate_version, "1.2.3");
         assert_eq!(hints[0].package_sha256.len(), 64);
+    }
+
+    #[test]
+    fn materialize_remote_outputs_writes_stubs_and_real_dep_info_with_env_dep_check() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let rlib_bytes = b"remote-rlib-bytes-for-stub".to_vec();
+        let rmeta_bytes = b"remote-rmeta-bytes-for-stub".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+
+        let dep_bytes =
+            b"/__many_rusts__/emit/libbwob_dep.rlib: /__many_rusts__/src/lib.rs\n# env-dep:EXPECTED_FLAG=yes\n"
+                .to_vec();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(dep_digest.clone(), dep_bytes);
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: b"note: /__many_rusts__/src/lib.rs\n".to_vec(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "libbwob_dep.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "libbwob_dep.rmeta".to_string(),
+                    digest: rmeta_digest.clone(),
+                    size_bytes: rmeta_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "bwob_dep.d".to_string(),
+                    digest: dep_digest.clone(),
+                    size_bytes: output_blobs[&dep_digest].len() as u64,
+                    is_executable: false,
+                },
+            ],
+        };
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+        };
+        let direct_deps = vec![DepEntry {
+            filename: "libupstream.rlib".to_string(),
+            digest: blake3::hash(b"upstream").to_hex().to_string(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+
+        // 1. Env-dep mismatch must fail BEFORE writing any stub or `.d` file!
+        let mut wrong_env = HashMap::new();
+        wrong_env.insert("EXPECTED_FLAG".to_string(), "no".to_string());
+        let err_res = materialize_remote_outputs(
+            &result,
+            &output_blobs,
+            &mapping,
+            &wrong_env,
+            &dag_store,
+            &direct_deps,
+            None,
+            false,
+            true,
+        );
+        assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
+        assert!(!emit_root.join("libbwob_dep.rlib").exists());
+        assert!(!emit_root.join("libbwob_dep.rmeta").exists());
+        assert!(!emit_root.join("bwob_dep.d").exists());
+
+        // 2. Matching env writes MRSTUB01 stubs for `.rlib`/`.rmeta`, real rewritten `.d`, and bidirectional DAG.
+        let mut ok_env = HashMap::new();
+        ok_env.insert("EXPECTED_FLAG".to_string(), "yes".to_string());
+        let ok_out = materialize_remote_outputs(
+            &result,
+            &output_blobs,
+            &mapping,
+            &ok_env,
+            &dag_store,
+            &direct_deps,
+            None,
+            false,
+            true,
+        )
+        .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
+        assert_eq!(ok_out.exit_code, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&ok_out.stderr),
+            format!("note: {}/lib.rs\n", src_root.display())
+        );
+
+        let rlib_stub = read_stub_file(&emit_root.join("libbwob_dep.rlib"))
+            .unwrap()
+            .expect(".rlib must be written as MRSTUB01 stub");
+        assert_eq!(rlib_stub.digest, rlib_digest);
+        assert_eq!(rlib_stub.size_bytes, rlib_bytes.len() as u64);
+        assert_eq!(rlib_stub.artifact_kind, StubArtifactKind::Rlib);
+
+        let rmeta_stub = read_stub_file(&emit_root.join("libbwob_dep.rmeta"))
+            .unwrap()
+            .expect(".rmeta must be written as MRSTUB01 stub");
+        assert_eq!(rmeta_stub.digest, rmeta_digest);
+        assert_eq!(rmeta_stub.size_bytes, rmeta_bytes.len() as u64);
+        assert_eq!(rmeta_stub.artifact_kind, StubArtifactKind::Rmeta);
+
+        assert_eq!(read_stub_file(&emit_root.join("bwob_dep.d")).unwrap(), None);
+        let written_dep = fs::read_to_string(emit_root.join("bwob_dep.d")).unwrap();
+        assert!(written_dep.contains(&format!("{}/libbwob_dep.rlib", emit_root.display())));
+        assert!(written_dep.contains(&format!("{}/lib.rs", src_root.display())));
+
+        assert_eq!(dag_store.load(&rlib_digest).unwrap(), Some(direct_deps.clone()));
+        assert_eq!(dag_store.load(&rmeta_digest).unwrap(), Some(direct_deps));
+        let rmeta_pair = dag_store
+            .load_rmeta_pair(&rlib_digest)
+            .unwrap()
+            .expect("rmeta pair recorded");
+        assert_eq!(rmeta_pair.digest, rmeta_digest);
+        let rlib_pair = dag_store
+            .load_rlib_pair(&rmeta_digest)
+            .unwrap()
+            .expect("rlib pair recorded");
+        assert_eq!(rlib_pair.digest, rlib_digest);
+    }
+
+    #[tokio::test]
+    async fn missing_stub_exits_nonzero_without_running_rustc() {
+        let tmp = TempDir::new().unwrap();
+        let coord_dir = tmp.path().join("coord");
+        let client_dir = tmp.path().join("client");
+        let proj_dir = tmp.path().join("proj");
+        let deps_dir = proj_dir.join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let coord_cfg = Config {
+            data_dir: Some(coord_dir),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&coord_cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let coord_task = tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(listener, Arc::clone(&state)).await;
+        });
+
+        // Create a stub whose digest is NOT in Coordinator CAS.
+        let stub_path = deps_dir.join("libmissing_dep.rlib");
+        let missing_bytes = b"not-in-coordinator-cas";
+        let missing_digest = blake3::hash(missing_bytes).to_hex().to_string();
+        write_stub_atomic(
+            &stub_path,
+            &StubMetadata {
+                digest: missing_digest.clone(),
+                size_bytes: missing_bytes.len() as u64,
+                is_executable: false,
+                artifact_kind: StubArtifactKind::Rlib,
+                linked_glibc: None,
+            },
+        )
+        .unwrap();
+
+        // Use a sentinel rustc script to prove rustc is NEVER executed against the unhydrated stub.
+        let marker = tmp.path().join("rustc_ran.marker");
+        let fake_rustc = tmp.path().join("fake_rustc.sh");
+        fs::write(
+            &fake_rustc,
+            format!("#!/bin/sh\necho RAN > \"{}\"\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_rustc).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_rustc, perms).unwrap();
+
+        fs::write(proj_dir.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        let mut cfg = Config {
+            data_dir: Some(client_dir),
+            ..Config::default()
+        };
+        cfg.client.coordinator_url = coord_url;
+        cfg.client.bwob = Some(true);
+
+        let env = base_test_env();
+        let args = vec_args(&[
+            "--crate-name",
+            "local_consumer",
+            "--crate-type",
+            "rlib",
+            "--test",
+            "-L",
+            &format!("dependency={}", deps_dir.display()),
+            "--extern",
+            &format!("missing_dep={}", stub_path.display()),
+            "lib.rs",
+        ]);
+
+        let out = run_wrap_with_daemon(&cfg, &fake_rustc, &args, &proj_dir, &env, None)
+            .await
+            .unwrap();
+        assert_ne!(out.exit_code, 0);
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr_str.contains("missing CAS stub"),
+            "unexpected stderr: {stderr_str}"
+        );
+        assert!(
+            stderr_str.contains(&stub_path.display().to_string()),
+            "stderr should name stub path: {stderr_str}"
+        );
+        assert!(
+            stderr_str.contains(&missing_digest),
+            "stderr should name missing digest: {stderr_str}"
+        );
+        assert!(
+            !marker.exists(),
+            "rustc must NOT be executed against an unhydrated stub"
+        );
+
+        coord_task.abort();
     }
 }
