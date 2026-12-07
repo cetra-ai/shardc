@@ -1515,6 +1515,7 @@ mod tests {
             llvm_version: "21.1".to_string(),
             target_triples: vec!["aarch64-apple-darwin".to_string()],
             cgu_sharding_supported: supported,
+            supports_sysroot_lld_linking: false,
         }
     }
 

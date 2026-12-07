@@ -16,6 +16,7 @@ message ToolchainInfo {
   string llvm_version = 5;
   repeated string target_triples = 6;
   bool cgu_sharding_supported = 7;
+  bool supports_sysroot_lld_linking = 8;
 }
 
 enum InputKind {

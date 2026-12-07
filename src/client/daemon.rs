@@ -6292,6 +6292,7 @@ esac
             llvm_version: "19.1".to_string(),
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -6559,6 +6560,7 @@ esac
                         "aarch64-apple-darwin".to_string(),
                     ],
                     cgu_sharding_supported: false,
+                    supports_sysroot_lld_linking: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,

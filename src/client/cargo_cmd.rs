@@ -561,6 +561,7 @@ mod tests {
             llvm_version: "19.1".to_string(),
             target_triples: vec![host.to_string()],
             cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -672,6 +673,7 @@ mod tests {
                     "aarch64-apple-darwin".to_string(),
                 ],
                 cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -694,6 +696,7 @@ mod tests {
                 llvm_version: "21.1".to_string(),
                 target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                 cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
             }],
             glibc_version: None,
             speed_score: 1.0,

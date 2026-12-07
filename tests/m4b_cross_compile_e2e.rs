@@ -874,6 +874,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
             "aarch64-apple-darwin".to_string(),
         ],
         cgu_sharding_supported: false,
+        supports_sysroot_lld_linking: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -989,6 +990,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         llvm_version: linux_tc.llvm_version,
         target_triples: vec!["aarch64-apple-darwin".to_string()],
         cgu_sharding_supported: false,
+        supports_sysroot_lld_linking: false,
     };
     let mut w_macos = MockWorkerHandle::connect(
         coord.channel.clone(),
@@ -1040,6 +1042,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         llvm_version: "20.1".to_string(),
         target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
         cgu_sharding_supported: false,
+        supports_sysroot_lld_linking: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(

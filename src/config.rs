@@ -385,6 +385,10 @@ impl Config {
         self.resolved_data_dir().join("client").join("bin")
     }
 
+    pub fn worker_bin_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("worker").join("bin")
+    }
+
     pub fn worker_id_file_path(&self) -> PathBuf {
         self.resolved_data_dir().join("worker").join("worker_id")
     }
@@ -1006,6 +1010,10 @@ max_source_bytes = 1048576
         assert_eq!(
             cfg.client_bin_dir(),
             PathBuf::from("/var/lib/many-rusts/client/bin")
+        );
+        assert_eq!(
+            cfg.worker_bin_dir(),
+            PathBuf::from("/var/lib/many-rusts/worker/bin")
         );
 
         let mut tmp_false = tempfile::NamedTempFile::new().unwrap();

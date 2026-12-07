@@ -107,6 +107,7 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
             llvm_version,
             target_triples: vec![host_triple],
             cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
@@ -774,6 +775,7 @@ release: 1.88.0
             llvm_version: "20.1.5".to_string(),
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -818,6 +820,7 @@ release: 1.88.0
                 llvm_version: "20.1.5".to_string(),
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
                 cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             cgu_plugin_path: None,
@@ -930,6 +933,7 @@ release: 1.88.0
             llvm_version: "23.1.5".to_string(),
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
