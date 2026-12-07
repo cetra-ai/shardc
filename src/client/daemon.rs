@@ -1018,9 +1018,16 @@ impl DaemonState {
             }
             {
                 let mut guard = self.session_leases.lock().await;
-                guard.remove(coordinator_url);
+                if guard
+                    .get(coordinator_url)
+                    .is_some_and(|entry| entry.channel_gen == expected_gen)
+                {
+                    guard.remove(coordinator_url);
+                }
             }
-            if let Ok(mut guard) = self.session_lease_unsupported.lock() {
+            if let Ok(mut guard) = self.session_lease_unsupported.lock()
+                && guard.get(coordinator_url).copied() == Some(expected_gen)
+            {
                 guard.remove(coordinator_url);
             }
         }
@@ -1064,6 +1071,16 @@ impl DaemonState {
             )
         };
         let _singleflight = coord_lock.lock().await;
+
+        let channel_still_current = {
+            let guard = self.channels.lock().await;
+            guard
+                .get(coordinator_url)
+                .is_some_and(|(g, _)| *g == channel_gen)
+        };
+        if !channel_still_current {
+            return String::new();
+        }
 
         {
             let unsupported = self

@@ -31,7 +31,7 @@ use many_rusts::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpIncoming;
@@ -67,6 +67,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "MANY_RUSTS_DATA_DIR",
     "MANY_RUSTS_DAEMON_SOCKET",
     "MANY_RUSTS_BWOB",
+    "MANY_RUSTS_BWOB_LOCAL_OVERFLOW",
+    "MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES",
     "RUSTDOC",
     "MANY_RUSTS_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
@@ -367,6 +369,7 @@ struct CountingGrpcProxy {
     renew_calls: Arc<AtomicUsize>,
     release_calls: Arc<AtomicUsize>,
     recorded_executes: Arc<Mutex<Vec<RecordedExecuteRpc>>>,
+    lib_above_arrived_rx: watch::Receiver<usize>,
     task: JoinHandle<()>,
 }
 
@@ -387,6 +390,7 @@ impl CountingGrpcProxy {
         let renew_calls = Arc::new(AtomicUsize::new(0));
         let release_calls = Arc::new(AtomicUsize::new(0));
         let recorded_executes = Arc::new(Mutex::new(Vec::new()));
+        let (lib_above_arrived_tx, lib_above_arrived_rx) = watch::channel(0usize);
 
         let cas_svc = CasServiceServer::new(ProxyCasService {
             upstream: upstream_channel.clone(),
@@ -401,6 +405,7 @@ impl CountingGrpcProxy {
             upstream: upstream_channel,
             execute_delay_ms: Arc::clone(&execute_delay_ms),
             recorded_executes: Arc::clone(&recorded_executes),
+            lib_above_arrived_tx,
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -421,8 +426,13 @@ impl CountingGrpcProxy {
             renew_calls,
             release_calls,
             recorded_executes,
+            lib_above_arrived_rx,
             task,
         }
+    }
+
+    fn subscribe_lib_above(&self) -> watch::Receiver<usize> {
+        self.lib_above_arrived_rx.clone()
     }
 
     fn set_execute_delay_ms(&self, ms: u64) {
@@ -599,6 +609,7 @@ struct ProxyExecutionService {
     upstream: Channel,
     execute_delay_ms: Arc<AtomicU64>,
     recorded_executes: Arc<Mutex<Vec<RecordedExecuteRpc>>>,
+    lib_above_arrived_tx: watch::Sender<usize>,
 }
 
 impl ProxyExecutionService {
@@ -632,6 +643,10 @@ impl ExecutionService for ProxyExecutionService {
         request: Request<ExecuteRequest>,
     ) -> Result<Response<Self::ExecuteStream>, Status> {
         let req = request.into_inner();
+        let is_lib_above = req
+            .normalized_args
+            .iter()
+            .any(|arg| arg == "lib_above" || arg == "--crate-name=lib_above");
         let idx = {
             let mut guard = self.recorded_executes.lock().await;
             let idx = guard.len();
@@ -646,6 +661,9 @@ impl ExecutionService for ProxyExecutionService {
 
         let delay_ms = self.execute_delay_ms.load(Ordering::Relaxed);
         let mut upstream = self.client().execute(req).await?.into_inner();
+        if is_lib_above {
+            self.lib_above_arrived_tx.send_modify(|c| *c += 1);
+        }
         let recorded_executes = Arc::clone(&self.recorded_executes);
         let (tx, rx) = mpsc::channel(32);
         tokio::spawn(async move {
@@ -662,10 +680,14 @@ impl ExecutionService for ProxyExecutionService {
                         }
                         match &ev.event {
                             Some(execute_event::Event::TryLocalReason(_)) => {
-                                recorded_executes.lock().await[idx].saw_try_local = true;
+                                if let Some(entry) = recorded_executes.lock().await.get_mut(idx) {
+                                    entry.saw_try_local = true;
+                                }
                             }
                             Some(execute_event::Event::Completed(_)) => {
-                                recorded_executes.lock().await[idx].saw_completed = true;
+                                if let Some(entry) = recorded_executes.lock().await.get_mut(idx) {
+                                    entry.saw_completed = true;
+                                }
                             }
                             _ => {}
                         }
@@ -721,9 +743,7 @@ impl ExecutionService for ProxyExecutionService {
 struct WorkerHoldProxy {
     proxy_url: String,
     hold_gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-    delay_next_completion_ms: Arc<AtomicU64>,
-    assigned_count: Arc<AtomicUsize>,
-    assigned_notify: Arc<Notify>,
+    assigned_rx: watch::Receiver<usize>,
     task: JoinHandle<()>,
 }
 
@@ -740,9 +760,7 @@ impl WorkerHoldProxy {
         let proxy_url = format!("http://{addr}");
 
         let hold_gate = Arc::new(Mutex::new(None));
-        let delay_next_completion_ms = Arc::new(AtomicU64::new(0));
-        let assigned_count = Arc::new(AtomicUsize::new(0));
-        let assigned_notify = Arc::new(Notify::new());
+        let (assigned_tx, assigned_rx) = watch::channel(0usize);
 
         let cas_svc = CasServiceServer::new(ProxyCasService {
             upstream: upstream_channel.clone(),
@@ -756,9 +774,7 @@ impl WorkerHoldProxy {
         let worker_svc = WorkerServiceServer::new(ProxyWorkerService {
             upstream: upstream_channel,
             hold_gate: Arc::clone(&hold_gate),
-            delay_next_completion_ms: Arc::clone(&delay_next_completion_ms),
-            assigned_count: Arc::clone(&assigned_count),
-            assigned_notify: Arc::clone(&assigned_notify),
+            assigned_tx,
         })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -775,9 +791,7 @@ impl WorkerHoldProxy {
         Self {
             proxy_url,
             hold_gate,
-            delay_next_completion_ms,
-            assigned_count,
-            assigned_notify,
+            assigned_rx,
             task,
         }
     }
@@ -788,23 +802,29 @@ impl WorkerHoldProxy {
         tx
     }
 
-    fn arm_next_completion_delay_ms(&self, ms: u64) {
-        self.delay_next_completion_ms.store(ms, Ordering::Release);
-    }
-
     fn assigned_count(&self) -> usize {
-        self.assigned_count.load(Ordering::Acquire)
+        *self.assigned_rx.borrow()
     }
 
     async fn wait_for_assigned_at_least(&self, min_count: usize) {
+        let mut rx = self.assigned_rx.clone();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while self.assigned_count.load(Ordering::Acquire) < min_count {
+        loop {
+            if *rx.borrow_and_update() >= min_count {
+                return;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
                 "timed out waiting for worker assignment >= {min_count}"
             );
-            let _ = tokio::time::timeout(remaining, self.assigned_notify.notified()).await;
+            let res = tokio::time::timeout(remaining, rx.changed()).await;
+            assert!(
+                res.is_ok(),
+                "timed out waiting for worker assignment >= {min_count}"
+            );
+            res.unwrap()
+                .expect("worker assignment watch channel closed unexpectedly");
         }
     }
 }
@@ -812,9 +832,7 @@ impl WorkerHoldProxy {
 struct ProxyWorkerService {
     upstream: Channel,
     hold_gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
-    delay_next_completion_ms: Arc<AtomicU64>,
-    assigned_count: Arc<AtomicUsize>,
-    assigned_notify: Arc<Notify>,
+    assigned_tx: watch::Sender<usize>,
 }
 
 #[tonic::async_trait]
@@ -828,28 +846,18 @@ impl WorkerService for ProxyWorkerService {
         let mut worker_in = request.into_inner();
         let (to_coord_tx, to_coord_rx) = mpsc::channel::<WorkerToCoordinator>(64);
         let hold_gate = Arc::clone(&self.hold_gate);
-        let delay_next_completion_ms = Arc::clone(&self.delay_next_completion_ms);
 
         tokio::spawn(async move {
             while let Ok(Some(msg)) = worker_in.message().await {
-                if matches!(msg.msg, Some(worker_to_coordinator::Msg::JobCompleted(_))) {
-                    if let Some(hold_rx) = hold_gate.lock().await.take() {
-                        let tx2 = to_coord_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = hold_rx.await;
-                            let _ = tx2.send(msg).await;
-                        });
-                        continue;
-                    }
-                    let delay_ms = delay_next_completion_ms.swap(0, Ordering::AcqRel);
-                    if delay_ms > 0 {
-                        let tx2 = to_coord_tx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                            let _ = tx2.send(msg).await;
-                        });
-                        continue;
-                    }
+                if matches!(msg.msg, Some(worker_to_coordinator::Msg::JobCompleted(_)))
+                    && let Some(hold_rx) = hold_gate.lock().await.take()
+                {
+                    let tx2 = to_coord_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = hold_rx.await;
+                        let _ = tx2.send(msg).await;
+                    });
+                    continue;
                 }
                 if to_coord_tx.send(msg).await.is_err() {
                     break;
@@ -866,15 +874,13 @@ impl WorkerService for ProxyWorkerService {
             .into_inner();
 
         let (to_worker_tx, to_worker_rx) = mpsc::channel::<Result<CoordinatorToWorker, Status>>(64);
-        let assigned_count = Arc::clone(&self.assigned_count);
-        let assigned_notify = Arc::clone(&self.assigned_notify);
+        let assigned_tx = self.assigned_tx.clone();
         tokio::spawn(async move {
             loop {
                 match coord_out.message().await {
                     Ok(Some(msg)) => {
                         if matches!(msg.msg, Some(coordinator_to_worker::Msg::AssignJob(_))) {
-                            assigned_count.fetch_add(1, Ordering::Release);
-                            assigned_notify.notify_waiters();
+                            assigned_tx.send_modify(|c| *c += 1);
                         }
                         if to_worker_tx.send(Ok(msg)).await.is_err() {
                             break;
@@ -1504,9 +1510,9 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
         assert_is_stub(p);
     }
 
-    // Hold the single worker slot busy for ~450ms (well past queue_wait_ms=50ms).
+    // Hold the single worker slot busy via lib_hold_b until lib_above arrives at Coordinator + 250ms.
     let _ = client_proxy.take_recorded_executes().await;
-    worker_proxy.arm_next_completion_delay_ms(450);
+    let hold_tx_b = worker_proxy.arm_hold_gate().await;
     let assigned_before_b = worker_proxy.assigned_count();
     let hold_task_b = {
         let mut cmd = hold_env.many_rusts_command(
@@ -1526,6 +1532,28 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
     worker_proxy
         .wait_for_assigned_at_least(assigned_before_b + 1)
         .await;
+
+    let mut lib_above_rx = client_proxy.subscribe_lib_above();
+    let lib_above_seen_before = *lib_above_rx.borrow_and_update();
+    let release_task_b = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while *lib_above_rx.borrow_and_update() <= lib_above_seen_before {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for lib_above Execute RPC at Coordinator"
+            );
+            let res = tokio::time::timeout(remaining, lib_above_rx.changed()).await;
+            assert!(
+                res.is_ok(),
+                "timed out waiting for lib_above Execute RPC at Coordinator"
+            );
+            res.unwrap()
+                .expect("lib_above watch channel closed unexpectedly");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = hold_tx_b.send(());
+    });
 
     let cfg_b_gate = ws_b.path().join("cfg_gate.toml");
     write_file(
@@ -1556,10 +1584,11 @@ async fn e2e_m6b2_stub_byte_overflow_gate_and_prefer_remote_queue_extended_wait(
     let elapsed_above = started_above.elapsed();
     assert_output_ok(&out_above, "Case B build lib_above via extended remote queue");
     assert!(
-        elapsed_above >= Duration::from_millis(300),
+        elapsed_above >= Duration::from_millis(250),
         "expected lib_above to wait past queue_wait_ms=50ms for busy worker slot, took {elapsed_above:?}"
     );
 
+    release_task_b.await.unwrap();
     let hold_out_b = hold_task_b.await.unwrap();
     assert_output_ok(&hold_out_b, "lib_hold_b completion");
 

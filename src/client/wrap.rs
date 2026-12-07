@@ -1050,11 +1050,12 @@ async fn run_wrap_inner(
                     config.client.bwob_local_overflow,
                     stub_bytes_to_hydrate,
                     !classified.direct_externs.is_empty(),
-                    classified
-                        .direct_externs
-                        .iter()
-                        .any(|ext| read_stub_file(&ext.path).ok().flatten().is_some()),
-                );
+                    false,
+                )
+                && !classified
+                    .direct_externs
+                    .iter()
+                    .any(|ext| read_stub_file(&ext.path).ok().flatten().is_some());
             let attempt_outcome = if allow_speculative_hedge {
                 let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
                 let hedge_started = Arc::new(AtomicBool::new(false));
