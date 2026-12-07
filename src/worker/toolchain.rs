@@ -11,7 +11,41 @@ pub struct DiscoveredToolchain {
     pub info: ToolchainInfo,
     pub rustc_bin: PathBuf,
     pub cgu_plugin_path: Option<PathBuf>,
+    pub lld_bin: Option<PathBuf>,
     pub rustup_toolchain_name: Option<String>,
+}
+
+/// Probes for `rust-lld` or `ld.lld` for the given toolchain sysroot and host triple.
+/// Search order:
+/// 1. `<sysroot>/lib/rustlib/<host_triple>/bin/rust-lld`
+/// 2. `<sysroot>/lib/rustlib/<host_triple>/bin/gcc-ld/ld.lld`
+/// 3. `/usr/bin/ld.lld` or `/bin/ld.lld`
+pub fn probe_lld_for_toolchain(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
+    let rust_lld = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin")
+        .join("rust-lld");
+    if rust_lld.is_file() {
+        return Some(rust_lld);
+    }
+    let gcc_ld_lld = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin")
+        .join("gcc-ld")
+        .join("ld.lld");
+    if gcc_ld_lld.is_file() {
+        return Some(gcc_ld_lld);
+    }
+    for candidate in [Path::new("/usr/bin/ld.lld"), Path::new("/bin/ld.lld")] {
+        if candidate.is_file() {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    None
 }
 
 /// Parses `rustc -vV` output into
@@ -93,10 +127,13 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
     if sysroot.is_empty() {
         return Ok(None);
     }
-    let direct_bin = PathBuf::from(&sysroot).join("bin").join("rustc");
+    let sysroot_path = PathBuf::from(&sysroot);
+    let direct_bin = sysroot_path.join("bin").join("rustc");
     if !direct_bin.is_file() {
         return Ok(None);
     }
+    let lld_bin = probe_lld_for_toolchain(&sysroot_path, &host_triple);
+    let supports_sysroot_lld_linking = lld_bin.is_some();
 
     Ok(Some(DiscoveredToolchain {
         info: ToolchainInfo {
@@ -107,10 +144,11 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
             llvm_version,
             target_triples: vec![host_triple],
             cgu_sharding_supported: false,
-            supports_sysroot_lld_linking: false,
+            supports_sysroot_lld_linking,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
+        lld_bin,
         rustup_toolchain_name: None,
     }))
 }
@@ -124,8 +162,12 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
         }
     }
     existing.info.cgu_sharding_supported |= tc.info.cgu_sharding_supported;
+    existing.info.supports_sysroot_lld_linking |= tc.info.supports_sysroot_lld_linking;
     if existing.cgu_plugin_path.is_none() && tc.cgu_plugin_path.is_some() {
         existing.cgu_plugin_path = tc.cgu_plugin_path;
+    }
+    if existing.lld_bin.is_none() {
+        existing.lld_bin = tc.lld_bin;
     }
     if existing.rustup_toolchain_name.is_none() && tc.rustup_toolchain_name.is_some() {
         existing.rustup_toolchain_name = tc.rustup_toolchain_name;
@@ -781,6 +823,7 @@ release: 1.88.0
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/usr/bin/rustc"),
             cgu_plugin_path: None,
+            lld_bin: None,
             rustup_toolchain_name: None,
         }];
 
@@ -795,6 +838,7 @@ release: 1.88.0
                 info: second_info,
                 rustc_bin: PathBuf::from("/usr/bin/rustc"),
                 cgu_plugin_path: None,
+                lld_bin: None,
                 rustup_toolchain_name: None,
             },
         );
@@ -824,6 +868,7 @@ release: 1.88.0
             },
             rustc_bin: PathBuf::from(rustc_bin),
             cgu_plugin_path: None,
+            lld_bin: None,
             rustup_toolchain_name: None,
         };
 
@@ -939,6 +984,7 @@ release: 1.88.0
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             cgu_plugin_path: None,
+            lld_bin: None,
             rustup_toolchain_name: None,
         }];
 
@@ -950,6 +996,7 @@ release: 1.88.0
                 info: second_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: Some(PathBuf::from("/cache/libmany_rusts_codegen.so")),
+                lld_bin: None,
                 rustup_toolchain_name: Some("nightly-2026-11-03".to_string()),
             },
         );
@@ -976,6 +1023,7 @@ release: 1.88.0
                 info: third_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: None,
+                lld_bin: None,
                 rustup_toolchain_name: None,
             },
         );
@@ -1003,5 +1051,65 @@ release: 1.88.0
         let expected = detect_glibc_version().is_some()
             && (Path::new("/usr/bin/cc").exists() || Path::new("/bin/cc").exists());
         assert_eq!(probe_native_linker_available(), expected);
+    }
+
+    #[test]
+    fn probe_lld_for_toolchain_prefers_rust_lld_then_gcc_ld_and_merge_ors_flag() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sysroot = dir.path();
+        let host = "x86_64-unknown-linux-gnu";
+        let rust_lld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("rust-lld");
+        let gcc_ld = sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(host)
+            .join("bin")
+            .join("gcc-ld")
+            .join("ld.lld");
+        std::fs::create_dir_all(gcc_ld.parent().unwrap()).unwrap();
+        std::fs::write(&gcc_ld, b"ld").unwrap();
+        assert_eq!(probe_lld_for_toolchain(sysroot, host), Some(gcc_ld.clone()));
+
+        std::fs::create_dir_all(rust_lld.parent().unwrap()).unwrap();
+        std::fs::write(&rust_lld, b"rust-lld").unwrap();
+        assert_eq!(probe_lld_for_toolchain(sysroot, host), Some(rust_lld.clone()));
+
+        let base_info = ToolchainInfo {
+            rustc_release: "1.88.0".to_string(),
+            commit_hash: "abc123".to_string(),
+            commit_date: "2025-06-23".to_string(),
+            host_triple: host.to_string(),
+            llvm_version: "20.1.5".to_string(),
+            target_triples: vec![host.to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            rustup_toolchain_name: None,
+        }];
+        let mut with_lld = base_info;
+        with_lld.supports_sysroot_lld_linking = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: with_lld,
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: Some(rust_lld.clone()),
+                rustup_toolchain_name: None,
+            },
+        );
+        assert_eq!(list.len(), 1);
+        assert!(list[0].info.supports_sysroot_lld_linking);
+        assert_eq!(list[0].lld_bin, Some(rust_lld));
     }
 }

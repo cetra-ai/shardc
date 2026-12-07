@@ -186,9 +186,9 @@ impl SandboxManager {
             let kind = InputKind::try_from(entry.kind)
                 .map_err(|_| anyhow::anyhow!("unknown InputKind value: {}", entry.kind))?;
             if kind == InputKind::TreeBundle {
-                if entry.canonical_path != "src" && entry.canonical_path != "out" {
+                if !matches!(entry.canonical_path.as_str(), "src" | "out" | "sysroot") {
                     anyhow::bail!(
-                        "TreeBundle canonical_path must be \"src\" or \"out\", got {:?}",
+                        "TreeBundle canonical_path must be \"src\", \"out\", or \"sysroot\", got {:?}",
                         entry.canonical_path
                     );
                 }
@@ -330,11 +330,16 @@ impl SandboxManager {
                     })?;
                 }
                 InputKind::TreeBundle => {
-                    if entry.canonical_path != "src" && entry.canonical_path != "out" {
+                    if !matches!(entry.canonical_path.as_str(), "src" | "out" | "sysroot") {
                         anyhow::bail!(
-                            "TreeBundle canonical_path must be \"src\" or \"out\", got {:?}",
+                            "TreeBundle canonical_path must be \"src\", \"out\", or \"sysroot\", got {:?}",
                             entry.canonical_path
                         );
+                    }
+                    if entry.canonical_path == "sysroot" {
+                        fs::create_dir_all(&dest).with_context(|| {
+                            format!("failed to create sysroot directory {}", dest.display())
+                        })?;
                     }
                     let pin = self
                         .tree_cache
@@ -562,9 +567,9 @@ fn validate_canonical_rel_path(canonical_path: &str) -> anyhow::Result<&Path> {
         }
     }
     match first_normal {
-        Some("src" | "out" | "deps" | "native") => Ok(path),
+        Some("src" | "out" | "deps" | "native" | "sysroot") => Ok(path),
         _ => anyhow::bail!(
-            "canonical_path must start with src/, out/, deps/, or native/: {canonical_path:?}"
+            "canonical_path must start with src/, out/, deps/, native/, or sysroot/: {canonical_path:?}"
         ),
     }
 }
@@ -1123,5 +1128,93 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sandbox_materializes_sysroot_tree_bundle_and_rejects_collisions() {
+        use crate::tree_bundle::{TreeEntry, TreeEntryKind, encode_tree_bundle};
+
+        let mut sysroot_entries = vec![
+            TreeEntry {
+                rel_path: "metadata.json".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"{}".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "lib/libc.so".to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: "libc.so.6".to_string(),
+                },
+            },
+            TreeEntry {
+                rel_path: "lib/libc.so.6".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"elf".to_vec(),
+                },
+            },
+        ];
+        let bundle = encode_tree_bundle(&mut sysroot_entries).unwrap();
+        let digest = blake3::hash(&bundle).to_hex().to_string();
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            4 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let _pin = mgr
+            .tree_cache
+            .put_bundle(&digest, &bundle, Duration::from_secs(60), &mgr.cas)
+            .unwrap();
+
+        let sb = mgr
+            .materialize(
+                "job-sysroot-ok",
+                &[InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(fs::read(sb.job_dir.join("sysroot/metadata.json")).unwrap(), b"{}");
+        assert_eq!(
+            fs::read_link(sb.job_dir.join("sysroot/lib/libc.so")).unwrap(),
+            PathBuf::from("libc.so.6")
+        );
+
+        let reg_digest = mgr
+            .cas
+            .put_bytes(None, false, b"evil", Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            mgr.materialize(
+                "job-sysroot-collide",
+                &[
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest,
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot/metadata.json".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: reg_digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .is_err()
+        );
     }
 }

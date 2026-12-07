@@ -82,6 +82,12 @@ pub struct PipelinedMetadataEmit {
     pub inline_blob: Option<InlineBlob>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SysrootLldConfig {
+    pub lld_bin: PathBuf,
+    pub driver_bin: PathBuf,
+}
+
 pub struct ExecutionContext {
     pub job_id: String,
     pub rustc_bin: PathBuf,
@@ -94,6 +100,7 @@ pub struct ExecutionContext {
     pub shard_execution: Option<ShardExecutionConfig>,
     pub link_mode: LinkMode,
     pub worker_glibc: Option<GlibcVersion>,
+    pub sysroot_lld: Option<SysrootLldConfig>,
 }
 
 pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
@@ -423,6 +430,54 @@ impl Executor for LocalProcessExecutor {
             return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
         }
 
+        let (sysroot_lld_env, sysroot_client_glibc, fallback_sentinel_path) =
+            if ctx.link_mode == LinkMode::ClientVirtualSysroot {
+                let Some(ref lld_cfg) = ctx.sysroot_lld else {
+                    return ExecutionOutcome::LinkFallback {
+                        reason: "worker missing sysroot lld driver configuration".to_string(),
+                        missing_native_libs: Vec::new(),
+                    };
+                };
+                let Some(rustc_sysroot) = ctx.rustc_bin.parent().and_then(Path::parent) else {
+                    return ExecutionOutcome::LinkFallback {
+                        reason: format!(
+                            "failed to derive rustc sysroot from {}",
+                            ctx.rustc_bin.display()
+                        ),
+                        missing_native_libs: Vec::new(),
+                    };
+                };
+                let sysroot_dir = ctx.sandbox.job_dir.join("sysroot");
+                let sysroot_meta = match crate::client::sysroot::load_sysroot_metadata(&sysroot_dir)
+                {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        return ExecutionOutcome::LinkFallback {
+                            reason: format!("invalid client virtual sysroot: {e}"),
+                            missing_native_libs: Vec::new(),
+                        };
+                    }
+                };
+                let client_glibc = GlibcVersion {
+                    major: sysroot_meta.client_glibc.0,
+                    minor: sysroot_meta.client_glibc.1,
+                };
+                let fallback_path = ctx.sandbox.job_dir.join("lld_fallback.txt");
+                (
+                    Some((
+                        lld_cfg.driver_bin.clone(),
+                        lld_cfg.lld_bin.clone(),
+                        sysroot_dir,
+                        rustc_sysroot.to_path_buf(),
+                        fallback_path.clone(),
+                    )),
+                    Some(client_glibc),
+                    Some(fallback_path),
+                )
+            } else {
+                (None, None, None)
+            };
+
         let expanded_args: Vec<String> = ctx
             .normalized_args
             .iter()
@@ -433,7 +488,7 @@ impl Executor for LocalProcessExecutor {
             .shard_execution
             .as_ref()
             .map_or(0, |s| s.remap_overrides.len() * 2);
-        let mut final_args = Vec::with_capacity(expanded_args.len() + 6 + override_args);
+        let mut final_args = Vec::with_capacity(expanded_args.len() + 8 + override_args);
         final_args.push("--remap-path-prefix".to_string());
         final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
         if let Some(ref shard_cfg) = ctx.shard_execution {
@@ -450,6 +505,19 @@ impl Executor for LocalProcessExecutor {
             }
         }
         final_args.extend(expanded_args);
+        if let Some((ref driver_bin, _, _, _, _)) = sysroot_lld_env {
+            let pos = final_args
+                .iter()
+                .position(|a| a == "--")
+                .unwrap_or(final_args.len());
+            final_args.splice(
+                pos..pos,
+                [
+                    "-C".to_string(),
+                    format!("linker={}", driver_bin.display()),
+                ],
+            );
+        }
 
         let total_arg_bytes: usize = final_args.iter().map(String::len).sum();
         let spawn_args = if total_arg_bytes > RSP_ARG_THRESHOLD_BYTES
@@ -505,6 +573,17 @@ impl Executor for LocalProcessExecutor {
             if let Some(socket_path) = ipc_socket_path {
                 cmd.env(ENV_CGU_IPC_SOCKET, socket_path);
             }
+        }
+        if let Some((_, ref lld_bin, ref sysroot_dir, ref rustc_sysroot, ref fallback_path)) =
+            sysroot_lld_env
+        {
+            cmd.env(crate::worker::lld_driver::ENV_LLD_BIN, lld_bin)
+                .env(crate::worker::lld_driver::ENV_SYSROOT_DIR, sysroot_dir)
+                .env(crate::worker::lld_driver::ENV_RUSTC_SYSROOT, rustc_sysroot)
+                .env(
+                    crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE,
+                    fallback_path,
+                );
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -751,6 +830,35 @@ impl Executor for LocalProcessExecutor {
         let stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
 
         if exit_code != 0 {
+            if ctx.link_mode == LinkMode::ClientVirtualSysroot {
+                if let Some(ref fallback_path) = fallback_sentinel_path
+                    && fallback_path.exists()
+                {
+                    let raw = tokio::fs::read_to_string(fallback_path)
+                        .await
+                        .unwrap_or_default();
+                    let trimmed = raw.trim();
+                    let reason = if trimmed.is_empty() {
+                        "virtual sysroot lld driver fallback".to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    return ExecutionOutcome::LinkFallback {
+                        reason,
+                        missing_native_libs: Vec::new(),
+                    };
+                }
+                let stderr_lossy = String::from_utf8_lossy(&stderr);
+                if stderr_lossy
+                    .lines()
+                    .any(|line| line.contains("linking with ") && line.contains("failed"))
+                {
+                    return ExecutionOutcome::LinkFallback {
+                        reason: "virtual sysroot lld linking failed".to_string(),
+                        missing_native_libs: Vec::new(),
+                    };
+                }
+            }
             if let Some(ref shard_cfg) = ctx.shard_execution {
                 if let Some(reason) = read_plugin_sentinel(&shard_cfg.sentinel_path) {
                     return ExecutionOutcome::ExecutionError(format!(
@@ -995,7 +1103,11 @@ impl Executor for LocalProcessExecutor {
                 );
             }
 
-            if ctx.link_mode == LinkMode::WorkerNativeLibc && crate::elf::is_elf_bytes(&data) {
+            if matches!(
+                ctx.link_mode,
+                LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
+            ) && crate::elf::is_elf_bytes(&data)
+            {
                 match crate::elf::check_native_elf_dt_needed(&data) {
                     Ok(disallowed) if !disallowed.is_empty() => {
                         return ExecutionOutcome::LinkFallback {
@@ -1065,10 +1177,10 @@ impl Executor for LocalProcessExecutor {
                 stdout,
                 stderr,
                 outputs,
-                linked_glibc: if ctx.link_mode == LinkMode::WorkerNativeLibc {
-                    ctx.worker_glibc
-                } else {
-                    None
+                linked_glibc: match ctx.link_mode {
+                    LinkMode::WorkerNativeLibc => ctx.worker_glibc,
+                    LinkMode::ClientVirtualSysroot => sysroot_client_glibc,
+                    LinkMode::None => None,
                 },
             },
             inline_outputs,
@@ -1167,6 +1279,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1262,6 +1375,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -1329,6 +1443,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1397,6 +1512,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1542,6 +1658,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1619,6 +1736,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -1675,6 +1793,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -1804,6 +1923,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1909,6 +2029,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -2026,6 +2147,7 @@ mod tests {
                     }),
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 rx1,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2073,6 +2195,7 @@ mod tests {
                     }),
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2121,6 +2244,7 @@ mod tests {
                     }),
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2179,6 +2303,7 @@ mod tests {
                     }),
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 rx4,
                 uploader_4.clone(),
@@ -2336,6 +2461,7 @@ mod tests {
                     }),
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 rx,
                 uploader,
@@ -2422,6 +2548,7 @@ mod tests {
                     }),
                     link_mode: LinkMode::None,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2574,6 +2701,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::WorkerNativeLibc,
                     worker_glibc: Some(worker_glibc),
+                    sysroot_lld: None,
                 },
                 cancel_rx1,
                 real_uploader,
@@ -2642,6 +2770,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::WorkerNativeLibc,
                     worker_glibc: Some(worker_glibc),
+                    sysroot_lld: None,
                 },
                 cancel_rx2,
                 bad_uploader.clone(),
@@ -2685,6 +2814,7 @@ mod tests {
                     shard_execution: None,
                     link_mode: LinkMode::WorkerNativeLibc,
                     worker_glibc: None,
+                    sysroot_lld: None,
                 },
                 cancel_rx3,
                 no_glibc_uploader.clone(),
@@ -2695,5 +2825,393 @@ mod tests {
             ExecutionOutcome::LinkFallback { ref reason, .. } if reason.contains("glibc")
         ));
         assert!(no_glibc_uploader.batches.lock().unwrap().is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn execute_client_virtual_sysroot_links_runnable_bin_and_records_client_glibc() {
+        let toolchains = discover_toolchains();
+        let tc = toolchains
+            .into_iter()
+            .find(|t| t.lld_bin.is_some())
+            .expect("at least one local rustc toolchain with lld_bin required");
+        let lld_bin = tc.lld_bin.clone().unwrap();
+        let lld_is_rust_lld = lld_bin.file_name().and_then(|n| n.to_str()) == Some("rust-lld");
+
+        let bundle = crate::client::sysroot::build_client_base_sysroot(&tc.info.host_triple)
+            .expect("build_client_base_sysroot");
+        let expected_client_glibc = GlibcVersion {
+            major: bundle.metadata.client_glibc.0,
+            minor: bundle.metadata.client_glibc.1,
+        };
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            32 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let _sysroot_pin = mgr
+            .tree_cache
+            .put_bundle(&bundle.digest, &bundle.bytes, Duration::from_secs(60), &mgr.cas)
+            .unwrap();
+
+        let main_digest = mgr
+            .cas
+            .put_bytes(
+                None,
+                false,
+                b"fn main() { println!(\"virtual-sysroot-exec-ok\"); }\n",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let driver_sh = dir.path().join("mock-lld-driver.sh");
+        let flavor_flag = if lld_is_rust_lld { "-flavor gnu" } else { "" };
+        std::fs::write(
+            &driver_sh,
+            format!(
+                r#"#!/bin/sh
+set -eu
+[ -n "${{MANY_RUSTS_LLD_BIN:-}}" ]
+[ -n "${{MANY_RUSTS_SYSROOT_DIR:-}}" ]
+[ -n "${{MANY_RUSTS_RUSTC_SYSROOT:-}}" ]
+[ -n "${{MANY_RUSTS_LLD_FALLBACK_FILE:-}}" ]
+case "$MANY_RUSTS_SYSROOT_DIR" in
+  /evil/*) exit 99 ;;
+esac
+tmp_args="$MANY_RUSTS_SYSROOT_DIR/../driver_args.txt"
+: > "$tmp_args"
+is_pie=0
+for a in "$@"; do
+  case "$a" in
+    -m64|-m32|-nodefaultlibs|-static-libgcc|-shared-libgcc|-fuse-ld=*|-B*) ;;
+    -pie) is_pie=1 ;;
+    -no-pie|-nopie|--no-pie) is_pie=0 ;;
+    -Wl,*)
+      rest="${{a#-Wl,}}"
+      old_ifs="$IFS"
+      IFS=,
+      for tok in $rest; do
+        if [ "$tok" = "-pie" ]; then
+          is_pie=1
+        else
+          printf '%s\n' "$tok" >> "$tmp_args"
+        fi
+      done
+      IFS="$old_ifs"
+      ;;
+    *) printf '%s\n' "$a" >> "$tmp_args" ;;
+  esac
+done
+set -- {flavor_flag} "--sysroot=$MANY_RUSTS_SYSROOT_DIR"
+if [ "$is_pie" = "1" ]; then
+  set -- "$@" -pie "--dynamic-linker={pt_interp}" "$MANY_RUSTS_SYSROOT_DIR/crt/Scrt1.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crti.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtbeginS.o"
+else
+  set -- "$@" "--dynamic-linker={pt_interp}" "$MANY_RUSTS_SYSROOT_DIR/crt/crt1.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crti.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtbegin.o"
+fi
+while IFS= read -r line; do
+  set -- "$@" "$line"
+done < "$tmp_args"
+set -- "$@" -L "$MANY_RUSTS_SYSROOT_DIR/lib"
+if [ "$is_pie" = "1" ]; then
+  set -- "$@" "$MANY_RUSTS_SYSROOT_DIR/crt/crtendS.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtn.o"
+else
+  set -- "$@" "$MANY_RUSTS_SYSROOT_DIR/crt/crtend.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtn.o"
+fi
+exec "$MANY_RUSTS_LLD_BIN" "$@"
+"#,
+                pt_interp = bundle.metadata.pt_interp,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&driver_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb_ok = mgr
+            .materialize(
+                "job_vsys_ok",
+                &[
+                    InputFile {
+                        canonical_path: "src/main.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: main_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: bundle.digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let uploader = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_vsys_ok".to_string(),
+                    rustc_bin: tc.rustc_bin.clone(),
+                    sandbox: sb_ok,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "demo_vsys".to_string(),
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "--emit=dep-info,metadata,link".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        "--".to_string(),
+                        format!("{CANONICAL_PREFIX}/src/main.rs"),
+                    ],
+                    normalized_env: vec![EnvVar {
+                        key: crate::worker::lld_driver::ENV_SYSROOT_DIR.to_string(),
+                        value: "/evil/sysroot".to_string(),
+                    }],
+                    timeout: Duration::from_secs(60),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: Some(GlibcVersion {
+                        major: 9,
+                        minor: 99,
+                    }),
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: lld_bin.clone(),
+                        driver_bin: driver_sh.clone(),
+                    }),
+                },
+                cancel_rx,
+                uploader.clone(),
+            )
+            .await;
+
+        let (res, inline_outputs) = match out {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(
+            res.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(res.linked_glibc, Some(expected_client_glibc));
+        let bin_out = res
+            .outputs
+            .iter()
+            .find(|o| o.rel_path == "demo_vsys" && o.is_executable)
+            .expect("expected executable demo_vsys output");
+        let bin_bytes = inline_outputs
+            .iter()
+            .find(|b| b.digest == bin_out.digest)
+            .map(|b| decode_inline_blob(b.clone(), MAX_INLINE_OUTPUT_FILE_BYTES).unwrap().1)
+            .unwrap_or_else(|| {
+                uploader
+                    .batches
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .find(|(d, _)| d == &bin_out.digest)
+                    .map(|(_, data)| data.clone())
+                    .expect("demo_vsys blob in inline_outputs or uploader")
+            });
+        let run_bin_path = dir.path().join("demo_vsys_runnable");
+        std::fs::write(&run_bin_path, bin_bytes).unwrap();
+        std::fs::set_permissions(&run_bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_out = std::process::Command::new(&run_bin_path)
+            .output()
+            .expect("execute linked demo_vsys");
+        assert!(run_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout),
+            "virtual-sysroot-exec-ok\n"
+        );
+
+        // 2. Fallback sentinel from driver turns non-zero exit into ExecutionOutcome::LinkFallback.
+        let sentinel_driver = dir.path().join("sentinel-driver.sh");
+        std::fs::write(
+            &sentinel_driver,
+            "#!/bin/sh\nprintf 'unsupported flag -static\\n' > \"$MANY_RUSTS_LLD_FALLBACK_FILE\"\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sentinel_driver, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let sb_fb = mgr
+            .materialize(
+                "job_vsys_fb",
+                &[
+                    InputFile {
+                        canonical_path: "src/main.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: main_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: bundle.digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+        let fb_uploader = Arc::new(BatchTrackingUploader::default());
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        let fb_out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_vsys_fb".to_string(),
+                    rustc_bin: tc.rustc_bin.clone(),
+                    sandbox: sb_fb,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "demo_fb".to_string(),
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        format!("{CANONICAL_PREFIX}/src/main.rs"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(60),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: lld_bin.clone(),
+                        driver_bin: sentinel_driver,
+                    }),
+                },
+                rx2,
+                fb_uploader.clone(),
+            )
+            .await;
+        match fb_out {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert_eq!(reason, "unsupported flag -static");
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback from sentinel, got {other:?}"),
+        }
+        assert!(fb_uploader.batches.lock().unwrap().is_empty());
+
+        // 3. Genuine Rust compile error still returns Completed { exit_code != 0 }.
+        let err_digest = mgr
+            .cas
+            .put_bytes(
+                None,
+                false,
+                b"fn main() { let x: i32 = \"bad\"; }\n",
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let sb_compile_err = mgr
+            .materialize(
+                "job_vsys_compile_err",
+                &[
+                    InputFile {
+                        canonical_path: "src/main.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: err_digest,
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: bundle.digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let compile_err_out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_vsys_compile_err".to_string(),
+                    rustc_bin: tc.rustc_bin.clone(),
+                    sandbox: sb_compile_err,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "demo_err".to_string(),
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        format!("{CANONICAL_PREFIX}/src/main.rs"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(60),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin,
+                        driver_bin: driver_sh,
+                    }),
+                },
+                rx3,
+                Arc::new(BatchTrackingUploader::default()),
+            )
+            .await;
+        assert!(matches!(
+            compile_err_out,
+            ExecutionOutcome::Completed { ref result, .. } if result.exit_code != 0
+        ));
+
+        // 4. Missing sysroot/metadata.json returns LinkFallback before spawning rustc.
+        let sb_no_meta = mgr.materialize("job_vsys_no_meta", &[]).unwrap();
+        let (_tx4, rx4) = tokio::sync::oneshot::channel();
+        let no_meta_out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_vsys_no_meta".to_string(),
+                    rustc_bin: tc.rustc_bin,
+                    sandbox: sb_no_meta,
+                    normalized_args: Vec::new(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: PathBuf::from("/usr/bin/ld.lld"),
+                        driver_bin: PathBuf::from("/usr/bin/false"),
+                    }),
+                },
+                rx4,
+                Arc::new(BatchTrackingUploader::default()),
+            )
+            .await;
+        assert!(matches!(
+            no_meta_out,
+            ExecutionOutcome::LinkFallback { ref reason, .. }
+                if reason.contains("invalid client virtual sysroot")
+        ));
     }
 }
