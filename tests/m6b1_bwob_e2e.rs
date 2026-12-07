@@ -4,22 +4,35 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use many_rusts::cas::CasBlobKey;
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::config::Config;
 use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use many_rusts::proto::cas_service_client::CasServiceClient;
+use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
 use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
+use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use many_rusts::proto::{
+    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
+    ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
+    ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
+    GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest,
+    MAX_GRPC_MESSAGE_BYTES, UploadBlobResponse, execute_event,
+};
 use many_rusts::stub::{STUB_FILE_LEN, StubMetadata, read_stub_file};
 use many_rusts::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint};
+use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
 const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
@@ -150,6 +163,17 @@ impl ClientTestEnv {
         let _ = DaemonClient::for_socket(&self.daemon_socket)
             .shutdown()
             .await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !self.daemon_socket.exists()
+                || tokio::net::UnixStream::connect(&self.daemon_socket)
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -157,6 +181,7 @@ struct TestCoordinator {
     _coord_dir: TempDir,
     state: Arc<CoordinatorState>,
     coord_url: String,
+    channel: Channel,
     exec_client: ExecutionServiceClient<Channel>,
     coord_task: JoinHandle<()>,
 }
@@ -191,7 +216,7 @@ impl TestCoordinator {
             .connect()
             .await
             .unwrap();
-        let exec_client = ExecutionServiceClient::new(channel)
+        let exec_client = ExecutionServiceClient::new(channel.clone())
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
@@ -199,6 +224,7 @@ impl TestCoordinator {
             _coord_dir: coord_dir,
             state,
             coord_url,
+            channel,
             exec_client,
             coord_task,
         }
@@ -319,6 +345,315 @@ impl RealWorkerHandle {
     }
 }
 
+struct CountingGrpcProxy {
+    proxy_url: String,
+    downloaded_digests: Arc<Mutex<Vec<String>>>,
+    inlined_output_digests: Arc<Mutex<Vec<String>>>,
+    execute_delay_ms: Arc<AtomicU64>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for CountingGrpcProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl CountingGrpcProxy {
+    async fn start(upstream_channel: Channel) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy_url = format!("http://{addr}");
+
+        let downloaded_digests = Arc::new(Mutex::new(Vec::new()));
+        let inlined_output_digests = Arc::new(Mutex::new(Vec::new()));
+        let execute_delay_ms = Arc::new(AtomicU64::new(0));
+
+        let cas_svc = CasServiceServer::new(ProxyCasService {
+            upstream: upstream_channel.clone(),
+            downloaded_digests: Arc::clone(&downloaded_digests),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let exec_svc = ExecutionServiceServer::new(ProxyExecutionService {
+            upstream: upstream_channel,
+            inlined_output_digests: Arc::clone(&inlined_output_digests),
+            execute_delay_ms: Arc::clone(&execute_delay_ms),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(cas_svc)
+                .add_service(exec_svc)
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        Self {
+            proxy_url,
+            downloaded_digests,
+            inlined_output_digests,
+            execute_delay_ms,
+            task,
+        }
+    }
+
+    fn set_execute_delay_ms(&self, ms: u64) {
+        self.execute_delay_ms.store(ms, Ordering::Relaxed);
+    }
+
+    async fn downloaded_digests(&self) -> Vec<String> {
+        self.downloaded_digests.lock().await.clone()
+    }
+
+    async fn inlined_output_digests(&self) -> Vec<String> {
+        self.inlined_output_digests.lock().await.clone()
+    }
+
+    async fn clear_observations(&self) {
+        self.downloaded_digests.lock().await.clear();
+        self.inlined_output_digests.lock().await.clear();
+    }
+}
+
+struct ProxyCasService {
+    upstream: Channel,
+    downloaded_digests: Arc<Mutex<Vec<String>>>,
+}
+
+impl ProxyCasService {
+    fn client(&self) -> CasServiceClient<Channel> {
+        CasServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+    }
+}
+
+#[tonic::async_trait]
+impl CasService for ProxyCasService {
+    async fn find_missing_blobs(
+        &self,
+        request: Request<FindMissingBlobsRequest>,
+    ) -> Result<Response<FindMissingBlobsResponse>, Status> {
+        self.client().find_missing_blobs(request.into_inner()).await
+    }
+
+    async fn upload_blob(
+        &self,
+        request: Request<Streaming<BlobChunk>>,
+    ) -> Result<Response<UploadBlobResponse>, Status> {
+        let mut inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Ok(Some(chunk)) = inbound.message().await {
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.client().upload_blob(ReceiverStream::new(rx)).await
+    }
+
+    type DownloadBlobStream = ReceiverStream<Result<BlobChunk, Status>>;
+
+    async fn download_blob(
+        &self,
+        request: Request<DownloadBlobRequest>,
+    ) -> Result<Response<Self::DownloadBlobStream>, Status> {
+        let req = request.into_inner();
+        self.downloaded_digests
+            .lock()
+            .await
+            .push(req.digest.clone());
+        let mut upstream = self.client().download_blob(req).await?.into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match upstream.message().await {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn batch_upload_blobs(
+        &self,
+        request: Request<Streaming<BlobChunk>>,
+    ) -> Result<Response<BatchUploadBlobsResponse>, Status> {
+        let mut inbound = request.into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Ok(Some(chunk)) = inbound.message().await {
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.client()
+            .batch_upload_blobs(ReceiverStream::new(rx))
+            .await
+    }
+
+    type BatchDownloadBlobsStream = ReceiverStream<Result<BatchDownloadBlobEvent, Status>>;
+
+    async fn batch_download_blobs(
+        &self,
+        request: Request<BatchDownloadBlobsRequest>,
+    ) -> Result<Response<Self::BatchDownloadBlobsStream>, Status> {
+        let req = request.into_inner();
+        self.downloaded_digests
+            .lock()
+            .await
+            .extend(req.digests.iter().cloned());
+        let mut upstream = self.client().batch_download_blobs(req).await?.into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match upstream.message().await {
+                    Ok(Some(ev)) => {
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+struct ProxyExecutionService {
+    upstream: Channel,
+    inlined_output_digests: Arc<Mutex<Vec<String>>>,
+    execute_delay_ms: Arc<AtomicU64>,
+}
+
+impl ProxyExecutionService {
+    fn client(&self) -> ExecutionServiceClient<Channel> {
+        ExecutionServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+    }
+}
+
+#[tonic::async_trait]
+impl ExecutionService for ProxyExecutionService {
+    async fn get_cluster_status(
+        &self,
+        request: Request<GetClusterStatusRequest>,
+    ) -> Result<Response<ClusterStatus>, Status> {
+        self.client().get_cluster_status(request.into_inner()).await
+    }
+
+    async fn get_action_result(
+        &self,
+        request: Request<GetActionResultRequest>,
+    ) -> Result<Response<GetActionResultResponse>, Status> {
+        let resp = self
+            .client()
+            .get_action_result(request.into_inner())
+            .await?;
+        let mut inlined = self.inlined_output_digests.lock().await;
+        for blob in &resp.get_ref().inline_blobs {
+            inlined.push(blob.digest.clone());
+        }
+        Ok(resp)
+    }
+
+    type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;
+
+    async fn execute(
+        &self,
+        request: Request<ExecuteRequest>,
+    ) -> Result<Response<Self::ExecuteStream>, Status> {
+        let delay_ms = self.execute_delay_ms.load(Ordering::Relaxed);
+        let mut upstream = self.client().execute(request.into_inner()).await?.into_inner();
+        let inlined_output_digests = Arc::clone(&self.inlined_output_digests);
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let mut delayed = false;
+            loop {
+                match upstream.message().await {
+                    Ok(Some(ev)) => {
+                        if delay_ms > 0
+                            && !delayed
+                            && !matches!(ev.event, Some(execute_event::Event::AcceptedJobId(_)))
+                        {
+                            delayed = true;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        if !ev.inline_blobs.is_empty() {
+                            let mut inlined = inlined_output_digests.lock().await;
+                            for blob in &ev.inline_blobs {
+                                inlined.push(blob.digest.clone());
+                            }
+                        }
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, Status>>;
+
+    async fn execute_shards(
+        &self,
+        request: Request<ExecuteShardsRequest>,
+    ) -> Result<Response<Self::ExecuteShardsStream>, Status> {
+        let mut upstream = self
+            .client()
+            .execute_shards(request.into_inner())
+            .await?
+            .into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            loop {
+                match upstream.message().await {
+                    Ok(Some(ev)) => {
+                        if tx.send(Ok(ev)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = tx.send(Err(status)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
 fn write_file(path: &Path, contents: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -406,6 +741,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t1"), 2);
     coord.wait_for_worker_count(1).await;
+    let proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
 
     let env = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
@@ -450,17 +786,97 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
     let cfg_path = ws.path().join("many-rusts.toml");
     write_file(
         &cfg_path,
-        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+        &format!("[client]\ncoordinator_url = \"{}\"\n", proxy.proxy_url),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Default-on BwoB build (no --bwob flag): isolates into target/bwob.
-    let out1 = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+    // 1a. Build all library crates only: zero intermediate .rlib/.rmeta downloads over the wire!
+    let out_libs = env
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "--lib"],
+        )
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out1, "default-on BwoB cargo build --release");
+    assert_output_ok(&out_libs, "default-on BwoB cargo build --release --lib");
+
+    let bwob_profile = ws.path().join("target/bwob/release");
+    let crate_a_rlibs = find_crate_artifacts(&bwob_profile, "crate_a", "rlib");
+    let crate_a_rmetas = find_crate_artifacts(&bwob_profile, "crate_a", "rmeta");
+    let crate_b_rlibs = find_crate_artifacts(&bwob_profile, "crate_b", "rlib");
+    let crate_b_rmetas = find_crate_artifacts(&bwob_profile, "crate_b", "rmeta");
+    let unused_rlibs = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rlib");
+    let unused_rmetas = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rmeta");
+    assert!(
+        !crate_a_rlibs.is_empty()
+            && !crate_a_rmetas.is_empty()
+            && !crate_b_rlibs.is_empty()
+            && !crate_b_rmetas.is_empty()
+            && !unused_rlibs.is_empty()
+            && !unused_rmetas.is_empty(),
+        "expected .rlib and .rmeta for all 3 libs under {}",
+        bwob_profile.display()
+    );
+
+    let mut all_lib_stub_digests = Vec::new();
+    for p in crate_a_rlibs
+        .iter()
+        .chain(crate_a_rmetas.iter())
+        .chain(crate_b_rlibs.iter())
+        .chain(crate_b_rmetas.iter())
+        .chain(unused_rlibs.iter())
+        .chain(unused_rmetas.iter())
+    {
+        all_lib_stub_digests.push(assert_is_stub(p).digest);
+    }
+
+    let crate_a_rlib_digests: Vec<String> = crate_a_rlibs
+        .iter()
+        .map(|p| assert_is_stub(p).digest)
+        .collect();
+    let crate_b_rlib_digests: Vec<String> = crate_b_rlibs
+        .iter()
+        .map(|p| assert_is_stub(p).digest)
+        .collect();
+    let unused_stub_digests: Vec<String> = unused_rlibs
+        .iter()
+        .chain(unused_rmetas.iter())
+        .map(|p| assert_is_stub(p).digest)
+        .collect();
+
+    let downloaded_after_libs = proxy.downloaded_digests().await;
+    let inlined_after_libs = proxy.inlined_output_digests().await;
+    for digest in &all_lib_stub_digests {
+        assert!(
+            !downloaded_after_libs.contains(digest),
+            "intermediate stub digest {digest} must NOT be downloaded during --lib build"
+        );
+        assert!(
+            !inlined_after_libs.contains(digest),
+            "intermediate stub digest {digest} must NOT be inlined during --lib build"
+        );
+    }
+
+    // 1b. Build app_bin: transparently hydrates crate_a and crate_b .rlibs on demand,
+    // while crate_unused_lib remains unhydrated with 0 wire downloads.
+    let out_bin = env
+        .many_rusts_command(
+            ws.path(),
+            &[
+                "--config",
+                cfg_arg,
+                "cargo",
+                "build",
+                "--release",
+                "-p",
+                "app_bin",
+            ],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out_bin, "default-on BwoB cargo build --release -p app_bin");
 
     let bwob_bin = ws.path().join("target/bwob/release/app_bin");
     assert!(bwob_bin.is_file(), "expected binary at {}", bwob_bin.display());
@@ -470,23 +886,32 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
     );
     assert_eq!(run_binary_stdout(&bwob_bin).await, "bwob-ok:42");
 
-    let bwob_profile = ws.path().join("target/bwob/release");
-    let unused_rlibs = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rlib");
-    let unused_rmetas = find_crate_artifacts(&bwob_profile, "crate_unused_lib", "rmeta");
-    assert!(
-        !unused_rlibs.is_empty() && !unused_rmetas.is_empty(),
-        "expected crate_unused_lib .rlib and .rmeta in {}",
-        bwob_profile.display()
-    );
+    for p in crate_a_rlibs.iter().chain(crate_b_rlibs.iter()) {
+        assert_is_real_artifact(p);
+    }
+    let downloaded_after_bin = proxy.downloaded_digests().await;
+    let inlined_after_bin = proxy.inlined_output_digests().await;
+    for digest in crate_a_rlib_digests
+        .iter()
+        .chain(crate_b_rlib_digests.iter())
+    {
+        assert!(
+            downloaded_after_bin.contains(digest),
+            "expected on-demand CAS hydration download for {digest}"
+        );
+    }
     for p in unused_rlibs.iter().chain(unused_rmetas.iter()) {
         assert_is_stub(p);
     }
-
-    let crate_a_rlibs = find_crate_artifacts(&bwob_profile, "crate_a", "rlib");
-    let crate_b_rlibs = find_crate_artifacts(&bwob_profile, "crate_b", "rlib");
-    assert!(!crate_a_rlibs.is_empty() && !crate_b_rlibs.is_empty());
-    for p in crate_a_rlibs.iter().chain(crate_b_rlibs.iter()) {
-        assert_is_real_artifact(p);
+    for digest in &unused_stub_digests {
+        assert!(
+            !downloaded_after_bin.contains(digest),
+            "crate_unused_lib digest {digest} must remain undownloaded"
+        );
+        assert!(
+            !inlined_after_bin.contains(digest),
+            "crate_unused_lib digest {digest} must remain uninlined"
+        );
     }
 
     // 2. Second build must perform zero recompilations (preserved mtime keeps Cargo fingerprints).
@@ -533,9 +958,11 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t2"), 2);
     coord.wait_for_worker_count(1).await;
+    let proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
 
     let env1 = ClientTestEnv::new().await;
     let env2 = ClientTestEnv::new().await;
+    let env3 = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
 
     write_file(
@@ -562,7 +989,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
     let cfg_path = ws.path().join("many-rusts.toml");
     write_file(
         &cfg_path,
-        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+        &format!("[client]\ncoordinator_url = \"{}\"\n", proxy.proxy_url),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
@@ -581,8 +1008,9 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
     let lib_a_stubs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
     let lib_b_stubs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
     assert!(!lib_a_stubs.is_empty() && !lib_b_stubs.is_empty());
+    let mut stub_digests = Vec::new();
     for p in lib_a_stubs.iter().chain(lib_b_stubs.iter()) {
-        assert_is_stub(p);
+        stub_digests.push(assert_is_stub(p).digest);
     }
 
     let st1 = coord.status().await;
@@ -632,8 +1060,56 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
         assert_is_real_artifact(p);
     }
 
+    // Client 3: fresh BwoB client verifying GetActionResult hit with omit_output_blobs=true
+    // (MRSTUB01 stubs emitted on disk, zero .rlib bytes downloaded or inlined).
+    fs::remove_dir_all(ws.path().join("target/bwob")).unwrap();
+    proxy.clear_observations().await;
+
+    let out3 = env3
+        .many_rusts_command(
+            ws.path(),
+            &["--config", cfg_arg, "cargo", "build", "--release", "--lib"],
+        )
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&out3, "Client 3 BwoB AC-hit cargo build --release --lib");
+
+    let st3 = coord.status().await;
+    assert!(
+        st3.action_cache_hits >= st2.action_cache_hits + 2,
+        "expected >= 2 AC hits from Client 3 BwoB rebuild (before={}, after={})",
+        st2.action_cache_hits,
+        st3.action_cache_hits
+    );
+    assert_eq!(
+        st3.action_cache_misses, st2.action_cache_misses,
+        "expected 0 new AC misses on Client 3 BwoB rebuild (before={}, after={})",
+        st2.action_cache_misses, st3.action_cache_misses
+    );
+
+    let lib_a_stubs3 = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
+    let lib_b_stubs3 = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
+    assert!(!lib_a_stubs3.is_empty() && !lib_b_stubs3.is_empty());
+    for p in lib_a_stubs3.iter().chain(lib_b_stubs3.iter()) {
+        assert_is_stub(p);
+    }
+    let downloaded3 = proxy.downloaded_digests().await;
+    let inlined3 = proxy.inlined_output_digests().await;
+    for digest in &stub_digests {
+        assert!(
+            !downloaded3.contains(digest),
+            "Client 3 BwoB AC hit must not download .rlib digest {digest}"
+        );
+        assert!(
+            !inlined3.contains(digest),
+            "Client 3 BwoB AC hit must not inline .rlib digest {digest}"
+        );
+    }
+
     env1.shutdown_daemon().await;
     env2.shutdown_daemon().await;
+    env3.shutdown_daemon().await;
     worker.shutdown().await;
 }
 
@@ -642,6 +1118,7 @@ async fn e2e_bwob_cargo_check_clippy_doc_and_doctests() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t3"), 2);
     coord.wait_for_worker_count(1).await;
+    let proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
 
     let env = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
@@ -687,7 +1164,7 @@ pub fn compute() -> i32 {
     let cfg_path = ws.path().join("many-rusts.toml");
     write_file(
         &cfg_path,
-        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+        &format!("[client]\ncoordinator_url = \"{}\"\n", proxy.proxy_url),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
@@ -704,8 +1181,9 @@ pub fn compute() -> i32 {
     let ext_a_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rmeta");
     let ext_b_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rmeta");
     assert!(!ext_a_rmetas.is_empty() && !ext_b_rmetas.is_empty());
+    let mut ext_rmeta_digests = Vec::new();
     for p in ext_a_rmetas.iter().chain(ext_b_rmetas.iter()) {
-        assert_is_stub(p);
+        ext_rmeta_digests.push(assert_is_stub(p).digest);
     }
 
     // Step B: cargo doc --no-deps while ext_lib_a and ext_lib_b .rmetas are still stubs.
@@ -723,7 +1201,30 @@ pub fn compute() -> i32 {
         assert_is_real_artifact(p);
     }
 
-    // Step C: cargo test --doc exercises rustdoc --test linking hydration (including transitive ext_lib_a).
+    // Step C: Build .rlibs as MRSTUB01 stubs first, then run cargo test --doc to exercise
+    // many-rusts-rustdoc --test linking hydration (including transitive ext_lib_a).
+    let lib_build_out = env
+        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
+        .output()
+        .await
+        .unwrap();
+    assert_output_ok(&lib_build_out, "many-rusts cargo build --lib before doctest");
+
+    let ext_a_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rlib");
+    let ext_b_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rlib");
+    let lib_c_rlibs = find_crate_artifacts(&bwob_debug_profile, "lib_c", "rlib");
+    assert!(
+        !ext_a_rlibs.is_empty() && !ext_b_rlibs.is_empty() && !lib_c_rlibs.is_empty(),
+        "expected .rlib stubs after cargo build --lib"
+    );
+    for p in ext_a_rlibs
+        .iter()
+        .chain(ext_b_rlibs.iter())
+        .chain(lib_c_rlibs.iter())
+    {
+        assert_is_stub(p);
+    }
+
     let doctest_out = env
         .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "test", "--doc"])
         .output()
@@ -736,13 +1237,6 @@ pub fn compute() -> i32 {
         "expected doctest '1 passed' in stdout:\n{doctest_stdout}"
     );
 
-    let ext_a_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rlib");
-    let ext_b_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rlib");
-    let lib_c_rlibs = find_crate_artifacts(&bwob_debug_profile, "lib_c", "rlib");
-    assert!(
-        !ext_a_rlibs.is_empty() && !ext_b_rlibs.is_empty() && !lib_c_rlibs.is_empty(),
-        "expected .rlib artifacts after doctest"
-    );
     for p in ext_a_rlibs
         .iter()
         .chain(ext_b_rlibs.iter())
@@ -770,12 +1264,25 @@ pub fn compute() -> i32 {
             .unwrap();
         assert_output_ok(&clean_out, "many-rusts cargo clean before clippy");
 
+        let st_before_clippy = coord.status().await;
+        proxy.clear_observations().await;
+
         let clippy_out = env
             .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "clippy"])
             .output()
             .await
             .unwrap();
         assert_output_ok(&clippy_out, "many-rusts cargo clippy");
+
+        let st_after_clippy = coord.status().await;
+        let lookups_before =
+            st_before_clippy.action_cache_hits + st_before_clippy.action_cache_misses;
+        let lookups_after =
+            st_after_clippy.action_cache_hits + st_after_clippy.action_cache_misses;
+        assert!(
+            lookups_after >= lookups_before + 2,
+            "expected >= 2 Coordinator AC lookups for ext_lib_a/ext_lib_b during cargo clippy (before={lookups_before}, after={lookups_after})"
+        );
 
         let clippy_ext_a_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rmeta");
         let clippy_ext_b_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rmeta");
@@ -788,6 +1295,14 @@ pub fn compute() -> i32 {
             .chain(clippy_ext_b_rmetas.iter())
         {
             assert_is_real_artifact(p);
+        }
+
+        let clippy_downloads = proxy.downloaded_digests().await;
+        for digest in &ext_rmeta_digests {
+            assert!(
+                clippy_downloads.contains(digest),
+                "expected proxy CAS hydration download for ext_lib .rmeta digest {digest} during cargo clippy"
+            );
         }
     }
 
@@ -987,6 +1502,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t5"), 2);
     coord.wait_for_worker_count(1).await;
+    let proxy = CountingGrpcProxy::start(coord.channel.clone()).await;
 
     let env = ClientTestEnv::new().await;
     let ws = TempDir::new().unwrap();
@@ -1018,7 +1534,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
         &cfg_step1,
         &format!(
             "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = true\nspeculative_hedge_delay_ms = 0\n",
-            coord.coord_url
+            proxy.proxy_url
         ),
     );
     let out_a = env
@@ -1043,19 +1559,25 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
     let lib_a_rlibs = find_crate_artifacts(&bwob_profile, "lib_a", "rlib");
     let lib_a_rmetas = find_crate_artifacts(&bwob_profile, "lib_a", "rmeta");
     assert!(!lib_a_rlibs.is_empty() && !lib_a_rmetas.is_empty());
+    let mut lib_a_digests = Vec::new();
     for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
-        assert_is_stub(p);
+        lib_a_digests.push(assert_is_stub(p).digest);
     }
 
-    // Step 2: Compile lib_b with colocated_worker=false (MANY_RUSTS_COLOCATED_WORKER=0) and aggressive hedge=10ms.
+    // Step 2: Hold lib_b's remote Execute stream for 450ms via the proxy while
+    // colocated_worker=false (MANY_RUSTS_COLOCATED_WORKER=0) and speculative_hedge_delay_ms=20.
+    proxy.clear_observations().await;
+    proxy.set_execute_delay_ms(450);
+
     let cfg_step2 = ws.path().join("cfg_step2.toml");
     write_file(
         &cfg_step2,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nspeculative_hedge_delay_ms = 10\n",
-            coord.coord_url
+            "[client]\ncoordinator_url = \"{}\"\ncolocated_worker = false\nspeculative_hedge_delay_ms = 20\n",
+            proxy.proxy_url
         ),
     );
+    let started_step2 = Instant::now();
     let out_b = env
         .many_rusts_command(
             ws.path(),
@@ -1073,9 +1595,15 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out_b, "step 2 build lib_b with aggressive hedge suppressed");
+    let elapsed_step2 = started_step2.elapsed();
+    assert_output_ok(&out_b, "step 2 build lib_b with 450ms remote delay and 20ms hedge");
+    assert!(
+        elapsed_step2 >= Duration::from_millis(400),
+        "expected delayed remote execution >= 400ms (observed {elapsed_step2:?})"
+    );
 
-    // lib_b was built remotely as a stub, and lib_a's .rlib/.rmeta remain unhydrated stubs.
+    // lib_b was built remotely as a stub, and lib_a's .rlib/.rmeta remain unhydrated stubs
+    // with zero CAS downloads (hedge never fired against stub inputs).
     let lib_b_rlibs = find_crate_artifacts(&bwob_profile, "lib_b", "rlib");
     let lib_b_rmetas = find_crate_artifacts(&bwob_profile, "lib_b", "rmeta");
     assert!(!lib_b_rlibs.is_empty() && !lib_b_rmetas.is_empty());
@@ -1084,6 +1612,13 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
     }
     for p in lib_a_rlibs.iter().chain(lib_a_rmetas.iter()) {
         assert_is_stub(p);
+    }
+    let downloaded_step2 = proxy.downloaded_digests().await;
+    for digest in &lib_a_digests {
+        assert!(
+            !downloaded_step2.contains(digest),
+            "suppressed hedge must never download lib_a stub {digest}"
+        );
     }
 
     env.shutdown_daemon().await;
@@ -1192,6 +1727,17 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
         stderr_b.contains("missing CAS stub"),
         "expected clear missing-stub diagnostic in lib_b stderr:\n{stderr_b}"
     );
+    assert!(
+        stderr_b.contains("lib_a")
+            || lib_a_digests
+                .iter()
+                .any(|(real_d, _)| stderr_b.contains(real_d)),
+        "expected lib_b stderr to name missing stub lib_a or its digest:\n{stderr_b}"
+    );
+    assert!(
+        !stderr_b.contains("invalid archive") && !stderr_b.contains("failed to read"),
+        "rustc must NOT be invoked against unhydrated MRSTUB01 bytes for lib_b; got stderr:\n{stderr_b}"
+    );
     for (real_digest, stub_bytes_digest) in &lib_a_digests {
         assert!(
             !coord2
@@ -1228,6 +1774,13 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
     assert!(
         stderr_bin.contains("missing CAS stub"),
         "expected clear missing-stub diagnostic in app_bin stderr:\n{stderr_bin}"
+    );
+    assert!(
+        stderr_bin.contains("lib_a")
+            || lib_a_digests
+                .iter()
+                .any(|(real_d, _)| stderr_bin.contains(real_d)),
+        "expected app_bin stderr to name missing stub lib_a or its digest:\n{stderr_bin}"
     );
     assert!(
         !stderr_bin.contains("invalid archive") && !stderr_bin.contains("failed to read"),
