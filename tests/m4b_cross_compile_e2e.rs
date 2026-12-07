@@ -787,6 +787,7 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         estimated_duration_ms: 0,
         allow_cgu_sharding: false,
         crates_io_hints: Vec::new(),
+        omit_output_blobs: false,
     };
 
     let mut exec = coord.exec_client.clone();
@@ -939,6 +940,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         estimated_duration_ms: 0,
         allow_cgu_sharding: false,
         crates_io_hints: Vec::new(),
+        omit_output_blobs: false,
     };
 
     // 1. Only Linux worker online: must return UnavailableReason, never AssignJob, never InstallToolchain.
@@ -1085,6 +1087,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         estimated_duration_ms: 0,
         allow_cgu_sharding: false,
         crates_io_hints: Vec::new(),
+        omit_output_blobs: false,
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();

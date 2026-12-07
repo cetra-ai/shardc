@@ -28,6 +28,7 @@ pub struct ClientConfig {
     pub exclude_crates: Vec<String>,
     pub forward_env: Vec<String>,
     pub cgu_sharding: bool,
+    pub bwob: Option<bool>,
 }
 
 impl Default for ClientConfig {
@@ -46,6 +47,7 @@ impl Default for ClientConfig {
             exclude_crates: Vec::new(),
             forward_env: Vec::new(),
             cgu_sharding: true,
+            bwob: None,
         }
     }
 }
@@ -241,6 +243,9 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_CGU_SHARDING") {
             config.client.cgu_sharding = parse_env_bool("MANY_RUSTS_CGU_SHARDING", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_BWOB") {
+            config.client.bwob = Some(parse_env_bool("MANY_RUSTS_BWOB", &val)?);
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CGU_SHARDING") {
             config.worker.enable_cgu_sharding =
                 parse_env_bool("MANY_RUSTS_WORKER_CGU_SHARDING", &val)?;
@@ -327,6 +332,16 @@ impl Config {
         self.resolved_data_dir()
             .join("client")
             .join("codegen-plugins")
+    }
+
+    /// Resolves whether BwoB is enabled: `client.bwob` when explicitly set (TOML/env/CLI),
+    /// otherwise `true` for `many-rusts cargo` and `false` for direct raw `RUSTC_WRAPPER`.
+    pub fn resolved_bwob(&self, is_cargo_subcommand: bool) -> bool {
+        self.client.bwob.unwrap_or(is_cargo_subcommand)
+    }
+
+    pub fn client_bin_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("client").join("bin")
     }
 
     pub fn worker_id_file_path(&self) -> PathBuf {
@@ -932,5 +947,60 @@ max_source_bytes = 1048576
         assert!(
             Config::load_with_env(None, &|k| bad_int.get(k).map(|v| (*v).to_string())).is_err()
         );
+    }
+
+    #[test]
+    fn config_bwob_defaults_env_toml_and_bin_dir() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.client.bwob, None);
+        assert!(cfg.resolved_bwob(true));
+        assert!(!cfg.resolved_bwob(false));
+
+        cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        assert_eq!(
+            cfg.client_bin_dir(),
+            PathBuf::from("/var/lib/many-rusts/client/bin")
+        );
+
+        let mut tmp_false = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp_false, "[client]\nbwob = false\n").unwrap();
+        let toml_false = Config::load_with_env(Some(tmp_false.path()), &|_| None).unwrap();
+        assert_eq!(toml_false.client.bwob, Some(false));
+        assert!(!toml_false.resolved_bwob(true));
+        assert!(!toml_false.resolved_bwob(false));
+
+        let mut tmp_true = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp_true, "[client]\nbwob = true\n").unwrap();
+        let toml_true = Config::load_with_env(Some(tmp_true.path()), &|_| None).unwrap();
+        assert_eq!(toml_true.client.bwob, Some(true));
+        assert!(toml_true.resolved_bwob(true));
+        assert!(toml_true.resolved_bwob(false));
+
+        // MANY_RUSTS_BWOB=0 overrides TOML bwob = true.
+        let env_zero = Config::load_with_env(Some(tmp_true.path()), &|k| match k {
+            "MANY_RUSTS_BWOB" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_zero.client.bwob, Some(false));
+        assert!(!env_zero.resolved_bwob(true));
+        assert!(!env_zero.resolved_bwob(false));
+
+        // MANY_RUSTS_BWOB=1 overrides TOML bwob = false.
+        let env_one = Config::load_with_env(Some(tmp_false.path()), &|k| match k {
+            "MANY_RUSTS_BWOB" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_one.client.bwob, Some(true));
+        assert!(env_one.resolved_bwob(true));
+        assert!(env_one.resolved_bwob(false));
+
+        // Invalid boolean rejected.
+        let err = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_BWOB" => Some("maybe".to_string()),
+            _ => None,
+        });
+        assert!(err.is_err());
     }
 }

@@ -2801,6 +2801,7 @@ mod tests {
             estimated_duration_ms: 0,
             allow_cgu_sharding: false,
             crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
         }
     }
 
@@ -3041,6 +3042,7 @@ mod tests {
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
+                omit_output_blobs: false,
             })
             .await
             .unwrap()
@@ -4190,6 +4192,7 @@ mod tests {
             .get_action_result(GetActionResultRequest {
                 action_key,
                 secondary_action_key: None,
+                omit_output_blobs: false,
             })
             .await
             .unwrap()
@@ -4591,6 +4594,7 @@ mod tests {
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
+                omit_output_blobs: false,
             })
             .await
             .unwrap()
@@ -4613,6 +4617,7 @@ mod tests {
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.clone(),
                 secondary_action_key: None,
+                omit_output_blobs: false,
             })
             .await
             .unwrap()
@@ -5191,6 +5196,7 @@ mod tests {
             .get_action_result(GetActionResultRequest {
                 action_key: k_missing.clone(),
                 secondary_action_key: Some(k_sharded.clone()),
+                omit_output_blobs: false,
             })
             .await
             .unwrap()
@@ -5210,6 +5216,7 @@ mod tests {
             .get_action_result(GetActionResultRequest {
                 action_key: k_normal.clone(),
                 secondary_action_key: Some(k_sharded.clone()),
+                omit_output_blobs: false,
             })
             .await
             .unwrap()
@@ -5231,6 +5238,7 @@ mod tests {
             .get_action_result(GetActionResultRequest {
                 action_key: k_normal.clone(),
                 secondary_action_key: Some(k_sharded.clone()),
+                omit_output_blobs: false,
             })
             .await
             .unwrap()

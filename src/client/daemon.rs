@@ -2231,6 +2231,7 @@ async fn execute_remote_pipeline(
                 .get_action_result(GetActionResultRequest {
                     action_key: action_key.to_string(),
                     secondary_action_key,
+                    omit_output_blobs: false,
                 })
                 .await
             {
@@ -5185,6 +5186,7 @@ esac
             estimated_duration_ms: 0,
             allow_cgu_sharding: false,
             crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -5611,6 +5613,7 @@ esac
             estimated_duration_ms: 0,
             allow_cgu_sharding,
             crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
         }
     }
 

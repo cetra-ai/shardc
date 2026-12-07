@@ -337,6 +337,7 @@ mod tests {
             estimated_duration_ms: 0,
             allow_cgu_sharding: false,
             crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
         }
     }
 
@@ -735,5 +736,15 @@ mod tests {
         }];
 
         assert_eq!(compute_action_key(&req1), compute_action_key(&req2));
+    }
+
+    #[test]
+    fn action_key_ignores_omit_output_blobs() {
+        let mut req_false = sample_request();
+        req_false.omit_output_blobs = false;
+        let mut req_true = sample_request();
+        req_true.omit_output_blobs = true;
+
+        assert_eq!(compute_action_key(&req_false), compute_action_key(&req_true));
     }
 }

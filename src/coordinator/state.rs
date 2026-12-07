@@ -1222,6 +1222,7 @@ mod tests {
             estimated_duration_ms: 5000,
             allow_cgu_sharding: true,
             crates_io_hints: Vec::new(),
+            omit_output_blobs: false,
         }
     }
 
