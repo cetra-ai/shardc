@@ -18,16 +18,20 @@ use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
     Classification, ClassifiedLocalLink, ClassifiedRemote, DagLocalContext, RemoteLinkKind,
-    classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
+    SearchDir, classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
 };
 use crate::client::collect::{
+    append_in_target_native_so_stubs_daemon, append_in_target_native_so_stubs_sync,
     collect_cargo_inputs, collect_cargo_inputs_with_daemon_mode, detect_crates_io_hint,
 };
 use crate::client::daemon::{
     ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
     LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
 };
-use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
+use crate::client::dag::{
+    ArtifactKind, DagStore, DepEntry, NativeLibKind, NativeLibSpec,
+    filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
+};
 use crate::client::env::collect_normalized_env;
 use crate::client::hydrate::{
     LocalHydrationResult, LocalInvocationKind, hydrate_for_local_invocation,
@@ -36,6 +40,10 @@ use crate::client::rewrite::{
     EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
     rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
     verify_env_dep_lines,
+};
+use crate::client::sysroot::{
+    AugmentedSysrootRequest, BaseSysrootCacheData, ElfStubCache, ExternalLibKind,
+    ExternalLibRequest, build_augmented_sysroot, build_client_base_sysroot_with_data,
 };
 use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
@@ -453,10 +461,13 @@ fn should_prepare_base_sysroot(
     is_proc_macro: bool,
     client_glibc: GlibcVersion,
     caps: ClusterCapabilities,
+    requires_virtual_sysroot: bool,
 ) -> bool {
     caps.has_tree_bundle_worker
         && caps.has_sysroot_lld_worker
-        && (!is_proc_macro || !is_native_worker_glibc_compatible(client_glibc, caps))
+        && (requires_virtual_sysroot
+            || !is_proc_macro
+            || !is_native_worker_glibc_compatible(client_glibc, caps))
 }
 
 fn select_remote_link_mode(
@@ -464,10 +475,18 @@ fn select_remote_link_mode(
     client_glibc: GlibcVersion,
     caps: ClusterCapabilities,
     has_base_sysroot: bool,
+    requires_virtual_sysroot: bool,
 ) -> Option<LinkMode> {
-    let native_compatible = is_native_worker_glibc_compatible(client_glibc, caps);
     let sysroot_compatible =
         caps.has_tree_bundle_worker && caps.has_sysroot_lld_worker && has_base_sysroot;
+    if requires_virtual_sysroot {
+        return if sysroot_compatible {
+            Some(LinkMode::ClientVirtualSysroot)
+        } else {
+            None
+        };
+    }
+    let native_compatible = is_native_worker_glibc_compatible(client_glibc, caps);
     if is_proc_macro {
         if native_compatible {
             Some(LinkMode::WorkerNativeLibc)
@@ -482,6 +501,106 @@ fn select_remote_link_mode(
         Some(LinkMode::WorkerNativeLibc)
     } else {
         None
+    }
+}
+
+fn build_proactive_external_lib_requests(
+    cli_libs: &[NativeLibSpec],
+    dag_libs: &[NativeLibSpec],
+) -> Vec<ExternalLibRequest> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for spec in cli_libs.iter().chain(dag_libs.iter()) {
+        let kind = match spec.kind {
+            NativeLibKind::Dylib => ExternalLibKind::Dylib,
+            NativeLibKind::Static => ExternalLibKind::Static,
+        };
+        let req = ExternalLibRequest {
+            kind,
+            name: spec.name.clone(),
+            verbatim: spec.verbatim,
+        };
+        if seen.insert(req.clone()) {
+            out.push(req);
+        }
+    }
+    out
+}
+
+fn compute_needs_external_sysroot(
+    classified: &ClassifiedRemote,
+    proactive_libs: &[ExternalLibRequest],
+) -> (bool, bool) {
+    let proc_macro_has_external_dylib = classified.is_proc_macro_crate
+        && proactive_libs.iter().any(|l| {
+            l.kind == ExternalLibKind::Dylib
+                && (l.verbatim || !is_standard_os_runtime_lib(&l.name))
+        });
+    let needs_external = classified.requires_external_native_linking
+        || proactive_libs.iter().any(|l| match l.kind {
+            ExternalLibKind::Dylib => l.verbatim || !is_standard_os_runtime_lib(&l.name),
+            ExternalLibKind::Static => {
+                let filename = if l.verbatim {
+                    l.name.clone()
+                } else {
+                    format!("lib{}.a", l.name)
+                };
+                !classified
+                    .native_search_dirs
+                    .iter()
+                    .any(|d| d.path.join(&filename).is_file())
+            }
+            ExternalLibKind::AnyHint => true,
+        });
+    (needs_external, proc_macro_has_external_dylib)
+}
+
+fn missing_lib_token_to_request(token: &str) -> ExternalLibRequest {
+    if let Some(v) = token.strip_prefix(':') {
+        ExternalLibRequest {
+            kind: ExternalLibKind::AnyHint,
+            name: v.to_string(),
+            verbatim: true,
+        }
+    } else {
+        ExternalLibRequest {
+            kind: ExternalLibKind::AnyHint,
+            name: token.to_string(),
+            verbatim: false,
+        }
+    }
+}
+
+fn merge_reactive_lib_requests(
+    effective_libs: &mut Vec<ExternalLibRequest>,
+    missing_tokens: &[String],
+) -> bool {
+    let mut added_any = false;
+    for token in missing_tokens {
+        let req = missing_lib_token_to_request(token);
+        if !effective_libs.contains(&req) {
+            effective_libs.push(req);
+            added_any = true;
+        }
+    }
+    added_any
+}
+
+fn upsert_sysroot_manifest_entry(input_manifest: &mut Vec<InputFile>, digest: String) {
+    if let Some(sys_entry) = input_manifest
+        .iter_mut()
+        .find(|e| e.canonical_path == "sysroot" && e.kind == InputKind::TreeBundle as i32)
+    {
+        sys_entry.digest = digest;
+    } else {
+        input_manifest.push(InputFile {
+            canonical_path: "sysroot".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest,
+            symlink_target: String::new(),
+        });
+        input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
     }
 }
 
@@ -728,7 +847,7 @@ async fn run_wrap_inner(
                 RemoteLinkKind::Bin | RemoteLinkKind::Test => bwob_enabled,
                 RemoteLinkKind::None => false,
             };
-            if !want_remote_link || remote.requires_external_native_linking {
+            if !want_remote_link {
                 return run_shardable_or_local_fallback(
                     shardable_fallback,
                     dag_ctx,
@@ -947,57 +1066,6 @@ async fn run_wrap_inner(
         .await;
     }
 
-    let (daemon_caps, base_sysroot_meta, selected_link_mode) = if is_remote_link
-        && let Some(dc) = daemon
-    {
-        let caps = dc
-            .cluster_capabilities(&config.client.coordinator_url)
-            .await
-            .unwrap_or_default();
-        let cg = client_glibc.expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
-        let sysroot_meta = if should_prepare_base_sysroot(classified.is_proc_macro_crate, cg, caps)
-        {
-            dc.get_base_sysroot(&target_triple).await.ok().flatten()
-        } else {
-            None
-        };
-        let selected = select_remote_link_mode(
-            classified.is_proc_macro_crate,
-            cg,
-            caps,
-            sysroot_meta.is_some(),
-        );
-        let Some(mode) = selected else {
-            tracing::debug!(
-                is_proc_macro = classified.is_proc_macro_crate,
-                ?caps,
-                has_base_sysroot = sysroot_meta.is_some(),
-                "cluster has no compatible remote link worker for target; falling back"
-            );
-            return run_shardable_or_local_fallback(
-                shardable_fallback,
-                fallback_dag_ctx,
-                daemon,
-                config,
-                rustc_path,
-                args,
-                cwd,
-                client_env,
-                inherit_os_env,
-                stream_stdio,
-                &dag_store,
-                manifest_dir,
-                out_dir_env,
-                None,
-                None,
-            )
-            .await;
-        };
-        (Some(caps), sysroot_meta, Some(mode))
-    } else {
-        (None, None, None)
-    };
-
     let prefer_rmeta = !is_remote_link;
     let resolved_deps_opt = if let Some(dc) = daemon {
         dag_store
@@ -1036,6 +1104,40 @@ async fn run_wrap_inner(
         )
         .await;
     };
+
+    let dag_native_libs = filter_native_libs_for_dag_record(
+        &classified.cli_native_libs,
+        classified.is_proc_macro_crate,
+    );
+    let proactive_libs = build_proactive_external_lib_requests(
+        &classified.cli_native_libs,
+        &resolved_deps.native_libs,
+    );
+    let (needs_external_sysroot, proc_macro_has_external_dylib) =
+        compute_needs_external_sysroot(&classified, &proactive_libs);
+    if is_remote_link && proc_macro_has_external_dylib {
+        tracing::debug!(
+            "proc-macro crate has external dynamic library dependency; falling back locally"
+        );
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            None,
+        )
+        .await;
+    }
 
     let min_worker_glibc = if resolved_deps.has_so_inputs {
         let Some(g) = resolved_deps.min_worker_glibc(client_glibc) else {
@@ -1095,6 +1197,99 @@ async fn run_wrap_inner(
         )
         .await;
     }
+
+    let in_target_native_dirs: Vec<PathBuf> = classified
+        .native_search_dirs
+        .iter()
+        .map(|d| d.path.clone())
+        .collect();
+
+    let (daemon_caps, base_sysroot_meta, selected_link_mode) = if is_remote_link
+        && let Some(dc) = daemon
+    {
+        let caps = dc
+            .cluster_capabilities(&config.client.coordinator_url)
+            .await
+            .unwrap_or_default();
+        let cg = client_glibc.expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
+        let sysroot_meta = if should_prepare_base_sysroot(
+            classified.is_proc_macro_crate,
+            cg,
+            caps,
+            needs_external_sysroot,
+        ) {
+            if needs_external_sysroot {
+                match dc
+                    .build_augmented_sysroot(
+                        &target_triple,
+                        classified.external_native_search_dirs.clone(),
+                        in_target_native_dirs.clone(),
+                        proactive_libs.clone(),
+                        !classified.is_proc_macro_crate,
+                        config.client.bwob_max_external_static_bytes,
+                    )
+                    .await
+                {
+                    Ok(Ok(meta)) => Some(meta),
+                    Ok(Err(reason)) => {
+                        tracing::debug!(
+                            %reason,
+                            "daemon build_augmented_sysroot failed; falling back"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "daemon build_augmented_sysroot RPC failed; falling back"
+                        );
+                        None
+                    }
+                }
+            } else {
+                dc.get_base_sysroot(&target_triple).await.ok().flatten()
+            }
+        } else {
+            None
+        };
+        let selected = select_remote_link_mode(
+            classified.is_proc_macro_crate,
+            cg,
+            caps,
+            sysroot_meta.is_some(),
+            needs_external_sysroot,
+        );
+        let Some(mode) = selected else {
+            tracing::debug!(
+                is_proc_macro = classified.is_proc_macro_crate,
+                needs_external_sysroot,
+                ?caps,
+                has_base_sysroot = sysroot_meta.is_some(),
+                "cluster has no compatible remote link worker for target; falling back"
+            );
+            return run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                manifest_dir,
+                out_dir_env,
+                None,
+                None,
+            )
+            .await;
+        };
+        (Some(caps), sysroot_meta, Some(mode))
+    } else {
+        (None, None, None)
+    };
 
     let mut base_normalized_args = classified.normalized_args.clone();
     for ext in &classified.direct_externs {
@@ -1215,7 +1410,7 @@ async fn run_wrap_inner(
         enum AttemptOutcome {
             Completed(WrapOutput),
             RetryWithoutTreeBundles,
-            Fallback,
+            Fallback { missing_native_libs: Vec<String> },
         }
 
         let caps = match daemon_caps {
@@ -1247,13 +1442,26 @@ async fn run_wrap_inner(
             if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
                 && let Some(ref sysroot_meta) = base_sysroot_meta
             {
-                collected.input_manifest.push(InputFile {
-                    canonical_path: "sysroot".to_string(),
-                    kind: InputKind::TreeBundle as i32,
-                    is_executable: false,
-                    digest: sysroot_meta.digest.clone(),
-                    symlink_target: String::new(),
-                });
+                upsert_sysroot_manifest_entry(
+                    &mut collected.input_manifest,
+                    sysroot_meta.digest.clone(),
+                );
+            }
+            if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
+                && !classified.is_proc_macro_crate
+                && !classified.native_search_dirs.is_empty()
+                && let Err(err) = append_in_target_native_so_stubs_daemon(
+                    &mut collected,
+                    &classified.native_search_dirs,
+                    dc,
+                )
+                .await
+            {
+                tracing::debug!(
+                    error = %err,
+                    "failed to collect in-target native .so stubs; falling back locally"
+                );
+                break;
             }
 
             let crates_io_hints = collect_crates_io_hints(
@@ -1276,7 +1484,7 @@ async fn run_wrap_inner(
                 normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
             }
 
-            let req = ExecuteRequest {
+            let mut req = ExecuteRequest {
                 protocol_version: PROTOCOL_VERSION,
                 rustc_release: toolchain.release.clone(),
                 rustc_commit_hash: toolchain.commit_hash.clone(),
@@ -1312,82 +1520,109 @@ async fn run_wrap_inner(
                 native_dirs: native_dirs.clone(),
             };
 
-            let (stream_tx, mut stream_rx) =
-                tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
-            let mut stream_closed = false;
-            let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+            let mut reactive_retry_count: u8 = 0;
+            let mut effective_libs = proactive_libs.clone();
+            let mut current_sysroot_digest = base_sysroot_meta.as_ref().map(|m| m.digest.clone());
+            let mut pipelined_emitted: Option<EmittedPipelinedMetadata>;
 
-            let allow_speculative_hedge = !is_remote_link
-                && !resolved_deps.has_stub_inputs()
-                && should_allow_speculative_hedge(
-                    config.client.colocated_worker,
-                    config.client.speculative_hedge_delay_ms,
-                    bwob_enabled,
-                    config.client.bwob_local_overflow,
-                    stub_bytes_to_hydrate,
-                    !classified.direct_externs.is_empty(),
-                    false,
-                )
-                && !classified
-                    .direct_externs
-                    .iter()
-                    .any(|ext| read_stub_file(&ext.path).ok().flatten().is_some());
-            let attempt_outcome = if allow_speculative_hedge {
-                let hedge_delay = Duration::from_millis(config.client.speculative_hedge_delay_ms);
-                let hedge_started = Arc::new(AtomicBool::new(false));
-                let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
-                let mut hedge_cancel_tx = Some(hedge_cancel_tx);
-                let (spillover_tx, spillover_rx) = tokio::sync::oneshot::channel::<()>();
-                let mut spillover_tx = Some(spillover_tx);
-                let (estimate_tx, estimate_rx) = tokio::sync::oneshot::channel::<(u64, u64)>();
-                let mut estimate_tx = Some(estimate_tx);
-                let mut hedge_done = false;
-                let mut remote_fut = Box::pin(dc.execute_remote_streaming(
-                    &config.client.coordinator_url,
-                    &req,
-                    &collected.blob_paths,
-                    &collected.tree_bundle_specs,
-                    &collected.stub_input_paths,
-                    config.client.colocated_worker,
-                    crate_time_key.as_deref(),
-                    Some(stream_tx),
-                ));
-                let mut hedge_fut = Box::pin(run_speculative_local(
-                    rustc_path,
-                    args,
-                    cwd,
-                    client_env,
-                    inherit_os_env,
-                    &mapping.emit_root,
-                    dc,
-                    hedge_delay,
-                    hedge_cancel_rx,
-                    spillover_rx,
-                    estimate_rx,
-                    Arc::clone(&hedge_started),
-                ));
+            let attempt_outcome = 'reactive: loop {
+                let (stream_tx, mut stream_rx) =
+                    tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
+                let mut stream_closed = false;
+                pipelined_emitted = None;
 
-                loop {
-                    tokio::select! {
-                        biased;
-                        msg = stream_rx.recv(), if !stream_closed => {
-                            match msg {
-                                Some(ExecuteRemoteStreamEvent::SlowSpillover) => {
-                                    if let Some(tx) = spillover_tx.take() {
-                                        let _ = tx.send(());
+                let allow_speculative_hedge = !is_remote_link
+                    && !resolved_deps.has_stub_inputs()
+                    && should_allow_speculative_hedge(
+                        config.client.colocated_worker,
+                        config.client.speculative_hedge_delay_ms,
+                        bwob_enabled,
+                        config.client.bwob_local_overflow,
+                        stub_bytes_to_hydrate,
+                        !classified.direct_externs.is_empty(),
+                        false,
+                    )
+                    && !classified
+                        .direct_externs
+                        .iter()
+                        .any(|ext| read_stub_file(&ext.path).ok().flatten().is_some());
+                let inner_outcome = if allow_speculative_hedge {
+                    let hedge_delay =
+                        Duration::from_millis(config.client.speculative_hedge_delay_ms);
+                    let hedge_started = Arc::new(AtomicBool::new(false));
+                    let (hedge_cancel_tx, hedge_cancel_rx) = tokio::sync::oneshot::channel();
+                    let mut hedge_cancel_tx = Some(hedge_cancel_tx);
+                    let (spillover_tx, spillover_rx) = tokio::sync::oneshot::channel::<()>();
+                    let mut spillover_tx = Some(spillover_tx);
+                    let (estimate_tx, estimate_rx) =
+                        tokio::sync::oneshot::channel::<(u64, u64)>();
+                    let mut estimate_tx = Some(estimate_tx);
+                    let mut hedge_done = false;
+                    let mut remote_fut = Box::pin(dc.execute_remote_streaming(
+                        &config.client.coordinator_url,
+                        &req,
+                        &collected.blob_paths,
+                        &collected.tree_bundle_specs,
+                        &collected.stub_input_paths,
+                        config.client.colocated_worker,
+                        crate_time_key.as_deref(),
+                        Some(stream_tx),
+                    ));
+                    let mut hedge_fut = Box::pin(run_speculative_local(
+                        rustc_path,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        &mapping.emit_root,
+                        dc,
+                        hedge_delay,
+                        hedge_cancel_rx,
+                        spillover_rx,
+                        estimate_rx,
+                        Arc::clone(&hedge_started),
+                    ));
+
+                    loop {
+                        tokio::select! {
+                            biased;
+                            msg = stream_rx.recv(), if !stream_closed => {
+                                match msg {
+                                    Some(ExecuteRemoteStreamEvent::SlowSpillover) => {
+                                        if let Some(tx) = spillover_tx.take() {
+                                            let _ = tx.send(());
+                                        }
                                     }
-                                }
-                                Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
-                                    if pipelined_emitted.is_none()
-                                        && let Some(emitted) = handle_pipelined_metadata(
-                                            delivery,
-                                            &mapping,
-                                            &dag_store,
-                                            &resolved_deps.direct_dep_entries,
-                                            stream_stdio,
-                                        )
-                                    {
-                                        pipelined_emitted = Some(emitted);
+                                    Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                        if pipelined_emitted.is_none()
+                                            && let Some(emitted) = handle_pipelined_metadata(
+                                                delivery,
+                                                &mapping,
+                                                &dag_store,
+                                                &resolved_deps.direct_dep_entries,
+                                                &dag_native_libs,
+                                                stream_stdio,
+                                            )
+                                        {
+                                            pipelined_emitted = Some(emitted);
+                                            if let Some(tx) = hedge_cancel_tx.take() {
+                                                let _ = tx.send(());
+                                            }
+                                            if !hedge_done {
+                                                let _ = (&mut hedge_fut).await;
+                                                hedge_done = true;
+                                            }
+                                        }
+                                    }
+                                    Some(ExecuteRemoteStreamEvent::EstimatedDuration {
+                                        estimated_duration_ms,
+                                        min_worker_rtt_ms,
+                                    }) => {
+                                        if let Some(tx) = estimate_tx.take() {
+                                            let _ = tx.send((estimated_duration_ms, min_worker_rtt_ms));
+                                        }
+                                    }
+                                    Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {
                                         if let Some(tx) = hedge_cancel_tx.take() {
                                             let _ = tx.send(());
                                         }
@@ -1396,253 +1631,316 @@ async fn run_wrap_inner(
                                             hedge_done = true;
                                         }
                                     }
-                                }
-                                Some(ExecuteRemoteStreamEvent::EstimatedDuration {
-                                    estimated_duration_ms,
-                                    min_worker_rtt_ms,
-                                }) => {
-                                    if let Some(tx) = estimate_tx.take() {
-                                        let _ = tx.send((estimated_duration_ms, min_worker_rtt_ms));
+                                    None => {
+                                        stream_closed = true;
                                     }
-                                }
-                                Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {
-                                    if let Some(tx) = hedge_cancel_tx.take() {
-                                        let _ = tx.send(());
-                                    }
-                                    if !hedge_done {
-                                        let _ = (&mut hedge_fut).await;
-                                        hedge_done = true;
-                                    }
-                                }
-                                None => {
-                                    stream_closed = true;
                                 }
                             }
-                        }
-                        remote_res = &mut remote_fut => {
-                            match try_finalize_remote(
-                                remote_res,
-                                &mapping,
-                                manifest_dir,
-                                cwd,
-                                client_env,
-                                &dag_store,
-                                &resolved_deps.direct_dep_entries,
-                                pipelined_emitted.as_ref(),
-                                stream_stdio,
-                                req.omit_output_blobs,
-                                is_proc_macro_crate,
-                            ) {
-                                FinalizeRemoteOutcome::Completed(out) => {
-                                    if let Some(tx) = hedge_cancel_tx.take() {
-                                        let _ = tx.send(());
-                                    }
-                                    if !hedge_done {
-                                        let _ = (&mut hedge_fut).await;
-                                    }
-                                    break AttemptOutcome::Completed(out);
-                                }
-                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                    if use_bundles_this_attempt
-                                        && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
-                                        && pipelined_emitted.is_none()
-                                        && !hedge_started.load(Ordering::Acquire) =>
-                                {
-                                    if let Some(tx) = hedge_cancel_tx.take() {
-                                        let _ = tx.send(());
-                                    }
-                                    if !hedge_done {
-                                        let _ = (&mut hedge_fut).await;
-                                    }
-                                    drop(remote_fut);
-                                    break AttemptOutcome::RetryWithoutTreeBundles;
-                                }
-                                outcome @ (FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                | FinalizeRemoteOutcome::Fallback) => {
-                                    drop(remote_fut);
-                                    if matches!(
-                                        outcome,
-                                        FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                    ) {
-                                        let _ = dc
-                                            .invalidate_cluster_status(
-                                                &config.client.coordinator_url,
-                                            )
-                                            .await;
-                                    }
-                                    if pipelined_emitted.is_none()
-                                        && !hedge_done
-                                        && hedge_started.load(Ordering::Acquire)
-                                    {
-                                        match (&mut hedge_fut).await {
-                                            Ok(spec_res) => {
-                                                let spec_duration_ms = spec_res.duration_ms;
-                                                match promote_speculative_result(
-                                                    spec_res,
-                                                    &mapping.emit_root,
-                                                    &dag_store,
-                                                    &resolved_deps.direct_dep_entries,
-                                                ) {
-                                                    Ok(out) => {
-                                                        if out.exit_code == 0
-                                                            && let Some(ref key) = crate_time_key
-                                                        {
-                                                            let _ = dc
-                                                                .record_crate_time(
-                                                                    key,
-                                                                    spec_duration_ms,
-                                                                )
-                                                                .await;
-                                                        }
-                                                        break AttemptOutcome::Completed(out);
-                                                    }
-                                                    Err(err) => {
-                                                        tracing::warn!(
-                                                            error = %err,
-                                                            "failed to promote speculative local outputs; falling back locally"
-                                                        );
-                                                        break AttemptOutcome::Fallback;
-                                                    }
-                                                }
-                                            }
-                                            Err(err) => {
-                                                tracing::debug!(
-                                                    error = %err,
-                                                    "speculative local compilation failed after remote fallback; falling back locally"
-                                                );
-                                                break AttemptOutcome::Fallback;
-                                            }
-                                        }
-                                    } else {
+                            remote_res = &mut remote_fut => {
+                                match try_finalize_remote(
+                                    remote_res,
+                                    &mapping,
+                                    manifest_dir,
+                                    cwd,
+                                    client_env,
+                                    &dag_store,
+                                    &resolved_deps.direct_dep_entries,
+                                    &dag_native_libs,
+                                    pipelined_emitted.as_ref(),
+                                    stream_stdio,
+                                    req.omit_output_blobs,
+                                    is_proc_macro_crate,
+                                ) {
+                                    FinalizeRemoteOutcome::Completed(out) => {
                                         if let Some(tx) = hedge_cancel_tx.take() {
                                             let _ = tx.send(());
                                         }
                                         if !hedge_done {
                                             let _ = (&mut hedge_fut).await;
                                         }
-                                        break AttemptOutcome::Fallback;
+                                        break AttemptOutcome::Completed(out);
+                                    }
+                                    FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                        if use_bundles_this_attempt
+                                            && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+                                            && pipelined_emitted.is_none()
+                                            && !hedge_started.load(Ordering::Acquire) =>
+                                    {
+                                        if let Some(tx) = hedge_cancel_tx.take() {
+                                            let _ = tx.send(());
+                                        }
+                                        if !hedge_done {
+                                            let _ = (&mut hedge_fut).await;
+                                        }
+                                        drop(remote_fut);
+                                        break AttemptOutcome::RetryWithoutTreeBundles;
+                                    }
+                                    outcome @ (FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                    | FinalizeRemoteOutcome::Fallback { .. }) => {
+                                        drop(remote_fut);
+                                        let missing_native_libs = match outcome {
+                                            FinalizeRemoteOutcome::RetryWithoutTreeBundles => {
+                                                let _ = dc
+                                                    .invalidate_cluster_status(
+                                                        &config.client.coordinator_url,
+                                                    )
+                                                    .await;
+                                                Vec::new()
+                                            }
+                                            FinalizeRemoteOutcome::Fallback { missing_native_libs } => {
+                                                missing_native_libs
+                                            }
+                                            FinalizeRemoteOutcome::Completed(_) => unreachable!(),
+                                        };
+                                        if pipelined_emitted.is_none()
+                                            && !hedge_done
+                                            && hedge_started.load(Ordering::Acquire)
+                                        {
+                                            match (&mut hedge_fut).await {
+                                                Ok(spec_res) => {
+                                                    let spec_duration_ms = spec_res.duration_ms;
+                                                    match promote_speculative_result(
+                                                        spec_res,
+                                                        &mapping.emit_root,
+                                                        &dag_store,
+                                                        &resolved_deps.direct_dep_entries,
+                                                        &dag_native_libs,
+                                                    ) {
+                                                        Ok(out) => {
+                                                            if out.exit_code == 0
+                                                                && let Some(ref key) = crate_time_key
+                                                            {
+                                                                let _ = dc
+                                                                    .record_crate_time(
+                                                                        key,
+                                                                        spec_duration_ms,
+                                                                    )
+                                                                    .await;
+                                                            }
+                                                            break AttemptOutcome::Completed(out);
+                                                        }
+                                                        Err(err) => {
+                                                            tracing::warn!(
+                                                                error = %err,
+                                                                "failed to promote speculative local outputs; falling back locally"
+                                                            );
+                                                            break AttemptOutcome::Fallback {
+                                                                missing_native_libs,
+                                                            };
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    tracing::debug!(
+                                                        error = %err,
+                                                        "speculative local compilation failed after remote fallback; falling back locally"
+                                                    );
+                                                    break AttemptOutcome::Fallback {
+                                                        missing_native_libs,
+                                                    };
+                                                }
+                                            }
+                                        } else {
+                                            if let Some(tx) = hedge_cancel_tx.take() {
+                                                let _ = tx.send(());
+                                            }
+                                            if !hedge_done {
+                                                let _ = (&mut hedge_fut).await;
+                                            }
+                                            break AttemptOutcome::Fallback {
+                                                missing_native_libs,
+                                            };
+                                        }
                                     }
                                 }
                             }
-                        }
-                        hedge_res = &mut hedge_fut, if !hedge_done => {
-                            hedge_done = true;
-                            match hedge_res {
-                                Ok(spec_res) => {
-                                    drop(remote_fut);
-                                    let spec_duration_ms = spec_res.duration_ms;
-                                    match promote_speculative_result(
-                                        spec_res,
-                                        &mapping.emit_root,
-                                        &dag_store,
-                                        &resolved_deps.direct_dep_entries,
-                                    ) {
-                                        Ok(out) => {
-                                            if out.exit_code == 0
-                                                && let Some(ref key) = crate_time_key
-                                            {
-                                                let _ = dc
-                                                    .record_crate_time(key, spec_duration_ms)
-                                                    .await;
+                            hedge_res = &mut hedge_fut, if !hedge_done => {
+                                hedge_done = true;
+                                match hedge_res {
+                                    Ok(spec_res) => {
+                                        drop(remote_fut);
+                                        let spec_duration_ms = spec_res.duration_ms;
+                                        match promote_speculative_result(
+                                            spec_res,
+                                            &mapping.emit_root,
+                                            &dag_store,
+                                            &resolved_deps.direct_dep_entries,
+                                            &dag_native_libs,
+                                        ) {
+                                            Ok(out) => {
+                                                if out.exit_code == 0
+                                                    && let Some(ref key) = crate_time_key
+                                                {
+                                                    let _ = dc
+                                                        .record_crate_time(key, spec_duration_ms)
+                                                        .await;
+                                                }
+                                                break AttemptOutcome::Completed(out);
                                             }
-                                            break AttemptOutcome::Completed(out);
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                error = %err,
-                                                "failed to promote speculative local outputs; falling back locally"
-                                            );
-                                            break AttemptOutcome::Fallback;
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    error = %err,
+                                                    "failed to promote speculative local outputs; falling back locally"
+                                                );
+                                                break AttemptOutcome::Fallback {
+                                                    missing_native_libs: Vec::new(),
+                                                };
+                                            }
                                         }
                                     }
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        error = %err,
-                                        "speculative local compilation failed; awaiting remote result"
-                                    );
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            error = %err,
+                                            "speculative local compilation failed; awaiting remote result"
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            } else {
-                let mut remote_fut = Box::pin(dc.execute_remote_streaming(
-                    &config.client.coordinator_url,
-                    &req,
-                    &collected.blob_paths,
-                    &collected.tree_bundle_specs,
-                    &collected.stub_input_paths,
-                    config.client.colocated_worker,
-                    crate_time_key.as_deref(),
-                    Some(stream_tx),
-                ));
-                loop {
-                    tokio::select! {
-                        biased;
-                        msg = stream_rx.recv(), if !stream_closed => {
-                            match msg {
-                                Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
-                                Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
-                                    if pipelined_emitted.is_none()
-                                        && let Some(emitted) = handle_pipelined_metadata(
-                                            delivery,
-                                            &mapping,
-                                            &dag_store,
-                                            &resolved_deps.direct_dep_entries,
-                                            stream_stdio,
-                                        )
-                                    {
-                                        pipelined_emitted = Some(emitted);
+                } else {
+                    let mut remote_fut = Box::pin(dc.execute_remote_streaming(
+                        &config.client.coordinator_url,
+                        &req,
+                        &collected.blob_paths,
+                        &collected.tree_bundle_specs,
+                        &collected.stub_input_paths,
+                        config.client.colocated_worker,
+                        crate_time_key.as_deref(),
+                        Some(stream_tx),
+                    ));
+                    loop {
+                        tokio::select! {
+                            biased;
+                            msg = stream_rx.recv(), if !stream_closed => {
+                                match msg {
+                                    Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
+                                    Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                        if pipelined_emitted.is_none()
+                                            && let Some(emitted) = handle_pipelined_metadata(
+                                                delivery,
+                                                &mapping,
+                                                &dag_store,
+                                                &resolved_deps.direct_dep_entries,
+                                                &dag_native_libs,
+                                                stream_stdio,
+                                            )
+                                        {
+                                            pipelined_emitted = Some(emitted);
+                                        }
+                                    }
+                                    Some(ExecuteRemoteStreamEvent::EstimatedDuration { .. }) => {}
+                                    Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {}
+                                    None => {
+                                        stream_closed = true;
                                     }
                                 }
-                                Some(ExecuteRemoteStreamEvent::EstimatedDuration { .. }) => {}
-                                Some(ExecuteRemoteStreamEvent::ShardedAccepted) => {}
-                                None => {
-                                    stream_closed = true;
-                                }
                             }
-                        }
-                        remote_res = &mut remote_fut => {
-                            match try_finalize_remote(
-                                remote_res,
-                                &mapping,
-                                manifest_dir,
-                                cwd,
-                                client_env,
-                                &dag_store,
-                                &resolved_deps.direct_dep_entries,
-                                pipelined_emitted.as_ref(),
-                                stream_stdio,
-                                req.omit_output_blobs,
-                                is_proc_macro_crate,
-                            ) {
-                                FinalizeRemoteOutcome::Completed(out) => {
-                                    break AttemptOutcome::Completed(out);
-                                }
-                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                    if use_bundles_this_attempt
-                                        && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
-                                        && pipelined_emitted.is_none() =>
-                                {
-                                    break AttemptOutcome::RetryWithoutTreeBundles;
-                                }
-                                outcome @ (FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                | FinalizeRemoteOutcome::Fallback) => {
-                                    if matches!(
-                                        outcome,
-                                        FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                    ) {
+                            remote_res = &mut remote_fut => {
+                                match try_finalize_remote(
+                                    remote_res,
+                                    &mapping,
+                                    manifest_dir,
+                                    cwd,
+                                    client_env,
+                                    &dag_store,
+                                    &resolved_deps.direct_dep_entries,
+                                    &dag_native_libs,
+                                    pipelined_emitted.as_ref(),
+                                    stream_stdio,
+                                    req.omit_output_blobs,
+                                    is_proc_macro_crate,
+                                ) {
+                                    FinalizeRemoteOutcome::Completed(out) => {
+                                        break AttemptOutcome::Completed(out);
+                                    }
+                                    FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                        if use_bundles_this_attempt
+                                            && selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+                                            && pipelined_emitted.is_none() =>
+                                    {
+                                        break AttemptOutcome::RetryWithoutTreeBundles;
+                                    }
+                                    FinalizeRemoteOutcome::RetryWithoutTreeBundles => {
                                         let _ = dc
                                             .invalidate_cluster_status(
                                                 &config.client.coordinator_url,
                                             )
                                             .await;
+                                        break AttemptOutcome::Fallback {
+                                            missing_native_libs: Vec::new(),
+                                        };
                                     }
-                                    break AttemptOutcome::Fallback;
+                                    FinalizeRemoteOutcome::Fallback { missing_native_libs } => {
+                                        break AttemptOutcome::Fallback { missing_native_libs };
+                                    }
                                 }
                             }
                         }
+                    }
+                };
+
+                match inner_outcome {
+                    AttemptOutcome::Completed(out) => {
+                        break 'reactive AttemptOutcome::Completed(out);
+                    }
+                    AttemptOutcome::RetryWithoutTreeBundles => {
+                        break 'reactive AttemptOutcome::RetryWithoutTreeBundles;
+                    }
+                    AttemptOutcome::Fallback { missing_native_libs } => {
+                        if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
+                            && !missing_native_libs.is_empty()
+                            && reactive_retry_count == 0
+                            && merge_reactive_lib_requests(&mut effective_libs, &missing_native_libs)
+                        {
+                            match dc
+                                .build_augmented_sysroot(
+                                    &target_triple,
+                                    classified.external_native_search_dirs.clone(),
+                                    in_target_native_dirs.clone(),
+                                    effective_libs.clone(),
+                                    !classified.is_proc_macro_crate,
+                                    config.client.bwob_max_external_static_bytes,
+                                )
+                                .await
+                            {
+                                Ok(Ok(new_meta))
+                                    if current_sysroot_digest.as_deref()
+                                        != Some(new_meta.digest.as_str()) =>
+                                {
+                                    upsert_sysroot_manifest_entry(
+                                        &mut req.input_manifest,
+                                        new_meta.digest.clone(),
+                                    );
+                                    current_sysroot_digest = Some(new_meta.digest);
+                                    reactive_retry_count = 1;
+                                    continue 'reactive;
+                                }
+                                Ok(Ok(_)) => {
+                                    tracing::debug!(
+                                        ?missing_native_libs,
+                                        "reactive augmented sysroot digest unchanged; falling back locally"
+                                    );
+                                }
+                                Ok(Err(reason)) => {
+                                    tracing::debug!(
+                                        %reason,
+                                        ?missing_native_libs,
+                                        "reactive augmented sysroot build rejected; falling back locally"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        ?missing_native_libs,
+                                        "reactive augmented sysroot RPC failed; falling back locally"
+                                    );
+                                }
+                            }
+                        }
+                        break 'reactive AttemptOutcome::Fallback {
+                            missing_native_libs,
+                        };
                     }
                 }
             };
@@ -1655,7 +1953,7 @@ async fn run_wrap_inner(
                         .await;
                     continue;
                 }
-                AttemptOutcome::Fallback => {
+                AttemptOutcome::Fallback { .. } => {
                     final_pipelined_emitted = pipelined_emitted;
                     break;
                 }
@@ -1773,6 +2071,11 @@ async fn run_wrap_inner(
         omit_output_blobs,
         is_remote_link,
         is_proc_macro_crate,
+        &classified.external_native_search_dirs,
+        &classified.native_search_dirs,
+        &proactive_libs,
+        needs_external_sysroot,
+        &dag_native_libs,
         &mapping,
         manifest_dir,
         cwd,
@@ -2067,6 +2370,8 @@ fn maybe_record_local_json_artifact(
     dag_store: &DagStore,
     entries: &[DepEntry],
     local_glibc: Option<(u32, u32)>,
+    cli_native_libs: &[NativeLibSpec],
+    is_proc_macro_crate: bool,
 ) -> Option<(PathBuf, ArtifactKind, String)> {
     let trimmed = line.trim_ascii();
     if !trimmed.starts_with(b"{") {
@@ -2110,6 +2415,18 @@ fn maybe_record_local_json_artifact(
             path = %artifact_path.display(),
             %digest,
             "failed to record local DAG entry"
+        );
+    }
+    let dag_native_libs = filter_native_libs_for_dag_record(
+        cli_native_libs,
+        is_proc_macro_crate || matches!(kind, ArtifactKind::So | ArtifactKind::Dylib),
+    );
+    if let Err(err) = dag_store.record_native_libs(&digest, &dag_native_libs) {
+        tracing::warn!(
+            error = %err,
+            path = %artifact_path.display(),
+            %digest,
+            "failed to record local DAG native_libs"
         );
     }
     if kind == ArtifactKind::So {
@@ -2279,6 +2596,7 @@ fn promote_speculative_result(
     emit_root: &Path,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
+    dag_native_libs: &[NativeLibSpec],
 ) -> anyhow::Result<WrapOutput> {
     let staging_path = res.staging_dir.path().to_path_buf();
     let emit_bytes = emit_root.as_os_str().as_encoded_bytes();
@@ -2339,6 +2657,14 @@ fn promote_speculative_result(
                             output = %rel_path.display(),
                             digest = %d,
                             "failed to record speculative local DAG entry"
+                        );
+                    }
+                    if let Err(err) = dag_store.record_native_libs(&d, dag_native_libs) {
+                        tracing::warn!(
+                            error = %err,
+                            output = %rel_path.display(),
+                            digest = %d,
+                            "failed to record speculative local DAG native_libs"
                         );
                     }
                     emitted.push((rel_path.to_path_buf(), kind, d));
@@ -2692,6 +3018,7 @@ fn handle_pipelined_metadata(
     mapping: &PathMapping,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
+    dag_native_libs: &[NativeLibSpec],
     stream_stdio: bool,
 ) -> Option<EmittedPipelinedMetadata> {
     let rel_path = validate_output_rel_path(&delivery.rel_path).ok()?;
@@ -2738,6 +3065,14 @@ fn handle_pipelined_metadata(
             "failed to record pipelined remote DAG entry"
         );
     }
+    if let Err(err) = dag_store.record_native_libs(&delivery.digest, dag_native_libs) {
+        tracing::warn!(
+            error = %err,
+            output = %rel_path.display(),
+            digest = %delivery.digest,
+            "failed to record pipelined remote DAG native_libs"
+        );
+    }
 
     if stream_stdio {
         let mut stderr = std::io::stderr().lock();
@@ -2758,7 +3093,7 @@ fn handle_pipelined_metadata(
 enum FinalizeRemoteOutcome {
     Completed(WrapOutput),
     RetryWithoutTreeBundles,
-    Fallback,
+    Fallback { missing_native_libs: Vec<String> },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2770,6 +3105,7 @@ fn try_finalize_remote(
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
+    dag_native_libs: &[NativeLibSpec],
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
@@ -2793,6 +3129,7 @@ fn try_finalize_remote(
                     stream_stdio,
                     emit_stubs,
                     is_proc_macro_crate,
+                    dag_native_libs,
                 ) {
                     Ok(out) => return FinalizeRemoteOutcome::Completed(out),
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -2841,16 +3178,20 @@ fn try_finalize_remote(
         Ok(RemoteDaemonOutcome::Fallback {
             reason,
             retry_without_tree_bundles,
-            ..
+            missing_native_libs,
         }) => {
             tracing::debug!(
                 %reason,
                 retry_without_tree_bundles,
+                ?missing_native_libs,
                 "daemon remote execution advised local fallback"
             );
             if retry_without_tree_bundles {
                 return FinalizeRemoteOutcome::RetryWithoutTreeBundles;
             }
+            return FinalizeRemoteOutcome::Fallback {
+                missing_native_libs,
+            };
         }
         Ok(RemoteDaemonOutcome::MissingStubs { missing_stubs }) => {
             return FinalizeRemoteOutcome::Completed(missing_stub_wrap_output(
@@ -2866,7 +3207,9 @@ fn try_finalize_remote(
             );
         }
     }
-    FinalizeRemoteOutcome::Fallback
+    FinalizeRemoteOutcome::Fallback {
+        missing_native_libs: Vec::new(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3076,8 +3419,15 @@ async fn run_local_with_dag(
             break;
         }
         if let Some(ref entries) = dep_entries
-            && let Some(item) =
-                maybe_record_local_json_artifact(&line_buf, cwd, dag_store, entries, None)
+            && let Some(item) = maybe_record_local_json_artifact(
+                &line_buf,
+                cwd,
+                dag_store,
+                entries,
+                None,
+                dag_ctx.map(|c| c.cli_native_libs.as_slice()).unwrap_or(&[]),
+                dag_ctx.is_some_and(|c| c.is_proc_macro_crate),
+            )
         {
             emitted.push(item);
         }
@@ -4126,6 +4476,8 @@ async fn try_client_assembler_sharding(
                                 dag_store,
                                 &resolved_deps.direct_dep_entries,
                                 daemon_glibc.map(|g| (g.major, g.minor)),
+                                &local_link.dag_ctx.cli_native_libs,
+                                local_link.dag_ctx.is_proc_macro_crate,
                             ) {
                                 emitted.push(item);
                             }
@@ -4289,6 +4641,45 @@ fn find_missing_stubs_direct(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn build_augmented_sysroot_direct(
+    base_data: &Arc<BaseSysrootCacheData>,
+    external_search_dirs: &[PathBuf],
+    in_target_native_dirs: &[PathBuf],
+    libs: &[ExternalLibRequest],
+    allow_external_dylibs: bool,
+    max_external_static_bytes: u64,
+    stub_cache: &mut ElfStubCache,
+) -> anyhow::Result<
+    Result<
+        crate::client::sysroot::BaseSysrootBundle,
+        crate::client::sysroot::ExternalSysrootError,
+    >,
+> {
+    let bd = Arc::clone(base_data);
+    let ext_dirs = external_search_dirs.to_vec();
+    let in_target = in_target_native_dirs.to_vec();
+    let libs_owned = libs.to_vec();
+    let mut moved_cache = std::mem::take(stub_cache);
+    let (res, returned_cache) = tokio::task::spawn_blocking(move || {
+        let r = build_augmented_sysroot(
+            &bd,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs,
+                in_target_native_dirs: &in_target,
+                libs: &libs_owned,
+                allow_external_dylibs,
+                max_external_static_bytes,
+            },
+            &mut moved_cache,
+        );
+        (r, moved_cache)
+    })
+    .await?;
+    *stub_cache = returned_cache;
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn try_remote_execute(
     config: &Config,
     mut req: ExecuteRequest,
@@ -4297,6 +4688,11 @@ async fn try_remote_execute(
     emit_stubs: bool,
     is_remote_link: bool,
     is_proc_macro_crate: bool,
+    external_search_dirs: &[PathBuf],
+    in_target_native_dirs: &[SearchDir],
+    proactive_libs: &[ExternalLibRequest],
+    needs_external_sysroot: bool,
+    dag_native_libs: &[NativeLibSpec],
     mapping: &PathMapping,
     manifest_dir: Option<&Path>,
     cwd: &Path,
@@ -4317,6 +4713,16 @@ async fn try_remote_execute(
     let mut exec_client = ExecutionServiceClient::new(channel)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let in_target_native_paths: Vec<PathBuf> = in_target_native_dirs
+        .iter()
+        .map(|d| d.path.clone())
+        .collect();
+    let mut base_data: Option<Arc<BaseSysrootCacheData>> = None;
+    let mut stub_cache = ElfStubCache::new();
+    let mut effective_libs: Vec<ExternalLibRequest> = proactive_libs.to_vec();
+    let mut current_sysroot_digest: Option<String> = None;
+    let mut selected_mode: Option<LinkMode> = None;
 
     if is_remote_link {
         let caps = match tokio::time::timeout(
@@ -4343,14 +4749,53 @@ async fn try_remote_execute(
         let client_glibc = req
             .client_glibc
             .expect("is_native_linux_glibc_link_eligible guarantees client_glibc");
-        let base_sysroot = if should_prepare_base_sysroot(is_proc_macro_crate, client_glibc, caps) {
+        base_data = if should_prepare_base_sysroot(
+            is_proc_macro_crate,
+            client_glibc,
+            caps,
+            needs_external_sysroot,
+        ) {
             let target = req.target_triple.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::client::sysroot::build_client_base_sysroot(&target)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
+            tokio::task::spawn_blocking(move || build_client_base_sysroot_with_data(&target))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let initial_sysroot_bundle = if let Some(ref bd) = base_data {
+            if needs_external_sysroot {
+                match build_augmented_sysroot_direct(
+                    bd,
+                    external_search_dirs,
+                    &in_target_native_paths,
+                    &effective_libs,
+                    !is_proc_macro_crate,
+                    config.client.bwob_max_external_static_bytes,
+                    &mut stub_cache,
+                )
+                .await
+                {
+                    Ok(Ok(bundle)) => Some(bundle),
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            error = %err,
+                            "direct proactive build_augmented_sysroot failed; falling back"
+                        );
+                        None
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "direct proactive build_augmented_sysroot task failed; falling back"
+                        );
+                        None
+                    }
+                }
+            } else {
+                Some(bd.bundle.clone())
+            }
         } else {
             None
         };
@@ -4358,219 +4803,302 @@ async fn try_remote_execute(
             is_proc_macro_crate,
             client_glibc,
             caps,
-            base_sysroot.is_some(),
+            initial_sysroot_bundle.is_some(),
+            needs_external_sysroot,
         ) else {
             tracing::debug!(
                 is_proc_macro = is_proc_macro_crate,
+                needs_external_sysroot,
                 ?caps,
-                has_base_sysroot = base_sysroot.is_some(),
+                has_base_sysroot = initial_sysroot_bundle.is_some(),
                 "cluster has no compatible remote link worker for target; falling back"
             );
             return Ok(RemoteExecuteOutcome::Fallback);
         };
+        selected_mode = Some(selected);
         req.link_mode = selected as i32;
         req.max_worker_glibc = if selected == LinkMode::WorkerNativeLibc {
             req.client_glibc
         } else {
             None
         };
-        if selected == LinkMode::ClientVirtualSysroot
-            && let Some(bundle) = base_sysroot
-        {
-            req.input_manifest.push(InputFile {
-                canonical_path: "sysroot".to_string(),
-                kind: InputKind::TreeBundle as i32,
-                is_executable: false,
-                digest: bundle.digest.clone(),
-                symlink_target: String::new(),
-            });
-            blobs.insert(bundle.digest, bundle.bytes);
-        }
-    }
-
-    let action_key = compute_action_key(&req);
-    if !req.no_cache {
-        let secondary_action_key = crate::action_key::compute_sharded_action_key(&req);
-        let resp = exec_client
-            .get_action_result(GetActionResultRequest {
-                action_key,
-                secondary_action_key,
-                omit_output_blobs: emit_stubs,
-                session_id: String::new(),
-                max_worker_glibc: if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
-                    req.max_worker_glibc
-                } else {
-                    None
-                },
-            })
-            .await?
-            .into_inner();
-        if resp.hit
-            && let Some(result) = resp.result
-            && result.exit_code == 0
-            && crate::client::daemon::linked_glibc_compatible_for_request(&req, &result)
-        {
-            match finalize_remote_success(
-                &cas_client,
-                &result,
-                &resp.inline_blobs,
-                mapping,
-                client_env,
-                dag_store,
-                direct_dep_entries,
-                emit_stubs,
-                is_proc_macro_crate,
-            )
-            .await
+        if selected == LinkMode::ClientVirtualSysroot {
+            if let Some(bundle) = initial_sysroot_bundle {
+                upsert_sysroot_manifest_entry(&mut req.input_manifest, bundle.digest.clone());
+                blobs.insert(bundle.digest.clone(), bundle.bytes);
+                current_sysroot_digest = Some(bundle.digest);
+            }
+            if !is_proc_macro_crate
+                && !in_target_native_dirs.is_empty()
+                && let Err(err) = append_in_target_native_so_stubs_sync(
+                    &mut req.input_manifest,
+                    blobs,
+                    in_target_native_dirs,
+                    &mut stub_cache,
+                )
             {
-                Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
-                Err(MaterializeError::NotFound(digest)) => {
-                    tracing::warn!(
-                        %digest,
-                        "action cache output missing from CAS; falling through to Execute"
-                    );
-                }
-                Err(MaterializeError::EnvDepMismatch(mismatch)) => {
-                    tracing::warn!(
-                        key = %mismatch.key,
-                        "cached remote output failed # env-dep verification; falling back locally"
-                    );
-                    return Ok(RemoteExecuteOutcome::Fallback);
-                }
-                Err(MaterializeError::Other(err)) => return Err(err),
+                tracing::debug!(
+                    error = %err,
+                    "direct append_in_target_native_so_stubs_sync failed; falling back locally"
+                );
+                return Ok(RemoteExecuteOutcome::Fallback);
             }
         }
     }
 
-    let mut all_digests: Vec<String> = Vec::with_capacity(blobs.len() + stub_input_paths.len());
-    let mut seen_digests: HashSet<&str> =
-        HashSet::with_capacity(blobs.len() + stub_input_paths.len());
-    for d in blobs.keys() {
-        if seen_digests.insert(d.as_str()) {
-            all_digests.push(d.clone());
-        }
-    }
-    for d in stub_input_paths.keys() {
-        if seen_digests.insert(d.as_str()) {
-            all_digests.push(d.clone());
-        }
-    }
-    if !all_digests.is_empty() {
-        let missing = cas_client
-            .find_missing_blobs(FindMissingBlobsRequest {
-                digests: all_digests,
-                crates_io_hints: req.crates_io_hints.clone(),
-                session_id: String::new(),
-            })
-            .await?
-            .into_inner()
-            .missing_digests;
-        let missing_stubs = find_missing_stubs_direct(&missing, blobs, stub_input_paths);
-        if !missing_stubs.is_empty() {
-            return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
-        }
-        upload_missing_blobs(&mut cas_client, blobs, &missing).await?;
-    }
-
-    for attempt in 0..2 {
-        let mut stream = exec_client.execute(req.clone()).await?.into_inner();
-        let mut retry_missing: Option<Vec<String>> = None;
-
-        while let Some(ev) = stream.message().await? {
-            match ev.event {
-                Some(execute_event::Event::AcceptedJobId(_)) => {}
-                Some(execute_event::Event::PipelinedMetadata(_)) => {}
-                Some(execute_event::Event::MissingBlobs(missing)) => {
-                    let missing_stubs =
-                        find_missing_stubs_direct(&missing.digests, blobs, stub_input_paths);
-                    if !missing_stubs.is_empty() {
-                        return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
-                    }
-                    retry_missing = Some(missing.digests);
-                    break;
-                }
-                Some(execute_event::Event::Completed(result)) => {
-                    if result.exit_code == 0 {
-                        if !crate::client::daemon::linked_glibc_compatible_for_request(&req, &result) {
-                            tracing::warn!(
-                                "remote linked_glibc incompatible with client glibc; falling back locally"
-                            );
-                            return Ok(RemoteExecuteOutcome::Fallback);
-                        }
-                        match finalize_remote_success(
-                            &cas_client,
-                            &result,
-                            &ev.inline_blobs,
-                            mapping,
-                            client_env,
-                            dag_store,
-                            direct_dep_entries,
-                            emit_stubs,
-                            is_proc_macro_crate,
-                        )
-                        .await
-                        {
-                            Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
-                            Err(MaterializeError::NotFound(digest)) => {
-                                tracing::warn!(
-                                    %digest,
-                                    "executed output missing from CAS; falling back locally"
-                                );
-                                return Ok(RemoteExecuteOutcome::Fallback);
-                            }
-                            Err(MaterializeError::EnvDepMismatch(mismatch)) => {
-                                tracing::warn!(
-                                    key = %mismatch.key,
-                                    "remote output failed # env-dep verification; falling back locally"
-                                );
-                                return Ok(RemoteExecuteOutcome::Fallback);
-                            }
-                            Err(MaterializeError::Other(err)) => return Err(err),
-                        }
+    let mut reactive_retry_count: u8 = 0;
+    'reactive: loop {
+        let action_key = compute_action_key(&req);
+        if !req.no_cache {
+            let secondary_action_key = crate::action_key::compute_sharded_action_key(&req);
+            let resp = exec_client
+                .get_action_result(GetActionResultRequest {
+                    action_key,
+                    secondary_action_key,
+                    omit_output_blobs: emit_stubs,
+                    session_id: String::new(),
+                    max_worker_glibc: if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
+                        req.max_worker_glibc
                     } else {
-                        let stderr = rewrite_stderr(&result.stderr, mapping);
-                        if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env)
-                        {
-                            tracing::debug!(
-                                exit_code = result.exit_code,
-                                "remote compile error matched local fallback heuristic; falling back"
-                            );
-                            return Ok(RemoteExecuteOutcome::Fallback);
-                        }
-                        return Ok(RemoteExecuteOutcome::Completed(WrapOutput {
-                            exit_code: result.exit_code,
-                            stdout: result.stdout,
-                            stderr,
-                        }));
+                        None
+                    },
+                })
+                .await?
+                .into_inner();
+            if resp.hit
+                && let Some(result) = resp.result
+                && result.exit_code == 0
+                && crate::client::daemon::linked_glibc_compatible_for_request(&req, &result)
+            {
+                match finalize_remote_success(
+                    &cas_client,
+                    &result,
+                    &resp.inline_blobs,
+                    mapping,
+                    client_env,
+                    dag_store,
+                    direct_dep_entries,
+                    emit_stubs,
+                    is_proc_macro_crate,
+                    dag_native_libs,
+                )
+                .await
+                {
+                    Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
+                    Err(MaterializeError::NotFound(digest)) => {
+                        tracing::warn!(
+                            %digest,
+                            "action cache output missing from CAS; falling through to Execute"
+                        );
                     }
+                    Err(MaterializeError::EnvDepMismatch(mismatch)) => {
+                        tracing::warn!(
+                            key = %mismatch.key,
+                            "cached remote output failed # env-dep verification; falling back locally"
+                        );
+                        return Ok(RemoteExecuteOutcome::Fallback);
+                    }
+                    Err(MaterializeError::Other(err)) => return Err(err),
                 }
-                Some(execute_event::Event::TryLocalReason(reason)) => {
-                    tracing::warn!(%reason, "coordinator advised TryLocal");
-                    return Ok(RemoteExecuteOutcome::Fallback);
-                }
-                Some(execute_event::Event::UnavailableReason(reason)) => {
-                    tracing::warn!(%reason, "coordinator unavailable for job");
-                    return Ok(RemoteExecuteOutcome::Fallback);
-                }
-                Some(execute_event::Event::LinkFallback(fb)) => {
-                    tracing::warn!(reason = %fb.reason, "remote link fallback");
-                    return Ok(RemoteExecuteOutcome::Fallback);
-                }
-                None => {}
             }
         }
 
-        if let Some(missing_digests) = retry_missing
-            && attempt == 0
-        {
-            upload_missing_blobs(&mut cas_client, blobs, &missing_digests).await?;
-            continue;
+        let mut all_digests: Vec<String> = Vec::with_capacity(blobs.len() + stub_input_paths.len());
+        let mut seen_digests: HashSet<&str> =
+            HashSet::with_capacity(blobs.len() + stub_input_paths.len());
+        for d in blobs.keys() {
+            if seen_digests.insert(d.as_str()) {
+                all_digests.push(d.clone());
+            }
+        }
+        for d in stub_input_paths.keys() {
+            if seen_digests.insert(d.as_str()) {
+                all_digests.push(d.clone());
+            }
+        }
+        if !all_digests.is_empty() {
+            let missing = cas_client
+                .find_missing_blobs(FindMissingBlobsRequest {
+                    digests: all_digests,
+                    crates_io_hints: req.crates_io_hints.clone(),
+                    session_id: String::new(),
+                })
+                .await?
+                .into_inner()
+                .missing_digests;
+            let missing_stubs = find_missing_stubs_direct(&missing, blobs, stub_input_paths);
+            if !missing_stubs.is_empty() {
+                return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
+            }
+            upload_missing_blobs(&mut cas_client, blobs, &missing).await?;
+        }
+
+        for attempt in 0..2 {
+            let mut stream = exec_client.execute(req.clone()).await?.into_inner();
+            let mut retry_missing: Option<Vec<String>> = None;
+
+            while let Some(ev) = stream.message().await? {
+                match ev.event {
+                    Some(execute_event::Event::AcceptedJobId(_)) => {}
+                    Some(execute_event::Event::PipelinedMetadata(_)) => {}
+                    Some(execute_event::Event::MissingBlobs(missing)) => {
+                        let missing_stubs =
+                            find_missing_stubs_direct(&missing.digests, blobs, stub_input_paths);
+                        if !missing_stubs.is_empty() {
+                            return Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs));
+                        }
+                        retry_missing = Some(missing.digests);
+                        break;
+                    }
+                    Some(execute_event::Event::Completed(result)) => {
+                        if result.exit_code == 0 {
+                            if !crate::client::daemon::linked_glibc_compatible_for_request(
+                                &req, &result,
+                            ) {
+                                tracing::warn!(
+                                    "remote linked_glibc incompatible with client glibc; falling back locally"
+                                );
+                                return Ok(RemoteExecuteOutcome::Fallback);
+                            }
+                            match finalize_remote_success(
+                                &cas_client,
+                                &result,
+                                &ev.inline_blobs,
+                                mapping,
+                                client_env,
+                                dag_store,
+                                direct_dep_entries,
+                                emit_stubs,
+                                is_proc_macro_crate,
+                                dag_native_libs,
+                            )
+                            .await
+                            {
+                                Ok(out) => return Ok(RemoteExecuteOutcome::Completed(out)),
+                                Err(MaterializeError::NotFound(digest)) => {
+                                    tracing::warn!(
+                                        %digest,
+                                        "executed output missing from CAS; falling back locally"
+                                    );
+                                    return Ok(RemoteExecuteOutcome::Fallback);
+                                }
+                                Err(MaterializeError::EnvDepMismatch(mismatch)) => {
+                                    tracing::warn!(
+                                        key = %mismatch.key,
+                                        "remote output failed # env-dep verification; falling back locally"
+                                    );
+                                    return Ok(RemoteExecuteOutcome::Fallback);
+                                }
+                                Err(MaterializeError::Other(err)) => return Err(err),
+                            }
+                        } else {
+                            let stderr = rewrite_stderr(&result.stderr, mapping);
+                            if should_fallback_on_compile_error(
+                                &stderr,
+                                manifest_dir,
+                                cwd,
+                                client_env,
+                            ) {
+                                tracing::debug!(
+                                    exit_code = result.exit_code,
+                                    "remote compile error matched local fallback heuristic; falling back"
+                                );
+                                return Ok(RemoteExecuteOutcome::Fallback);
+                            }
+                            return Ok(RemoteExecuteOutcome::Completed(WrapOutput {
+                                exit_code: result.exit_code,
+                                stdout: result.stdout,
+                                stderr,
+                            }));
+                        }
+                    }
+                    Some(execute_event::Event::TryLocalReason(reason)) => {
+                        tracing::warn!(%reason, "coordinator advised TryLocal");
+                        return Ok(RemoteExecuteOutcome::Fallback);
+                    }
+                    Some(execute_event::Event::UnavailableReason(reason)) => {
+                        tracing::warn!(%reason, "coordinator unavailable for job");
+                        return Ok(RemoteExecuteOutcome::Fallback);
+                    }
+                    Some(execute_event::Event::LinkFallback(fb)) => {
+                        if selected_mode == Some(LinkMode::ClientVirtualSysroot)
+                            && !fb.missing_native_libs.is_empty()
+                            && reactive_retry_count == 0
+                            && let Some(ref bd) = base_data
+                            && merge_reactive_lib_requests(
+                                &mut effective_libs,
+                                &fb.missing_native_libs,
+                            )
+                        {
+                            match build_augmented_sysroot_direct(
+                                bd,
+                                external_search_dirs,
+                                &in_target_native_paths,
+                                &effective_libs,
+                                !is_proc_macro_crate,
+                                config.client.bwob_max_external_static_bytes,
+                                &mut stub_cache,
+                            )
+                            .await
+                            {
+                                Ok(Ok(new_bundle))
+                                    if current_sysroot_digest.as_deref()
+                                        != Some(new_bundle.digest.as_str()) =>
+                                {
+                                    upsert_sysroot_manifest_entry(
+                                        &mut req.input_manifest,
+                                        new_bundle.digest.clone(),
+                                    );
+                                    blobs.insert(new_bundle.digest.clone(), new_bundle.bytes);
+                                    current_sysroot_digest = Some(new_bundle.digest);
+                                    reactive_retry_count = 1;
+                                    continue 'reactive;
+                                }
+                                Ok(Ok(_)) => {
+                                    tracing::debug!(
+                                        missing_native_libs = ?fb.missing_native_libs,
+                                        "direct reactive augmented sysroot digest unchanged; falling back locally"
+                                    );
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        missing_native_libs = ?fb.missing_native_libs,
+                                        "direct reactive augmented sysroot build rejected; falling back locally"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::debug!(
+                                        error = %err,
+                                        missing_native_libs = ?fb.missing_native_libs,
+                                        "direct reactive augmented sysroot task failed; falling back locally"
+                                    );
+                                }
+                            }
+                        }
+                        tracing::warn!(
+                            reason = %fb.reason,
+                            missing_native_libs = ?fb.missing_native_libs,
+                            "remote link fallback"
+                        );
+                        return Ok(RemoteExecuteOutcome::Fallback);
+                    }
+                    None => {}
+                }
+            }
+
+            if let Some(missing_digests) = retry_missing
+                && attempt == 0
+            {
+                upload_missing_blobs(&mut cas_client, blobs, &missing_digests).await?;
+                continue;
+            }
+
+            return Ok(RemoteExecuteOutcome::Fallback);
         }
 
         return Ok(RemoteExecuteOutcome::Fallback);
     }
-
-    Ok(RemoteExecuteOutcome::Fallback)
 }
 
 async fn upload_missing_blobs(
@@ -4795,6 +5323,7 @@ fn materialize_remote_outputs(
     stream_stdio: bool,
     emit_stubs: bool,
     is_proc_macro_crate: bool,
+    dag_native_libs: &[NativeLibSpec],
 ) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
@@ -4928,6 +5457,14 @@ fn materialize_remote_outputs(
                     "failed to record remote DAG entry"
                 );
             }
+            if let Err(err) = dag_store.record_native_libs(entry.digest, dag_native_libs) {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote DAG native_libs"
+                );
+            }
         } else if is_proc_macro_crate
             && matches!(entry.kind, ArtifactKind::So | ArtifactKind::Dylib)
         {
@@ -4937,6 +5474,14 @@ fn materialize_remote_outputs(
                     output = %entry.rel_path.display(),
                     digest = %entry.digest,
                     "failed to record remote proc-macro DAG entry"
+                );
+            }
+            if let Err(err) = dag_store.record_native_libs(entry.digest, &[]) {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote proc-macro DAG native_libs"
                 );
             }
             if entry.kind == ArtifactKind::So
@@ -4978,6 +5523,7 @@ async fn finalize_remote_success(
     direct_dep_entries: &[DepEntry],
     omit_stub_eligible: bool,
     is_proc_macro_crate: bool,
+    dag_native_libs: &[NativeLibSpec],
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
@@ -5029,6 +5575,7 @@ async fn finalize_remote_success(
         false,
         omit_stub_eligible,
         is_proc_macro_crate,
+        dag_native_libs,
     )
 }
 
@@ -5664,6 +6211,7 @@ mod tests {
             &[],
             false,
             false,
+            &[],
         )
         .await;
         assert!(matches!(fin_res, Err(MaterializeError::EnvDepMismatch(_))));
@@ -6109,12 +6657,18 @@ mod tests {
             &dag_store,
             &pm_entries,
             None,
+            &pm_ctx.cli_native_libs,
+            pm_ctx.is_proc_macro_crate,
         );
         let recorded = dag_store
             .load(&dylib_digest)
             .unwrap()
             .expect(".dylib DAG entry should be recorded");
         assert!(recorded.is_empty());
+        assert_eq!(
+            dag_store.load_native_libs(&dylib_digest).unwrap(),
+            Some(Vec::new())
+        );
 
         // 3. format_cluster_status displays [+extra_targets] when present and omits when only host_triple
         let status = ClusterStatus {
@@ -6857,6 +7411,7 @@ mod tests {
             false,
             true,
             false,
+            &[],
         );
         assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
         assert!(!emit_root.join("libbwob_dep.rlib").exists());
@@ -6877,6 +7432,7 @@ mod tests {
             false,
             true,
             false,
+            &[],
         )
         .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
         assert_eq!(ok_out.exit_code, 0);
@@ -7165,6 +7721,7 @@ mod tests {
             false,
             true,
             true,
+            &[],
         )
         .unwrap_or_else(|_| panic!("stub proc-macro materialization should succeed"));
         assert_eq!(out_stub.exit_code, 0);
@@ -7178,6 +7735,7 @@ mod tests {
         assert!(stub_meta.is_executable);
         assert_eq!(stub_meta.linked_glibc, Some((2, 35)));
         assert_eq!(dag_store.load(&so_digest).unwrap(), Some(Vec::new()));
+        assert_eq!(dag_store.load_native_libs(&so_digest).unwrap(), Some(Vec::new()));
         assert_eq!(dag_store.load_linked_glibc(&so_digest).unwrap(), Some((2, 35)));
 
         // 2. emit_stubs = false (non-BwoB proc-macro): real `.so` written with mode 0o755,
@@ -7202,6 +7760,7 @@ mod tests {
             false,
             false,
             true,
+            &[],
         )
         .unwrap_or_else(|_| panic!("real proc-macro materialization should succeed"));
         assert_eq!(out_real.exit_code, 0);
@@ -7270,6 +7829,7 @@ mod tests {
             false,
             false,
             false,
+            &[],
         )
         .unwrap_or_else(|_| panic!("bin materialization should succeed"));
         assert_eq!(out.exit_code, 0);
@@ -7326,35 +7886,36 @@ mod tests {
         // 1. bin / --test (`is_proc_macro == false`): prefers CLIENT_VIRTUAL_SYSROOT whenever
         //    sysroot_compatible, even if an equal/older-glibc WORKER_NATIVE_LIBC worker exists.
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true),
+            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, newer_worker_caps, true),
+            select_remote_link_mode(false, client_glibc, newer_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_native_caps, true),
+            select_remote_link_mode(false, client_glibc, no_native_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // Falls back from CLIENT_VIRTUAL_SYSROOT to WORKER_NATIVE_LIBC for bin/--test when
-        // sysroot is unavailable or lld/bundles are unsupported, iff worker_glibc <= client_glibc.
+        // sysroot is unavailable or lld/bundles are unsupported, iff worker_glibc <= client_glibc
+        // AND requires_virtual_sysroot == false.
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false),
+            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_lld_caps, true),
+            select_remote_link_mode(false, client_glibc, no_lld_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, no_bundle_caps, true),
+            select_remote_link_mode(false, client_glibc, no_bundle_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         // Newer worker + no sysroot/lld -> None (local fallback).
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, newer_worker_caps, false),
+            select_remote_link_mode(false, client_glibc, newer_worker_caps, false, false),
             None
         );
         assert_eq!(
@@ -7366,43 +7927,45 @@ mod tests {
                     ..newer_worker_caps
                 },
                 true,
+                false,
             ),
             None
         );
 
         // 2. proc-macro (`is_proc_macro == true`): prefers WORKER_NATIVE_LIBC when
-        //    min_native_linking_glibc <= client_glibc, even if sysroot_lld + base_sysroot exist.
+        //    min_native_linking_glibc <= client_glibc, even if sysroot_lld + base_sysroot exist
+        //    (when requires_virtual_sysroot == false).
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true),
+            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false),
+            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_lld_caps, false),
+            select_remote_link_mode(true, client_glibc, no_lld_caps, false, false),
             Some(LinkMode::WorkerNativeLibc)
         );
 
         // proc-macro falls back to CLIENT_VIRTUAL_SYSROOT when only newer-glibc workers exist
         // (or no native-linking workers exist) and sysroot_compatible is true.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, newer_worker_caps, true),
+            select_remote_link_mode(true, client_glibc, newer_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_native_caps, true),
+            select_remote_link_mode(true, client_glibc, no_native_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
         // proc-macro returns None when neither native_compatible nor sysroot_compatible holds.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, newer_worker_caps, false),
+            select_remote_link_mode(true, client_glibc, newer_worker_caps, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, no_native_caps, false),
+            select_remote_link_mode(true, client_glibc, no_native_caps, false, false),
             None
         );
         assert_eq!(
@@ -7414,79 +7977,141 @@ mod tests {
                     ..newer_worker_caps
                 },
                 true,
+                false,
             ),
             None
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, ClusterCapabilities::default(), true),
+            select_remote_link_mode(true, client_glibc, ClusterCapabilities::default(), true, false),
             None
         );
 
         // Native-linking worker with unknown glibc (`min_native_linking_glibc: None`) is treated as
         // incompatible for native linking and falls back to ClientVirtualSysroot / None.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, true),
+            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, false),
+            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, false, false),
             None
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, true),
+            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, false),
+            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, false, false),
             None
         );
 
         // Strictly older worker glibc (2.31 < 2.35): proc-macro picks WorkerNativeLibc, bin picks ClientVirtualSysroot.
         assert_eq!(
-            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true),
+            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true, false),
             Some(LinkMode::WorkerNativeLibc)
         );
         assert_eq!(
-            select_remote_link_mode(false, client_glibc, strictly_older_worker_caps, true),
+            select_remote_link_mode(false, client_glibc, strictly_older_worker_caps, true, false),
             Some(LinkMode::ClientVirtualSysroot)
         );
 
-        // 3. Lazy base sysroot preparation gate: zero synthesis cost for proc-macros when
-        //    native linking is already compatible, or when sysroot_lld/tree_bundles are missing.
+        // 3. When requires_virtual_sysroot == true, NEVER selects WorkerNativeLibc for either
+        //    bin/--test or proc-macro!
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, older_or_equal_caps, true, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, older_or_equal_caps, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, no_lld_caps, true, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, no_bundle_caps, true, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, older_or_equal_caps, true, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, older_or_equal_caps, false, true),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, no_lld_caps, true, true),
+            None
+        );
+
+        // 4. Lazy base sysroot preparation gate: zero synthesis cost for proc-macros when
+        //    native linking is already compatible (unless requires_virtual_sysroot == true),
+        //    or when sysroot_lld/tree_bundles are missing.
         assert!(should_prepare_base_sysroot(
             false,
             client_glibc,
-            older_or_equal_caps
+            older_or_equal_caps,
+            false
         ));
         assert!(should_prepare_base_sysroot(
             false,
             client_glibc,
-            newer_worker_caps
+            newer_worker_caps,
+            false
         ));
         assert!(!should_prepare_base_sysroot(
             false,
             client_glibc,
-            no_lld_caps
+            no_lld_caps,
+            false
         ));
         assert!(!should_prepare_base_sysroot(
             false,
             client_glibc,
-            no_bundle_caps
+            no_bundle_caps,
+            false
         ));
         assert!(!should_prepare_base_sysroot(
             true,
             client_glibc,
-            older_or_equal_caps
+            older_or_equal_caps,
+            false
         ));
         assert!(should_prepare_base_sysroot(
             true,
             client_glibc,
-            newer_worker_caps
+            older_or_equal_caps,
+            true
+        ));
+        assert!(!should_prepare_base_sysroot(
+            true,
+            client_glibc,
+            no_lld_caps,
+            true
+        ));
+        assert!(!should_prepare_base_sysroot(
+            false,
+            client_glibc,
+            no_bundle_caps,
+            true
         ));
         assert!(should_prepare_base_sysroot(
             true,
             client_glibc,
-            no_native_caps
+            newer_worker_caps,
+            false
+        ));
+        assert!(should_prepare_base_sysroot(
+            true,
+            client_glibc,
+            no_native_caps,
+            false
         ));
         assert!(!should_prepare_base_sysroot(
             true,
@@ -7495,6 +8120,220 @@ mod tests {
                 has_sysroot_lld_worker: false,
                 ..newer_worker_caps
             },
+            false,
         ));
+    }
+
+    #[test]
+    fn proactive_external_libs_and_missing_lib_token_mapping() {
+        let tmp = TempDir::new().unwrap();
+        let in_target_dir = tmp.path().join("out");
+        fs::create_dir_all(&in_target_dir).unwrap();
+        fs::write(in_target_dir.join("liblocalstat.a"), b"fake archive").unwrap();
+
+        let cli_libs = vec![
+            NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "m".to_string(),
+                verbatim: false,
+                bundle: true,
+            },
+            NativeLibSpec {
+                kind: NativeLibKind::Static,
+                name: "localstat".to_string(),
+                verbatim: false,
+                bundle: true,
+            },
+        ];
+        let dag_libs = vec![
+            NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "m".to_string(),
+                verbatim: false,
+                bundle: true,
+            },
+            NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "extver".to_string(),
+                verbatim: false,
+                bundle: true,
+            },
+            NativeLibSpec {
+                kind: NativeLibKind::Static,
+                name: "extstat".to_string(),
+                verbatim: false,
+                bundle: false,
+            },
+        ];
+        let proactive = build_proactive_external_lib_requests(&cli_libs, &dag_libs);
+        assert_eq!(
+            proactive,
+            vec![
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "m".to_string(),
+                    verbatim: false,
+                },
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "localstat".to_string(),
+                    verbatim: false,
+                },
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "extver".to_string(),
+                    verbatim: false,
+                },
+                ExternalLibRequest {
+                    kind: ExternalLibKind::Static,
+                    name: "extstat".to_string(),
+                    verbatim: false,
+                },
+            ]
+        );
+
+        let base_classified = ClassifiedRemote {
+            input_rs_abs: tmp.path().join("src/lib.rs"),
+            input_rs_arg_idx: 0,
+            client_out_dir: tmp.path().join("target/debug"),
+            derived_target_root: None,
+            cargo_target_dir: None,
+            target_triple: None,
+            crate_name: None,
+            opt_level: "0".to_string(),
+            split_debuginfo: None,
+            is_metadata_only: false,
+            is_proc_macro_crate: false,
+            crate_time_kind: crate::client::classify::CrateTimeKind::Bin,
+            remote_link_kind: RemoteLinkKind::Bin,
+            json_artifacts_requested: false,
+            direct_externs: Vec::new(),
+            dep_search_dirs: Vec::new(),
+            native_search_dirs: vec![SearchDir {
+                path: in_target_dir,
+                idx: 0,
+            }],
+            verbatim_static_files: Vec::new(),
+            cli_native_libs: Vec::new(),
+            external_native_search_dirs: Vec::new(),
+            requires_external_native_linking: false,
+            normalized_args: Vec::new(),
+        };
+
+        // Standard OS runtime dylib + in-target static archive -> (false, false).
+        assert_eq!(
+            compute_needs_external_sysroot(&base_classified, &proactive[..2]),
+            (false, false)
+        );
+        // Transitive external static archive not in native_search_dirs -> (true, false) even for proc-macro!
+        let pm_classified = ClassifiedRemote {
+            is_proc_macro_crate: true,
+            remote_link_kind: RemoteLinkKind::ProcMacro,
+            ..base_classified.clone()
+        };
+        assert_eq!(
+            compute_needs_external_sysroot(&pm_classified, &proactive[3..4]),
+            (true, false)
+        );
+        // Transitive external dylib -> (true, false) for bin, (true, true) for proc-macro.
+        assert_eq!(
+            compute_needs_external_sysroot(&base_classified, &proactive[2..3]),
+            (true, false)
+        );
+        assert_eq!(
+            compute_needs_external_sysroot(&pm_classified, &proactive[2..3]),
+            (true, true)
+        );
+        // Verbatim dylib even named "c" -> (true, true) on proc-macro.
+        let verbatim_c = vec![ExternalLibRequest {
+            kind: ExternalLibKind::Dylib,
+            name: "c".to_string(),
+            verbatim: true,
+        }];
+        assert_eq!(
+            compute_needs_external_sysroot(&pm_classified, &verbatim_c),
+            (true, true)
+        );
+        // requires_external_native_linking alone -> (true, false).
+        let ext_flag_classified = ClassifiedRemote {
+            requires_external_native_linking: true,
+            ..base_classified
+        };
+        assert_eq!(
+            compute_needs_external_sysroot(&ext_flag_classified, &[]),
+            (true, false)
+        );
+
+        // missing_lib_token_to_request + deduplicating merge_reactive_lib_requests.
+        assert_eq!(
+            missing_lib_token_to_request("ssl"),
+            ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "ssl".to_string(),
+                verbatim: false,
+            }
+        );
+        assert_eq!(
+            missing_lib_token_to_request(":libcrypto.so.3"),
+            ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "libcrypto.so.3".to_string(),
+                verbatim: true,
+            }
+        );
+        let mut merged = Vec::new();
+        assert!(merge_reactive_lib_requests(
+            &mut merged,
+            &["ssl".to_string(), ":libcrypto.so.3".to_string()]
+        ));
+        assert!(!merge_reactive_lib_requests(
+            &mut merged,
+            &["ssl".to_string()]
+        ));
+        assert_eq!(merged.len(), 2);
+
+        // DAG native_libs recording via maybe_record_local_json_artifact:
+        // static:+bundle is skipped on .rlib, while static:-bundle and dylib are preserved.
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let rlib_path = tmp.path().join("libfoo.rlib");
+        fs::write(&rlib_path, b"fake-rlib").unwrap();
+        let rlib_digest = DagStore::hash_file(&rlib_path).unwrap();
+        let json_line = format!(
+            r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
+            rlib_path.display()
+        );
+        let cli_libs_for_dag = vec![
+            NativeLibSpec {
+                kind: NativeLibKind::Static,
+                name: "bundled".to_string(),
+                verbatim: false,
+                bundle: true,
+            },
+            NativeLibSpec {
+                kind: NativeLibKind::Static,
+                name: "unbundled".to_string(),
+                verbatim: false,
+                bundle: false,
+            },
+            NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "extver".to_string(),
+                verbatim: false,
+                bundle: true,
+            },
+        ];
+        maybe_record_local_json_artifact(
+            json_line.as_bytes(),
+            tmp.path(),
+            &dag_store,
+            &[],
+            None,
+            &cli_libs_for_dag,
+            false,
+        );
+        assert_eq!(
+            dag_store.load_native_libs(&rlib_digest).unwrap(),
+            Some(cli_libs_for_dag[1..].to_vec())
+        );
     }
 }

@@ -8,9 +8,12 @@ use std::path::{Component, Path, PathBuf};
 use sha2::Digest;
 use walkdir::{DirEntry, WalkDir};
 
-use crate::client::classify::{ClassifiedRemote, lexical_normalize};
-use crate::client::daemon::DaemonClient;
+use crate::client::classify::{ClassifiedRemote, SearchDir, lexical_normalize};
+use crate::client::daemon::{DaemonClient, InTargetNativeStubMeta};
 use crate::client::dag::{DagStore, ResolvedDeps};
+use crate::client::sysroot::{
+    ElfStubCache, InTargetNativeEntry, collect_in_target_native_so_entries,
+};
 use crate::proto::{InputFile, InputKind};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1048,6 +1051,158 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
     })
 }
 
+fn push_in_target_native_entry(
+    existing_paths: &mut HashSet<String>,
+    new_entries: &mut Vec<InputFile>,
+    dir_idx: usize,
+    filename: &str,
+    kind: InputKind,
+    digest: String,
+    symlink_target: String,
+) -> anyhow::Result<()> {
+    let canonical_path = format!("native/{dir_idx}/{filename}");
+    if !existing_paths.insert(canonical_path.clone()) {
+        anyhow::bail!("duplicate canonical_path in input_manifest: {canonical_path}");
+    }
+    new_entries.push(InputFile {
+        canonical_path,
+        kind: kind as i32,
+        is_executable: false,
+        digest,
+        symlink_target,
+    });
+    Ok(())
+}
+
+/// Collects in-target `OUT_DIR` `.so` stubs + soname symlinks via the client daemon
+/// (`CollectInTargetNativeStubs`, storing stub bytes in daemon `in_memory_blobs`), appends
+/// `InputFile` entries under `native/<dir.idx>/<filename>` into `collected.input_manifest`,
+/// and re-sorts `collected.input_manifest` by `canonical_path` (preserving deterministic order).
+/// Rejects any `canonical_path` collision with existing manifest entries, and MUST NOT mutate
+/// `collected.has_so_inputs` (`has_so_inputs` is strictly for `deps/*.so`).
+pub async fn append_in_target_native_so_stubs_daemon(
+    collected: &mut CollectedCargoInputs,
+    native_search_dirs: &[SearchDir],
+    daemon: &DaemonClient,
+) -> anyhow::Result<()> {
+    let mut existing_paths: HashSet<String> = collected
+        .input_manifest
+        .iter()
+        .map(|entry| entry.canonical_path.clone())
+        .collect();
+    let mut new_entries = Vec::new();
+
+    for dir in native_search_dirs {
+        let metas = match daemon.collect_in_target_native_stubs(&dir.path).await? {
+            Ok(m) => m,
+            Err(msg) => {
+                anyhow::bail!(
+                    "collect_in_target_native_stubs failed for {}: {msg}",
+                    dir.path.display()
+                );
+            }
+        };
+        for meta in metas {
+            match meta {
+                InTargetNativeStubMeta::Stub { filename, digest } => {
+                    push_in_target_native_entry(
+                        &mut existing_paths,
+                        &mut new_entries,
+                        dir.idx,
+                        &filename,
+                        InputKind::Regular,
+                        digest,
+                        String::new(),
+                    )?;
+                }
+                InTargetNativeStubMeta::Symlink { filename, target } => {
+                    push_in_target_native_entry(
+                        &mut existing_paths,
+                        &mut new_entries,
+                        dir.idx,
+                        &filename,
+                        InputKind::Symlink,
+                        String::new(),
+                        target,
+                    )?;
+                }
+            }
+        }
+    }
+
+    if !new_entries.is_empty() {
+        collected.input_manifest.extend(new_entries);
+        collected
+            .input_manifest
+            .sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+    }
+    Ok(())
+}
+
+/// Synchronous (no-daemon) equivalent taking `&mut Vec<InputFile>` and `&mut HashMap<String, Vec<u8>>`
+/// directly (so `try_remote_execute` can call it directly after `CollectedCargoInputs` is moved
+/// into `req` & `blobs`!): synthesizes in-target `.so` stubs + soname symlinks via
+/// `collect_in_target_native_so_entries`, inserts stub bytes into `blob_bytes`, appends
+/// `InputFile` entries under `native/<dir.idx>/<filename>` into `input_manifest`, rejects
+/// `canonical_path` collisions, and re-sorts `input_manifest` by `canonical_path`.
+pub fn append_in_target_native_so_stubs_sync(
+    input_manifest: &mut Vec<InputFile>,
+    blob_bytes: &mut HashMap<String, Vec<u8>>,
+    native_search_dirs: &[SearchDir],
+    stub_cache: &mut ElfStubCache,
+) -> anyhow::Result<()> {
+    let mut existing_paths: HashSet<String> = input_manifest
+        .iter()
+        .map(|entry| entry.canonical_path.clone())
+        .collect();
+    let mut new_entries = Vec::new();
+    let mut new_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+
+    for dir in native_search_dirs {
+        let entries = collect_in_target_native_so_entries(&dir.path, stub_cache)?;
+        for entry in entries {
+            match entry {
+                InTargetNativeEntry::StubBytes {
+                    filename,
+                    digest,
+                    bytes,
+                } => {
+                    push_in_target_native_entry(
+                        &mut existing_paths,
+                        &mut new_entries,
+                        dir.idx,
+                        &filename,
+                        InputKind::Regular,
+                        digest.clone(),
+                        String::new(),
+                    )?;
+                    new_blobs.push((digest, bytes));
+                }
+                InTargetNativeEntry::Symlink { filename, target } => {
+                    push_in_target_native_entry(
+                        &mut existing_paths,
+                        &mut new_entries,
+                        dir.idx,
+                        &filename,
+                        InputKind::Symlink,
+                        String::new(),
+                        target,
+                    )?;
+                }
+            }
+        }
+    }
+
+    for (digest, bytes) in new_blobs {
+        blob_bytes.entry(digest).or_insert(bytes);
+    }
+    if !new_entries.is_empty() {
+        input_manifest.extend(new_entries);
+        input_manifest.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+    }
+    Ok(())
+}
+
 /// Emits a `CratesIoHint` ONLY when ALL strict `crates.io`-only invariants hold:
 /// 1. `manifest_dir` contains `.cargo-ok` as a regular file (Cargo's unpacked-registry
 ///    marker; real Cargo never writes `.cargo-checksum.json` inside `registry/src/`).
@@ -1990,5 +2145,111 @@ exclude = ["crates"]
 
         let _ = shutdown_tx.send(());
         daemon_task.await.unwrap().unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn append_in_target_native_so_stubs_sync_adds_stubs_symlinks_and_rejects_collisions() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        let tmp = TempDir::new().unwrap();
+        let native_dir = tmp.path().join("out");
+        fs::create_dir_all(&native_dir).unwrap();
+
+        let src_c = tmp.path().join("intarget.c");
+        fs::write(&src_c, "int intarget_fn(void) { return 42; }\n").unwrap();
+        let so_1 = native_dir.join("libintarget.so.1");
+        let cc_status = Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-Wl,-soname,libintarget.so.1",
+                "-o",
+            ])
+            .arg(&so_1)
+            .arg(&src_c)
+            .status()
+            .expect("invoke cc");
+        assert!(cc_status.success(), "cc failed");
+        symlink("libintarget.so.1", native_dir.join("libintarget.so")).unwrap();
+
+        let mut input_manifest = vec![
+            InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: blake3::hash(b"src").to_hex().to_string(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "native/0/libintarget.a".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: blake3::hash(b"archive").to_hex().to_string(),
+                symlink_target: String::new(),
+            },
+        ];
+        let mut blob_bytes = HashMap::new();
+        let mut stub_cache = ElfStubCache::new();
+        let dirs = [SearchDir {
+            path: native_dir.clone(),
+            idx: 0,
+        }];
+
+        append_in_target_native_so_stubs_sync(
+            &mut input_manifest,
+            &mut blob_bytes,
+            &dirs,
+            &mut stub_cache,
+        )
+        .expect("append_in_target_native_so_stubs_sync should succeed");
+
+        let paths: Vec<&str> = input_manifest
+            .iter()
+            .map(|e| e.canonical_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "native/0/libintarget.a",
+                "native/0/libintarget.so",
+                "native/0/libintarget.so.1",
+                "src/lib.rs",
+            ]
+        );
+
+        let sym_entry = input_manifest
+            .iter()
+            .find(|e| e.canonical_path == "native/0/libintarget.so")
+            .unwrap();
+        assert_eq!(sym_entry.kind, InputKind::Symlink as i32);
+        assert!(!sym_entry.is_executable);
+        assert_eq!(sym_entry.symlink_target, "libintarget.so.1");
+        assert!(sym_entry.digest.is_empty());
+
+        let stub_entry = input_manifest
+            .iter()
+            .find(|e| e.canonical_path == "native/0/libintarget.so.1")
+            .unwrap();
+        assert_eq!(stub_entry.kind, InputKind::Regular as i32);
+        assert!(!stub_entry.is_executable);
+        let stub_bytes = blob_bytes
+            .get(&stub_entry.digest)
+            .expect("stub bytes must be inserted into blob_bytes");
+        assert!(stub_bytes.starts_with(b"\x7fELF"));
+        assert_eq!(blake3::hash(stub_bytes).to_hex().as_str(), stub_entry.digest);
+
+        // Re-running with the same native dir collides on canonical_path and leaves manifest intact.
+        let before_len = input_manifest.len();
+        let err = append_in_target_native_so_stubs_sync(
+            &mut input_manifest,
+            &mut blob_bytes,
+            &dirs,
+            &mut stub_cache,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate canonical_path"));
+        assert_eq!(input_manifest.len(), before_len);
     }
 }
