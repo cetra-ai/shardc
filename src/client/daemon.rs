@@ -30,7 +30,7 @@ use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BlobChunk, ClusterStatus, DownloadBlobRequest, ExecuteRequest,
+    ActionResult, BlobChunk, ClusterStatus, CratesIoHint, DownloadBlobRequest, ExecuteRequest,
     ExecuteShardsRequest, FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
     GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind,
     MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
@@ -228,7 +228,11 @@ pub enum DaemonResponse {
     CrateTimeRecorded,
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
     MatchingHostWorker { has_worker: bool },
-    TreeBundleWorker { supported: bool },
+    TreeBundleWorker {
+        supported: bool,
+        #[serde(default)]
+        supports_crates_io_fetch: bool,
+    },
     ClusterStatusInvalidated,
     PackedTreeBundle { result: Option<PackedTreeMeta> },
     ShutdownAck,
@@ -489,6 +493,12 @@ impl Drop for SpeculativeNotifyOnDrop {
 const CLUSTER_HOSTS_CACHE_TTL: Duration = Duration::from_secs(5);
 const CLUSTER_HOSTS_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClusterCapabilities {
+    pub has_tree_bundle_worker: bool,
+    pub supports_crates_io_fetch: bool,
+}
+
 #[derive(Debug, Clone)]
 struct ClusterHostSnapshot {
     fetched_at: Instant,
@@ -496,6 +506,7 @@ struct ClusterHostSnapshot {
     has_unprobed_auto_install: bool,
     min_worker_rtt_ms: u64,
     has_tree_bundle_worker: bool,
+    supports_crates_io_fetch: bool,
 }
 
 impl ClusterHostSnapshot {
@@ -526,6 +537,7 @@ impl ClusterHostSnapshot {
             has_unprobed_auto_install,
             min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
             has_tree_bundle_worker,
+            supports_crates_io_fetch: status.supports_crates_io_fetch,
         }
     }
 
@@ -966,12 +978,15 @@ impl DaemonState {
         })
     }
 
-    fn cached_has_tree_bundle_worker(&self, coordinator_url: &str) -> Option<bool> {
+    fn cached_cluster_capabilities(&self, coordinator_url: &str) -> Option<ClusterCapabilities> {
         self.cluster_host_snapshots.lock().ok().and_then(|guard| {
             guard
                 .get(coordinator_url)
                 .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
-                .map(|snap| snap.has_tree_bundle_worker)
+                .map(|snap| ClusterCapabilities {
+                    has_tree_bundle_worker: snap.has_tree_bundle_worker,
+                    supports_crates_io_fetch: snap.supports_crates_io_fetch,
+                })
         })
     }
 
@@ -1786,22 +1801,28 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
         }
 
         DaemonRequest::HasTreeBundleWorker { coordinator_url } => {
-            let supported =
-                if let Some(cached) = state.cached_has_tree_bundle_worker(&coordinator_url) {
+            let caps =
+                if let Some(cached) = state.cached_cluster_capabilities(&coordinator_url) {
                     cached
                 } else if let Some(status) =
                     fetch_cluster_status_for_probe(&state, &coordinator_url).await
                 {
                     let snap = ClusterHostSnapshot::from_status(&status);
-                    let supported = snap.has_tree_bundle_worker;
+                    let caps = ClusterCapabilities {
+                        has_tree_bundle_worker: snap.has_tree_bundle_worker,
+                        supports_crates_io_fetch: snap.supports_crates_io_fetch,
+                    };
                     state.record_cluster_status(&coordinator_url, &status);
-                    supported
+                    caps
                 } else {
-                    false
+                    ClusterCapabilities::default()
                 };
             write_json_frame(
                 &mut write_half,
-                &DaemonResponse::TreeBundleWorker { supported },
+                &DaemonResponse::TreeBundleWorker {
+                    supported: caps.has_tree_bundle_worker,
+                    supports_crates_io_fetch: caps.supports_crates_io_fetch,
+                },
             )
             .await?;
         }
@@ -1941,12 +1962,17 @@ struct ClassifiedInlineInputs {
 
 fn classify_inline_inputs_blocking(
     entries: Vec<(String, InputSource)>,
+    skip_inline_digests: &HashSet<String>,
 ) -> Result<ClassifiedInlineInputs, String> {
     let mut small_sources = Vec::new();
     let mut non_inlined_digests = Vec::new();
     let mut inline_total = 0u64;
 
     for (digest, source) in entries {
+        if skip_inline_digests.contains(&digest) {
+            non_inlined_digests.push(digest);
+            continue;
+        }
         let size = match &source {
             InputSource::File(path) => {
                 let meta = std::fs::metadata(path).map_err(|e| {
@@ -2137,6 +2163,12 @@ async fn execute_remote_pipeline(
         }
     };
 
+    let hinted_digests: HashSet<String> = req
+        .crates_io_hints
+        .iter()
+        .map(|h| h.bundle_digest.clone())
+        .collect();
+
     let ClassifiedInlineInputs {
         small_sources,
         non_inlined_digests,
@@ -2146,8 +2178,10 @@ async fn execute_remote_pipeline(
             non_inlined_digests: Vec::new(),
         }
     } else {
-        match tokio::task::spawn_blocking(move || classify_inline_inputs_blocking(unique_entries))
-            .await
+        match tokio::task::spawn_blocking(move || {
+            classify_inline_inputs_blocking(unique_entries, &hinted_digests)
+        })
+        .await
         {
             Ok(Ok(res)) => res,
             Ok(Err(reason)) => {
@@ -2298,10 +2332,17 @@ async fn execute_remote_pipeline(
             }
         }
 
+        let non_inlined_set: HashSet<&str> = non_inlined_digests.iter().map(String::as_str).collect();
+        let find_hints: Vec<CratesIoHint> = req
+            .crates_io_hints
+            .iter()
+            .filter(|h| non_inlined_set.contains(h.bundle_digest.as_str()))
+            .cloned()
+            .collect();
         let missing = match cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: non_inlined_digests.clone(),
-                crates_io_hints: Vec::new(),
+                crates_io_hints: find_hints,
             })
             .await
         {
@@ -2318,6 +2359,8 @@ async fn execute_remote_pipeline(
         };
 
         let missing_set: HashSet<&str> = missing.iter().map(String::as_str).collect();
+        req.crates_io_hints
+            .retain(|h| !missing_set.contains(h.bundle_digest.as_str()));
         state.mark_remote_digests_known(
             coordinator_url,
             non_inlined_digests
@@ -2623,6 +2666,7 @@ async fn execute_remote_pipeline(
                 );
                 req.inline_inputs.clear();
             }
+            req.crates_io_hints.clear();
             continue;
         }
 
@@ -2683,10 +2727,16 @@ async fn run_execute_shards_uds(
     };
 
     if !unique_entries.is_empty() {
-        let classified =
-            match tokio::task::spawn_blocking(move || classify_inline_inputs_blocking(unique_entries))
-                .await
-            {
+        let hinted_digests: HashSet<String> = exec_req
+            .crates_io_hints
+            .iter()
+            .map(|h| h.bundle_digest.clone())
+            .collect();
+        let classified = match tokio::task::spawn_blocking(move || {
+            classify_inline_inputs_blocking(unique_entries, &hinted_digests)
+        })
+        .await
+        {
                 Ok(Ok(res)) => res,
                 Ok(Err(reason)) => {
                     send_shards_unavailable(write_half, reason, false).await?;
@@ -2983,6 +3033,7 @@ async fn run_execute_shards_uds(
                 );
                 exec_req.inline_inputs.clear();
             }
+            exec_req.crates_io_hints.clear();
             continue;
         }
 
@@ -4111,7 +4162,10 @@ impl DaemonClient {
         }
     }
 
-    pub async fn has_tree_bundle_worker(&self, coordinator_url: &str) -> anyhow::Result<bool> {
+    pub async fn cluster_capabilities(
+        &self,
+        coordinator_url: &str,
+    ) -> anyhow::Result<ClusterCapabilities> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -4128,10 +4182,22 @@ impl DaemonClient {
         )
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::TreeBundleWorker { supported } => Ok(supported),
+            DaemonResponse::TreeBundleWorker {
+                supported,
+                supports_crates_io_fetch,
+            } => Ok(ClusterCapabilities {
+                has_tree_bundle_worker: supported,
+                supports_crates_io_fetch,
+            }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
+    }
+
+    pub async fn has_tree_bundle_worker(&self, coordinator_url: &str) -> anyhow::Result<bool> {
+        self.cluster_capabilities(coordinator_url)
+            .await
+            .map(|c| c.has_tree_bundle_worker)
     }
 
     pub async fn invalidate_cluster_status(&self, coordinator_url: &str) -> anyhow::Result<()> {
@@ -6646,6 +6712,396 @@ esac
         assert_eq!(upload_calls.load(Ordering::SeqCst), 2);
         assert!(state.in_flight_uploads.lock().unwrap().is_empty());
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hinted_small_tree_bundle_skips_inlining_and_sends_find_missing_hints() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, InputFile, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join("src/lib.rs"), "pub fn tiny() -> i32 { 1 }\n").unwrap();
+
+        let exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs: Vec::new(),
+        };
+        let packed = pack_directory(&pkg, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert!(
+            packed.bytes.len() <= MAX_INLINE_INPUT_FILE_BYTES,
+            "test bundle must be smaller than inline threshold"
+        );
+        let bundle_digest = packed.digest.clone();
+        let hint = CratesIoHint {
+            bundle_digest: bundle_digest.clone(),
+            crate_name: "tiny-crate".to_string(),
+            crate_version: "0.1.0".to_string(),
+            package_sha256: "a".repeat(64),
+        };
+
+        let recorded_find_missing = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_executes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let upload_calls = Arc::new(AtomicUsize::new(0));
+
+        #[derive(Clone)]
+        struct HintMockCas {
+            recorded_find_missing: Arc<std::sync::Mutex<Vec<FindMissingBlobsRequest>>>,
+            upload_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for HintMockCas {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                self.recorded_find_missing
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest: String::new(),
+                    committed_bytes: 0,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(tonic::Response::new(BatchUploadBlobsResponse {
+                    uploaded: Vec::new(),
+                }))
+            }
+
+            type BatchDownloadBlobsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct HintMockExec {
+            recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for HintMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.recorded_executes
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 1,
+                            is_sharded: false,
+                            was_sharded: false,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let mock_cas = HintMockCas {
+            recorded_find_missing: Arc::clone(&recorded_find_missing),
+            upload_calls: Arc::clone(&upload_calls),
+        };
+        let mock_exec = HintMockExec {
+            recorded_executes: Arc::clone(&recorded_executes),
+        };
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let state = make_daemon_state_for_test(tmp.path());
+        let mut req = make_client_test_request("1.85.0", false);
+        req.input_manifest = vec![InputFile {
+            canonical_path: "src".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: bundle_digest.clone(),
+            symlink_target: String::new(),
+        }];
+        req.crates_io_hints = vec![hint.clone()];
+
+        let mut tree_bundle_specs = HashMap::new();
+        tree_bundle_specs.insert(
+            bundle_digest.clone(),
+            TreeBundleSpec {
+                root: pkg.clone(),
+                exclusions,
+                max_bytes: 1024 * 1024,
+                byte_len: packed.bytes.len() as u64,
+            },
+        );
+        let input_blob_paths = HashMap::new();
+        let action_key = compute_action_key(&req);
+
+        let outcome = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req,
+            &action_key,
+            &input_blob_paths,
+            &tree_bundle_specs,
+            None,
+            None,
+        )
+        .await;
+        match outcome {
+            RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
+            RemotePipelineOutcome::Fallback { reason, .. } => panic!("unexpected fallback: {reason}"),
+        }
+
+        let find_reqs = recorded_find_missing.lock().unwrap();
+        assert_eq!(find_reqs.len(), 1);
+        assert_eq!(find_reqs[0].digests, vec![bundle_digest.clone()]);
+        assert_eq!(find_reqs[0].crates_io_hints, vec![hint.clone()]);
+        assert_eq!(upload_calls.load(Ordering::SeqCst), 0);
+
+        let exec_reqs = recorded_executes.lock().unwrap();
+        assert_eq!(exec_reqs.len(), 1);
+        assert!(
+            exec_reqs[0].inline_inputs.is_empty(),
+            "hinted tiny TreeBundle must not be inlined"
+        );
+        assert_eq!(exec_reqs[0].crates_io_hints, vec![hint]);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster_capabilities_propagates_supports_crates_io_fetch() {
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, GetActionResultResponse,
+            WorkerSummary,
+        };
+        use std::sync::atomic::AtomicBool;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct CapsExec {
+            supports_tree_bundles: Arc<AtomicBool>,
+            supports_crates_io_fetch: Arc<AtomicBool>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for CapsExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![WorkerSummary {
+                        worker_id: "w-1".to_string(),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 8,
+                        active_jobs: 0,
+                        toolchains: Vec::new(),
+                        glibc_version: None,
+                        speed_score: 1.0,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 1.0,
+                        supports_tree_bundles: self.supports_tree_bundles.load(Ordering::Acquire),
+                    }],
+                    cluster_cores: 8,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: self.supports_crates_io_fetch.load(Ordering::Acquire),
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let supports_tree_bundles = Arc::new(AtomicBool::new(true));
+        let supports_crates_io_fetch = Arc::new(AtomicBool::new(true));
+        let mock_exec = CapsExec {
+            supports_tree_bundles: Arc::clone(&supports_tree_bundles),
+            supports_crates_io_fetch: Arc::clone(&supports_crates_io_fetch),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+        let caps1 = client.cluster_capabilities(&coord_url).await.unwrap();
+        assert_eq!(
+            caps1,
+            ClusterCapabilities {
+                has_tree_bundle_worker: true,
+                supports_crates_io_fetch: true,
+            }
+        );
+        assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
+
+        supports_crates_io_fetch.store(false, Ordering::Release);
+        supports_tree_bundles.store(false, Ordering::Release);
+        client.invalidate_cluster_status(&coord_url).await.unwrap();
+
+        let caps2 = client.cluster_capabilities(&coord_url).await.unwrap();
+        assert_eq!(
+            caps2,
+            ClusterCapabilities {
+                has_tree_bundle_worker: false,
+                supports_crates_io_fetch: false,
+            }
+        );
+        assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
+
+        accept_task.abort();
         server_task.abort();
     }
 }
