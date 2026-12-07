@@ -21,6 +21,29 @@ use crate::proto::{
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
+pub(crate) const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
+const MAX_SESSION_ID_LEN: usize = 128;
+
+#[derive(Debug)]
+struct ActiveSessionLease {
+    expires_at: Instant,
+    digests: HashSet<String>,
+}
+
+#[derive(Debug)]
+struct PinnedSessionBlob {
+    _guard: crate::cas::PinGuard,
+    size_bytes: u64,
+    ref_count: usize,
+}
+
+#[derive(Debug, Default)]
+struct SessionLeaseInner {
+    sessions: HashMap<String, ActiveSessionLease>,
+    pinned_blobs: HashMap<String, PinnedSessionBlob>,
+    total_pinned_bytes: u64,
+    last_cap_warn: Option<Instant>,
+}
 
 #[derive(Debug)]
 pub enum JobEvent {
@@ -164,6 +187,7 @@ pub struct CoordinatorState {
     pub config: CoordinatorConfig,
     pub crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
     inner: Mutex<RegistryInner>,
+    session_leases: Mutex<SessionLeaseInner>,
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
     next_session_id: AtomicU64,
@@ -207,6 +231,7 @@ impl CoordinatorState {
             config,
             crates_io_fetcher,
             inner: Mutex::new(RegistryInner::default()),
+            session_leases: Mutex::new(SessionLeaseInner::default()),
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
@@ -996,6 +1021,235 @@ impl CoordinatorState {
             action_cache_misses: self.cache_misses(),
             supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
         })
+    }
+
+    pub fn renew_session_lease(&self, session_id: &str, now: Instant) -> Result<u64, &'static str> {
+        if session_id.is_empty()
+            || session_id.len() > MAX_SESSION_ID_LEN
+            || session_id.chars().any(|c| c.is_ascii_control())
+        {
+            return Err("invalid session_id");
+        }
+        let ttl_secs = self.config.session_lease_ttl_secs.max(1);
+        let expires_at = now + Duration::from_secs(ttl_secs);
+        let mut leases = self
+            .session_leases
+            .lock()
+            .expect("session leases mutex poisoned");
+        match leases.sessions.entry(session_id.to_string()) {
+            Entry::Occupied(mut occ) => {
+                occ.get_mut().expires_at = expires_at;
+            }
+            Entry::Vacant(vac) => {
+                vac.insert(ActiveSessionLease {
+                    expires_at,
+                    digests: HashSet::new(),
+                });
+            }
+        }
+        Ok(ttl_secs)
+    }
+
+    pub fn release_session_lease(&self, session_id: &str) -> bool {
+        let mut freed_guards: Vec<PinnedSessionBlob> = Vec::new();
+        let existed = {
+            let mut leases = self
+                .session_leases
+                .lock()
+                .expect("session leases mutex poisoned");
+            if let Some(removed) = leases.sessions.remove(session_id) {
+                release_session_digests_locked(&mut leases, removed.digests, &mut freed_guards);
+                true
+            } else {
+                false
+            }
+        };
+        let had_freed = !freed_guards.is_empty();
+        // Drop PinGuards outside the session_leases mutex before triggering CAS eviction.
+        drop(freed_guards);
+        if had_freed {
+            self.cas.evict_if_needed();
+        }
+        existed
+    }
+
+    pub fn expire_stale_session_leases(&self, now: Instant) -> usize {
+        let mut freed_guards: Vec<PinnedSessionBlob> = Vec::new();
+        let expired_count = {
+            let mut leases = self
+                .session_leases
+                .lock()
+                .expect("session leases mutex poisoned");
+            let expired_ids: Vec<String> = leases
+                .sessions
+                .iter()
+                .filter(|(_, lease)| lease.expires_at <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let count = expired_ids.len();
+            for id in expired_ids {
+                if let Some(removed) = leases.sessions.remove(&id) {
+                    release_session_digests_locked(
+                        &mut leases,
+                        removed.digests,
+                        &mut freed_guards,
+                    );
+                }
+            }
+            count
+        };
+        let had_freed = !freed_guards.is_empty();
+        drop(freed_guards);
+        if had_freed {
+            self.cas.evict_if_needed();
+        }
+        expired_count
+    }
+
+    pub fn pin_digests_for_session<'a, I>(&self, session_id: &str, digests: I)
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        if session_id.is_empty() {
+            return;
+        }
+        let cas_max_bytes = self.cas.max_bytes();
+        let max_pin_bytes = ((cas_max_bytes as f64) * self.config.session_lease_max_fraction)
+            .clamp(0.0, cas_max_bytes as f64) as u64;
+        if max_pin_bytes == 0 {
+            return;
+        }
+
+        let mut unique_digests: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for d in digests {
+            if !d.is_empty() && seen.insert(d) {
+                unique_digests.push(d.to_string());
+            }
+        }
+        if unique_digests.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        let need_pin = {
+            let mut leases = self
+                .session_leases
+                .lock()
+                .expect("session leases mutex poisoned");
+            let leases = &mut *leases;
+            let Some(lease) = leases.sessions.get_mut(session_id) else {
+                return;
+            };
+            if lease.expires_at <= now {
+                return;
+            }
+            let mut need_pin = Vec::new();
+            for d in unique_digests {
+                if lease.digests.contains(&d) {
+                    continue;
+                }
+                if let Some(existing) = leases.pinned_blobs.get_mut(&d) {
+                    existing.ref_count += 1;
+                    lease.digests.insert(d);
+                } else {
+                    need_pin.push(d);
+                }
+            }
+            need_pin
+        };
+
+        let mut unused_guards: Vec<crate::cas::PinGuard> = Vec::new();
+        for d in need_pin {
+            let Ok((guard, size_bytes)) = self
+                .cas
+                .pin_with_size(&crate::cas::CasBlobKey::new(&d, false), CAS_PIN_GRACE)
+            else {
+                continue;
+            };
+            let check_now = Instant::now();
+            let should_break = {
+                let mut leases_guard = self
+                    .session_leases
+                    .lock()
+                    .expect("session leases mutex poisoned");
+                let leases = &mut *leases_guard;
+                if let Some(lease) = leases.sessions.get_mut(session_id)
+                    && lease.expires_at > check_now
+                {
+                    if lease.digests.contains(&d) {
+                        unused_guards.push(guard);
+                    } else if let Some(existing) = leases.pinned_blobs.get_mut(&d) {
+                        existing.ref_count += 1;
+                        lease.digests.insert(d);
+                        unused_guards.push(guard);
+                    } else if leases.total_pinned_bytes.saturating_add(size_bytes) <= max_pin_bytes
+                    {
+                        leases.pinned_blobs.insert(
+                            d.clone(),
+                            PinnedSessionBlob {
+                                _guard: guard,
+                                size_bytes,
+                                ref_count: 1,
+                            },
+                        );
+                        leases.total_pinned_bytes =
+                            leases.total_pinned_bytes.saturating_add(size_bytes);
+                        lease.digests.insert(d);
+                    } else {
+                        unused_guards.push(guard);
+                        let should_warn = leases.last_cap_warn.is_none_or(|prev| {
+                            check_now.saturating_duration_since(prev) >= Duration::from_secs(30)
+                        });
+                        if should_warn {
+                            leases.last_cap_warn = Some(check_now);
+                            tracing::warn!(
+                                session_id = %session_id,
+                                digest = %d,
+                                size_bytes,
+                                total_pinned_bytes = leases.total_pinned_bytes,
+                                max_pin_bytes,
+                                "session CAS lease pin cap reached; leaving blob with grace TTL only"
+                            );
+                        }
+                    }
+                    false
+                } else {
+                    unused_guards.push(guard);
+                    true
+                }
+            };
+            if should_break {
+                break;
+            }
+        }
+        drop(unused_guards);
+    }
+
+    pub fn session_lease_pinned_bytes(&self) -> u64 {
+        self.session_leases
+            .lock()
+            .expect("session leases mutex poisoned")
+            .total_pinned_bytes
+    }
+}
+
+fn release_session_digests_locked(
+    leases: &mut SessionLeaseInner,
+    digests: HashSet<String>,
+    freed_guards: &mut Vec<PinnedSessionBlob>,
+) {
+    for digest in digests {
+        if let Some(blob) = leases.pinned_blobs.get_mut(&digest) {
+            blob.ref_count = blob.ref_count.saturating_sub(1);
+            if blob.ref_count == 0
+                && let Some(removed_blob) = leases.pinned_blobs.remove(&digest)
+            {
+                leases.total_pinned_bytes =
+                    leases.total_pinned_bytes.saturating_sub(removed_blob.size_bytes);
+                freed_guards.push(removed_blob);
+            }
+        }
     }
 }
 

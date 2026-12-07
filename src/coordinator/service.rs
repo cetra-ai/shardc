@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tokio::net::TcpListener;
@@ -18,8 +18,8 @@ use crate::cas::{
 };
 use crate::config::Config;
 use crate::coordinator::state::{
-    AssignDecision, AssignedJob, AssignedShard, ClientShardsAssignment, CoordinatorState, JobEvent,
-    QueueWaiterGuard, ShardedAssignment,
+    AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
+    CoordinatorState, JobEvent, QueueWaiterGuard, ShardedAssignment,
 };
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
@@ -40,8 +40,6 @@ use crate::proto::{
     execute_shards_event, worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::is_safe_filename;
-
-const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
 
 struct TaskAbortGuard(tokio::task::JoinHandle<()>);
 
@@ -369,6 +367,14 @@ impl CasService for CasServiceImpl {
                 .await;
             missing_digests.retain(|d| !fetched.contains(d));
         }
+        if !req.session_id.is_empty() {
+            let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
+            let present = keys
+                .iter()
+                .map(|k| k.digest.as_str())
+                .filter(|d| !missing_set.contains(d));
+            self.state.pin_digests_for_session(&req.session_id, present);
+        }
         Ok(Response::new(FindMissingBlobsResponse { missing_digests }))
     }
 
@@ -381,6 +387,7 @@ impl CasService for CasServiceImpl {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("empty upload stream"))?;
+        let session_id = first.session_id.clone();
 
         CasStore::validate_digest(&first.digest)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -421,6 +428,8 @@ impl CasService for CasServiceImpl {
         let resp = blocking_handle
             .await
             .map_err(|e| Status::internal(format!("upload_blob task failed: {e}")))??;
+        self.state
+            .pin_digests_for_session(&session_id, [resp.digest.as_str()]);
         Ok(Response::new(resp))
     }
 
@@ -481,9 +490,19 @@ impl CasService for CasServiceImpl {
             }
         }
         drop(chunk_tx);
-        let uploaded = blocking_handle
+        let (uploaded, session_bindings) = blocking_handle
             .await
             .map_err(|e| Status::internal(format!("batch_upload_blobs task failed: {e}")))??;
+        let mut by_session: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (sid, digest) in &session_bindings {
+            by_session
+                .entry(sid.as_str())
+                .or_default()
+                .push(digest.as_str());
+        }
+        for (sid, digests) in by_session {
+            self.state.pin_digests_for_session(sid, digests);
+        }
         Ok(Response::new(BatchUploadBlobsResponse { uploaded }))
     }
 
@@ -534,20 +553,25 @@ impl CasService for CasServiceImpl {
 
     async fn renew_session_lease(
         &self,
-        _request: Request<RenewSessionLeaseRequest>,
+        request: Request<RenewSessionLeaseRequest>,
     ) -> Result<Response<RenewSessionLeaseResponse>, Status> {
-        Err(Status::unimplemented(
-            "session leases are not implemented yet",
-        ))
+        let req = request.into_inner();
+        let ttl_secs = self
+            .state
+            .renew_session_lease(&req.session_id, Instant::now())
+            .map_err(Status::invalid_argument)?;
+        Ok(Response::new(RenewSessionLeaseResponse { ttl_secs }))
     }
 
     async fn release_session_lease(
         &self,
-        _request: Request<ReleaseSessionLeaseRequest>,
+        request: Request<ReleaseSessionLeaseRequest>,
     ) -> Result<Response<ReleaseSessionLeaseResponse>, Status> {
-        Err(Status::unimplemented(
-            "session leases are not implemented yet",
-        ))
+        let req = request.into_inner();
+        if !req.session_id.is_empty() {
+            self.state.release_session_lease(&req.session_id);
+        }
+        Ok(Response::new(ReleaseSessionLeaseResponse {}))
     }
 }
 
@@ -641,7 +665,7 @@ impl ActiveBlobUpload {
         Ok(active)
     }
 
-    fn push_chunk(&mut self, chunk: BlobChunk) -> Result<(), Status> {
+    fn push_chunk(&mut self, mut chunk: BlobChunk) -> Result<(), Status> {
         let chunk_idx = self.chunk_idx;
         if chunk_idx > 0 && !chunk.digest.is_empty() && chunk.digest != self.expected_digest {
             return Err(Status::invalid_argument(format!(
@@ -698,6 +722,7 @@ impl ActiveBlobUpload {
             if self.hot_bytes > self.max_hot_entry {
                 self.hot_accum = None;
             } else {
+                chunk.session_id.clear();
                 acc.push(chunk);
             }
         }
@@ -743,25 +768,45 @@ fn upload_blob_blocking(
     active.commit(&hot_cache)
 }
 
+type BatchUploadOutput = (Vec<UploadBlobResponse>, Vec<(String, String)>);
+
 fn batch_upload_blobs_blocking(
     cas: Arc<CasStore>,
     hot_cache: Arc<HotChunkCache>,
     chunk_rx: &mut mpsc::Receiver<Option<BlobChunk>>,
-) -> Result<Vec<UploadBlobResponse>, Status> {
+) -> Result<BatchUploadOutput, Status> {
     let mut uploaded = Vec::new();
+    let mut session_bindings: Vec<(String, String)> = Vec::new();
+    let mut stream_session_id = String::new();
+    let mut current_session_id = String::new();
     let mut active: Option<ActiveBlobUpload> = None;
 
     loop {
         match chunk_rx.blocking_recv() {
             Some(Some(chunk)) => {
-                if let Some(ref mut current) = active {
-                    current.push_chunk(chunk)?;
-                } else {
+                if active.is_none() {
+                    if !chunk.session_id.is_empty() {
+                        if stream_session_id.is_empty() {
+                            stream_session_id = chunk.session_id.clone();
+                        }
+                        current_session_id = chunk.session_id.clone();
+                    } else {
+                        current_session_id = stream_session_id.clone();
+                    }
                     active = Some(ActiveBlobUpload::start(&cas, &hot_cache, chunk)?);
+                } else if let Some(ref mut current) = active {
+                    current.push_chunk(chunk)?;
                 }
                 if active.as_ref().is_some_and(ActiveBlobUpload::is_complete) {
                     let done = active.take().expect("checked above");
-                    uploaded.push(done.commit(&hot_cache)?);
+                    let resp = done.commit(&hot_cache)?;
+                    if !current_session_id.is_empty() {
+                        session_bindings.push((
+                            std::mem::take(&mut current_session_id),
+                            resp.digest.clone(),
+                        ));
+                    }
+                    uploaded.push(resp);
                 }
             }
             Some(None) => {
@@ -774,7 +819,7 @@ fn batch_upload_blobs_blocking(
         }
     }
 
-    Ok(uploaded)
+    Ok((uploaded, session_bindings))
 }
 
 fn validate_input_manifest(manifest: &[InputFile]) -> Result<(), Status> {
@@ -853,6 +898,16 @@ fn validate_input_manifest(manifest: &[InputFile]) -> Result<(), Status> {
     }
 
     Ok(())
+}
+
+fn manifest_blob_digests(manifest: &[InputFile]) -> impl Iterator<Item = &str> {
+    manifest.iter().filter_map(|entry| {
+        matches!(
+            InputKind::try_from(entry.kind),
+            Ok(InputKind::Regular | InputKind::TreeBundle)
+        )
+        .then_some(entry.digest.as_str())
+    })
 }
 
 fn pin_manifest_inputs(
@@ -936,11 +991,17 @@ impl ExecutionService for ExecutionServiceImpl {
         .map_err(|e| Status::internal(e.to_string()))?;
 
         match hit {
-            Some((result, inline_blobs)) => Ok(Response::new(GetActionResultResponse {
-                hit: true,
-                result: Some(result),
-                inline_blobs,
-            })),
+            Some((result, inline_blobs)) => {
+                self.state.pin_digests_for_session(
+                    &req.session_id,
+                    result.outputs.iter().map(|o| o.digest.as_str()),
+                );
+                Ok(Response::new(GetActionResultResponse {
+                    hit: true,
+                    result: Some(result),
+                    inline_blobs,
+                }))
+            }
             None => Ok(Response::new(GetActionResultResponse {
                 hit: false,
                 result: None,
@@ -1097,6 +1158,10 @@ async fn run_execute_shards_task(
         }
     };
     drop(_inline_input_pins);
+    state.pin_digests_for_session(
+        &base_req.session_id,
+        manifest_blob_digests(&base_req.input_manifest),
+    );
 
     // 4. Atomically reserve M = K - 1 remote shard workers.
     let Some(ClientShardsAssignment {
@@ -1311,6 +1376,10 @@ async fn run_execute_shards_task(
                                         return;
                                     }
                                 }
+                                state.pin_digests_for_session(
+                                    &base_req.session_id,
+                                    shard_files.iter().map(|o| o.digest.as_str()),
+                                );
 
                                 let cas = Arc::clone(&state.cas);
                                 let hot_cache = Arc::clone(&state.hot_cache);
@@ -1461,6 +1530,7 @@ async fn cancel_remaining_shards(
 async fn handle_w0_terminal_event(
     state: &CoordinatorState,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    session_id: &str,
     no_cache: bool,
     omit_output_blobs: bool,
     action_key: &str,
@@ -1525,6 +1595,10 @@ async fn handle_w0_terminal_event(
                     };
                 }
             };
+            state.pin_digests_for_session(
+                session_id,
+                result.outputs.iter().map(|o| o.digest.as_str()),
+            );
 
             if !no_cache {
                 let cache_write_key = if inject_lto_off {
@@ -1831,6 +1905,7 @@ async fn run_sharded_attempt(
                                         return handle_w0_terminal_event(
                                             state,
                                             tx,
+                                            &req.session_id,
                                             req.no_cache,
                                             req.omit_output_blobs,
                                             action_key,
@@ -1926,6 +2001,7 @@ async fn run_sharded_attempt(
                 return handle_w0_terminal_event(
                     state,
                     tx,
+                    &req.session_id,
                     req.no_cache,
                     req.omit_output_blobs,
                     action_key,
@@ -1961,6 +2037,10 @@ async fn run_execute_task(
         .await
         {
             Ok(Some((cached, inline_blobs))) => {
+                state.pin_digests_for_session(
+                    &req.session_id,
+                    cached.outputs.iter().map(|o| o.digest.as_str()),
+                );
                 let _ = send_completed_event(&tx, cached, inline_blobs, 0, false).await;
                 return;
             }
@@ -2023,6 +2103,7 @@ async fn run_execute_task(
         }
     };
     drop(_inline_input_pins);
+    state.pin_digests_for_session(&req.session_id, manifest_blob_digests(&req.input_manifest));
 
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
@@ -2067,8 +2148,13 @@ async fn run_execute_task(
     let start_attempt = if attempted_sharded { 1 } else { 0 };
 
     'attempt: for attempt in start_attempt..2 {
+        let effective_queue_wait_ms = if req.prefer_remote_queue && req.local_idle_slots == 0 {
+            state.config.bwob_queue_wait_ms.max(state.config.queue_wait_ms)
+        } else {
+            state.config.queue_wait_ms
+        };
         let queue_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(state.config.queue_wait_ms);
+            tokio::time::Instant::now() + Duration::from_millis(effective_queue_wait_ms);
 
         let mut waiter: Option<QueueWaiterGuard> = None;
         let assigned = loop {
@@ -2340,6 +2426,8 @@ async fn run_execute_task(
                         }
                     }
 
+                    state.pin_digests_for_session(&req.session_id, [meta.digest.as_str()]);
+
                     let inlined_digest = (!out_inline.is_empty()).then(|| meta.digest.clone());
                     if !send_execute_event_with_blobs(
                         &tx,
@@ -2415,6 +2503,10 @@ async fn run_execute_task(
 
                         match verify_and_pin_outputs(&state.cas, &result.outputs) {
                             Ok(_output_pins) => {
+                                state.pin_digests_for_session(
+                                    &req.session_id,
+                                    result.outputs.iter().map(|o| o.digest.as_str()),
+                                );
                                 if !req.no_cache
                                     && let Err(e) = state.action_cache.put(&action_key, &result)
                                 {
@@ -2695,9 +2787,14 @@ pub async fn serve_coordinator_on_listener(
         interval.tick().await;
         loop {
             interval.tick().await;
-            let evicted = reaper_state.expire_stale_workers(std::time::Instant::now());
+            let now = Instant::now();
+            let evicted = reaper_state.expire_stale_workers(now);
             if !evicted.is_empty() {
                 tracing::warn!(?evicted, "evicted workers with expired heartbeat leases");
+            }
+            let expired_leases = reaper_state.expire_stale_session_leases(now);
+            if expired_leases > 0 {
+                tracing::debug!(expired_leases, "expired stale client CAS session leases");
             }
         }
     }));
@@ -6718,5 +6815,282 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 3);
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn session_lease_pins_protect_from_eviction_and_release_or_expire_frees_them() {
+        let coord = spawn_test_coordinator().await;
+        let mut cas = cas_client(coord.channel.clone());
+
+        // Invalid session IDs are rejected with InvalidArgument.
+        for bad in ["", &"x".repeat(129), "bad\nsession"] {
+            let err = cas
+                .renew_session_lease(RenewSessionLeaseRequest {
+                    session_id: bad.to_string(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), Code::InvalidArgument);
+        }
+
+        // Establish sess-a.
+        let renew = cas
+            .renew_session_lease(RenewSessionLeaseRequest {
+                session_id: "sess-a".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(renew.ttl_secs, coord.state.config.session_lease_ttl_secs);
+
+        // Upload blob1 with session_id; verify HotChunkCache strips session_id.
+        let data1 = vec![0x41u8; 4096];
+        let digest1 = blake3::hash(&data1).to_hex().to_string();
+        let mut chunks1 = encode_blob_chunks(&digest1, &data1).unwrap();
+        chunks1[0].session_id = "sess-a".to_string();
+        let up1 = cas
+            .upload_blob(tokio_stream::iter(chunks1))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(up1.digest, digest1);
+        if let Some(hot_chunks) = coord.state.hot_cache.get(&digest1) {
+            assert!(hot_chunks.iter().all(|c| c.session_id.is_empty()));
+        }
+
+        // Put blob2 directly in CAS and pin it for sess-a via FindMissingBlobs.
+        let data2 = vec![0x42u8; 2048];
+        let digest2 = coord
+            .state
+            .cas
+            .put_bytes(None, false, &data2, Duration::from_secs(1))
+            .unwrap();
+        let fmb = cas
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![digest2.clone()],
+                crates_io_hints: Vec::new(),
+                session_id: "sess-a".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(fmb.missing_digests.is_empty());
+        assert_eq!(
+            coord.state.session_lease_pinned_bytes(),
+            (data1.len() + data2.len()) as u64
+        );
+
+        // Advancing past CAS_PIN_GRACE must NOT evict session-pinned blobs.
+        let past_grace = std::time::Instant::now() + Duration::from_secs(120);
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 0);
+        assert_eq!(coord.state.cas.stats().blob_count, 2);
+
+        // ReleaseSessionLease frees pins so eviction reclaims both blobs.
+        cas.release_session_lease(ReleaseSessionLeaseRequest {
+            session_id: "sess-a".to_string(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(coord.state.session_lease_pinned_bytes(), 0);
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 2);
+        assert_eq!(coord.state.cas.stats().blob_count, 0);
+
+        // Establish sess-b, upload blob3, confirm protection, then expire sess-b.
+        cas.renew_session_lease(RenewSessionLeaseRequest {
+            session_id: "sess-b".to_string(),
+        })
+        .await
+        .unwrap();
+        let data3 = vec![0x43u8; 1024];
+        let digest3 = blake3::hash(&data3).to_hex().to_string();
+        let mut chunks3 = encode_blob_chunks(&digest3, &data3).unwrap();
+        chunks3[0].session_id = "sess-b".to_string();
+        cas.upload_blob(tokio_stream::iter(chunks3))
+            .await
+            .unwrap();
+        assert_eq!(
+            coord.state.session_lease_pinned_bytes(),
+            data3.len() as u64
+        );
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 0);
+
+        let future = std::time::Instant::now()
+            + Duration::from_secs(coord.state.config.session_lease_ttl_secs + 10);
+        assert_eq!(coord.state.expire_stale_session_leases(future), 1);
+        assert_eq!(coord.state.session_lease_pinned_bytes(), 0);
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 1);
+        assert_eq!(coord.state.cas.stats().blob_count, 0);
+    }
+
+    #[tokio::test]
+    async fn session_lease_respects_max_fraction_cap_without_deadlock() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.cas_max_bytes = 2000;
+            cfg.coordinator.session_lease_max_fraction = 0.50; // 1000-byte session cap
+        })
+        .await;
+        let mut cas = cas_client(coord.channel.clone());
+
+        cas.renew_session_lease(RenewSessionLeaseRequest {
+            session_id: "sess-1".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // First 700-byte blob fits within 1000-byte cap.
+        let data1 = vec![0x11u8; 700];
+        let digest1 = blake3::hash(&data1).to_hex().to_string();
+        let mut chunks1 = encode_blob_chunks(&digest1, &data1).unwrap();
+        chunks1[0].session_id = "sess-1".to_string();
+        cas.upload_blob(tokio_stream::iter(chunks1))
+            .await
+            .unwrap();
+        assert_eq!(coord.state.session_lease_pinned_bytes(), 700);
+
+        // Second 700-byte blob exceeds 1000-byte cap: upload still succeeds without deadlock,
+        // and session_lease_pinned_bytes remains 700.
+        let data2 = vec![0x22u8; 700];
+        let digest2 = blake3::hash(&data2).to_hex().to_string();
+        let mut chunks2 = encode_blob_chunks(&digest2, &data2).unwrap();
+        chunks2[0].session_id = "sess-1".to_string();
+        cas.upload_blob(tokio_stream::iter(chunks2))
+            .await
+            .unwrap();
+        assert_eq!(coord.state.session_lease_pinned_bytes(), 700);
+
+        // Second session referencing already-pinned digest1 bumps refcount without double counting.
+        cas.renew_session_lease(RenewSessionLeaseRequest {
+            session_id: "sess-2".to_string(),
+        })
+        .await
+        .unwrap();
+        let fmb = cas
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![digest1.clone()],
+                crates_io_hints: Vec::new(),
+                session_id: "sess-2".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(fmb.missing_digests.is_empty());
+        assert_eq!(coord.state.session_lease_pinned_bytes(), 700);
+
+        // Releasing sess-1 keeps digest1 pinned via sess-2; unpinned digest2 is evictable.
+        cas.release_session_lease(ReleaseSessionLeaseRequest {
+            session_id: "sess-1".to_string(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(coord.state.session_lease_pinned_bytes(), 700);
+
+        let past_grace = std::time::Instant::now() + Duration::from_secs(120);
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 1);
+        assert!(
+            coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&digest1, false))
+        );
+        assert!(
+            !coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&digest2, false))
+        );
+
+        // Releasing sess-2 drops the final refcount and allows digest1 eviction.
+        cas.release_session_lease(ReleaseSessionLeaseRequest {
+            session_id: "sess-2".to_string(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(coord.state.session_lease_pinned_bytes(), 0);
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 1);
+        assert_eq!(coord.state.cas.stats().blob_count, 0);
+    }
+
+    #[tokio::test]
+    async fn prefer_remote_queue_uses_extended_bwob_queue_wait_ms() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.queue_wait_ms = 50;
+            cfg.coordinator.bwob_queue_wait_ms = 600;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+        let (w_tx, mut w_rx) = connect_mock_worker(coord.channel.clone(), "w-bwob", None).await;
+
+        // Hold the single worker slot with j1.
+        let mut s_hold1 = exec
+            .execute(make_rs_request(&coord, b"pub fn hold1() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j1 = match w_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob for j1, got {other:?}"),
+        };
+
+        // Without prefer_remote_queue, local_idle_slots=0 times out at ~queue_wait_ms (50ms).
+        let mut req_short = make_rs_request(&coord, b"pub fn short_wait() {}", true);
+        req_short.local_idle_slots = 0;
+        req_short.prefer_remote_queue = false;
+        let started_short = std::time::Instant::now();
+        let mut s_short = exec.execute(req_short).await.unwrap().into_inner();
+        match recv_terminal_event(&mut s_short).await {
+            execute_event::Event::UnavailableReason(_) => {}
+            other => panic!("expected UnavailableReason at ~50ms, got {other:?}"),
+        }
+        assert!(
+            started_short.elapsed() < Duration::from_millis(350),
+            "prefer_remote_queue=false should time out near 50ms, took {:?}",
+            started_short.elapsed()
+        );
+
+        // Drain j1 cleanly before starting the second 200ms hold.
+        send_success_completion(&coord, &w_tx, j1).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_hold1).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        // Hold the single worker slot with j2 for 200ms (> 50ms, < 600ms).
+        let mut s_hold2 = exec
+            .execute(make_rs_request(&coord, b"pub fn hold2() {}", true))
+            .await
+            .unwrap()
+            .into_inner();
+        let j2 = match w_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob for j2, got {other:?}"),
+        };
+
+        let mut req_prefer = make_rs_request(&coord, b"pub fn long_wait() {}", true);
+        req_prefer.local_idle_slots = 0;
+        req_prefer.prefer_remote_queue = true;
+        let mut s_prefer = exec.execute(req_prefer).await.unwrap().into_inner();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        send_success_completion(&coord, &w_tx, j2).await;
+        assert!(matches!(
+            recv_terminal_event(&mut s_hold2).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        let j_prefer = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob for req_prefer, got {other:?}"),
+        };
+        send_success_completion(&coord, &w_tx, j_prefer).await;
+        match recv_terminal_event(&mut s_prefer).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed for prefer_remote_queue=true, got {other:?}"),
+        }
     }
 }
