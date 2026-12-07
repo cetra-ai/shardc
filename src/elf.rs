@@ -33,11 +33,19 @@ enum Endian {
 }
 
 impl Endian {
-    fn read_u16(self, data: &[u8], offset: usize) -> Result<u16, ElfError> {
-        let bytes: [u8; 2] = data
-            .get(offset..offset + 2)
+    fn read_bytes<const N: usize>(
+        data: &[u8],
+        offset: usize,
+        label: &'static str,
+    ) -> Result<[u8; N], ElfError> {
+        let end = offset.checked_add(N).ok_or(ElfError::OutOfBounds(label))?;
+        data.get(offset..end)
             .and_then(|s| s.try_into().ok())
-            .ok_or(ElfError::OutOfBounds("u16"))?;
+            .ok_or(ElfError::OutOfBounds(label))
+    }
+
+    fn read_u16(self, data: &[u8], offset: usize) -> Result<u16, ElfError> {
+        let bytes = Self::read_bytes::<2>(data, offset, "u16")?;
         Ok(match self {
             Self::Little => u16::from_le_bytes(bytes),
             Self::Big => u16::from_be_bytes(bytes),
@@ -45,10 +53,7 @@ impl Endian {
     }
 
     fn read_u32(self, data: &[u8], offset: usize) -> Result<u32, ElfError> {
-        let bytes: [u8; 4] = data
-            .get(offset..offset + 4)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(ElfError::OutOfBounds("u32"))?;
+        let bytes = Self::read_bytes::<4>(data, offset, "u32")?;
         Ok(match self {
             Self::Little => u32::from_le_bytes(bytes),
             Self::Big => u32::from_be_bytes(bytes),
@@ -56,10 +61,7 @@ impl Endian {
     }
 
     fn read_i32(self, data: &[u8], offset: usize) -> Result<i32, ElfError> {
-        let bytes: [u8; 4] = data
-            .get(offset..offset + 4)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(ElfError::OutOfBounds("i32"))?;
+        let bytes = Self::read_bytes::<4>(data, offset, "i32")?;
         Ok(match self {
             Self::Little => i32::from_le_bytes(bytes),
             Self::Big => i32::from_be_bytes(bytes),
@@ -67,10 +69,7 @@ impl Endian {
     }
 
     fn read_u64(self, data: &[u8], offset: usize) -> Result<u64, ElfError> {
-        let bytes: [u8; 8] = data
-            .get(offset..offset + 8)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(ElfError::OutOfBounds("u64"))?;
+        let bytes = Self::read_bytes::<8>(data, offset, "u64")?;
         Ok(match self {
             Self::Little => u64::from_le_bytes(bytes),
             Self::Big => u64::from_be_bytes(bytes),
@@ -78,10 +77,7 @@ impl Endian {
     }
 
     fn read_i64(self, data: &[u8], offset: usize) -> Result<i64, ElfError> {
-        let bytes: [u8; 8] = data
-            .get(offset..offset + 8)
-            .and_then(|s| s.try_into().ok())
-            .ok_or(ElfError::OutOfBounds("i64"))?;
+        let bytes = Self::read_bytes::<8>(data, offset, "i64")?;
         Ok(match self {
             Self::Little => i64::from_le_bytes(bytes),
             Self::Big => i64::from_be_bytes(bytes),
@@ -299,7 +295,7 @@ fn map_vaddr_to_offset(loads: &[PtLoad], vaddr: u64, data_len: usize) -> Result<
 
 /// Strict Milestone 6c standard OS runtime `DT_NEEDED` allowlist:
 /// exact match on `"libc.so.6" | "libm.so.6" | "libmvec.so.1" | "libdl.so.2" | "libpthread.so.0" | "librt.so.1" | "libutil.so.1" | "libgcc_s.so.1"`,
-/// OR dynamic loader `"ld-linux-"` prefix containing `".so."` with no `'/'`.
+/// OR dynamic loader `"ld-linux-<arch>.so.<ver>"` with non-empty `<arch>` and `<ver>` and no `'/'`.
 pub fn is_allowed_native_dt_needed(name: &str) -> bool {
     matches!(
         name,
@@ -311,7 +307,11 @@ pub fn is_allowed_native_dt_needed(name: &str) -> bool {
             | "librt.so.1"
             | "libutil.so.1"
             | "libgcc_s.so.1"
-    ) || (name.starts_with("ld-linux-") && name.contains(".so.") && !name.contains('/'))
+    ) || (name
+        .strip_prefix("ld-linux-")
+        .and_then(|r| r.split_once(".so."))
+        .is_some_and(|(arch, ver)| !arch.is_empty() && !ver.is_empty())
+        && !name.contains('/'))
 }
 
 /// Parses `DT_NEEDED` from `data` and returns any entries NOT in `is_allowed_native_dt_needed`.
@@ -523,6 +523,7 @@ mod tests {
             build_synthetic_elf64(Endian::Little, &libs, true),
             build_synthetic_elf64(Endian::Big, &libs, true),
             build_synthetic_elf32(Endian::Little, &libs),
+            build_synthetic_elf32(Endian::Big, &libs),
         ] {
             assert!(is_elf_bytes(&data));
             assert_eq!(parse_dt_needed(&data).unwrap(), expected);
@@ -545,6 +546,9 @@ mod tests {
         assert!(is_allowed_native_dt_needed("ld-linux-aarch64.so.1"));
         assert!(!is_allowed_native_dt_needed("/lib64/ld-linux-x86-64.so.2"));
         assert!(!is_allowed_native_dt_needed("ld-linux-x86-64/foo.so.2"));
+        assert!(!is_allowed_native_dt_needed("ld-linux-.so."));
+        assert!(!is_allowed_native_dt_needed("ld-linux-.so.2"));
+        assert!(!is_allowed_native_dt_needed("ld-linux-x86-64.so."));
         assert!(!is_allowed_native_dt_needed("libssl.so.3"));
 
         // Static ELF (no PT_DYNAMIC) returns Ok(vec![]).
@@ -574,6 +578,16 @@ mod tests {
         let mut bad_load = build_synthetic_elf64(Endian::Little, &libs, true);
         put_u64(&mut bad_load, 64 + 8, 0x10_0000, Endian::Little);
         assert!(parse_dt_needed(&bad_load).is_err());
+
+        // Offset overflow in Endian::read_* returns OutOfBounds cleanly instead of panicking.
+        assert!(matches!(
+            Endian::Little.read_u16(b"abcd", usize::MAX),
+            Err(ElfError::OutOfBounds("u16"))
+        ));
+        assert!(matches!(
+            Endian::Big.read_u64(b"abcdefgh", usize::MAX - 3),
+            Err(ElfError::OutOfBounds("u64"))
+        ));
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

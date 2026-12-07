@@ -599,7 +599,7 @@ pub fn should_fallback_on_compile_error(
     let mut has_missing_file_indicator = false;
 
     for text in &texts {
-        // 1. Loader / ABI errors
+        // 1. Loader / ABI / linker errors
         if text.contains("dlopen")
             || text.contains("GLIBC_")
             || text.contains("GLIBCXX_")
@@ -607,6 +607,9 @@ pub fn should_fallback_on_compile_error(
             || text
                 .lines()
                 .any(|line| line.contains("version ") && line.contains(" not found"))
+            || text
+                .lines()
+                .any(|line| line.contains("linking with ") && line.contains("failed"))
         {
             return true;
         }
@@ -1054,6 +1057,55 @@ mod tests {
         assert!(!should_fallback_on_compile_error(
             b"note: stray ` backtick; error: environment variable `OTHER_UNSET` not defined at compile time",
             Some(&crate_dir),
+            workspace_dir,
+            &env,
+        ));
+    }
+
+    #[test]
+    fn compile_error_fallback_matches_linking_with_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace_dir = dir.path();
+        let env = HashMap::new();
+
+        // Plain stderr linker failure
+        assert!(should_fallback_on_compile_error(
+            b"error: linking with `cc` failed: exit status: 1\n  |\n  = note: /usr/bin/ld: cannot find -lfoo\n",
+            Some(workspace_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // JSON rendered stderr linker failure
+        let linker_json = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "linking with `cc` failed: exit status: 1",
+            "rendered": "error: linking with `cc` failed: exit status: 1\n  |\n  = note: ld error\n",
+        });
+        assert!(should_fallback_on_compile_error(
+            &serde_json::to_vec(&linker_json).unwrap(),
+            Some(workspace_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // Cross-line unrelated text must NOT match
+        assert!(!should_fallback_on_compile_error(
+            b"note: linking with care\nerror: something else failed\n",
+            Some(workspace_dir),
+            workspace_dir,
+            &env,
+        ));
+
+        // Normal Rust type error must NOT match
+        let type_err_json = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "mismatched types",
+            "rendered": "error[E0308]: mismatched types\n --> src/lib.rs:1:1\n",
+        });
+        assert!(!should_fallback_on_compile_error(
+            &serde_json::to_vec(&type_err_json).unwrap(),
+            Some(workspace_dir),
             workspace_dir,
             &env,
         ));
