@@ -57,6 +57,41 @@ const TREE_BUNDLE_BYTE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const TREE_BUNDLE_BYTE_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_UPLOAD_BLOBS: usize = 64;
 const MAX_BATCH_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IN_MEMORY_BLOB_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_IN_MEMORY_BLOB_CACHE_ENTRIES: usize = 512;
+
+#[derive(Debug, Default)]
+struct InMemoryBlobCache {
+    entries: HashMap<String, Arc<Vec<u8>>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl InMemoryBlobCache {
+    fn get(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
+        self.entries.get(digest).cloned()
+    }
+
+    fn insert(&mut self, digest: String, bytes: Arc<Vec<u8>>) {
+        if self.entries.contains_key(&digest) {
+            return;
+        }
+        let byte_len = bytes.len();
+        while self.entries.len() >= MAX_IN_MEMORY_BLOB_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(byte_len) > MAX_IN_MEMORY_BLOB_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.order.push_back(digest.clone());
+        self.entries.insert(digest, bytes);
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PackedTreeMeta {
@@ -72,6 +107,12 @@ pub struct CachedBaseSysrootMeta {
     pub digest: String,
     pub byte_len: u64,
     pub metadata: crate::client::sysroot::SysrootMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum InTargetNativeStubMeta {
+    Stub { filename: String, digest: String },
+    Symlink { filename: String, target: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -168,6 +209,17 @@ pub enum DaemonRequest {
     GetBaseSysroot {
         target_triple: String,
     },
+    BuildAugmentedSysroot {
+        target_triple: String,
+        external_search_dirs: Vec<PathBuf>,
+        in_target_native_dirs: Vec<PathBuf>,
+        libs: Vec<crate::client::sysroot::ExternalLibRequest>,
+        allow_external_dylibs: bool,
+        max_external_static_bytes: u64,
+    },
+    CollectInTargetNativeStubs {
+        dir: PathBuf,
+    },
     Shutdown,
 }
 
@@ -227,6 +279,8 @@ pub enum RemoteDaemonOutcomeWire {
         reason: String,
         #[serde(default)]
         retry_without_tree_bundles: bool,
+        #[serde(default)]
+        missing_native_libs: Vec<String>,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -298,6 +352,12 @@ pub enum DaemonResponse {
     ClusterStatusInvalidated,
     PackedTreeBundle { result: Option<PackedTreeMeta> },
     BaseSysroot { result: Option<CachedBaseSysrootMeta> },
+    AugmentedSysroot {
+        result: Result<CachedBaseSysrootMeta, String>,
+    },
+    InTargetNativeStubs {
+        result: Result<Vec<InTargetNativeStubMeta>, String>,
+    },
     ShutdownAck,
     Error { message: String },
 }
@@ -333,6 +393,7 @@ pub enum RemoteDaemonOutcome {
     Fallback {
         reason: String,
         retry_without_tree_bundles: bool,
+        missing_native_libs: Vec<String>,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -934,8 +995,10 @@ struct DaemonState {
     session_lease_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     session_lease_in_flight: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     next_session_seq: AtomicU64,
-    base_sysroots: Mutex<HashMap<String, Option<CachedBaseSysrootMeta>>>,
+    base_sysroots: Mutex<HashMap<String, Option<Arc<crate::client::sysroot::BaseSysrootCacheData>>>>,
     base_sysroot_bytes: std::sync::RwLock<HashMap<String, Arc<Vec<u8>>>>,
+    elf_stub_cache: Arc<std::sync::Mutex<crate::client::sysroot::ElfStubCache>>,
+    in_memory_blobs: std::sync::RwLock<InMemoryBlobCache>,
 }
 
 impl DaemonState {
@@ -1322,32 +1385,28 @@ impl DaemonState {
         })
     }
 
-    async fn get_or_build_base_sysroot(
+    async fn get_or_build_base_sysroot_data(
         &self,
         target_triple: &str,
-    ) -> Option<CachedBaseSysrootMeta> {
+    ) -> Option<Arc<crate::client::sysroot::BaseSysrootCacheData>> {
         let mut guard = self.base_sysroots.lock().await;
         if let Some(cached) = guard.get(target_triple) {
             return cached.clone();
         }
         let target = target_triple.to_string();
         let built = tokio::task::spawn_blocking(move || {
-            crate::client::sysroot::build_client_base_sysroot(&target)
+            crate::client::sysroot::build_client_base_sysroot_with_data(&target)
         })
         .await;
         let cached = match built {
-            Ok(Ok(bundle)) => {
-                let bytes = Arc::new(bundle.bytes);
+            Ok(Ok(data)) => {
+                let bytes = Arc::new(data.bundle.bytes.clone());
                 let mut bytes_guard = self
                     .base_sysroot_bytes
                     .write()
                     .unwrap_or_else(|p| p.into_inner());
-                bytes_guard.insert(bundle.digest.clone(), bytes);
-                Some(CachedBaseSysrootMeta {
-                    digest: bundle.digest,
-                    byte_len: bundle.byte_len,
-                    metadata: bundle.metadata,
-                })
+                bytes_guard.insert(data.bundle.digest.clone(), bytes);
+                Some(Arc::new(data))
             }
             Ok(Err(err)) => {
                 tracing::debug!(
@@ -1370,12 +1429,35 @@ impl DaemonState {
         cached
     }
 
+    async fn get_or_build_base_sysroot(
+        &self,
+        target_triple: &str,
+    ) -> Option<CachedBaseSysrootMeta> {
+        self.get_or_build_base_sysroot_data(target_triple)
+            .await
+            .map(|data| CachedBaseSysrootMeta {
+                digest: data.bundle.digest.clone(),
+                byte_len: data.bundle.byte_len,
+                metadata: data.bundle.metadata.clone(),
+            })
+    }
+
     fn get_base_sysroot_bytes(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
         self.base_sysroot_bytes
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(digest)
             .cloned()
+    }
+
+    fn get_in_memory_blob_bytes(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
+        if let Some(bytes) = self.get_base_sysroot_bytes(digest) {
+            return Some(bytes);
+        }
+        self.in_memory_blobs
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(digest)
     }
 
     fn invalidate_cluster_status(&self, coordinator_url: &str) {
@@ -1621,6 +1703,10 @@ pub async fn run_daemon_with_shutdown(
         next_session_seq: AtomicU64::new(1),
         base_sysroots: Mutex::new(HashMap::new()),
         base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+        elf_stub_cache: Arc::new(std::sync::Mutex::new(
+            crate::client::sysroot::ElfStubCache::new(),
+        )),
+        in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
     });
 
     let tick_interval = idle_timeout
@@ -2100,11 +2186,13 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 SelectOutcome::Finished(RemotePipelineOutcome::Fallback {
                     reason,
                     retry_without_tree_bundles,
+                    missing_native_libs,
                 }) => {
                     let resp = DaemonResponse::ExecuteRemoteResult {
                         outcome: RemoteDaemonOutcomeWire::Fallback {
                             reason,
                             retry_without_tree_bundles,
+                            missing_native_libs,
                         },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
@@ -2425,6 +2513,103 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             write_json_frame(&mut write_half, &DaemonResponse::BaseSysroot { result }).await?;
         }
 
+        DaemonRequest::BuildAugmentedSysroot {
+            target_triple,
+            external_search_dirs,
+            in_target_native_dirs,
+            libs,
+            allow_external_dylibs,
+            max_external_static_bytes,
+        } => {
+            let result = match state.get_or_build_base_sysroot_data(&target_triple).await {
+                None => Err("client base sysroot unavailable".to_string()),
+                Some(base_data) => {
+                    let stub_cache = Arc::clone(&state.elf_stub_cache);
+                    match tokio::task::spawn_blocking(move || {
+                        let req = crate::client::sysroot::AugmentedSysrootRequest {
+                            external_search_dirs: &external_search_dirs,
+                            in_target_native_dirs: &in_target_native_dirs,
+                            libs: &libs,
+                            allow_external_dylibs,
+                            max_external_static_bytes,
+                        };
+                        let mut guard = stub_cache.lock().unwrap_or_else(|p| p.into_inner());
+                        crate::client::sysroot::build_augmented_sysroot(
+                            &base_data,
+                            &req,
+                            &mut guard,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .await
+                    {
+                        Ok(Ok(bundle)) => {
+                            if state.get_base_sysroot_bytes(&bundle.digest).is_none() {
+                                let mut blobs = state
+                                    .in_memory_blobs
+                                    .write()
+                                    .unwrap_or_else(|p| p.into_inner());
+                                blobs.insert(bundle.digest.clone(), Arc::new(bundle.bytes));
+                            }
+                            Ok(CachedBaseSysrootMeta {
+                                digest: bundle.digest,
+                                byte_len: bundle.byte_len,
+                                metadata: bundle.metadata,
+                            })
+                        }
+                        Ok(Err(msg)) => Err(msg),
+                        Err(err) => Err(format!("augmented sysroot build task failed: {err}")),
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &DaemonResponse::AugmentedSysroot { result }).await?;
+        }
+
+        DaemonRequest::CollectInTargetNativeStubs { dir } => {
+            let stub_cache = Arc::clone(&state.elf_stub_cache);
+            let result = match tokio::task::spawn_blocking(move || {
+                let mut guard = stub_cache.lock().unwrap_or_else(|p| p.into_inner());
+                crate::client::sysroot::collect_in_target_native_so_entries(&dir, &mut guard)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            {
+                Ok(Ok(entries)) => {
+                    let mut metas = Vec::with_capacity(entries.len());
+                    let mut blobs = state
+                        .in_memory_blobs
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for entry in entries {
+                        match entry {
+                            crate::client::sysroot::InTargetNativeEntry::StubBytes {
+                                filename,
+                                digest,
+                                bytes,
+                            } => {
+                                blobs.insert(digest.clone(), Arc::new(bytes));
+                                metas.push(InTargetNativeStubMeta::Stub { filename, digest });
+                            }
+                            crate::client::sysroot::InTargetNativeEntry::Symlink {
+                                filename,
+                                target,
+                            } => {
+                                metas.push(InTargetNativeStubMeta::Symlink { filename, target });
+                            }
+                        }
+                    }
+                    Ok(metas)
+                }
+                Ok(Err(msg)) => Err(msg),
+                Err(err) => Err(format!("collect in-target native stubs task failed: {err}")),
+            };
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::InTargetNativeStubs { result },
+            )
+            .await?;
+        }
+
         DaemonRequest::Shutdown => {
             let ct = Arc::clone(&state.crate_times);
             let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
@@ -2475,6 +2660,7 @@ enum RemotePipelineOutcome {
     Fallback {
         reason: String,
         retry_without_tree_bundles: bool,
+        missing_native_libs: Vec<String>,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
@@ -2663,7 +2849,7 @@ fn collect_unique_input_sources(
             let source = if entry.kind == InputKind::TreeBundle as i32 {
                 if let Some(spec) = tree_bundle_specs.get(&entry.digest).cloned() {
                     InputSource::Bundle(spec)
-                } else if let Some(bytes) = state.get_base_sysroot_bytes(&entry.digest) {
+                } else if let Some(bytes) = state.get_in_memory_blob_bytes(&entry.digest) {
                     InputSource::InMemory(bytes)
                 } else {
                     return Err(format!(
@@ -2673,6 +2859,8 @@ fn collect_unique_input_sources(
                 }
             } else if let Some(path) = input_blob_paths.get(&entry.digest).cloned() {
                 InputSource::File(path)
+            } else if let Some(bytes) = state.get_in_memory_blob_bytes(&entry.digest) {
+                InputSource::InMemory(bytes)
             } else if stub_input_paths.contains_key(&entry.digest) {
                 InputSource::Stub
             } else {
@@ -2688,6 +2876,7 @@ fn collect_unique_input_sources(
 }
 
 fn find_missing_stub_inputs(
+    state: &DaemonState,
     missing: &[String],
     input_blob_paths: &HashMap<String, PathBuf>,
     tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
@@ -2697,6 +2886,7 @@ fn find_missing_stub_inputs(
     for digest in missing {
         if !input_blob_paths.contains_key(digest)
             && !tree_bundle_specs.contains_key(digest)
+            && state.get_in_memory_blob_bytes(digest).is_none()
             && let Some(path) = stub_input_paths.get(digest)
         {
             by_digest
@@ -2747,6 +2937,7 @@ async fn execute_remote_pipeline(
             return RemotePipelineOutcome::Fallback {
                 reason: format!("coordinator connect failed: {err:#}"),
                 retry_without_tree_bundles: false,
+                missing_native_libs: Vec::new(),
             };
         }
     };
@@ -2776,6 +2967,7 @@ async fn execute_remote_pipeline(
             return RemotePipelineOutcome::Fallback {
                 reason,
                 retry_without_tree_bundles: false,
+                missing_native_libs: Vec::new(),
             };
         }
     };
@@ -2805,12 +2997,14 @@ async fn execute_remote_pipeline(
                 return RemotePipelineOutcome::Fallback {
                     reason,
                     retry_without_tree_bundles: false,
+                    missing_native_libs: Vec::new(),
                 };
             }
             Err(err) => {
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("classify_inline_inputs task failed: {err}"),
                     retry_without_tree_bundles: false,
+                    missing_native_libs: Vec::new(),
                 };
             }
         }
@@ -2830,12 +3024,14 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason,
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
                 Err(err) => {
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("read_inline_inputs task failed: {err}"),
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
             }
@@ -2875,6 +3071,7 @@ async fn execute_remote_pipeline(
                                         "action cache inline blob verification failed: {err:#}"
                                     ),
                                     retry_without_tree_bundles: false,
+                                    missing_native_libs: Vec::new(),
                                 };
                             }
                         };
@@ -2917,6 +3114,7 @@ async fn execute_remote_pipeline(
                                         "action cache output download failed: {status}"
                                     ),
                                     retry_without_tree_bundles: false,
+                                    missing_native_libs: Vec::new(),
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
@@ -2925,6 +3123,7 @@ async fn execute_remote_pipeline(
                                         "action cache output verification failed: {err:#}"
                                     ),
                                     retry_without_tree_bundles: false,
+                                    missing_native_libs: Vec::new(),
                                 };
                             }
                         }
@@ -2937,6 +3136,7 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("GetActionResult failed: {status}"),
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
             }
@@ -2955,12 +3155,14 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason,
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
                 Err(err) => {
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("read_inline_inputs task failed: {err}"),
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
             }
@@ -2989,11 +3191,13 @@ async fn execute_remote_pipeline(
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("FindMissingBlobs failed: {status}"),
                     retry_without_tree_bundles: false,
+                    missing_native_libs: Vec::new(),
                 };
             }
         };
 
         let missing_stubs = find_missing_stub_inputs(
+            state,
             &missing,
             input_blob_paths,
             tree_bundle_specs,
@@ -3032,12 +3236,14 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("UploadBlob failed: {status}"),
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
                 UploadError::Other(reason) => {
                     return RemotePipelineOutcome::Fallback {
                         reason,
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
             }
@@ -3059,6 +3265,7 @@ async fn execute_remote_pipeline(
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("Execute RPC failed: {status}"),
                     retry_without_tree_bundles,
+                    missing_native_libs: Vec::new(),
                 };
             }
         };
@@ -3079,6 +3286,7 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("Execute stream error: {status}"),
                         retry_without_tree_bundles,
+                        missing_native_libs: Vec::new(),
                     };
                 }
             };
@@ -3209,6 +3417,7 @@ async fn execute_remote_pipeline(
                 Some(execute_event::Event::MissingBlobs(missing)) => {
                     state.forget_remote_digests(coordinator_url, &missing.digests);
                     let missing_stubs = find_missing_stub_inputs(
+                        state,
                         &missing.digests,
                         input_blob_paths,
                         tree_bundle_specs,
@@ -3228,6 +3437,7 @@ async fn execute_remote_pipeline(
                                 reason: "remote linked_glibc incompatible with client glibc"
                                     .into(),
                                 retry_without_tree_bundles: false,
+                                missing_native_libs: Vec::new(),
                             };
                         }
                         let mut preloaded = match verify_inline_blobs(ev.inline_blobs) {
@@ -3238,6 +3448,7 @@ async fn execute_remote_pipeline(
                                         "executed inline blob verification failed: {err:#}"
                                     ),
                                     retry_without_tree_bundles: false,
+                                    missing_native_libs: Vec::new(),
                                 };
                             }
                         };
@@ -3273,6 +3484,7 @@ async fn execute_remote_pipeline(
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output {digest} missing from CAS"),
                                     retry_without_tree_bundles: false,
+                                    missing_native_libs: Vec::new(),
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
@@ -3280,6 +3492,7 @@ async fn execute_remote_pipeline(
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output download failed: {status}"),
                                     retry_without_tree_bundles: false,
+                                    missing_native_libs: Vec::new(),
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
@@ -3288,6 +3501,7 @@ async fn execute_remote_pipeline(
                                         "executed output verification failed: {err:#}"
                                     ),
                                     retry_without_tree_bundles: false,
+                                    missing_native_libs: Vec::new(),
                                 };
                             }
                         }
@@ -3308,6 +3522,7 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator advised TryLocal: {reason}"),
                         retry_without_tree_bundles: false,
+                        missing_native_libs: Vec::new(),
                     };
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
@@ -3317,6 +3532,7 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator unavailable: {reason}"),
                         retry_without_tree_bundles,
+                        missing_native_libs: Vec::new(),
                     };
                 }
                 Some(execute_event::Event::LinkFallback(fb)) => {
@@ -3324,6 +3540,7 @@ async fn execute_remote_pipeline(
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("remote link fallback: {}", fb.reason),
                         retry_without_tree_bundles: false,
+                        missing_native_libs: fb.missing_native_libs,
                     };
                 }
                 None => {}
@@ -3351,12 +3568,14 @@ async fn execute_remote_pipeline(
                         return RemotePipelineOutcome::Fallback {
                             reason: format!("retry UploadBlob failed: {status}"),
                             retry_without_tree_bundles: false,
+                            missing_native_libs: Vec::new(),
                         };
                     }
                     UploadError::Other(reason) => {
                         return RemotePipelineOutcome::Fallback {
                             reason,
                             retry_without_tree_bundles: false,
+                            missing_native_libs: Vec::new(),
                         };
                     }
                 }
@@ -3376,12 +3595,14 @@ async fn execute_remote_pipeline(
         return RemotePipelineOutcome::Fallback {
             reason: "Execute stream ended without completion".to_string(),
             retry_without_tree_bundles: false,
+            missing_native_libs: Vec::new(),
         };
     }
 
     RemotePipelineOutcome::Fallback {
         reason: "Execute failed after retry".to_string(),
         retry_without_tree_bundles: false,
+        missing_native_libs: Vec::new(),
     }
 }
 
@@ -3573,6 +3794,7 @@ async fn run_execute_shards_uds(
                 Some(execute_shards_event::Event::MissingBlobs(missing)) => {
                     state.forget_remote_digests(coordinator_url, &missing.digests);
                     let missing_stubs = find_missing_stub_inputs(
+                        state,
                         &missing.digests,
                         input_blob_paths,
                         tree_bundle_specs,
@@ -3866,7 +4088,7 @@ async fn upload_missing_blobs_from_paths(
         if seen.insert(digest.clone()) {
             let source = if let Some(spec) = tree_bundle_specs.get(digest).cloned() {
                 InputSource::Bundle(spec)
-            } else if let Some(bytes) = state.get_base_sysroot_bytes(digest) {
+            } else if let Some(bytes) = state.get_in_memory_blob_bytes(digest) {
                 InputSource::InMemory(bytes)
             } else if let Some(path) = input_blob_paths.get(digest).cloned() {
                 InputSource::File(path)
@@ -5180,10 +5402,12 @@ impl DaemonClient {
                     RemoteDaemonOutcomeWire::Fallback {
                         reason,
                         retry_without_tree_bundles,
+                        missing_native_libs,
                     } => {
                         return Ok(RemoteDaemonOutcome::Fallback {
                             reason,
                             retry_without_tree_bundles,
+                            missing_native_libs,
                         });
                     }
                     RemoteDaemonOutcomeWire::MissingStubs { missing_stubs } => {
@@ -5456,6 +5680,69 @@ impl DaemonClient {
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::BaseSysroot { result } => Ok(result),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_augmented_sysroot(
+        &self,
+        target_triple: &str,
+        external_search_dirs: Vec<PathBuf>,
+        in_target_native_dirs: Vec<PathBuf>,
+        libs: Vec<crate::client::sysroot::ExternalLibRequest>,
+        allow_external_dylibs: bool,
+        max_external_static_bytes: u64,
+    ) -> anyhow::Result<Result<CachedBaseSysrootMeta, String>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::BuildAugmentedSysroot {
+                target_triple: target_triple.to_string(),
+                external_search_dirs,
+                in_target_native_dirs,
+                libs,
+                allow_external_dylibs,
+                max_external_static_bytes,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::AugmentedSysroot { result } => Ok(result),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn collect_in_target_native_stubs(
+        &self,
+        dir: &Path,
+    ) -> anyhow::Result<Result<Vec<InTargetNativeStubMeta>, String>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::CollectInTargetNativeStubs {
+                dir: dir.to_path_buf(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::InTargetNativeStubs { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -6127,6 +6414,10 @@ esac
             next_session_seq: AtomicU64::new(1),
             base_sysroots: Mutex::new(HashMap::new()),
             base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+            elf_stub_cache: Arc::new(std::sync::Mutex::new(
+                crate::client::sysroot::ElfStubCache::new(),
+            )),
+            in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -6208,6 +6499,10 @@ esac
             next_session_seq: AtomicU64::new(1),
             base_sysroots: Mutex::new(HashMap::new()),
             base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+            elf_stub_cache: Arc::new(std::sync::Mutex::new(
+                crate::client::sysroot::ElfStubCache::new(),
+            )),
+            in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -6363,6 +6658,10 @@ esac
             next_session_seq: AtomicU64::new(1),
             base_sysroots: Mutex::new(HashMap::new()),
             base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+            elf_stub_cache: Arc::new(std::sync::Mutex::new(
+                crate::client::sysroot::ElfStubCache::new(),
+            )),
+            in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -6982,6 +7281,10 @@ esac
             next_session_seq: AtomicU64::new(1),
             base_sysroots: Mutex::new(HashMap::new()),
             base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
+            elf_stub_cache: Arc::new(std::sync::Mutex::new(
+                crate::client::sysroot::ElfStubCache::new(),
+            )),
+            in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
         })
     }
 
@@ -10875,6 +11178,7 @@ esac
             RemotePipelineOutcome::Fallback {
                 reason,
                 retry_without_tree_bundles,
+                ..
             } => {
                 assert!(!retry_without_tree_bundles);
                 assert!(reason.contains("disallowed DT_NEEDED: libssl.so.3"));
@@ -11677,5 +11981,718 @@ esac
 
         accept_task.abort();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn in_memory_blob_cache_evicts_and_resolves_regular_and_bundle_inputs() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            DownloadBlobRequest, ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest,
+            FindMissingBlobsResponse, GetActionResultResponse, InputFile,
+            MAX_INLINE_INPUT_FILE_BYTES, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        // 1. Entry-count eviction and duplicate-insert no-op.
+        let mut cache = InMemoryBlobCache::default();
+        let d0 = "d-0".to_string();
+        cache.insert(d0.clone(), Arc::new(vec![1, 2, 3]));
+        cache.insert(d0.clone(), Arc::new(vec![9, 9, 9]));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.total_bytes, 3);
+        assert_eq!(cache.get(&d0).as_deref(), Some(&vec![1, 2, 3]));
+
+        for i in 1..MAX_IN_MEMORY_BLOB_CACHE_ENTRIES {
+            cache.insert(format!("d-{i}"), Arc::new(vec![i as u8]));
+        }
+        assert_eq!(cache.entries.len(), MAX_IN_MEMORY_BLOB_CACHE_ENTRIES);
+        // Inserting one more evicts the oldest entry (d-0).
+        cache.insert("d-overflow".to_string(), Arc::new(vec![42]));
+        assert_eq!(cache.entries.len(), MAX_IN_MEMORY_BLOB_CACHE_ENTRIES);
+        assert!(cache.get(&d0).is_none());
+        assert!(cache.get("d-overflow").is_some());
+
+        // 2. Byte-budget eviction (128 MiB) & single-large-blob retention when order becomes empty.
+        let mut byte_cache = InMemoryBlobCache::default();
+        let half_plus = vec![0x11u8; 65 * 1024 * 1024];
+        byte_cache.insert("big-1".to_string(), Arc::new(half_plus.clone()));
+        assert_eq!(byte_cache.entries.len(), 1);
+        byte_cache.insert("big-2".to_string(), Arc::new(half_plus));
+        assert_eq!(byte_cache.entries.len(), 1);
+        assert!(byte_cache.get("big-1").is_none());
+        assert!(byte_cache.get("big-2").is_some());
+
+        let single_oversize = vec![0x22u8; MAX_IN_MEMORY_BLOB_CACHE_BYTES + 1024];
+        byte_cache.insert("single-over".to_string(), Arc::new(single_oversize));
+        assert_eq!(byte_cache.entries.len(), 1);
+        assert!(byte_cache.get("big-2").is_none());
+        assert!(byte_cache.get("single-over").is_some());
+        drop(byte_cache);
+
+        // 3. DaemonState::in_memory_blobs resolves both TreeBundle and Regular inputs and
+        //    never gets misclassified as a missing MRSTUB01 stub.
+        #[derive(Clone)]
+        struct CaptureCas {
+            uploaded: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for CaptureCas {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: request.into_inner().digests,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut data = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() && !chunk.digest.is_empty() {
+                        digest = chunk.digest.clone();
+                    }
+                    let piece = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                    data.extend_from_slice(&piece);
+                }
+                let committed_bytes = data.len() as u64;
+                self.uploaded.lock().unwrap().insert(digest.clone(), data);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes,
+                }))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        struct UnusedExec;
+        #[tonic::async_trait]
+        impl ExecutionService for UnusedExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let uploaded = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mock_cas = CaptureCas {
+            uploaded: Arc::clone(&uploaded),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(UnusedExec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let reg_bytes = vec![0x33u8; MAX_INLINE_INPUT_FILE_BYTES + 64];
+        let reg_digest = blake3::hash(&reg_bytes).to_hex().to_string();
+        let bundle_bytes = b"augmented-sysroot-tree-bundle".to_vec();
+        let bundle_digest = blake3::hash(&bundle_bytes).to_hex().to_string();
+        {
+            let mut blobs = state.in_memory_blobs.write().unwrap();
+            blobs.insert(reg_digest.clone(), Arc::new(reg_bytes.clone()));
+            blobs.insert(bundle_digest.clone(), Arc::new(bundle_bytes.clone()));
+        }
+
+        let manifest = vec![
+            InputFile {
+                canonical_path: "native/0/libfoo.so".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: reg_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: bundle_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+        let empty_paths = HashMap::new();
+        let empty_specs = HashMap::new();
+        let mut stub_paths = HashMap::new();
+        stub_paths.insert(reg_digest.clone(), dir.path().join("shadowed-stub"));
+
+        let missing_stubs = find_missing_stub_inputs(
+            &state,
+            std::slice::from_ref(&reg_digest),
+            &empty_paths,
+            &empty_specs,
+            &stub_paths,
+        );
+        assert!(
+            missing_stubs.is_empty(),
+            "in_memory_blobs digest must never be flagged as missing stub"
+        );
+
+        let resolved = collect_unique_input_sources(
+            &state,
+            &coord_url,
+            &manifest,
+            &empty_paths,
+            &empty_specs,
+            &stub_paths,
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+        let tree_cache = Arc::clone(&state.tree_cache);
+        for (d, src) in &resolved {
+            let bytes = resolve_input_bytes_blocking(d, src, &tree_cache).unwrap();
+            if d == &reg_digest {
+                assert_eq!(bytes, reg_bytes);
+            } else {
+                assert_eq!(bytes, bundle_bytes);
+            }
+        }
+
+        upload_missing_blobs_from_paths(
+            &state,
+            &coord_url,
+            1,
+            &cas_client,
+            &empty_paths,
+            &empty_specs,
+            &[reg_digest.clone(), bundle_digest.clone()],
+            "",
+        )
+        .await
+        .unwrap_or_else(|e| match e {
+            UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+            UploadError::Other(s) => panic!("unexpected upload error: {s}"),
+        });
+        let uploaded_guard = uploaded.lock().unwrap();
+        assert_eq!(uploaded_guard.get(&reg_digest), Some(&reg_bytes));
+        assert_eq!(uploaded_guard.get(&bundle_digest), Some(&bundle_bytes));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fallback_wire_roundtrips_missing_native_libs_with_default() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            DownloadBlobRequest, ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest,
+            FindMissingBlobsResponse, GetActionResultResponse, LinkFallbackEvent,
+            UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        // 1. Serde roundtrip with missing_native_libs populated.
+        let wire = DaemonResponse::ExecuteRemoteResult {
+            outcome: RemoteDaemonOutcomeWire::Fallback {
+                reason: "missing native lib".to_string(),
+                retry_without_tree_bundles: false,
+                missing_native_libs: vec!["ssl".to_string(), ":libcrypto.so.3".to_string()],
+            },
+        };
+        let json = serde_json::to_vec(&wire).unwrap();
+        let decoded: DaemonResponse = serde_json::from_slice(&json).unwrap();
+        match decoded {
+            DaemonResponse::ExecuteRemoteResult {
+                outcome:
+                    RemoteDaemonOutcomeWire::Fallback {
+                        reason,
+                        retry_without_tree_bundles,
+                        missing_native_libs,
+                    },
+            } => {
+                assert_eq!(reason, "missing native lib");
+                assert!(!retry_without_tree_bundles);
+                assert_eq!(missing_native_libs, vec!["ssl", ":libcrypto.so.3"]);
+            }
+            other => panic!("unexpected decoded wire: {other:?}"),
+        }
+
+        // 2. Legacy wire JSON omitting missing_native_libs defaults to empty Vec.
+        let legacy_json = br#"{"ExecuteRemoteResult":{"outcome":{"Fallback":{"reason":"legacy","retry_without_tree_bundles":true}}}}"#;
+        let legacy_decoded: DaemonResponse = serde_json::from_slice(legacy_json).unwrap();
+        match legacy_decoded {
+            DaemonResponse::ExecuteRemoteResult {
+                outcome:
+                    RemoteDaemonOutcomeWire::Fallback {
+                        reason,
+                        retry_without_tree_bundles,
+                        missing_native_libs,
+                    },
+            } => {
+                assert_eq!(reason, "legacy");
+                assert!(retry_without_tree_bundles);
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("unexpected legacy wire: {other:?}"),
+        }
+
+        // 3. End-to-end LinkFallback -> RemotePipelineOutcome::Fallback -> DaemonClient::execute_remote.
+        struct LinkFallbackCas;
+        #[tonic::async_trait]
+        impl CasService for LinkFallbackCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest: String::new(),
+                    committed_bytes: 0,
+                }))
+            }
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        struct LinkFallbackExec;
+        #[tonic::async_trait]
+        impl ExecutionService for LinkFallbackExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+            type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::LinkFallback(LinkFallbackEvent {
+                                reason: "cannot find -lextreact".to_string(),
+                                missing_native_libs: vec!["extreact".to_string()],
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 0,
+                            is_sharded: false,
+                            was_sharded: false,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+            type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(LinkFallbackCas))
+                .add_service(ExecutionServiceServer::new(LinkFallbackExec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+        let req = make_client_test_request("1.99.1", false);
+        let empty_paths = HashMap::new();
+        let out = client
+            .execute_remote(&coord_url, &req, &empty_paths, false)
+            .await
+            .unwrap();
+        match out {
+            RemoteDaemonOutcome::Fallback {
+                reason,
+                retry_without_tree_bundles,
+                missing_native_libs,
+            } => {
+                assert!(reason.contains("cannot find -lextreact"));
+                assert!(!retry_without_tree_bundles);
+                assert_eq!(missing_native_libs, vec!["extreact"]);
+            }
+            other => panic!("expected Fallback, got {other:?}"),
+        }
+
+        accept_task.abort();
+        server_task.abort();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn daemon_build_augmented_sysroot_and_collect_in_target_stubs() {
+        use crate::client::sysroot::{ExternalLibKind, ExternalLibRequest};
+        use crate::proto::InputFile;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ext_dir = dir.path().join("ext");
+        let in_target_dir = dir.path().join("in_target");
+        let build_dir = dir.path().join("build");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&in_target_dir).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+
+        let ext_c = build_dir.join("ext.c");
+        std::fs::write(&ext_c, "int ext_rpc_fn(void) { return 7; }\n").unwrap();
+        let ext_so_1 = ext_dir.join("libextrpc.so.1");
+        let st = std::process::Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-O2",
+                "-Wl,-soname,libextrpc.so.1",
+            ])
+            .arg(&ext_c)
+            .arg("-o")
+            .arg(&ext_so_1)
+            .status()
+            .expect("compile libextrpc.so.1");
+        assert!(st.success());
+        std::os::unix::fs::symlink("libextrpc.so.1", ext_dir.join("libextrpc.so")).unwrap();
+
+        let intarget_so_1 = in_target_dir.join("libintargetrpc.so.1");
+        let st = std::process::Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-O2",
+                "-Wl,-soname,libintargetrpc.so.1",
+            ])
+            .arg(&ext_c)
+            .arg("-o")
+            .arg(&intarget_so_1)
+            .status()
+            .expect("compile libintargetrpc.so.1");
+        assert!(st.success());
+        std::os::unix::fs::symlink(
+            "libintargetrpc.so.1",
+            in_target_dir.join("libintargetrpc.so"),
+        )
+        .unwrap();
+
+        let vv = std::process::Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .expect("rustc -vV");
+        assert!(vv.status.success());
+        let (_, _, _, host_triple, _) =
+            crate::worker::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
+                .expect("parse rustc -vV");
+
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+
+        // 1. Invalid target returns Err("client base sysroot unavailable").
+        let bad_res = client
+            .build_augmented_sysroot("../bad", vec![], vec![], vec![], true, 1024)
+            .await
+            .unwrap();
+        assert_eq!(bad_res, Err("client base sysroot unavailable".to_string()));
+
+        // 2. Empty libs hits fast path: matches base sysroot and does NOT duplicate into in_memory_blobs.
+        let base_meta = client
+            .get_base_sysroot(&host_triple)
+            .await
+            .unwrap()
+            .expect("base sysroot");
+        let empty_aug = client
+            .build_augmented_sysroot(&host_triple, vec![], vec![], vec![], true, 1024 * 1024)
+            .await
+            .unwrap()
+            .expect("empty augmented sysroot");
+        assert_eq!(empty_aug, base_meta);
+        assert!(
+            state
+                .in_memory_blobs
+                .read()
+                .unwrap()
+                .get(&base_meta.digest)
+                .is_none()
+        );
+
+        // 3. Disallowed dylib for proc-macro returns Err.
+        let disallowed = client
+            .build_augmented_sysroot(
+                &host_triple,
+                vec![ext_dir.clone()],
+                vec![],
+                vec![ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "extrpc".to_string(),
+                    verbatim: false,
+                }],
+                false,
+                1024 * 1024,
+            )
+            .await
+            .unwrap();
+        assert!(
+            disallowed
+                .as_ref()
+                .is_err_and(|e| e.contains("disallowed")),
+            "expected disallowed dylib error, got {disallowed:?}"
+        );
+
+        // 4. Allowed external dylib builds augmented sysroot and stores bundle in in_memory_blobs.
+        let aug_meta = client
+            .build_augmented_sysroot(
+                &host_triple,
+                vec![ext_dir.clone()],
+                vec![],
+                vec![ExternalLibRequest {
+                    kind: ExternalLibKind::Dylib,
+                    name: "extrpc".to_string(),
+                    verbatim: false,
+                }],
+                true,
+                1024 * 1024,
+            )
+            .await
+            .unwrap()
+            .expect("augmented sysroot");
+        assert_eq!(aug_meta.metadata.ext_dirs, vec!["ext/0".to_string()]);
+        assert_ne!(aug_meta.digest, base_meta.digest);
+        assert!(state.get_base_sysroot_bytes(&aug_meta.digest).is_none());
+        let aug_bytes = state
+            .get_in_memory_blob_bytes(&aug_meta.digest)
+            .expect("augmented sysroot stored in in_memory_blobs");
+        assert_eq!(aug_bytes.len() as u64, aug_meta.byte_len);
+
+        // 5. CollectInTargetNativeStubs stores stub bytes in in_memory_blobs and returns Stub + Symlink metas.
+        let stub_metas = client
+            .collect_in_target_native_stubs(&in_target_dir)
+            .await
+            .unwrap()
+            .expect("collect in-target stubs");
+        let mut stub_digest = None;
+        let mut saw_symlink = false;
+        for meta in &stub_metas {
+            match meta {
+                InTargetNativeStubMeta::Stub { filename, digest } => {
+                    assert_eq!(filename, "libintargetrpc.so.1");
+                    assert!(state.get_in_memory_blob_bytes(digest).is_some());
+                    stub_digest = Some(digest.clone());
+                }
+                InTargetNativeStubMeta::Symlink { filename, target } => {
+                    assert_eq!(filename, "libintargetrpc.so");
+                    assert_eq!(target, "libintargetrpc.so.1");
+                    saw_symlink = true;
+                }
+            }
+        }
+        let stub_digest = stub_digest.expect("expected Stub meta");
+        assert!(saw_symlink, "expected Symlink meta");
+
+        // 6. Both TreeBundle (augmented sysroot) and Regular (in-target stub) resolve via collect_unique_input_sources.
+        let manifest = vec![
+            InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: aug_meta.digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "native/0/libintargetrpc.so.1".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: stub_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+        let empty_paths = HashMap::new();
+        let empty_specs = HashMap::new();
+        let resolved = collect_unique_input_sources(
+            &state,
+            "http://unused:50051",
+            &manifest,
+            &empty_paths,
+            &empty_specs,
+            &empty_paths,
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+
+        accept_task.abort();
     }
 }

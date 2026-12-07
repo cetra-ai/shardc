@@ -2841,6 +2841,7 @@ fn try_finalize_remote(
         Ok(RemoteDaemonOutcome::Fallback {
             reason,
             retry_without_tree_bundles,
+            ..
         }) => {
             tracing::debug!(
                 %reason,
