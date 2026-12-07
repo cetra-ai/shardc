@@ -278,6 +278,8 @@ pub enum DaemonResponse {
         supported: bool,
         #[serde(default)]
         supports_crates_io_fetch: bool,
+        #[serde(default)]
+        has_native_linking_worker: bool,
     },
     ClusterStatusInvalidated,
     PackedTreeBundle { result: Option<PackedTreeMeta> },
@@ -548,6 +550,7 @@ const CLUSTER_HOSTS_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 pub struct ClusterCapabilities {
     pub has_tree_bundle_worker: bool,
     pub supports_crates_io_fetch: bool,
+    pub has_native_linking_worker: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -558,6 +561,7 @@ struct ClusterHostSnapshot {
     min_worker_rtt_ms: u64,
     has_tree_bundle_worker: bool,
     supports_crates_io_fetch: bool,
+    has_native_linking_worker: bool,
 }
 
 impl ClusterHostSnapshot {
@@ -566,9 +570,13 @@ impl ClusterHostSnapshot {
         let mut has_unprobed_auto_install = false;
         let mut min_rtt: Option<f64> = None;
         let mut has_tree_bundle_worker = false;
+        let mut has_native_linking_worker = false;
         for w in &status.workers {
             if w.supports_tree_bundles {
                 has_tree_bundle_worker = true;
+            }
+            if w.supports_native_linking {
+                has_native_linking_worker = true;
             }
             if w.toolchains.is_empty() && w.auto_install_toolchains {
                 has_unprobed_auto_install = true;
@@ -589,6 +597,7 @@ impl ClusterHostSnapshot {
             min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
             has_tree_bundle_worker,
             supports_crates_io_fetch: status.supports_crates_io_fetch,
+            has_native_linking_worker,
         }
     }
 
@@ -1279,6 +1288,7 @@ impl DaemonState {
                 .map(|snap| ClusterCapabilities {
                     has_tree_bundle_worker: snap.has_tree_bundle_worker,
                     supports_crates_io_fetch: snap.supports_crates_io_fetch,
+                    has_native_linking_worker: snap.has_native_linking_worker,
                 })
         })
     }
@@ -2265,6 +2275,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     let caps = ClusterCapabilities {
                         has_tree_bundle_worker: snap.has_tree_bundle_worker,
                         supports_crates_io_fetch: snap.supports_crates_io_fetch,
+                        has_native_linking_worker: snap.has_native_linking_worker,
                     };
                     state.record_cluster_status(&coordinator_url, &status);
                     caps
@@ -2276,6 +2287,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 &DaemonResponse::TreeBundleWorker {
                     supported: caps.has_tree_bundle_worker,
                     supports_crates_io_fetch: caps.supports_crates_io_fetch,
+                    has_native_linking_worker: caps.has_native_linking_worker,
                 },
             )
             .await?;
@@ -2600,6 +2612,18 @@ fn find_missing_stub_inputs(
     by_digest.into_iter().collect()
 }
 
+/// Verifies client-side that an ActionResult's `linked_glibc` is compatible with the
+/// request's `max_worker_glibc` when `link_mode == LinkMode::WorkerNativeLibc`.
+fn linked_glibc_compatible_for_request(req: &ExecuteRequest, result: &ActionResult) -> bool {
+    if req.link_mode != crate::proto::LinkMode::WorkerNativeLibc as i32 {
+        return true;
+    }
+    matches!(
+        (result.linked_glibc, req.max_worker_glibc),
+        (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_pipeline(
     state: &DaemonState,
@@ -2722,7 +2746,13 @@ async fn execute_remote_pipeline(
                     secondary_action_key,
                     omit_output_blobs: req.omit_output_blobs,
                     session_id: session_id.clone(),
-                    max_worker_glibc: None,
+                    max_worker_glibc: if req.link_mode
+                        == crate::proto::LinkMode::WorkerNativeLibc as i32
+                    {
+                        req.max_worker_glibc
+                    } else {
+                        None
+                    },
                 })
                 .await
             {
@@ -2731,6 +2761,7 @@ async fn execute_remote_pipeline(
                     if resp.hit
                         && let Some(result) = resp.result
                         && result.exit_code == 0
+                        && linked_glibc_compatible_for_request(&req, &result)
                     {
                         let preloaded = match verify_inline_blobs(resp.inline_blobs) {
                             Ok(map) => map,
@@ -3086,6 +3117,13 @@ async fn execute_remote_pipeline(
                 Some(execute_event::Event::Completed(result)) => {
                     local_claim.take();
                     if result.exit_code == 0 {
+                        if !linked_glibc_compatible_for_request(&req, &result) {
+                            return RemotePipelineOutcome::Fallback {
+                                reason: "remote linked_glibc incompatible with client max_worker_glibc"
+                                    .into(),
+                                retry_without_tree_bundles: false,
+                            };
+                        }
                         let mut preloaded = match verify_inline_blobs(ev.inline_blobs) {
                             Ok(map) => map,
                             Err(err) => {
@@ -3168,6 +3206,7 @@ async fn execute_remote_pipeline(
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
                     let retry_without_tree_bundles = has_tree_bundles
+                        && req.link_mode == crate::proto::LinkMode::None as i32
                         && reason.to_ascii_lowercase().contains("no eligible");
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator unavailable: {reason}"),
@@ -3175,6 +3214,7 @@ async fn execute_remote_pipeline(
                     };
                 }
                 Some(execute_event::Event::LinkFallback(fb)) => {
+                    local_claim.take();
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("remote link fallback: {}", fb.reason),
                         retry_without_tree_bundles: false,
@@ -5271,9 +5311,11 @@ impl DaemonClient {
             DaemonResponse::TreeBundleWorker {
                 supported,
                 supports_crates_io_fetch,
+                has_native_linking_worker,
             } => Ok(ClusterCapabilities {
                 has_tree_bundle_worker: supported,
                 supports_crates_io_fetch,
+                has_native_linking_worker,
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -8394,6 +8436,7 @@ esac
             ClusterCapabilities {
                 has_tree_bundle_worker: true,
                 supports_crates_io_fetch: true,
+                has_native_linking_worker: false,
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -8408,6 +8451,7 @@ esac
             ClusterCapabilities {
                 has_tree_bundle_worker: false,
                 supports_crates_io_fetch: false,
+                has_native_linking_worker: false,
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -10339,6 +10383,408 @@ esac
         assert_eq!(execs[0].local_idle_slots, 0);
         assert!(!execs[1].prefer_remote_queue);
         assert!(execs[1].local_idle_slots > 0);
+
+        accept_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster_capabilities_propagates_has_native_linking_worker_and_link_fallback_falls_back() {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, GetActionResultResponse,
+            InputFile, LinkFallbackEvent, LinkMode, MAX_INLINE_INPUT_FILE_BYTES, WorkerSummary,
+        };
+        use std::sync::atomic::AtomicBool;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        enum MockExecBehavior {
+            CompletedWithGlibc(Option<GlibcVersion>),
+            LinkFallback(String),
+            Unavailable(String),
+        }
+
+        #[derive(Clone)]
+        struct NativeLinkMockExec {
+            supports_native_linking: Arc<AtomicBool>,
+            gar_hit_glibc: Arc<std::sync::Mutex<Option<GlibcVersion>>>,
+            exec_behavior: Arc<std::sync::Mutex<MockExecBehavior>>,
+            recorded_gar: Arc<std::sync::Mutex<Vec<GetActionResultRequest>>>,
+            execute_count: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for NativeLinkMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![WorkerSummary {
+                        worker_id: "w-link".to_string(),
+                        cpu_cores: 8,
+                        max_concurrent_jobs: 8,
+                        active_jobs: 0,
+                        toolchains: Vec::new(),
+                        glibc_version: Some(GlibcVersion {
+                            major: 2,
+                            minor: 35,
+                        }),
+                        speed_score: 1.0,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 1.0,
+                        supports_tree_bundles: false,
+                        supports_native_linking: self
+                            .supports_native_linking
+                            .load(Ordering::Acquire),
+                    }],
+                    cluster_cores: 8,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: false,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                self.recorded_gar.lock().unwrap().push(request.into_inner());
+                let hit_glibc = *self.gar_hit_glibc.lock().unwrap();
+                if let Some(g) = hit_glibc {
+                    Ok(tonic::Response::new(GetActionResultResponse {
+                        hit: true,
+                        result: Some(ActionResult {
+                            exit_code: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            outputs: Vec::new(),
+                            linked_glibc: Some(g),
+                        }),
+                        inline_blobs: Vec::new(),
+                    }))
+                } else {
+                    Ok(tonic::Response::new(GetActionResultResponse {
+                        hit: false,
+                        result: None,
+                        inline_blobs: Vec::new(),
+                    }))
+                }
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.execute_count.fetch_add(1, Ordering::SeqCst);
+                let behavior = self.exec_behavior.lock().unwrap().clone();
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let event = match behavior {
+                        MockExecBehavior::CompletedWithGlibc(linked_glibc) => {
+                            execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                                linked_glibc,
+                            })
+                        }
+                        MockExecBehavior::LinkFallback(reason) => {
+                            execute_event::Event::LinkFallback(LinkFallbackEvent {
+                                reason,
+                                missing_native_libs: Vec::new(),
+                            })
+                        }
+                        MockExecBehavior::Unavailable(reason) => {
+                            execute_event::Event::UnavailableReason(reason)
+                        }
+                    };
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(event),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 1,
+                            is_sharded: false,
+                            was_sharded: false,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let supports_native_linking = Arc::new(AtomicBool::new(true));
+        let gar_hit_glibc = Arc::new(std::sync::Mutex::new(None));
+        let exec_behavior = Arc::new(std::sync::Mutex::new(
+            MockExecBehavior::CompletedWithGlibc(Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            })),
+        ));
+        let recorded_gar = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let execute_count = Arc::new(AtomicUsize::new(0));
+
+        let mock_exec = NativeLinkMockExec {
+            supports_native_linking: Arc::clone(&supports_native_linking),
+            gar_hit_glibc: Arc::clone(&gar_hit_glibc),
+            exec_behavior: Arc::clone(&exec_behavior),
+            recorded_gar: Arc::clone(&recorded_gar),
+            execute_count: Arc::clone(&execute_count),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(MockCoordCas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+
+        // 1. DaemonClient::cluster_capabilities reports has_native_linking_worker == true and false.
+        let caps1 = client.cluster_capabilities(&coord_url).await.unwrap();
+        assert!(caps1.has_native_linking_worker);
+
+        supports_native_linking.store(false, Ordering::Release);
+        client.invalidate_cluster_status(&coord_url).await.unwrap();
+        let caps2 = client.cluster_capabilities(&coord_url).await.unwrap();
+        assert!(!caps2.has_native_linking_worker);
+
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let g239 = GlibcVersion {
+            major: 2,
+            minor: 39,
+        };
+
+        // 2. GetActionResult hit with linked_glibc 2.39 > max_worker_glibc 2.35 is treated as a miss
+        //    and proceeds to Execute (non-inline path via > MAX_INLINE_INPUT_FILE_BYTES input).
+        let big_bytes = vec![b'a'; MAX_INLINE_INPUT_FILE_BYTES + 64];
+        let big_digest = blake3::hash(&big_bytes).to_hex().to_string();
+        let big_path = dir.path().join("big.rlib");
+        std::fs::write(&big_path, &big_bytes).unwrap();
+        let mut input_paths = HashMap::new();
+        input_paths.insert(big_digest.clone(), big_path);
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+
+        *gar_hit_glibc.lock().unwrap() = Some(g239);
+        *exec_behavior.lock().unwrap() = MockExecBehavior::CompletedWithGlibc(Some(g235));
+
+        let mut req_gar = make_client_test_request("1.88.0", false);
+        req_gar.link_mode = LinkMode::WorkerNativeLibc as i32;
+        req_gar.max_worker_glibc = Some(g235);
+        req_gar.input_manifest = vec![InputFile {
+            canonical_path: "deps/libbig.rlib".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: big_digest.clone(),
+            symlink_target: String::new(),
+        }];
+        let key_gar = compute_action_key(&req_gar);
+        let out_gar = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req_gar,
+            &key_gar,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+        )
+        .await;
+        match out_gar {
+            RemotePipelineOutcome::Completed {
+                result,
+                from_action_cache,
+                ..
+            } => {
+                assert!(!from_action_cache);
+                assert_eq!(result.linked_glibc, Some(g235));
+            }
+            RemotePipelineOutcome::Fallback { reason, .. } => {
+                panic!("expected Completed after incompatible AC miss, got Fallback({reason})")
+            }
+            RemotePipelineOutcome::MissingStubs { .. } => {
+                panic!("expected Completed after incompatible AC miss, got MissingStubs")
+            }
+        }
+        assert_eq!(execute_count.load(Ordering::SeqCst), 1);
+        {
+            let recorded = recorded_gar.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].max_worker_glibc, Some(g235));
+        }
+
+        // 3. 1-RTT inline fast path Completed with incompatible linked_glibc 2.39 > 2.35 falls back
+        //    and drops local_claim cleanly without parking.
+        *gar_hit_glibc.lock().unwrap() = None;
+        *exec_behavior.lock().unwrap() = MockExecBehavior::CompletedWithGlibc(Some(g239));
+        let mut req_inline = make_client_test_request("1.88.0", false);
+        req_inline.link_mode = LinkMode::WorkerNativeLibc as i32;
+        req_inline.max_worker_glibc = Some(g235);
+        let key_inline = compute_action_key(&req_inline);
+        let (claim_inline, _) = state.try_claim_local_slot().unwrap();
+        let empty_paths = HashMap::new();
+        let out_inline = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req_inline,
+            &key_inline,
+            &empty_paths,
+            &empty_specs,
+            &empty_stubs,
+            Some(claim_inline),
+            None,
+        )
+        .await;
+        match out_inline {
+            RemotePipelineOutcome::Fallback {
+                retry_without_tree_bundles,
+                ..
+            } => assert!(!retry_without_tree_bundles),
+            _ => panic!("expected Fallback on incompatible 1-RTT linked_glibc"),
+        }
+        assert_eq!(state.pending_local_claims.load(Ordering::SeqCst), 0);
+        assert!(state.handoff_claims.lock().unwrap().is_empty());
+
+        // 4. ExecuteEvent::LinkFallback returns Fallback cleanly and drops local_claim without parking.
+        *exec_behavior.lock().unwrap() =
+            MockExecBehavior::LinkFallback("disallowed DT_NEEDED: libssl.so.3".to_string());
+        let mut req_fb = make_client_test_request("1.88.0", false);
+        req_fb.link_mode = LinkMode::WorkerNativeLibc as i32;
+        req_fb.max_worker_glibc = Some(g235);
+        let key_fb = compute_action_key(&req_fb);
+        let (claim_fb, _) = state.try_claim_local_slot().unwrap();
+        let out_fb = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req_fb,
+            &key_fb,
+            &empty_paths,
+            &empty_specs,
+            &empty_stubs,
+            Some(claim_fb),
+            None,
+        )
+        .await;
+        match out_fb {
+            RemotePipelineOutcome::Fallback {
+                reason,
+                retry_without_tree_bundles,
+            } => {
+                assert!(!retry_without_tree_bundles);
+                assert!(reason.contains("disallowed DT_NEEDED: libssl.so.3"));
+            }
+            _ => panic!("expected Fallback on LinkFallback"),
+        }
+        assert_eq!(state.pending_local_claims.load(Ordering::SeqCst), 0);
+        assert!(state.handoff_claims.lock().unwrap().is_empty());
+
+        // 5. UnavailableReason with tree bundles + link_mode != None does not set retry_without_tree_bundles.
+        *exec_behavior.lock().unwrap() =
+            MockExecBehavior::Unavailable("no eligible native-linking worker".to_string());
+        let tb_root = dir.path().join("tb_crate");
+        std::fs::create_dir_all(tb_root.join("src")).unwrap();
+        std::fs::write(tb_root.join("src/lib.rs"), "pub fn f() {}").unwrap();
+        let tb_exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: false,
+            excluded_abs_dirs: Vec::new(),
+        };
+        let tb_packed = pack_directory(&tb_root, &tb_exclusions, None, 1024 * 1024)
+            .unwrap()
+            .expect("tree bundle fits");
+        let mut tb_specs = HashMap::new();
+        tb_specs.insert(
+            tb_packed.digest.clone(),
+            TreeBundleSpec {
+                root: tb_root,
+                exclusions: tb_exclusions,
+                max_bytes: 1024 * 1024,
+                byte_len: tb_packed.bytes.len() as u64,
+            },
+        );
+        let mut req_unavail = make_client_test_request("1.88.0", false);
+        req_unavail.link_mode = LinkMode::WorkerNativeLibc as i32;
+        req_unavail.max_worker_glibc = Some(g235);
+        req_unavail.input_manifest = vec![InputFile {
+            canonical_path: "tb_crate".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: tb_packed.digest,
+            symlink_target: String::new(),
+        }];
+        let key_unavail = compute_action_key(&req_unavail);
+        let out_unavail = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req_unavail,
+            &key_unavail,
+            &empty_paths,
+            &tb_specs,
+            &empty_stubs,
+            None,
+            None,
+        )
+        .await;
+        match out_unavail {
+            RemotePipelineOutcome::Fallback {
+                retry_without_tree_bundles,
+                ..
+            } => assert!(!retry_without_tree_bundles),
+            _ => panic!("expected Fallback on UnavailableReason"),
+        }
 
         accept_task.abort();
         server_task.abort();
