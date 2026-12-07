@@ -191,6 +191,7 @@ mod tests {
                 size_bytes: 123,
                 is_executable: false,
             }],
+            linked_glibc: None,
         }
     }
 

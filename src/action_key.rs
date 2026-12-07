@@ -28,6 +28,55 @@ pub fn request_has_tree_bundles(req: &ExecuteRequest) -> bool {
         .any(|f| f.kind == crate::proto::InputKind::TreeBundle as i32)
 }
 
+pub fn request_link_mode(req: &ExecuteRequest) -> crate::proto::LinkMode {
+    crate::proto::LinkMode::try_from(req.link_mode).unwrap_or(crate::proto::LinkMode::None)
+}
+
+/// Returns `true` ONLY when `req.normalized_args` (before `"--"`) has NO `--test` flag AND
+/// specifies at least one `--crate-type` / `--crate-type=<csv>` item AND ALL specified crate
+/// types are `"proc-macro"` (skipping `"--"` as a `--crate-type` value, matching
+/// `analyze_cgu_sharding`). This ensures `--crate-type proc-macro --test` and
+/// `--crate-type=bin,proc-macro` are NEVER misclassified as cacheable proc-macros!
+pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool {
+    let args = &req.normalized_args;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut is_test = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test" {
+            is_test = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                for item in val.split(',').filter(|s| !s.is_empty()) {
+                    crate_types.push(item);
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            for item in val.split(',').filter(|s| !s.is_empty()) {
+                crate_types.push(item);
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    !is_test && !crate_types.is_empty() && crate_types.iter().all(|ct| *ct == "proc-macro")
+}
+
 /// Returns `true` when any manifest input is a host-loaded dynamic library
 /// (`.so` or `.dylib`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
 pub fn request_requires_host_abi(req: &ExecuteRequest) -> bool {
@@ -340,6 +389,9 @@ mod tests {
             omit_output_blobs: false,
             session_id: String::new(),
             prefer_remote_queue: false,
+            link_mode: crate::proto::LinkMode::None as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
         }
     }
 

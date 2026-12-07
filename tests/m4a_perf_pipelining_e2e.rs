@@ -358,6 +358,7 @@ impl MockWorkerHandle {
                     speed_score: opts.speed_score,
                     rtt_ms: opts.rtt_ms,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 })),
             })
             .await
@@ -542,6 +543,9 @@ fn make_rs_request(coord: &TestCoordinator, src: &[u8], no_cache: bool) -> Execu
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
+        link_mode: many_rusts::proto::LinkMode::None as i32,
+        min_worker_glibc: None,
+        max_worker_glibc: None,
     }
 }
 
@@ -591,6 +595,7 @@ async fn send_success_completion_with_duration(
                         size_bytes: 8,
                         is_executable: false,
                     }],
+                    linked_glibc: None,
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
@@ -935,6 +940,7 @@ async fn e2e_m4a_pipelined_metadata_arrives_before_completed_and_cancels_hedge()
                                 is_executable: false,
                             },
                         ],
+                        linked_glibc: None,
                     }),
                     duration_ms: 25,
                     inline_outputs: Vec::new(),
@@ -1404,6 +1410,7 @@ async fn e2e_m4a_low_speed_worker_is_not_flagged_slow_spillover_and_keeps_pipeli
                             size_bytes: rlib_len,
                             is_executable: false,
                         }],
+                        linked_glibc: None,
                     }),
                     duration_ms: 250,
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],

@@ -456,6 +456,7 @@ impl LegacyWorkerHandle {
                     speed_score,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 })),
             })
             .await

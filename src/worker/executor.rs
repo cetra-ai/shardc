@@ -763,6 +763,7 @@ impl Executor for LocalProcessExecutor {
                     stdout,
                     stderr,
                     outputs: Vec::new(),
+                    linked_glibc: None,
                 },
                 inline_outputs: Vec::new(),
             };
@@ -1028,6 +1029,7 @@ impl Executor for LocalProcessExecutor {
                 stdout,
                 stderr,
                 outputs,
+                linked_glibc: None,
             },
             inline_outputs,
         }

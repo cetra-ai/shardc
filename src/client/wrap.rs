@@ -1027,6 +1027,9 @@ async fn run_wrap_inner(
                 omit_output_blobs: bwob_enabled,
                 session_id: String::new(),
                 prefer_remote_queue,
+                link_mode: crate::proto::LinkMode::None as i32,
+                min_worker_glibc: None,
+                max_worker_glibc: None,
             };
 
             let mapping = PathMapping {
@@ -1465,6 +1468,9 @@ async fn run_wrap_inner(
         omit_output_blobs: bwob_enabled,
         session_id: String::new(),
         prefer_remote_queue,
+        link_mode: crate::proto::LinkMode::None as i32,
+        min_worker_glibc: None,
+        max_worker_glibc: None,
     };
 
     let mapping = PathMapping {
@@ -3181,6 +3187,9 @@ async fn try_client_assembler_sharding(
             omit_output_blobs: false,
             session_id: String::new(),
             prefer_remote_queue: false,
+            link_mode: crate::proto::LinkMode::None as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
         };
 
         let mapping = PathMapping {
@@ -4003,6 +4012,7 @@ async fn try_remote_execute(
                 secondary_action_key,
                 omit_output_blobs: bwob_enabled,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await?
             .into_inner();
@@ -4142,6 +4152,10 @@ async fn try_remote_execute(
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
                     tracing::warn!(%reason, "coordinator unavailable for job");
+                    return Ok(RemoteExecuteOutcome::Fallback);
+                }
+                Some(execute_event::Event::LinkFallback(fb)) => {
+                    tracing::warn!(reason = %fb.reason, "remote link fallback");
                     return Ok(RemoteExecuteOutcome::Fallback);
                 }
                 None => {}
@@ -5198,6 +5212,7 @@ mod tests {
                     is_executable: false,
                 },
             ],
+            linked_glibc: None,
         };
         let mapping = PathMapping {
             src_root: proj_dir.path().to_path_buf(),
@@ -5320,6 +5335,7 @@ mod tests {
                     last_heartbeat_ms_ago: 250,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -5333,6 +5349,7 @@ mod tests {
                     last_heartbeat_ms_ago: 1500,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 },
             ],
             cluster_cores: 12,
@@ -5369,6 +5386,7 @@ mod tests {
                 last_heartbeat_ms_ago: 120,
                 rtt_ms: 191.0,
                 supports_tree_bundles: false,
+                supports_native_linking: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -5683,6 +5701,7 @@ mod tests {
                     last_heartbeat_ms_ago: 100,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -5704,6 +5723,7 @@ mod tests {
                     last_heartbeat_ms_ago: 200,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 },
             ],
             cluster_cores: 24,
@@ -5747,6 +5767,7 @@ mod tests {
                     last_heartbeat_ms_ago: 50,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -5771,6 +5792,7 @@ mod tests {
                     last_heartbeat_ms_ago: 50,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -5792,6 +5814,7 @@ mod tests {
                     last_heartbeat_ms_ago: 50,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 },
             ],
             cluster_cores: 28,
@@ -5983,6 +6006,7 @@ mod tests {
                         last_heartbeat_ms_ago: 0,
                         rtt_ms: 0.0,
                         supports_tree_bundles: idx == 0,
+                        supports_native_linking: false,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -6031,6 +6055,7 @@ mod tests {
                                 stdout: b"ok-legacy\n".to_vec(),
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
+                                linked_glibc: None,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -6356,6 +6381,7 @@ mod tests {
                     is_executable: false,
                 },
             ],
+            linked_glibc: None,
         };
 
         let mapping = PathMapping {

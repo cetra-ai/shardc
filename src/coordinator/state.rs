@@ -1001,6 +1001,7 @@ impl CoordinatorState {
                         .unwrap_or(u64::MAX),
                     rtt_ms: w.last_rtt_ms,
                     supports_tree_bundles: w.supports_tree_bundles,
+                    supports_native_linking: false,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -1479,6 +1480,9 @@ mod tests {
             omit_output_blobs: false,
             session_id: String::new(),
             prefer_remote_queue: false,
+            link_mode: crate::proto::LinkMode::None as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
         }
     }
 
@@ -1505,6 +1509,7 @@ mod tests {
                 speed_score,
                 rtt_ms: 0.0,
                 supports_tree_bundles: false,
+                supports_native_linking: false,
             },
             tx,
             shutdown_tx,
@@ -1549,6 +1554,7 @@ mod tests {
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     outputs: Vec::new(),
+                    linked_glibc: None,
                 },
                 inline_outputs: Vec::new(),
                 duration_ms: 1200,
@@ -1888,6 +1894,7 @@ mod tests {
                 speed_score: 10.0,
                 rtt_ms: 0.0,
                 supports_tree_bundles,
+                supports_native_linking: false,
             },
             tx,
             shutdown_tx,

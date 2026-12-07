@@ -343,6 +343,7 @@ impl MockWorkerHandle {
                     speed_score: opts.speed_score,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 })),
             })
             .await
@@ -528,6 +529,9 @@ fn make_rs_request(
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
+        link_mode: many_rusts::proto::LinkMode::None as i32,
+        min_worker_glibc: None,
+        max_worker_glibc: None,
     }
 }
 
@@ -576,6 +580,7 @@ async fn send_success_completion(
                         size_bytes: 8,
                         is_executable: false,
                     }],
+                    linked_glibc: None,
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
@@ -921,6 +926,7 @@ async fn e2e_worker_disconnect_and_execution_error_retry_failover() {
                     stdout: Vec::new(),
                     stderr: b"error[E0308]: mismatched types".to_vec(),
                     outputs: Vec::new(),
+                    linked_glibc: None,
                 }),
                 duration_ms: 4,
                 inline_outputs: Vec::new(),
@@ -1496,6 +1502,7 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
                         size_bytes: pre_rlib_bytes.len() as u64,
                         is_executable: false,
                     }],
+                    linked_glibc: None,
                 }),
                 duration_ms: 10,
                 inline_outputs: Vec::new(),

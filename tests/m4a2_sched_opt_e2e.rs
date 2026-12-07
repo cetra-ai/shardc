@@ -395,6 +395,7 @@ impl MockWorkerHandle {
                     speed_score: opts.speed_score,
                     rtt_ms: opts.rtt_ms,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 })),
             })
             .await
@@ -570,6 +571,9 @@ fn make_rs_request(
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
+        link_mode: many_rusts::proto::LinkMode::None as i32,
+        min_worker_glibc: None,
+        max_worker_glibc: None,
     }
 }
 
@@ -618,6 +622,7 @@ async fn send_success_completion_with_duration(
                         size_bytes: 8,
                         is_executable: false,
                     }],
+                    linked_glibc: None,
                 }),
                 duration_ms,
                 inline_outputs: Vec::new(),
@@ -915,6 +920,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                             size_bytes: short_rlib_len,
                             is_executable: false,
                         }],
+                        linked_glibc: None,
                     }),
                     duration_ms: 120,
                     inline_outputs: vec![encode_inline_blob(short_rlib_digest, short_rlib_bytes)],
@@ -948,6 +954,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                             size_bytes: heavy_rlib_len,
                             is_executable: false,
                         }],
+                        linked_glibc: None,
                     }),
                     duration_ms: 2000,
                     inline_outputs: vec![encode_inline_blob(heavy_rlib_digest, heavy_rlib_bytes)],

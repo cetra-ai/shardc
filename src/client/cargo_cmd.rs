@@ -574,6 +574,7 @@ mod tests {
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
             supports_tree_bundles: false,
+            supports_native_linking: false,
         };
 
         let status = ClusterStatus {
@@ -678,6 +679,7 @@ mod tests {
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
             supports_tree_bundles: false,
+            supports_native_linking: false,
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -699,6 +701,7 @@ mod tests {
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
             supports_tree_bundles: false,
+            supports_native_linking: false,
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],

@@ -914,6 +914,7 @@ pub async fn run_worker_with_shutdown(
                 speed_score: load_speed_score(&speed_score),
                 rtt_ms: 0.0,
                 supports_tree_bundles: true,
+                supports_native_linking: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {

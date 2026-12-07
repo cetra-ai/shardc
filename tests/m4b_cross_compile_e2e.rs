@@ -321,6 +321,7 @@ impl MockWorkerHandle {
                     speed_score: opts.speed_score,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 })),
             })
             .await
@@ -490,6 +491,7 @@ async fn send_success_completion(
                         size_bytes: 8,
                         is_executable: false,
                     }],
+                    linked_glibc: None,
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
@@ -794,6 +796,9 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
+        link_mode: many_rusts::proto::LinkMode::None as i32,
+        min_worker_glibc: None,
+        max_worker_glibc: None,
     };
 
     let mut exec = coord.exec_client.clone();
@@ -949,6 +954,9 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
+        link_mode: many_rusts::proto::LinkMode::None as i32,
+        min_worker_glibc: None,
+        max_worker_glibc: None,
     };
 
     // 1. Only Linux worker online: must return UnavailableReason, never AssignJob, never InstallToolchain.
@@ -1098,6 +1106,9 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
+        link_mode: many_rusts::proto::LinkMode::None as i32,
+        min_worker_glibc: None,
+        max_worker_glibc: None,
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();

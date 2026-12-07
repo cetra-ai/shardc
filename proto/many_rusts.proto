@@ -44,11 +44,18 @@ message EnvVar {
   string value = 2;
 }
 
+enum LinkMode {
+  LINK_MODE_NONE = 0;
+  LINK_MODE_WORKER_NATIVE_LIBC = 1;
+  LINK_MODE_CLIENT_VIRTUAL_SYSROOT = 2;
+}
+
 message ActionResult {
   int32 exit_code = 1;
   bytes stdout = 2;
   bytes stderr = 3;
   repeated OutputFile outputs = 4;
+  optional GlibcVersion linked_glibc = 5;
 }
 
 message InlineBlob {
@@ -154,6 +161,7 @@ message WorkerSummary {
   uint64 last_heartbeat_ms_ago = 9;
   double rtt_ms = 10;
   bool supports_tree_bundles = 11;
+  bool supports_native_linking = 12;
 }
 
 message ClusterStatus {
@@ -174,6 +182,7 @@ message GetActionResultRequest {
   bool omit_output_blobs = 3;
   // Optional client CAS session lease ID; pins returned output digests while active (Milestone 6b-2).
   string session_id = 4;
+  optional GlibcVersion max_worker_glibc = 5;
 }
 
 message GetActionResultResponse {
@@ -207,6 +216,9 @@ message ExecuteRequest {
   string session_id = 21;
   // When true (with local_idle_slots == 0), Coordinator waits up to bwob_queue_wait_ms instead of queue_wait_ms (non-keyed).
   bool prefer_remote_queue = 22;
+  LinkMode link_mode = 23;
+  optional GlibcVersion min_worker_glibc = 24;
+  optional GlibcVersion max_worker_glibc = 25;
 }
 
 message MissingBlobsEvent {
@@ -218,6 +230,11 @@ message PipelinedMetadataEvent {
   bytes json_artifact_line = 2;
 }
 
+message LinkFallbackEvent {
+  string reason = 1;
+  repeated string missing_native_libs = 2;
+}
+
 message ExecuteEvent {
   oneof event {
     string accepted_job_id = 1;
@@ -226,6 +243,7 @@ message ExecuteEvent {
     string try_local_reason = 4;
     string unavailable_reason = 5;
     PipelinedMetadataEvent pipelined_metadata = 6;
+    LinkFallbackEvent link_fallback = 12;
   }
   repeated InlineBlob inline_blobs = 7;
   bool slow_spillover = 8;
@@ -289,6 +307,7 @@ message WorkerRegister {
   double speed_score = 7;
   double rtt_ms = 8;
   bool supports_tree_bundles = 9;
+  bool supports_native_linking = 10;
 }
 
 message WorkerHeartbeat {
@@ -382,6 +401,12 @@ message DeliverShardObjects {
   string abort_reason = 7;
 }
 
+message JobLinkFallback {
+  string job_id = 1;
+  string reason = 2;
+  repeated string missing_native_libs = 3;
+}
+
 message WorkerToCoordinator {
   oneof msg {
     WorkerRegister register = 1;
@@ -392,6 +417,7 @@ message WorkerToCoordinator {
     JobPipelinedMetadata job_pipelined_metadata = 6;
     ShardCompleted shard_completed = 7;
     ShardCompileError shard_compile_error = 8;
+    JobLinkFallback job_link_fallback = 9;
   }
 }
 

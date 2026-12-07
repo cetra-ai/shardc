@@ -2722,6 +2722,7 @@ async fn execute_remote_pipeline(
                     secondary_action_key,
                     omit_output_blobs: req.omit_output_blobs,
                     session_id: session_id.clone(),
+                    max_worker_glibc: None,
                 })
                 .await
             {
@@ -3173,6 +3174,12 @@ async fn execute_remote_pipeline(
                         retry_without_tree_bundles,
                     };
                 }
+                Some(execute_event::Event::LinkFallback(fb)) => {
+                    return RemotePipelineOutcome::Fallback {
+                        reason: format!("remote link fallback: {}", fb.reason),
+                        retry_without_tree_bundles: false,
+                    };
+                }
                 None => {}
             }
         }
@@ -3495,6 +3502,7 @@ async fn run_execute_shards_uds(
                             stdout: Vec::new(),
                             stderr: Vec::new(),
                             outputs,
+                            linked_glibc: None,
                         },
                         preloaded,
                         false,
@@ -5848,6 +5856,7 @@ esac
             stdout: Vec::new(),
             stderr: Vec::new(),
             outputs: outputs.clone(),
+            linked_glibc: None,
         };
         let downloaded = download_action_outputs(&cas_client, &result, HashMap::new(), false)
             .await
@@ -5869,6 +5878,7 @@ esac
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 outputs: bad_size_outputs,
+                linked_glibc: None,
             },
             HashMap::new(),
             false,
@@ -5890,6 +5900,7 @@ esac
                     size_bytes: 14,
                     is_executable: false,
                 }],
+                linked_glibc: None,
             },
             HashMap::new(),
             false,
@@ -6249,6 +6260,7 @@ esac
                     speed_score: 10.0,
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
+                    supports_native_linking: false,
                 })),
             })
             .await
@@ -6288,6 +6300,7 @@ esac
                                         size_bytes: out_bytes.len() as u64,
                                         is_executable: false,
                                     }],
+                                    linked_glibc: None,
                                 }),
                                 duration_ms: 1,
                                 inline_outputs: Vec::new(),
@@ -6349,6 +6362,9 @@ esac
             omit_output_blobs: false,
             session_id: String::new(),
             prefer_remote_queue: false,
+            link_mode: crate::proto::LinkMode::None as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -6505,6 +6521,7 @@ esac
                 last_heartbeat_ms_ago: 0,
                 rtt_ms: 1.0,
                 supports_tree_bundles: false,
+                supports_native_linking: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -6535,6 +6552,7 @@ esac
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
             supports_tree_bundles: false,
+            supports_native_linking: false,
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -6626,6 +6644,7 @@ esac
                             stdout: Vec::new(),
                             stderr: Vec::new(),
                             outputs: Vec::new(),
+                            linked_glibc: None,
                         })),
                         inline_blobs: Vec::new(),
                         slow_spillover: false,
@@ -6809,6 +6828,9 @@ esac
             omit_output_blobs: false,
             session_id: String::new(),
             prefer_remote_queue: false,
+            link_mode: crate::proto::LinkMode::None as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
         }
     }
 
@@ -8146,6 +8168,7 @@ esac
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
+                                linked_glibc: None,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -8288,6 +8311,7 @@ esac
                         last_heartbeat_ms_ago: 0,
                         rtt_ms: 1.0,
                         supports_tree_bundles: self.supports_tree_bundles.load(Ordering::Acquire),
+                        supports_native_linking: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -8536,6 +8560,7 @@ esac
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
+                                linked_glibc: None,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -8891,6 +8916,7 @@ esac
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
                                 outputs: vec![rmeta, rlib, inline_d.clone(), cas_d],
+                                linked_glibc: None,
                             })),
                             inline_blobs: vec![encode_inline_blob(
                                 inline_d.digest,
@@ -9679,6 +9705,7 @@ esac
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
+                                linked_glibc: None,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -10003,6 +10030,7 @@ esac
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
+                                linked_glibc: None,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -10200,6 +10228,7 @@ esac
                                 stdout: Vec::new(),
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
+                                linked_glibc: None,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,

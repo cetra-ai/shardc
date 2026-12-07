@@ -1954,6 +1954,7 @@ async fn run_sharded_attempt(
                                         stdout: ce.stdout,
                                         stderr: ce.stderr,
                                         outputs: Vec::new(),
+                                        linked_glibc: None,
                                     },
                                     Vec::new(),
                                     0,
@@ -2745,6 +2746,14 @@ impl WorkerService for WorkerServiceImpl {
                                         JobEvent::ShardCompileError(ce),
                                     );
                                 }
+                                Some(worker_to_coordinator::Msg::JobLinkFallback(fb)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    state.finish_job(
+                                        session_id,
+                                        &fb.job_id,
+                                        JobEvent::Failed(fb.reason),
+                                    );
+                                }
                                 None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -2950,6 +2959,9 @@ mod tests {
             omit_output_blobs: false,
             session_id: String::new(),
             prefer_remote_queue: false,
+            link_mode: crate::proto::LinkMode::None as i32,
+            min_worker_glibc: None,
+            max_worker_glibc: None,
         }
     }
 
@@ -2978,6 +2990,7 @@ mod tests {
                 speed_score,
                 rtt_ms: 0.0,
                 supports_tree_bundles: false,
+                supports_native_linking: false,
             })),
         })
         .await
@@ -3184,6 +3197,7 @@ mod tests {
                 size_bytes: 100,
                 is_executable: false,
             }],
+            linked_glibc: None,
         };
 
         coord.state.action_cache.put(&action_key, &stale_result).unwrap();
@@ -3195,6 +3209,7 @@ mod tests {
                 secondary_action_key: None,
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -3355,6 +3370,7 @@ mod tests {
                             size_bytes: 10,
                             is_executable: false,
                         }],
+                        linked_glibc: None,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -3548,6 +3564,7 @@ mod tests {
                             size_bytes: 8,
                             is_executable: false,
                         }],
+                        linked_glibc: None,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -3852,6 +3869,7 @@ mod tests {
                         stdout: Vec::new(),
                         stderr: b"error[E0308]: mismatched types".to_vec(),
                         outputs: Vec::new(),
+                        linked_glibc: None,
                     }),
                     duration_ms: 4,
                     inline_outputs: Vec::new(),
@@ -4314,6 +4332,7 @@ mod tests {
                         size_bytes: out_bytes.len() as u64,
                         is_executable: false,
                     }],
+                    linked_glibc: None,
                 }),
                 duration_ms: 3,
                 inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
@@ -4346,6 +4365,7 @@ mod tests {
                 secondary_action_key: None,
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -4467,6 +4487,7 @@ mod tests {
                             is_executable: false,
                         },
                     ],
+                    linked_glibc: None,
                 }),
                 duration_ms: 5,
                 inline_outputs: vec![encode_inline_blob(
@@ -4639,6 +4660,7 @@ mod tests {
                             is_executable: false,
                         },
                     ],
+                    linked_glibc: None,
                 }),
                 duration_ms: 5,
                 inline_outputs: vec![
@@ -4703,6 +4725,7 @@ mod tests {
                 secondary_action_key: None,
                 omit_output_blobs: true,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -4725,6 +4748,7 @@ mod tests {
                 secondary_action_key: None,
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -4847,6 +4871,7 @@ mod tests {
                             size_bytes: 8,
                             is_executable: false,
                         }],
+                        linked_glibc: None,
                     }),
                     duration_ms,
                     inline_outputs: Vec::new(),
@@ -4986,6 +5011,7 @@ mod tests {
                 size_bytes: out_bytes.len() as u64,
                 is_executable: false,
             }],
+            linked_glibc: None,
         };
         coord.state.action_cache.put(&action_key, &result).unwrap();
 
@@ -4997,6 +5023,7 @@ mod tests {
                 secondary_action_key: None,
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -5021,6 +5048,7 @@ mod tests {
                 secondary_action_key: None,
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -5581,6 +5609,7 @@ mod tests {
                 size_bytes: sharded_bytes.len() as u64,
                 is_executable: false,
             }],
+            linked_glibc: None,
         };
         let normal_result = ActionResult {
             exit_code: 0,
@@ -5592,6 +5621,7 @@ mod tests {
                 size_bytes: normal_bytes.len() as u64,
                 is_executable: false,
             }],
+            linked_glibc: None,
         };
 
         // 1. Both missing -> miss recorded once.
@@ -5601,6 +5631,7 @@ mod tests {
                 secondary_action_key: Some(k_sharded.clone()),
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -5622,6 +5653,7 @@ mod tests {
                 secondary_action_key: Some(k_sharded.clone()),
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -5645,6 +5677,7 @@ mod tests {
                 secondary_action_key: Some(k_sharded.clone()),
                 omit_output_blobs: false,
                 session_id: String::new(),
+                max_worker_glibc: None,
             })
             .await
             .unwrap()
@@ -6036,6 +6069,7 @@ mod tests {
                 speed_score: 10.0,
                 rtt_ms: 0.0,
                 supports_tree_bundles,
+                supports_native_linking: false,
             })),
         })
         .await
@@ -6692,6 +6726,7 @@ mod tests {
                 speed_score: 10.0,
                 rtt_ms: 0.0,
                 supports_tree_bundles: true,
+                supports_native_linking: false,
             })),
         })
         .await
