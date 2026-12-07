@@ -1184,7 +1184,7 @@ mod linux {
                                 return true;
                             }
                         } else if dir.join(format!("lib{}.so", lib.name)).is_file()
-                            || dir.join(format!("lib{}.a", lib.name)).is_file()
+                            || file_starts_with_ar_magic(&dir.join(format!("lib{}.a", lib.name)))
                         {
                             return true;
                         }
@@ -1261,25 +1261,38 @@ mod linux {
         let mut populated_slots: BTreeSet<usize> = BTreeSet::new();
 
         let n_ext = req.external_search_dirs.len();
+        let base_cc_canon_dirs: HashSet<PathBuf> = base
+            .cc_lib_dirs
+            .iter()
+            .filter_map(|d| fs::canonicalize(d).ok())
+            .collect();
+        let non_system_ext_dirs: Vec<&PathBuf> = req
+            .external_search_dirs
+            .iter()
+            .filter(|d| {
+                !fs::canonicalize(d)
+                    .ok()
+                    .is_some_and(|c| base_cc_canon_dirs.contains(&c))
+            })
+            .collect();
 
         while let Some(lib) = queue.pop_front() {
-            // 2. Skip standard OS runtime libs unless overridden in external_search_dirs.
+            // 2. Skip standard OS runtime libs and base sysroot archives unless overridden
+            // in a non-system external search dir.
             if !lib.verbatim {
+                let a_name = format!("lib{}.a", lib.name);
+                let expected_a_rel = format!("lib/{a_name}");
+                let in_base_archive = base.entries.iter().any(|e| e.rel_path == expected_a_rel);
                 if lib.kind == ExternalLibKind::Static {
-                    let expected_rel = format!("lib/lib{}.a", lib.name);
-                    let in_base = base.entries.iter().any(|e| e.rel_path == expected_rel);
-                    let in_ext_dirs = req
-                        .external_search_dirs
+                    let in_ext_dirs = non_system_ext_dirs
                         .iter()
-                        .any(|d| d.join(format!("lib{}.a", lib.name)).is_file());
-                    if in_base && !in_ext_dirs {
+                        .any(|d| d.join(&a_name).is_file());
+                    if in_base_archive && !in_ext_dirs {
                         continue;
                     }
-                } else if STANDARD_RUNTIME_LIBS.contains(&lib.name.as_str()) {
+                } else if STANDARD_RUNTIME_LIBS.contains(&lib.name.as_str()) || in_base_archive {
                     let so_name = format!("lib{}.so", lib.name);
-                    let a_name = format!("lib{}.a", lib.name);
-                    let in_ext_dirs = req
-                        .external_search_dirs
+                    let in_ext_dirs = non_system_ext_dirs
                         .iter()
                         .any(|d| d.join(&so_name).is_file() || d.join(&a_name).is_file());
                     if !in_ext_dirs {
@@ -1671,6 +1684,11 @@ mod linux {
             if meta.is_dir() {
                 continue;
             }
+            anyhow::ensure!(
+                meta.file_type().is_file(),
+                "in-target native library {} is not a regular file",
+                path.display()
+            );
             validate_single_filename(name, "in-target shared library")?;
 
             let (head, head_len) = read_magic_prefix(&path).with_context(|| {
@@ -2637,5 +2655,90 @@ int main(void) {
         // Non-ELF .so in in-target dir -> Err.
         fs::write(in_target_dir.join("libbroken.so"), b"GROUP ( /usr/lib/libc.so )").unwrap();
         assert!(collect_in_target_native_so_entries(&in_target_dir, &mut stub_cache).is_err());
+
+        // Base cc_lib_dirs appearing in external_search_dirs (e.g., from pkg-config
+        // `-L native=/usr/lib/x86_64-linux-gnu`) must not cause standard runtime libs
+        // or base compiler archives (-lgcc, -lgcc_eh) to be re-captured or rejected
+        // on proc-macros.
+        assert!(!base.cc_lib_dirs.is_empty());
+        let mut cc_plus_ext = base.cc_lib_dirs.clone();
+        cc_plus_ext.push(ext_dir.clone());
+        let mut runtime_libs = vec![
+            ExternalLibRequest {
+                kind: ExternalLibKind::Dylib,
+                name: "m".to_string(),
+                verbatim: false,
+            },
+            ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "m".to_string(),
+                verbatim: false,
+            },
+        ];
+        if base.entries.iter().any(|e| e.rel_path == "lib/libgcc.a") {
+            runtime_libs.push(ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "gcc".to_string(),
+                verbatim: false,
+            });
+        }
+        if base.entries.iter().any(|e| e.rel_path == "lib/libgcc_eh.a") {
+            runtime_libs.push(ExternalLibRequest {
+                kind: ExternalLibKind::AnyHint,
+                name: "gcc_eh".to_string(),
+                verbatim: false,
+            });
+        }
+        for allow_dylibs in [false, true] {
+            let sys_in_ext = build_augmented_sysroot(
+                &base,
+                &AugmentedSysrootRequest {
+                    external_search_dirs: &cc_plus_ext,
+                    in_target_native_dirs: &[],
+                    libs: &runtime_libs,
+                    allow_external_dylibs: allow_dylibs,
+                    max_external_static_bytes: 64 * 1024 * 1024,
+                },
+                &mut stub_cache,
+            )
+            .expect("base.cc_lib_dirs in external_search_dirs should fast-path");
+            assert_eq!(sys_in_ext.digest, base.bundle.digest);
+            assert!(sys_in_ext.metadata.ext_dirs.is_empty());
+        }
+
+        // Thin archive in in_target_native_dirs must NOT satisfy AnyHint when
+        // allow_external_dylibs = true; it falls through and is rejected.
+        fs::copy(&thin_a, in_target_dir.join("libthin.a")).unwrap();
+        let thin_in_target_err = build_augmented_sysroot(
+            &base,
+            &AugmentedSysrootRequest {
+                external_search_dirs: &ext_dirs_slice,
+                in_target_native_dirs: std::slice::from_ref(&in_target_dir),
+                libs: &[ExternalLibRequest {
+                    kind: ExternalLibKind::AnyHint,
+                    name: "thin".to_string(),
+                    verbatim: false,
+                }],
+                allow_external_dylibs: true,
+                max_external_static_bytes: 64 * 1024 * 1024,
+            },
+            &mut stub_cache,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            thin_in_target_err,
+            ExternalSysrootError::InvalidLibrary { .. }
+        ));
+
+        // Non-regular file (FIFO) named *.so in in-target dir -> Err without blocking.
+        let fifo_dir = tempdir.path().join("fifo_target");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_so = fifo_dir.join("libfifo.so");
+        let mkfifo_st = std::process::Command::new("mkfifo")
+            .arg(&fifo_so)
+            .status()
+            .expect("mkfifo");
+        assert!(mkfifo_st.success());
+        assert!(collect_in_target_native_so_entries(&fifo_dir, &mut stub_cache).is_err());
     }
 }
