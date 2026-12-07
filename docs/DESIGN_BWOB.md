@@ -322,6 +322,8 @@ All wire changes are strictly additive proto3 fields and RPCs, preserving backwa
 - **Leaves out:** Private/authenticated registry fetching, userspace stubs, and remote linking.
 
 ### Milestone 6b-1 — Core BwoB: Userspace Stubs, Bidirectional DAG, On-Demand Hydration & Isolation
+
+*(Implemented in two cohesive sub-milestones across the `wrap.rs`/`daemon.rs` refactor boundary: **6b-1a** builds and verifies the `MRSTUB01` codec, wire/config plumbing, Coordinator `omit_output_blobs`, stub-aware `FileHashCache`, and bidirectional `DagStore`; **6b-1b** builds on the compiled 6b-1a APIs for stub-safe upload separation, BwoB stub emission, unconditional pre-local hydration, `many-rusts-rustdoc`, `<resolved_target_dir>/bwob` isolation, `many-rusts hydrate`, and E2E tests.)*
 - **Delivers:**
   - `MRSTUB01` stub format (with integrity checksum and optional `linked_glibc`), dependency/target-scoped stub-aware file hash cache, strict separation of stubbed input digests from local uploadable files (in both daemon and direct paths, exiting non-zero with clear diagnostics on missing CAS stubs rather than uploading stubs or invoking `rustc`), speculative-hedge suppression whenever any input is a stub, and bidirectional `.rmeta` ↔ `.rlib` pairing in `DagStore` preserving unsubstituted `.rlib` edges.
   - BwoB remote output omission (`omit_output_blobs`) on `Execute`, `GetActionResult`, and pipelined `.rmeta` events (writing stubs immediately while always materializing `.d` files — including oversized `.d` files via CAS — and verifying `# env-dep:`).
