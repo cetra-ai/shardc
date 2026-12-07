@@ -10,8 +10,8 @@ use walkdir::WalkDir;
 
 use crate::cas::encode_inline_blob;
 use crate::proto::{
-    ActionResult, CANONICAL_PREFIX, EnvVar, InlineBlob, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ShardCguArtifact,
+    ActionResult, CANONICAL_PREFIX, EnvVar, GlibcVersion, InlineBlob, LinkMode,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ShardCguArtifact,
 };
 use crate::worker::codegen_plugin::{
     ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL, ENV_CGU_SHARD, ENV_CGU_SHARD_DIR,
@@ -68,6 +68,10 @@ pub enum ExecutionOutcome {
         inline_outputs: Vec<InlineBlob>,
         env_dep_lines: Vec<String>,
     },
+    LinkFallback {
+        reason: String,
+        missing_native_libs: Vec<String>,
+    },
     ExecutionError(String),
 }
 
@@ -88,6 +92,8 @@ pub struct ExecutionContext {
     pub jobserver_fifo: Option<PathBuf>,
     pub pipelined_tx: Option<tokio::sync::mpsc::Sender<PipelinedMetadataEmit>>,
     pub shard_execution: Option<ShardExecutionConfig>,
+    pub link_mode: LinkMode,
+    pub worker_glibc: Option<GlibcVersion>,
 }
 
 pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
@@ -523,7 +529,8 @@ impl Executor for LocalProcessExecutor {
             let mut buf = Vec::new();
             stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
         });
-        let pipelined_tx = if ctx.shard_execution.is_none()
+        let pipelined_tx = if ctx.link_mode == LinkMode::None
+            && ctx.shard_execution.is_none()
             && should_pipeline_rmeta(&ctx.normalized_args)
         {
             ctx.pipelined_tx
@@ -907,6 +914,13 @@ impl Executor for LocalProcessExecutor {
             };
         }
 
+        if ctx.link_mode == LinkMode::WorkerNativeLibc && ctx.worker_glibc.is_none() {
+            return ExecutionOutcome::LinkFallback {
+                reason: "worker glibc version unknown for native linking".to_string(),
+                missing_native_libs: Vec::new(),
+            };
+        }
+
         let mut emitted: Vec<(String, PathBuf, bool)> = Vec::new();
         for entry in WalkDir::new(&ctx.sandbox.emit_dir).follow_links(false) {
             let entry = match entry {
@@ -981,6 +995,28 @@ impl Executor for LocalProcessExecutor {
                 );
             }
 
+            if ctx.link_mode == LinkMode::WorkerNativeLibc && crate::elf::is_elf_bytes(&data) {
+                match crate::elf::check_native_elf_dt_needed(&data) {
+                    Ok(disallowed) if !disallowed.is_empty() => {
+                        return ExecutionOutcome::LinkFallback {
+                            reason: format!(
+                                "disallowed DT_NEEDED in {}: {}",
+                                rel_path,
+                                disallowed.join(", ")
+                            ),
+                            missing_native_libs: Vec::new(),
+                        };
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        return ExecutionOutcome::LinkFallback {
+                            reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
+                            missing_native_libs: Vec::new(),
+                        };
+                    }
+                }
+            }
+
             let digest = blake3::hash(&data).to_hex().to_string();
             let size_bytes = data.len() as u64;
             if seen_digests.insert(digest.clone()) {
@@ -1029,7 +1065,11 @@ impl Executor for LocalProcessExecutor {
                 stdout,
                 stderr,
                 outputs,
-                linked_glibc: None,
+                linked_glibc: if ctx.link_mode == LinkMode::WorkerNativeLibc {
+                    ctx.worker_glibc
+                } else {
+                    None
+                },
             },
             inline_outputs,
         }
@@ -1125,6 +1165,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: None,
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1138,6 +1180,9 @@ mod tests {
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1215,6 +1260,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: None,
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -1228,6 +1275,9 @@ mod tests {
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1277,6 +1327,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: None,
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1343,6 +1395,8 @@ mod tests {
                     jobserver_fifo: Some(fifo_path.clone()),
                     pipelined_tx: None,
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1356,6 +1410,9 @@ mod tests {
             } => (result, ()),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1483,6 +1540,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: None,
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1496,6 +1555,9 @@ mod tests {
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1555,6 +1617,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: None,
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -1567,6 +1631,9 @@ mod tests {
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1606,6 +1673,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: None,
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -1618,6 +1687,9 @@ mod tests {
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1730,6 +1802,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: Some(pm_tx),
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1743,6 +1817,9 @@ mod tests {
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1830,6 +1907,8 @@ mod tests {
                     jobserver_fifo: None,
                     pipelined_tx: Some(pm_tx),
                     shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1843,6 +1922,9 @@ mod tests {
             } => (result, inline_outputs),
             ExecutionOutcome::ShardCompleted { .. } => {
                 panic!("expected Completed, got ShardCompleted")
+            }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                panic!("expected Completed, got LinkFallback: {reason}")
             }
             ExecutionOutcome::ExecutionError(e) => panic!("expected Completed, got error: {e}"),
         };
@@ -1942,6 +2024,8 @@ mod tests {
                             shard_dir: shard_dir_1.path().to_path_buf(),
                         },
                     }),
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 rx1,
                 Arc::new(BatchTrackingUploader::default()),
@@ -1987,6 +2071,8 @@ mod tests {
                             shard_dir: shard_dir_2.path().to_path_buf(),
                         },
                     }),
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2033,6 +2119,8 @@ mod tests {
                             shard_dir: shard_dir_3.path().to_path_buf(),
                         },
                     }),
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2089,6 +2177,8 @@ mod tests {
                             shard_dir: shard_dir_4.path().to_path_buf(),
                         },
                     }),
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 rx4,
                 uploader_4.clone(),
@@ -2244,6 +2334,8 @@ mod tests {
                             shard_dir: shard_dir.path().to_path_buf(),
                         },
                     }),
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 rx,
                 uploader,
@@ -2328,6 +2420,8 @@ mod tests {
                             shard_dir: shard_dir2.path().to_path_buf(),
                         },
                     }),
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2337,5 +2431,269 @@ mod tests {
             matches!(out2, ExecutionOutcome::ExecutionError(ref msg) if msg.contains("missing expected .d dep-info file")),
             "expected ExecutionError for missing .d, got {out2:?}"
         );
+    }
+
+    fn build_synthetic_elf64_with_dt_needed(names: &[&str], min_size: usize) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut name_offs = Vec::with_capacity(names.len());
+        for name in names {
+            name_offs.push(strtab.len() as u64);
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+        }
+
+        let ehdr_size = 64usize;
+        let phdr_size = 56usize;
+        let phnum = 2usize;
+        let ph_off = ehdr_size;
+        let strtab_off = ph_off + phnum * phdr_size;
+        let dyn_off = strtab_off + strtab.len();
+        let dyn_entries = name_offs.len() + 3; // DT_STRTAB, DT_STRSZ, DT_NEEDED..., DT_NULL
+        let dyn_size = dyn_entries * 16;
+        let total_len = (dyn_off + dyn_size).max(min_size);
+
+        let load_vaddr = 0x40_0000u64;
+        let strtab_vaddr = load_vaddr + strtab_off as u64;
+
+        let mut buf = vec![0u8; total_len];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[32..40].copy_from_slice(&(ph_off as u64).to_le_bytes());
+        buf[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+
+        // Phdr 0: PT_LOAD covering whole buffer
+        buf[ph_off..ph_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        buf[ph_off + 4..ph_off + 8].copy_from_slice(&5u32.to_le_bytes());
+        buf[ph_off + 8..ph_off + 16].copy_from_slice(&0u64.to_le_bytes());
+        buf[ph_off + 16..ph_off + 24].copy_from_slice(&load_vaddr.to_le_bytes());
+        buf[ph_off + 24..ph_off + 32].copy_from_slice(&load_vaddr.to_le_bytes());
+        buf[ph_off + 32..ph_off + 40].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[ph_off + 40..ph_off + 48].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[ph_off + 48..ph_off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        // Phdr 1: PT_DYNAMIC
+        let p1 = ph_off + phdr_size;
+        let dyn_vaddr = load_vaddr + dyn_off as u64;
+        buf[p1..p1 + 4].copy_from_slice(&2u32.to_le_bytes());
+        buf[p1 + 4..p1 + 8].copy_from_slice(&6u32.to_le_bytes());
+        buf[p1 + 8..p1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        buf[p1 + 16..p1 + 24].copy_from_slice(&dyn_vaddr.to_le_bytes());
+        buf[p1 + 24..p1 + 32].copy_from_slice(&dyn_vaddr.to_le_bytes());
+        buf[p1 + 32..p1 + 40].copy_from_slice(&(dyn_size as u64).to_le_bytes());
+        buf[p1 + 40..p1 + 48].copy_from_slice(&(dyn_size as u64).to_le_bytes());
+        buf[p1 + 48..p1 + 56].copy_from_slice(&8u64.to_le_bytes());
+
+        buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+
+        let mut pos = dyn_off;
+        let mut write_dyn = |tag: i64, val: u64| {
+            buf[pos..pos + 8].copy_from_slice(&tag.to_le_bytes());
+            buf[pos + 8..pos + 16].copy_from_slice(&val.to_le_bytes());
+            pos += 16;
+        };
+        write_dyn(5, strtab_vaddr); // DT_STRTAB
+        write_dyn(10, strtab.len() as u64); // DT_STRSZ
+        for off in name_offs {
+            write_dyn(1, off); // DT_NEEDED
+        }
+        write_dyn(0, 0); // DT_NULL
+        buf
+    }
+
+    #[tokio::test]
+    async fn executor_worker_native_libc_verifies_dt_needed_and_records_linked_glibc() {
+        let toolchains = discover_toolchains();
+        let tc = toolchains
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        // 1. Real tiny Rust binary compiled with LinkMode::WorkerNativeLibc:
+        //    - returns Completed with linked_glibc == Some((2, 35))
+        //    - executable OutputFile has is_executable == true
+        //    - .rmeta pipelining is suppressed (pm_rx stays empty / disconnected)
+        let main_src = b"fn main() { println!(\"hello native\"); }\n";
+        let main_digest = mgr
+            .cas
+            .put_bytes(None, false, main_src, Duration::from_secs(30))
+            .unwrap();
+        let sb_real = mgr
+            .materialize(
+                "job_native_bin",
+                &[InputFile {
+                    canonical_path: "src/main.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: main_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let real_uploader = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+        let worker_glibc = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let real_out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_native_bin".to_string(),
+                    rustc_bin: tc.rustc_bin,
+                    sandbox: sb_real,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "demo_bin".to_string(),
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "--emit=dep-info,metadata,link".to_string(),
+                        "--error-format=json".to_string(),
+                        "--json=artifacts".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                        format!("{CANONICAL_PREFIX}/src/main.rs"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(60),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
+                    link_mode: LinkMode::WorkerNativeLibc,
+                    worker_glibc: Some(worker_glibc),
+                },
+                cancel_rx1,
+                real_uploader,
+            )
+            .await;
+
+        let (res, _) = match real_out {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            other => panic!("expected Completed for real bin, got {other:?}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.linked_glibc, Some(worker_glibc));
+        assert!(
+            res.outputs
+                .iter()
+                .any(|o| o.rel_path == "demo_bin" && o.is_executable),
+            "expected executable demo_bin output, got {:?}",
+            res.outputs
+        );
+        assert!(
+            matches!(
+                pm_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ),
+            ".rmeta pipelining must be disabled when link_mode != None"
+        );
+
+        // 2. Synthetic large ELF (> MAX_INLINE_OUTPUT_FILE_BYTES) with disallowed DT_NEEDED
+        //    returns LinkFallback and performs 0 CAS blob uploads.
+        let bad_elf = build_synthetic_elf64_with_dt_needed(
+            &["libc.so.6", "libssl.so.3"],
+            MAX_INLINE_OUTPUT_FILE_BYTES + 1024,
+        );
+        let elf_src = dir.path().join("bad_elf_bin");
+        std::fs::write(&elf_src, &bad_elf).unwrap();
+
+        let fake_rustc = dir.path().join("emit_bad_elf.sh");
+        std::fs::write(
+            &fake_rustc,
+            format!(
+                "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\ncp \"{}\" \"$out_dir/bad_bin\"\nchmod +x \"$out_dir/bad_bin\"\n",
+                elf_src.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb_bad = mgr.materialize("job_bad_elf", &[]).unwrap();
+        let emit_bad = sb_bad.emit_dir.to_string_lossy().into_owned();
+        let bad_uploader = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+        let bad_out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_bad_elf".to_string(),
+                    rustc_bin: fake_rustc.clone(),
+                    sandbox: sb_bad,
+                    normalized_args: vec![emit_bad],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::WorkerNativeLibc,
+                    worker_glibc: Some(worker_glibc),
+                },
+                cancel_rx2,
+                bad_uploader.clone(),
+            )
+            .await;
+
+        match bad_out {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert!(
+                    reason.contains("libssl.so.3"),
+                    "expected libssl.so.3 in LinkFallback reason, got {reason}"
+                );
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback for disallowed DT_NEEDED, got {other:?}"),
+        }
+        assert!(
+            bad_uploader.batches.lock().unwrap().is_empty(),
+            "0 blobs must be uploaded when DT_NEEDED check rejects ELF"
+        );
+
+        // 3. Unknown worker_glibc under WorkerNativeLibc fails closed to LinkFallback with 0 uploads.
+        let sb_no_glibc = mgr.materialize("job_no_glibc", &[]).unwrap();
+        let emit_no_glibc = sb_no_glibc.emit_dir.to_string_lossy().into_owned();
+        let no_glibc_uploader = Arc::new(BatchTrackingUploader::default());
+        let (_cancel_tx3, cancel_rx3) = tokio::sync::oneshot::channel();
+        let no_glibc_out = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_no_glibc".to_string(),
+                    rustc_bin: fake_rustc,
+                    sandbox: sb_no_glibc,
+                    normalized_args: vec![emit_no_glibc],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::WorkerNativeLibc,
+                    worker_glibc: None,
+                },
+                cancel_rx3,
+                no_glibc_uploader.clone(),
+            )
+            .await;
+        assert!(matches!(
+            no_glibc_out,
+            ExecutionOutcome::LinkFallback { ref reason, .. } if reason.contains("glibc")
+        ));
+        assert!(no_glibc_uploader.batches.lock().unwrap().is_empty());
     }
 }

@@ -19,8 +19,8 @@ use many_rusts::proto::execution_service_client::ExecutionServiceClient;
 use many_rusts::proto::worker_service_client::WorkerServiceClient;
 use many_rusts::proto::{
     BatchDownloadBlobsRequest, ClusterStatus, FindMissingBlobsRequest, GetClusterStatusRequest,
-    InputKind, JobCompleted, JobExecutionError, MAX_GRPC_MESSAGE_BYTES, ToolchainInfo,
-    WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
+    InputKind, JobCompleted, JobExecutionError, JobLinkFallback, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
     coordinator_to_worker, worker_to_coordinator,
 };
 use many_rusts::worker::executor::{
@@ -599,6 +599,8 @@ impl LegacyWorkerHandle {
                                                     jobserver_fifo: None,
                                                     pipelined_tx: None,
                                                     shard_execution: None,
+                                                    link_mode: LinkMode::None,
+                                                    worker_glibc: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,
@@ -638,6 +640,20 @@ impl LegacyWorkerHandle {
                                                     )),
                                                 }
                                             }
+                                            ExecutionOutcome::LinkFallback {
+                                                reason,
+                                                missing_native_libs,
+                                            } => WorkerToCoordinator {
+                                                msg: Some(
+                                                    worker_to_coordinator::Msg::JobLinkFallback(
+                                                        JobLinkFallback {
+                                                            job_id,
+                                                            reason,
+                                                            missing_native_libs,
+                                                        },
+                                                    ),
+                                                ),
+                                            },
                                         };
                                         let _ = tx.send(reply).await;
                                     });

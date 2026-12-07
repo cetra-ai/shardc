@@ -536,6 +536,35 @@ pub fn detect_glibc_version() -> Option<GlibcVersion> {
     None
 }
 
+/// Probes whether a usable system C linker (`cc`) exists under the worker's sanitized
+/// execution PATH (`/usr/bin:/bin`) on a glibc Linux host. Returns `false` on non-Linux
+/// or musl hosts.
+#[cfg(not(target_os = "linux"))]
+pub fn probe_native_linker_available() -> bool {
+    false
+}
+
+/// Probes whether a usable system C linker (`cc`) exists under the worker's sanitized
+/// execution PATH (`/usr/bin:/bin`) on a glibc Linux host. Returns `false` on non-Linux
+/// or musl hosts.
+#[cfg(target_os = "linux")]
+pub fn probe_native_linker_available() -> bool {
+    if detect_glibc_version().is_none() {
+        return false;
+    }
+    matches!(
+        Command::new("cc")
+            .arg("--version")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
+        Ok(status) if status.success()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +991,13 @@ release: 1.88.0
         assert!(!try_install_rustc_dev_component("--bad"));
         assert!(!try_install_rustc_dev_component(""));
         assert!(!try_install_rustc_dev_component("a..b"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_native_linker_available_matches_host_cc() {
+        let expected = detect_glibc_version().is_some()
+            && (Path::new("/usr/bin/cc").exists() || Path::new("/bin/cc").exists());
+        assert_eq!(probe_native_linker_available(), expected);
     }
 }

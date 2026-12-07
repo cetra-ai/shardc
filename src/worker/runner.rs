@@ -10,7 +10,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use uuid::Uuid;
 
-use crate::action_key::request_requires_host_abi;
+use crate::action_key::{request_link_mode, request_requires_host_abi};
 use crate::cas::{
     CasBlobKey, CasStore, CasWriter, PinGuard, decode_inline_blob, decompress_chunk,
     encode_blob_chunks,
@@ -21,12 +21,12 @@ use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BlobChunk, CANONICAL_PREFIX,
-    DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, HTTP2_CONN_WINDOW_BYTES,
+    DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
-    JobPipelinedMetadata, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted, ShardRole, ShardSpec,
-    ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
-    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
+    JobLinkFallback, JobPipelinedMetadata, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted,
+    ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister,
+    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
 };
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
 use crate::worker::codegen_plugin::{
@@ -42,7 +42,7 @@ use crate::worker::executor::{
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
     DiscoveredToolchain, detect_glibc_version, discover_toolchains, install_toolchain_blocking,
-    merge_toolchain_into, try_install_rustc_dev_component,
+    merge_toolchain_into, probe_native_linker_available, try_install_rustc_dev_component,
 };
 use crate::worker::tree_cache::{TreePinGuard, WorkerTreeCache};
 
@@ -741,6 +741,7 @@ pub async fn run_worker_with_shutdown(
     let toolchains = Arc::new(RwLock::new(discovered));
     let toolchain_gen = Arc::new(AtomicU64::new(0));
     let glibc_version = detect_glibc_version();
+    let supports_native_linking = probe_native_linker_available();
 
     let base_score = tokio::task::spawn_blocking(measure_cpu_speed_score)
         .await
@@ -914,7 +915,7 @@ pub async fn run_worker_with_shutdown(
                 speed_score: load_speed_score(&speed_score),
                 rtt_ms: 0.0,
                 supports_tree_bundles: true,
-                supports_native_linking: false,
+                supports_native_linking,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -1163,6 +1164,7 @@ pub async fn run_worker_with_shutdown(
                                         job_timeout,
                                         speed_score_c,
                                         base_score,
+                                        glibc_version,
                                     )
                                     .await;
                                 });
@@ -1924,6 +1926,7 @@ async fn run_assigned_job(
     job_timeout: Duration,
     speed_score: Arc<AtomicU64>,
     base_score: f64,
+    glibc_version: Option<GlibcVersion>,
 ) {
     let validated_shard = match shard_spec {
         Some(spec) => match validate_shard_spec(&job_id, spec, assemble_mailbox.is_some()) {
@@ -2033,6 +2036,7 @@ async fn run_assigned_job(
         return;
     }
 
+    let link_mode = request_link_mode(&req);
     let job_id_clone = job_id.clone();
     let manifest = req.input_manifest;
     let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
@@ -2273,6 +2277,8 @@ async fn run_assigned_job(
                 jobserver_fifo: Some(lease.fifo_path().to_path_buf()),
                 pipelined_tx,
                 shard_execution,
+                link_mode,
+                worker_glibc: glibc_version,
             },
             exec_cancel_rx,
             uploader,
@@ -2287,7 +2293,9 @@ async fn run_assigned_job(
     drop(_assemble_mb_guard);
 
     match &outcome {
-        ExecutionOutcome::Completed { .. } | ExecutionOutcome::ShardCompleted { .. } => {
+        ExecutionOutcome::Completed { .. }
+        | ExecutionOutcome::ShardCompleted { .. }
+        | ExecutionOutcome::LinkFallback { .. } => {
             lease.release_normal();
             if let Some(handle) = forwarder_task {
                 let _ = handle.await;
@@ -2352,6 +2360,14 @@ async fn run_assigned_job(
             ExecutionOutcome::ExecutionError(reason) => {
                 send_job_error(&out_tx, job_id, reason).await;
             }
+            ExecutionOutcome::LinkFallback { reason, .. } => {
+                send_job_error(
+                    &out_tx,
+                    job_id,
+                    format!("unexpected LinkFallback for SHARD job: {reason}"),
+                )
+                .await;
+            }
         }
     } else {
         match outcome {
@@ -2370,6 +2386,22 @@ async fn run_assigned_job(
                             duration_ms,
                             inline_outputs,
                         })),
+                    })
+                    .await;
+            }
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                let _ = out_tx
+                    .send(WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::JobLinkFallback(
+                            JobLinkFallback {
+                                job_id,
+                                reason,
+                                missing_native_libs,
+                            },
+                        )),
                     })
                     .await;
             }
@@ -2427,11 +2459,21 @@ fn find_matching_toolchain(
     if req.rustc_commit_hash == "unknown" {
         return None;
     }
-    let requires_host_abi = request_requires_host_abi(req);
+    let (require_native_host, requires_host_abi) = match LinkMode::try_from(req.link_mode) {
+        Ok(LinkMode::None) => (false, request_requires_host_abi(req)),
+        Ok(LinkMode::WorkerNativeLibc) => {
+            if req.target_triple != req.host_triple {
+                return None;
+            }
+            (true, true)
+        }
+        Ok(LinkMode::ClientVirtualSysroot) | Err(_) => return None,
+    };
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
             && (!require_host || tc.info.host_triple == req.host_triple)
+            && (!require_native_host || tc.info.host_triple == req.target_triple)
             && tc.info.llvm_version == req.llvm_version
             && tc
                 .info
@@ -5123,5 +5165,216 @@ mod tests {
                 .is_empty()
         );
         legacy_server.abort();
+    }
+
+    #[test]
+    fn worker_find_matching_toolchain_enforces_native_host_for_worker_native_libc() {
+        let make_tc = |host: &str, targets: Vec<&str>, bin: &str| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: targets.into_iter().map(ToString::to_string).collect(),
+                cgu_sharding_supported: false,
+            },
+            rustc_bin: PathBuf::from(bin),
+            cgu_plugin_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let toolchains = vec![
+            make_tc(
+                "x86_64-unknown-linux-gnu",
+                vec!["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+                "/opt/x86_64/bin/rustc",
+            ),
+            make_tc(
+                "aarch64-unknown-linux-gnu",
+                vec!["aarch64-unknown-linux-gnu"],
+                "/opt/aarch64/bin/rustc",
+            ),
+        ];
+
+        // Even with empty deps/, WorkerNativeLibc rejects cross-host sysroot when only x86_64 exists.
+        let aarch64_native_req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "aarch64-unknown-linux-gnu".to_string(),
+            target_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            link_mode: LinkMode::WorkerNativeLibc as i32,
+            ..Default::default()
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains[..1], &aarch64_native_req, false),
+            None
+        );
+
+        // When both toolchains are present, WorkerNativeLibc selects only tc.host_triple == req.target_triple.
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &aarch64_native_req, false),
+            Some((
+                PathBuf::from("/opt/aarch64/bin/rustc"),
+                "aarch64-unknown-linux-gnu".to_string(),
+                None
+            ))
+        );
+
+        // Cross-target request (target != host) is rejected under WorkerNativeLibc.
+        let cross_target_req = ExecuteRequest {
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "aarch64-unknown-linux-gnu".to_string(),
+            ..aarch64_native_req.clone()
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &cross_target_req, false),
+            None
+        );
+
+        // ClientVirtualSysroot and unknown LinkMode values fail closed.
+        let virtual_sysroot_req = ExecuteRequest {
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            ..aarch64_native_req.clone()
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &virtual_sysroot_req, false),
+            None
+        );
+        let unknown_mode_req = ExecuteRequest {
+            link_mode: 99,
+            ..aarch64_native_req
+        };
+        assert_eq!(
+            find_matching_toolchain(&toolchains, &unknown_mode_req, false),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_run_assigned_job_link_fallback_preserves_speed_score() {
+        struct MockLinkFallbackExecutor;
+
+        #[async_trait::async_trait]
+        impl Executor for MockLinkFallbackExecutor {
+            async fn execute(
+                &self,
+                ctx: ExecutionContext,
+                _cancel: oneshot::Receiver<()>,
+                _cas_uploader: Arc<dyn OutputUploader>,
+            ) -> ExecutionOutcome {
+                assert_eq!(ctx.link_mode, LinkMode::WorkerNativeLibc);
+                assert_eq!(
+                    ctx.worker_glibc,
+                    Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    })
+                );
+                ExecutionOutcome::LinkFallback {
+                    reason: "disallowed DT_NEEDED in app: libssl.so.3".to_string(),
+                    missing_native_libs: Vec::new(),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox_mgr = Arc::new(
+            SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                10 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let jobserver = EpochJobserver::new(dir.path().join("jobserver"), 1).unwrap();
+
+        let tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+            },
+            rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
+            cgu_plugin_path: None,
+            rustup_toolchain_name: None,
+        };
+        let toolchains = Arc::new(RwLock::new(vec![tc]));
+
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_client = CasServiceClient::new(lazy_ch);
+        let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
+
+        let initial_score = 4.25f64;
+        let speed_score = Arc::new(AtomicU64::new(initial_score.to_bits()));
+        let active_jobs = Arc::new(AtomicU32::new(0));
+        let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+        let semaphore = Arc::new(Semaphore::new(1));
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("job-fb".to_string(), _cancel_tx);
+
+        let req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            link_mode: LinkMode::WorkerNativeLibc as i32,
+            ..Default::default()
+        };
+
+        run_assigned_job(
+            "job-fb".to_string(),
+            req,
+            false,
+            None,
+            None,
+            cancel_rx,
+            cas_pool,
+            sandbox_mgr,
+            toolchains,
+            semaphore,
+            jobserver,
+            active_jobs,
+            active_cancels,
+            Arc::new(MockLinkFallbackExecutor),
+            out_tx,
+            Duration::from_secs(10),
+            Arc::clone(&speed_score),
+            initial_score,
+            Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+        )
+        .await;
+
+        let msg = out_rx
+            .recv()
+            .await
+            .expect("expected WorkerToCoordinator message");
+        match msg.msg {
+            Some(worker_to_coordinator::Msg::JobLinkFallback(fb)) => {
+                assert_eq!(fb.job_id, "job-fb");
+                assert_eq!(fb.reason, "disallowed DT_NEEDED in app: libssl.so.3");
+                assert!(fb.missing_native_libs.is_empty());
+            }
+            other => panic!("expected JobLinkFallback, got {other:?}"),
+        }
+        assert_eq!(
+            load_speed_score(&speed_score).to_bits(),
+            initial_score.to_bits(),
+            "LinkFallback must not decay worker speed_score"
+        );
     }
 }
