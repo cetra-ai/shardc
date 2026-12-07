@@ -5,5 +5,6 @@ pub mod collect;
 pub mod dag;
 pub mod daemon;
 pub mod env;
+pub mod hydrate;
 pub mod rewrite;
 pub mod wrap;

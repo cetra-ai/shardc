@@ -1,0 +1,1730 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::Context;
+use tokio::net::UnixStream;
+use walkdir::WalkDir;
+
+use crate::client::cache::{DepFileInfo, inspect_dep_file_uncached};
+use crate::client::cargo_cmd::{is_rustdoc_wrapper_path, resolve_cargo_bwob_target_dir};
+use crate::client::classify::{expand_response_files, lexical_normalize};
+use crate::client::dag::{ArtifactKind, DagStore, RmetaPair};
+use crate::client::daemon::{DaemonClient, HydrateOutcome, HydrateTarget};
+use crate::config::Config;
+use crate::stub::{StubArtifactKind, StubMetadata, read_stub_file};
+
+/// Distinguishes the local compiler/driver invocation being prepared for hydration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInvocationKind {
+    Rustc,
+    ClippyDriver,
+    Rustdoc,
+}
+
+/// Parsed direct `--extern` inputs, `-L` search directories, and linking mode for a local invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLocalInputs {
+    pub direct_externs: Vec<PathBuf>,
+    pub search_dirs: Vec<PathBuf>,
+    pub is_linking: bool,
+    pub has_untracked_externs: bool,
+}
+
+/// Ordered list of `MRSTUB01` stubs that must be hydrated before running a local invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HydrationPlan {
+    pub targets: Vec<HydrateTarget>,
+    pub used_search_dir_fallback: bool,
+}
+
+/// Outcome of pre-local hydration for a local compiler/driver invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalHydrationResult {
+    Hydrated {
+        hydrated_count: usize,
+        hydrated_bytes: u64,
+    },
+    MissingStubs {
+        missing: Vec<(String, PathBuf)>,
+    },
+}
+
+fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1))
+}
+
+fn is_two_arg_local_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--crate-name"
+            | "--edition"
+            | "--out-dir"
+            | "-o"
+            | "--target"
+            | "--cfg"
+            | "--check-cfg"
+            | "--error-format"
+            | "--json"
+            | "--color"
+            | "--diagnostic-width"
+            | "--remap-path-prefix"
+            | "--remap-path-scope"
+            | "--sysroot"
+            | "--cap-lints"
+            | "-A"
+            | "-W"
+            | "-D"
+            | "-F"
+            | "--allow"
+            | "--warn"
+            | "--deny"
+            | "--forbid"
+            | "--force-warn"
+            | "--print"
+            | "--explain"
+            | "-l"
+            | "-Z"
+            | "--crate-version"
+            | "--test-run-directory"
+            | "--test-args"
+            | "--test-builder"
+            | "--resource-suffix"
+            | "--markdown-css"
+            | "--html-in-header"
+            | "--html-before-content"
+            | "--html-after-content"
+            | "--markdown-before-content"
+            | "--markdown-after-content"
+            | "--theme"
+            | "--extend-css"
+            | "--default-theme"
+            | "--index-page"
+            | "--static-root-path"
+            | "--extern-html-root-url"
+    )
+}
+
+fn take_eq_or_next<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str, bool)> {
+    let arg = &args[i];
+    if arg == flag {
+        args.get(i + 1).map(|val| (val.as_str(), true))
+    } else {
+        arg.strip_prefix(flag)
+            .and_then(|r| r.strip_prefix('='))
+            .map(|val| (val, false))
+    }
+}
+
+fn parse_search_dir_value(val: &str) -> Option<&str> {
+    if let Some(d) = val.strip_prefix("framework=") {
+        let _ = d;
+        return None;
+    }
+    let dir = val
+        .strip_prefix("dependency=")
+        .or_else(|| val.strip_prefix("all="))
+        .or_else(|| val.strip_prefix("crate="))
+        .or_else(|| val.strip_prefix("native="))
+        .unwrap_or(val);
+    (!dir.is_empty()).then_some(dir)
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
+    }
+}
+
+fn update_prefer_dynamic(val: &str, prefer_dynamic: &mut bool) {
+    let (key, opt_rhs) = val
+        .split_once('=')
+        .map(|(k, v)| (k, Some(v)))
+        .unwrap_or((val, None));
+    if key.replace('_', "-") == "prefer-dynamic" {
+        *prefer_dynamic = opt_rhs.is_none_or(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "no" | "false" | "off" | "n"
+            )
+        });
+    }
+}
+
+fn invocation_parse_start_idx(kind: LocalInvocationKind, args: &[String]) -> usize {
+    if kind == LocalInvocationKind::ClippyDriver
+        && let Some(first) = args.first()
+        && !first.starts_with('-')
+        && !first.starts_with('@')
+        && !first.ends_with(".rs")
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn collect_search_dirs_only(args: &[String], start_idx: usize, cwd: &Path) -> Vec<PathBuf> {
+    let mut search_dirs = Vec::new();
+    let mut i = start_idx;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-L" || arg.starts_with("-L") {
+            let (val, two) = if arg == "-L" {
+                let Some(next) = args.get(i + 1) else {
+                    break;
+                };
+                (next.as_str(), true)
+            } else {
+                (&arg["-L".len()..], false)
+            };
+            if let Some(dir) = parse_search_dir_value(val) {
+                push_unique_dir(&mut search_dirs, lexical_normalize(&cwd.join(dir)));
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if is_two_arg_local_flag(arg)
+            || matches!(arg.as_str(), "--extern" | "--crate-type" | "--emit" | "-C" | "--codegen")
+        {
+            i += if i + 1 < args.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+    search_dirs
+}
+
+/// Parses local `rustc`, `clippy-driver` (handling shifted leading `rustc` arg), or `rustdoc`
+/// args (expanding `@<response_file>` first) into direct `--extern` paths, `-L` search dirs,
+/// `is_linking` classification, and `has_untracked_externs`.
+pub fn parse_local_invocation_inputs(
+    kind: LocalInvocationKind,
+    args: &[String],
+    cwd: &Path,
+) -> ParsedLocalInputs {
+    let Ok(expanded) = expand_response_files(args, cwd) else {
+        let raw_start = invocation_parse_start_idx(kind, args);
+        return ParsedLocalInputs {
+            direct_externs: Vec::new(),
+            search_dirs: collect_search_dirs_only(args, raw_start, cwd),
+            is_linking: true,
+            has_untracked_externs: true,
+        };
+    };
+
+    let start_idx = invocation_parse_start_idx(kind, &expanded);
+    let mut direct_externs = Vec::new();
+    let mut search_dirs = Vec::new();
+    let mut crate_types: Vec<String> = Vec::new();
+    let mut emit_kinds: Vec<String> = Vec::new();
+    let mut has_test_flag = false;
+    let mut prefer_dynamic = false;
+    let mut has_untracked_externs = false;
+
+    let mut i = start_idx;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            break;
+        }
+
+        if let Some((val, two)) = take_eq_or_next(&expanded, i, "--extern") {
+            if let Some((_, path_part)) = val.split_once('=') {
+                if !path_part.is_empty() {
+                    direct_externs.push(lexical_normalize(&cwd.join(path_part)));
+                } else {
+                    has_untracked_externs = true;
+                }
+            } else {
+                let crate_name = val.rsplit(':').next().unwrap_or(val);
+                if !matches!(
+                    crate_name,
+                    "std" | "core" | "alloc" | "proc_macro" | "test"
+                ) {
+                    has_untracked_externs = true;
+                }
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "--extern" {
+            break;
+        }
+
+        if arg == "-L" || arg.starts_with("-L") {
+            let (val, two) = if arg == "-L" {
+                let Some(next) = expanded.get(i + 1) else {
+                    break;
+                };
+                (next.as_str(), true)
+            } else {
+                (&arg["-L".len()..], false)
+            };
+            if let Some(dir) = parse_search_dir_value(val) {
+                push_unique_dir(&mut search_dirs, lexical_normalize(&cwd.join(dir)));
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+
+        if let Some((val, two)) = take_eq_or_next(&expanded, i, "--crate-type") {
+            for ct in val.split(',') {
+                if !ct.is_empty() {
+                    crate_types.push(ct.to_string());
+                }
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "--crate-type" {
+            break;
+        }
+
+        if let Some((val, two)) = take_eq_or_next(&expanded, i, "--emit") {
+            for item in val.split(',') {
+                let emit_kind = item.split_once('=').map_or(item, |(k, _)| k);
+                if !emit_kind.is_empty() {
+                    emit_kinds.push(emit_kind.to_string());
+                }
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "--emit" {
+            break;
+        }
+
+        if arg == "--test" {
+            has_test_flag = true;
+            i += 1;
+            continue;
+        }
+
+        if arg == "-C" || arg == "--codegen" {
+            let Some(val) = expanded.get(i + 1) else {
+                break;
+            };
+            update_prefer_dynamic(val, &mut prefer_dynamic);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            update_prefer_dynamic(val, &mut prefer_dynamic);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C") {
+            if !val.is_empty() {
+                update_prefer_dynamic(val, &mut prefer_dynamic);
+            }
+            i += 1;
+            continue;
+        }
+
+        if is_two_arg_local_flag(arg) {
+            i += if i + 1 < expanded.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+
+    let is_linking = match kind {
+        LocalInvocationKind::ClippyDriver => false,
+        LocalInvocationKind::Rustdoc => has_test_flag,
+        LocalInvocationKind::Rustc => {
+            if !emit_kinds.is_empty() && !emit_kinds.iter().any(|e| e == "link") {
+                false
+            } else {
+                has_test_flag
+                    || crate_types.is_empty()
+                    || crate_types.iter().any(|ct| {
+                        matches!(
+                            ct.as_str(),
+                            "bin" | "dylib" | "cdylib" | "proc-macro" | "staticlib"
+                        )
+                    })
+                    || (prefer_dynamic && crate_types.iter().any(|ct| ct == "lib"))
+            }
+        }
+    };
+
+    ParsedLocalInputs {
+        direct_externs,
+        search_dirs,
+        is_linking,
+        has_untracked_externs,
+    }
+}
+
+fn is_valid_dep_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename != "."
+        && filename != ".."
+        && !filename.contains('/')
+        && !filename.contains('\0')
+}
+
+fn stub_metadata_from_info(path: &Path, info: &DepFileInfo) -> StubMetadata {
+    StubMetadata {
+        digest: info.digest.clone(),
+        size_bytes: info.size_bytes,
+        is_executable: info.is_executable,
+        artifact_kind: StubArtifactKind::from_path(path),
+        linked_glibc: info.linked_glibc,
+    }
+}
+
+async fn batch_inspect_dep_paths(
+    memo: &mut HashMap<PathBuf, Option<DepFileInfo>>,
+    paths: &[PathBuf],
+    daemon: Option<&DaemonClient>,
+) {
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    for p in paths {
+        if !memo.contains_key(p) && seen.insert(p.clone()) {
+            pending.push(p.clone());
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+
+    if let Some(dc) = daemon
+        && let Ok(entries) = dc.inspect_dep_files(&pending).await
+        && entries.len() == pending.len()
+    {
+        for (path, maybe_info) in pending.into_iter().zip(entries) {
+            memo.insert(path, maybe_info);
+        }
+        return;
+    }
+
+    let inspected = tokio::task::spawn_blocking(move || {
+        pending
+            .into_iter()
+            .map(|path| {
+                let info = inspect_dep_file_uncached(&path).ok();
+                (path, info)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    for (path, maybe_info) in inspected {
+        memo.insert(path, maybe_info);
+    }
+}
+
+fn find_matching_dep_in_dirs<'a>(
+    memo: &'a HashMap<PathBuf, Option<DepFileInfo>>,
+    search_dirs: &[PathBuf],
+    filename: &str,
+    expected_digest: &str,
+) -> Option<(PathBuf, &'a DepFileInfo)> {
+    for dir in search_dirs {
+        let candidate = dir.join(filename);
+        if let Some(Some(info)) = memo.get(&candidate)
+            && info.digest == expected_digest
+        {
+            return Some((candidate, info));
+        }
+    }
+    None
+}
+
+async fn scan_dirs_for_stubs_non_recursive(dirs: &[PathBuf]) -> Vec<HydrateTarget> {
+    let dirs_owned = dirs.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut found = Vec::new();
+        for dir in dirs_owned {
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = read_dir
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Ok(Some(stub)) = read_stub_file(&path) {
+                    found.push(HydrateTarget {
+                        path: lexical_normalize(&path),
+                        stub,
+                    });
+                }
+            }
+        }
+        found
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Plans the exact set of `MRSTUB01` stubs to hydrate before executing a local invocation:
+/// 0. Build `effective_search_dirs` by combining unique `direct_extern.parent()` dirs with
+///    `parsed.search_dirs` (preserving order, matching `src/client/dag.rs:435`).
+/// 1. Direct `--extern` paths verbatim (always hydrated if stub; NEVER substituted).
+/// 2. For `is_linking == true`, also include companion `.rmeta` in same dir for any direct
+///    `--extern` `.rlib` (via `dag_store.load_rmeta_pair`, supporting `-Z embed-metadata=no`).
+/// 3. Walk transitive DAG closure (BFS) from every direct `--extern` (real OR stub), honoring
+///    `is_linking` vs non-linking upgrade/preference rules and paired digest fallback.
+/// 4. Complete-closure fallback guard: ONLY when `closure_complete == false`, scan
+///    `effective_search_dirs` non-recursively for valid `MRSTUB01` stub files and include them.
+/// 5. Deduplicate `HydrationPlan.targets` by normalized `path` (preserving first-seen order).
+pub async fn plan_local_hydration(
+    parsed: &ParsedLocalInputs,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+) -> HydrationPlan {
+    let mut effective_search_dirs = Vec::new();
+    for dir in &parsed.search_dirs {
+        push_unique_dir(&mut effective_search_dirs, dir.clone());
+    }
+    for ext in &parsed.direct_externs {
+        if let Some(parent) = ext.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_unique_dir(&mut effective_search_dirs, parent.to_path_buf());
+        }
+    }
+
+    let mut targets: Vec<HydrateTarget> = Vec::new();
+    let mut closure_complete = !parsed.has_untracked_externs;
+    let mut info_memo: HashMap<PathBuf, Option<DepFileInfo>> = HashMap::new();
+    let mut visited_digests: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = Vec::new();
+
+    batch_inspect_dep_paths(&mut info_memo, &parsed.direct_externs, daemon).await;
+
+    let mut direct_companion_candidates: Vec<Option<(RmetaPair, PathBuf)>> =
+        vec![None; parsed.direct_externs.len()];
+    if parsed.is_linking {
+        let mut companion_batch = Vec::new();
+        let mut seen = HashSet::new();
+        for (idx, ext_path) in parsed.direct_externs.iter().enumerate() {
+            if ArtifactKind::from_path(ext_path) != ArtifactKind::Rlib {
+                continue;
+            }
+            let Some(parent) = ext_path.parent() else {
+                continue;
+            };
+            let Some(Some(orig_info)) = info_memo.get(ext_path) else {
+                continue;
+            };
+            if let Some(pair) = dag_store.load_rmeta_pair(&orig_info.digest).ok().flatten() {
+                let companion_path = parent.join(&pair.filename);
+                if !info_memo.contains_key(&companion_path) && seen.insert(companion_path.clone()) {
+                    companion_batch.push(companion_path.clone());
+                }
+                direct_companion_candidates[idx] = Some((pair, companion_path));
+            }
+        }
+        batch_inspect_dep_paths(&mut info_memo, &companion_batch, daemon).await;
+    }
+
+    for (idx, ext_path) in parsed.direct_externs.iter().enumerate() {
+        let Some(Some(orig_info)) = info_memo.get(ext_path).cloned() else {
+            closure_complete = false;
+            continue;
+        };
+
+        if orig_info.is_stub {
+            targets.push(HydrateTarget {
+                path: lexical_normalize(ext_path),
+                stub: stub_metadata_from_info(ext_path, &orig_info),
+            });
+        }
+
+        if let Some((pair, companion_path)) = direct_companion_candidates[idx].take()
+            && let Some(Some(companion_info)) = info_memo.get(&companion_path)
+            && companion_info.digest == pair.digest
+            && companion_info.is_stub
+        {
+            targets.push(HydrateTarget {
+                path: lexical_normalize(&companion_path),
+                stub: stub_metadata_from_info(&companion_path, companion_info),
+            });
+        }
+
+        if visited_digests.insert(orig_info.digest.clone()) {
+            frontier.push(orig_info.digest);
+        }
+    }
+
+    while !frontier.is_empty() {
+        struct LevelEntry {
+            entry: crate::client::dag::DepEntry,
+            preferred_rmeta: Option<RmetaPair>,
+            rlib_pair: Option<crate::client::dag::RlibPair>,
+        }
+
+        let mut level_entries = Vec::new();
+        let mut first_batch = Vec::new();
+        let mut seen_first = HashSet::new();
+
+        for digest in frontier {
+            let Ok(Some(entries)) = dag_store.load(&digest) else {
+                closure_complete = false;
+                continue;
+            };
+            for entry in entries {
+                if !is_valid_dep_filename(&entry.filename) {
+                    closure_complete = false;
+                    continue;
+                }
+                let (preferred_rmeta, rlib_pair, primary_filename) = if !parsed.is_linking {
+                    let rmeta_pair = if entry.artifact_kind == ArtifactKind::Rlib {
+                        dag_store.load_rmeta_pair(&entry.digest).ok().flatten()
+                    } else {
+                        None
+                    };
+                    let target_filename = rmeta_pair
+                        .as_ref()
+                        .map_or_else(|| entry.filename.clone(), |p| p.filename.clone());
+                    (rmeta_pair, None, target_filename)
+                } else {
+                    match entry.artifact_kind {
+                        ArtifactKind::Rmeta => {
+                            let Some(pair) = dag_store.load_rlib_pair(&entry.digest).ok().flatten()
+                            else {
+                                closure_complete = false;
+                                continue;
+                            };
+                            let target_filename = pair.filename.clone();
+                            (None, Some(pair), target_filename)
+                        }
+                        ArtifactKind::Rlib => {
+                            let rmeta_pair =
+                                dag_store.load_rmeta_pair(&entry.digest).ok().flatten();
+                            (rmeta_pair, None, entry.filename.clone())
+                        }
+                        ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => {
+                            (None, None, entry.filename.clone())
+                        }
+                    }
+                };
+
+                for dir in &effective_search_dirs {
+                    let candidate = dir.join(&primary_filename);
+                    if !info_memo.contains_key(&candidate)
+                        && candidate.is_file()
+                        && seen_first.insert(candidate.clone())
+                    {
+                        first_batch.push(candidate);
+                    }
+                }
+                level_entries.push(LevelEntry {
+                    entry,
+                    preferred_rmeta,
+                    rlib_pair,
+                });
+            }
+        }
+
+        batch_inspect_dep_paths(&mut info_memo, &first_batch, daemon).await;
+
+        let mut second_batch = Vec::new();
+        let mut seen_second = HashSet::new();
+        for item in &level_entries {
+            if !parsed.is_linking {
+                if let Some(ref pair) = item.preferred_rmeta
+                    && find_matching_dep_in_dirs(
+                        &info_memo,
+                        &effective_search_dirs,
+                        &pair.filename,
+                        &pair.digest,
+                    )
+                    .is_none()
+                {
+                    for dir in &effective_search_dirs {
+                        let candidate = dir.join(&item.entry.filename);
+                        if !info_memo.contains_key(&candidate)
+                            && candidate.is_file()
+                            && seen_second.insert(candidate.clone())
+                        {
+                            second_batch.push(candidate);
+                        }
+                    }
+                }
+            } else if let Some(ref rlib_pair) = item.rlib_pair {
+                if let Some((rlib_path, _)) = find_matching_dep_in_dirs(
+                    &info_memo,
+                    &effective_search_dirs,
+                    &rlib_pair.filename,
+                    &rlib_pair.digest,
+                ) && let Some(dir_path) = rlib_path.parent()
+                {
+                    let companion = dir_path.join(&item.entry.filename);
+                    if !info_memo.contains_key(&companion)
+                        && companion.is_file()
+                        && seen_second.insert(companion.clone())
+                    {
+                        second_batch.push(companion);
+                    }
+                }
+            } else if let Some(ref rmeta_pair) = item.preferred_rmeta
+                && let Some((rlib_path, _)) = find_matching_dep_in_dirs(
+                    &info_memo,
+                    &effective_search_dirs,
+                    &item.entry.filename,
+                    &item.entry.digest,
+                )
+                && let Some(dir_path) = rlib_path.parent()
+            {
+                let companion = dir_path.join(&rmeta_pair.filename);
+                if !info_memo.contains_key(&companion)
+                    && companion.is_file()
+                    && seen_second.insert(companion.clone())
+                {
+                    second_batch.push(companion);
+                }
+            }
+        }
+
+        batch_inspect_dep_paths(&mut info_memo, &second_batch, daemon).await;
+
+        let mut next_frontier = Vec::new();
+        for item in level_entries {
+            if !parsed.is_linking {
+                if let Some(ref pair) = item.preferred_rmeta
+                    && let Some((rmeta_path, rmeta_info)) = find_matching_dep_in_dirs(
+                        &info_memo,
+                        &effective_search_dirs,
+                        &pair.filename,
+                        &pair.digest,
+                    )
+                {
+                    if rmeta_info.is_stub {
+                        targets.push(HydrateTarget {
+                            path: lexical_normalize(&rmeta_path),
+                            stub: stub_metadata_from_info(&rmeta_path, rmeta_info),
+                        });
+                    }
+                    let next_digest = if dag_store.load(&pair.digest).ok().flatten().is_some() {
+                        pair.digest.clone()
+                    } else {
+                        item.entry.digest.clone()
+                    };
+                    if visited_digests.insert(next_digest.clone()) {
+                        next_frontier.push(next_digest);
+                    }
+                    continue;
+                }
+
+                let Some((matched_path, info)) = find_matching_dep_in_dirs(
+                    &info_memo,
+                    &effective_search_dirs,
+                    &item.entry.filename,
+                    &item.entry.digest,
+                ) else {
+                    closure_complete = false;
+                    continue;
+                };
+                if info.is_stub {
+                    targets.push(HydrateTarget {
+                        path: lexical_normalize(&matched_path),
+                        stub: stub_metadata_from_info(&matched_path, info),
+                    });
+                }
+                if visited_digests.insert(item.entry.digest.clone()) {
+                    next_frontier.push(item.entry.digest);
+                }
+            } else if let Some(rlib_pair) = item.rlib_pair {
+                let Some((rlib_path, rlib_info)) = find_matching_dep_in_dirs(
+                    &info_memo,
+                    &effective_search_dirs,
+                    &rlib_pair.filename,
+                    &rlib_pair.digest,
+                ) else {
+                    closure_complete = false;
+                    continue;
+                };
+                if rlib_info.is_stub {
+                    targets.push(HydrateTarget {
+                        path: lexical_normalize(&rlib_path),
+                        stub: stub_metadata_from_info(&rlib_path, rlib_info),
+                    });
+                }
+                if let Some(dir_path) = rlib_path.parent() {
+                    let companion_path = dir_path.join(&item.entry.filename);
+                    if let Some(Some(companion_info)) = info_memo.get(&companion_path)
+                        && companion_info.digest == item.entry.digest
+                        && companion_info.is_stub
+                    {
+                        targets.push(HydrateTarget {
+                            path: lexical_normalize(&companion_path),
+                            stub: stub_metadata_from_info(&companion_path, companion_info),
+                        });
+                    }
+                }
+                let next_digest = if dag_store.load(&rlib_pair.digest).ok().flatten().is_some() {
+                    rlib_pair.digest
+                } else {
+                    item.entry.digest
+                };
+                if visited_digests.insert(next_digest.clone()) {
+                    next_frontier.push(next_digest);
+                }
+            } else {
+                let Some((matched_path, info)) = find_matching_dep_in_dirs(
+                    &info_memo,
+                    &effective_search_dirs,
+                    &item.entry.filename,
+                    &item.entry.digest,
+                ) else {
+                    closure_complete = false;
+                    continue;
+                };
+                if info.is_stub {
+                    targets.push(HydrateTarget {
+                        path: lexical_normalize(&matched_path),
+                        stub: stub_metadata_from_info(&matched_path, info),
+                    });
+                }
+                if let Some(rmeta_pair) = item.preferred_rmeta
+                    && let Some(dir_path) = matched_path.parent()
+                {
+                    let companion_path = dir_path.join(&rmeta_pair.filename);
+                    if let Some(Some(companion_info)) = info_memo.get(&companion_path)
+                        && companion_info.digest == rmeta_pair.digest
+                        && companion_info.is_stub
+                    {
+                        targets.push(HydrateTarget {
+                            path: lexical_normalize(&companion_path),
+                            stub: stub_metadata_from_info(&companion_path, companion_info),
+                        });
+                    }
+                }
+                if visited_digests.insert(item.entry.digest.clone()) {
+                    next_frontier.push(item.entry.digest);
+                }
+            }
+        }
+
+        frontier = next_frontier;
+    }
+
+    let used_search_dir_fallback = !closure_complete;
+    if used_search_dir_fallback {
+        let scanned = scan_dirs_for_stubs_non_recursive(&effective_search_dirs).await;
+        targets.extend(scanned);
+    }
+
+    let mut seen_paths = HashSet::new();
+    targets.retain(|t| seen_paths.insert(lexical_normalize(&t.path)));
+
+    HydrationPlan {
+        targets,
+        used_search_dir_fallback,
+    }
+}
+
+fn map_missing_digests_to_paths(
+    missing_digests: &[String],
+    targets: &[HydrateTarget],
+) -> Vec<(String, PathBuf)> {
+    let mut missing = Vec::new();
+    for digest in missing_digests {
+        let mut matched_any = false;
+        for target in targets {
+            if &target.stub.digest == digest {
+                missing.push((digest.clone(), target.path.clone()));
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            missing.push((digest.clone(), PathBuf::new()));
+        }
+    }
+    missing
+}
+
+async fn hydrate_targets_with_daemon_or_direct(
+    config: &Config,
+    targets: &[HydrateTarget],
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<LocalHydrationResult> {
+    if targets.is_empty() {
+        return Ok(LocalHydrationResult::Hydrated {
+            hydrated_count: 0,
+            hydrated_bytes: 0,
+        });
+    }
+
+    let outcome = if let Some(dc) = daemon {
+        match dc.hydrate_stubs(&config.client.coordinator_url, targets).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "daemon HydrateStubs failed; falling back to direct CAS hydration"
+                );
+                DaemonClient::hydrate_stubs_direct(&config.client.coordinator_url, targets).await?
+            }
+        }
+    } else {
+        DaemonClient::hydrate_stubs_direct(&config.client.coordinator_url, targets).await?
+    };
+
+    match outcome {
+        HydrateOutcome::Ok {
+            hydrated_count,
+            hydrated_bytes,
+        } => Ok(LocalHydrationResult::Hydrated {
+            hydrated_count,
+            hydrated_bytes,
+        }),
+        HydrateOutcome::MissingBlobs { missing_digests } => Ok(LocalHydrationResult::MissingStubs {
+            missing: map_missing_digests_to_paths(&missing_digests, targets),
+        }),
+    }
+}
+
+/// Unconditional pre-local hydration entry point for `rustc`, `clippy-driver`, Milestone 5b,
+/// and `rustdoc`. Plans required stubs; if `plan.targets` is non-empty, downloads & hydrates
+/// atomically via `daemon.hydrate_stubs` (falling back to `hydrate_stubs_direct` if daemon is
+/// absent or UDS fails). Returns `LocalHydrationResult::MissingStubs` if Coordinator reports
+/// any stub digest `NOT_FOUND` (callers MUST exit non-zero and NEVER spawn `rustc`/`rustdoc`).
+pub async fn hydrate_for_local_invocation(
+    config: &Config,
+    kind: LocalInvocationKind,
+    args: &[String],
+    cwd: &Path,
+    dag_store: &DagStore,
+    daemon: Option<&DaemonClient>,
+) -> anyhow::Result<LocalHydrationResult> {
+    let parsed = parse_local_invocation_inputs(kind, args, cwd);
+    let plan = plan_local_hydration(&parsed, dag_store, daemon).await;
+    hydrate_targets_with_daemon_or_direct(config, &plan.targets, daemon).await
+}
+
+/// Formats a clear, actionable stderr diagnostic naming missing CAS stub file(s) and digest(s).
+pub fn format_missing_stubs_error(missing: &[(String, PathBuf)]) -> String {
+    let mut msg = String::from(
+        "many-rusts: missing CAS stub artifact(s) — cannot proceed because one or more BwoB stubs are missing from Coordinator CAS:\n",
+    );
+    for (digest, path) in missing {
+        if path.as_os_str().is_empty() {
+            msg.push_str(&format!("  - <unknown path> (digest {digest})\n"));
+        } else {
+            msg.push_str(&format!("  - {} (digest {digest})\n", path.display()));
+        }
+    }
+    msg.push_str(
+        "hint: run `cargo clean` (or rebuild affected dependencies) to regenerate missing artifacts",
+    );
+    msg
+}
+
+async fn connect_running_daemon(config: &Config) -> Option<DaemonClient> {
+    let sock = config.resolved_daemon_socket().ok()?;
+    if UnixStream::connect(&sock).await.is_ok() {
+        Some(DaemonClient::for_socket(sock))
+    } else {
+        None
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn resolve_real_rustdoc_with_env(
+    config: &Config,
+    cwd: &Path,
+    real_rustdoc_env: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    self_exe: &Path,
+) -> PathBuf {
+    let wrapper_symlink = config.client_bin_dir().join("many-rusts-rustdoc");
+
+    if let Some(raw_val) = real_rustdoc_env.filter(|s| !s.is_empty()) {
+        let raw_str = raw_val.to_string_lossy();
+        let candidate = if raw_str.contains('/') {
+            lexical_normalize(&cwd.join(Path::new(raw_val)))
+        } else {
+            PathBuf::from(raw_val)
+        };
+        if !is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, self_exe) {
+            return candidate;
+        }
+    }
+
+    if let Some(path_val) = path_env.filter(|s| !s.is_empty()) {
+        for dir in std::env::split_paths(path_val) {
+            let base = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(&dir)
+            } else {
+                dir
+            };
+            let candidate = lexical_normalize(&base.join("rustdoc"));
+            if is_executable_file(&candidate)
+                && !is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, self_exe)
+            {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from("rustdoc")
+}
+
+fn resolve_real_rustdoc(config: &Config, cwd: &Path) -> PathBuf {
+    let real_rustdoc_env = std::env::var_os("MANY_RUSTS_REAL_RUSTDOC");
+    let path_env = std::env::var_os("PATH");
+    let self_exe = std::env::current_exe().unwrap_or_default();
+    resolve_real_rustdoc_with_env(
+        config,
+        cwd,
+        real_rustdoc_env.as_deref(),
+        path_env.as_deref(),
+        &self_exe,
+    )
+}
+
+fn is_rustdoc_fast_probe(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--version" | "-V" | "-vV" | "-Vv" | "--help" | "-h"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Executes the `many-rusts-rustdoc` wrapper: resolves real `rustdoc` (honoring non-wrapper
+/// `MANY_RUSTS_REAL_RUSTDOC` or scanning `PATH` skipping wrapper symlink/`current_exe`),
+/// and for non-probe invocations (when `!config.client.disable`) probes an *already-running*
+/// daemon via the shared non-spawning helper `connect_running_daemon(config)` (NEVER calling
+/// `connect_or_spawn`), calls `hydrate_for_local_invocation(config, LocalInvocationKind::Rustdoc,
+/// args, cwd, &dag_store, daemon.as_ref())`:
+/// - on `Ok(LocalHydrationResult::MissingStubs { missing })`: prints
+///   `format_missing_stubs_error(&missing)` to stderr and returns `Ok(1)` (NEVER spawns `real_rustdoc`!).
+/// - on `Err(err)`: prints a clear hydration error to stderr and returns `Ok(1)` (NEVER spawns `real_rustdoc`!).
+/// - on `Ok(LocalHydrationResult::Hydrated { .. })` (or fast probe / disabled): spawns real
+///   `rustdoc` with inherited stdio/env and returns its exit code.
+pub async fn run_rustdoc_wrapper(
+    config: &Config,
+    args: &[String],
+    cwd: &Path,
+) -> anyhow::Result<i32> {
+    if !config.client.disable && !is_rustdoc_fast_probe(args) {
+        let daemon = connect_running_daemon(config).await;
+        let dag_store = DagStore::new(config.client_dag_dir());
+        match hydrate_for_local_invocation(
+            config,
+            LocalInvocationKind::Rustdoc,
+            args,
+            cwd,
+            &dag_store,
+            daemon.as_ref(),
+        )
+        .await
+        {
+            Ok(LocalHydrationResult::Hydrated { .. }) => {}
+            Ok(LocalHydrationResult::MissingStubs { missing }) => {
+                eprintln!("{}", format_missing_stubs_error(&missing));
+                return Ok(1);
+            }
+            Err(err) => {
+                eprintln!("many-rusts: pre-rustdoc hydration failed: {err:#}");
+                return Ok(1);
+            }
+        }
+    }
+
+    let real_rustdoc = resolve_real_rustdoc(config, cwd);
+    let status = tokio::process::Command::new(&real_rustdoc)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .await
+        .with_context(|| format!("failed to execute rustdoc at {}", real_rustdoc.display()))?;
+    Ok(exit_code_from_status(status))
+}
+
+async fn resolve_hydrate_target_root(path: Option<&Path>, cwd: &Path) -> (PathBuf, bool) {
+    if let Some(p) = path {
+        return (lexical_normalize(&cwd.join(p)), true);
+    }
+
+    if let Some(env_dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty()) {
+        return (lexical_normalize(&cwd.join(Path::new(&env_dir))), false);
+    }
+
+    if let Some(bwob_dir) = resolve_cargo_bwob_target_dir(cwd, None, None).await {
+        return (bwob_dir, false);
+    }
+
+    (lexical_normalize(&cwd.join("target/bwob")), false)
+}
+
+async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
+    tokio::task::spawn_blocking(move || {
+        let mut targets = Vec::new();
+        for entry in WalkDir::new(&root).into_iter().filter_map(Result::ok) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() != crate::stub::STUB_FILE_LEN as u64 {
+                continue;
+            }
+            if let Ok(Some(stub)) = read_stub_file(entry.path()) {
+                targets.push(HydrateTarget {
+                    path: lexical_normalize(entry.path()),
+                    stub,
+                });
+            }
+        }
+        targets.sort_by(|a, b| a.path.cmp(&b.path));
+        targets
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Implements `many-rusts hydrate [path]`: recursively discovers all `MRSTUB01` stubs under
+/// `path` (or defaults to `CARGO_TARGET_DIR` / `resolve_cargo_bwob_target_dir(cwd, None, None)` /
+/// `cwd.join("target/bwob")`), batch-hydrates them via the shared non-spawning
+/// `connect_running_daemon(config)` helper, otherwise calling `hydrate_stubs_direct` directly.
+/// Returns `Ok(1)` if an explicit `path` does not exist or if any stub is missing from Coordinator CAS;
+/// returns `Ok(0)` if no explicit `path` was passed and the default dir does not exist or has 0 stubs.
+pub async fn run_hydrate(
+    config: &Config,
+    path: Option<&Path>,
+    cwd: &Path,
+) -> anyhow::Result<i32> {
+    let (target_root, explicit) = resolve_hydrate_target_root(path, cwd).await;
+    if !target_root.exists() {
+        if explicit {
+            eprintln!(
+                "many-rusts hydrate: path does not exist: {}",
+                target_root.display()
+            );
+            return Ok(1);
+        }
+        println!(
+            "many-rusts hydrate: 0 stubs found under {} (nothing to hydrate)",
+            target_root.display()
+        );
+        return Ok(0);
+    }
+
+    let targets = discover_stubs_recursively(target_root.clone()).await;
+    if targets.is_empty() {
+        println!(
+            "many-rusts hydrate: 0 stubs found under {}",
+            target_root.display()
+        );
+        return Ok(0);
+    }
+
+    let daemon = connect_running_daemon(config).await;
+    match hydrate_targets_with_daemon_or_direct(config, &targets, daemon.as_ref()).await? {
+        LocalHydrationResult::Hydrated {
+            hydrated_count,
+            hydrated_bytes,
+        } => {
+            println!(
+                "many-rusts hydrate: hydrated {hydrated_count} stub(s) ({hydrated_bytes} bytes) under {}",
+                target_root.display()
+            );
+            Ok(0)
+        }
+        LocalHydrationResult::MissingStubs { missing } => {
+            eprintln!("{}", format_missing_stubs_error(&missing));
+            Ok(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::dag::DepEntry;
+    use crate::stub::write_stub_atomic;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn write_real_file(path: &Path, bytes: &[u8]) -> String {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+        blake3::hash(bytes).to_hex().to_string()
+    }
+
+    fn write_stub_with_mtime(
+        path: &Path,
+        bytes: &[u8],
+        is_executable: bool,
+        mtime: Option<SystemTime>,
+    ) -> StubMetadata {
+        let digest = blake3::hash(bytes).to_hex().to_string();
+        let meta = StubMetadata {
+            digest,
+            size_bytes: bytes.len() as u64,
+            is_executable,
+            artifact_kind: StubArtifactKind::from_path(path),
+            linked_glibc: None,
+        };
+        write_stub_atomic(path, &meta).unwrap();
+        if let Some(ts) = mtime {
+            let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+            f.set_times(fs::FileTimes::new().set_modified(ts)).unwrap();
+        }
+        meta
+    }
+
+    #[test]
+    fn parse_local_invocation_inputs_handles_rustc_clippy_rustdoc_and_rsp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        // 1. rustc bin link vs metadata-only (--emit=dep-info,metadata)
+        let bin_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustc,
+            &vec_args(&[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--extern",
+                "foo=target/deps/libfoo.rlib",
+                "-L",
+                "dependency=target/deps",
+                "-L",
+                "framework=/System/Library/Frameworks",
+                "--extern",
+                "proc_macro",
+                "--",
+                "src/main.rs",
+            ]),
+            cwd,
+        );
+        assert!(bin_parsed.is_linking);
+        assert!(!bin_parsed.has_untracked_externs);
+        assert_eq!(
+            bin_parsed.direct_externs,
+            vec![cwd.join("target/deps/libfoo.rlib")]
+        );
+        assert_eq!(bin_parsed.search_dirs, vec![cwd.join("target/deps")]);
+
+        let check_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustc,
+            &vec_args(&[
+                "--crate-type=bin",
+                "--emit=dep-info,metadata",
+                "--extern=foo=target/deps/libfoo.rlib",
+                "src/main.rs",
+            ]),
+            cwd,
+        );
+        assert!(!check_parsed.is_linking);
+        assert_eq!(
+            check_parsed.direct_externs,
+            vec![cwd.join("target/deps/libfoo.rlib")]
+        );
+
+        // 2. -C prefer-dynamic on lib => is_linking = true; plain lib => is_linking = false
+        let plain_lib = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustc,
+            &vec_args(&["--crate-type", "lib", "src/lib.rs"]),
+            cwd,
+        );
+        assert!(!plain_lib.is_linking);
+
+        let dyn_lib = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustc,
+            &vec_args(&[
+                "--crate-type",
+                "lib",
+                "-C",
+                "prefer-dynamic",
+                "src/lib.rs",
+            ]),
+            cwd,
+        );
+        assert!(dyn_lib.is_linking);
+
+        // 3. @response_file expansion
+        let rsp_path = cwd.join("args.rsp");
+        fs::write(
+            &rsp_path,
+            "--crate-type\nrlib\n--extern\nbar=target/deps/libbar.rlib\n-Ldependency=target/deps\n",
+        )
+        .unwrap();
+        let rsp_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustc,
+            &vec_args(&["@args.rsp", "src/lib.rs"]),
+            cwd,
+        );
+        assert!(!rsp_parsed.is_linking);
+        assert!(!rsp_parsed.has_untracked_externs);
+        assert_eq!(
+            rsp_parsed.direct_externs,
+            vec![cwd.join("target/deps/libbar.rlib")]
+        );
+        assert_eq!(rsp_parsed.search_dirs, vec![cwd.join("target/deps")]);
+
+        // 4. clippy-driver shifted rustc prefix skipped cleanly, is_linking = false
+        let clippy_parsed = parse_local_invocation_inputs(
+            LocalInvocationKind::ClippyDriver,
+            &vec_args(&[
+                "/usr/local/bin/rustc",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "bin",
+                "--extern",
+                "a=target/deps/liba.rlib",
+                "-L",
+                "target/deps",
+                "src/main.rs",
+            ]),
+            cwd,
+        );
+        assert!(!clippy_parsed.is_linking);
+        assert!(!clippy_parsed.has_untracked_externs);
+        assert_eq!(
+            clippy_parsed.direct_externs,
+            vec![cwd.join("target/deps/liba.rlib")]
+        );
+        assert_eq!(clippy_parsed.search_dirs, vec![cwd.join("target/deps")]);
+
+        // 5. rustdoc --test => is_linking = true vs rustdoc => is_linking = false
+        let rustdoc_test = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustdoc,
+            &vec_args(&["--test", "--extern", "a=target/deps/liba.rlib", "src/lib.rs"]),
+            cwd,
+        );
+        assert!(rustdoc_test.is_linking);
+        assert_eq!(
+            rustdoc_test.direct_externs,
+            vec![cwd.join("target/deps/liba.rlib")]
+        );
+
+        let rustdoc_doc = parse_local_invocation_inputs(
+            LocalInvocationKind::Rustdoc,
+            &vec_args(&["--extern", "a=target/deps/liba.rlib", "src/lib.rs"]),
+            cwd,
+        );
+        assert!(!rustdoc_doc.is_linking);
+        assert_eq!(
+            rustdoc_doc.direct_externs,
+            vec![cwd.join("target/deps/liba.rlib")]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_local_hydration_direct_verbatim_transitive_kind_and_fallback_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let dag = DagStore::new(dir.path().join("dag"));
+
+        // Transitive leaf A (.rlib + .rmeta stubs)
+        let a_rlib_path = deps.join("liba-111.rlib");
+        let a_rmeta_path = deps.join("liba-111.rmeta");
+        let a_rlib_stub = write_stub_with_mtime(&a_rlib_path, b"a-rlib-bytes", false, None);
+        let a_rmeta_stub = write_stub_with_mtime(&a_rmeta_path, b"a-rmeta-bytes", false, None);
+        dag.record(&a_rlib_stub.digest, &[]).unwrap();
+        dag.record(&a_rmeta_stub.digest, &[]).unwrap();
+        dag.record_bidirectional_pair(
+            "liba-111.rlib",
+            &a_rlib_stub.digest,
+            "liba-111.rmeta",
+            &a_rmeta_stub.digest,
+        )
+        .unwrap();
+
+        // Direct extern B (.rlib + companion .rmeta stubs), depending on A via pipelined .rmeta edge
+        let b_rlib_path = deps.join("libb-222.rlib");
+        let b_rmeta_path = deps.join("libb-222.rmeta");
+        let b_rlib_stub = write_stub_with_mtime(&b_rlib_path, b"b-rlib-bytes", false, None);
+        let b_rmeta_stub = write_stub_with_mtime(&b_rmeta_path, b"b-rmeta-bytes", false, None);
+        dag.record(
+            &b_rlib_stub.digest,
+            &[DepEntry {
+                filename: "liba-111.rmeta".to_string(),
+                digest: a_rmeta_stub.digest.clone(),
+                artifact_kind: ArtifactKind::Rmeta,
+            }],
+        )
+        .unwrap();
+        dag.record(
+            &b_rmeta_stub.digest,
+            &[DepEntry {
+                filename: "liba-111.rlib".to_string(),
+                digest: a_rlib_stub.digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+        )
+        .unwrap();
+        dag.record_bidirectional_pair(
+            "libb-222.rlib",
+            &b_rlib_stub.digest,
+            "libb-222.rmeta",
+            &b_rmeta_stub.digest,
+        )
+        .unwrap();
+
+        // Unrelated stub in deps/ (must NOT be touched when closure is complete!)
+        let unrelated_path = deps.join("libunrelated-999.rlib");
+        let _unrelated_stub =
+            write_stub_with_mtime(&unrelated_path, b"unrelated-rlib-bytes", false, None);
+
+        // Rule 1 & 2: Non-linking run with direct --extern libb-222.rlib and transitive liba-111.rlib edge:
+        // Direct --extern B is hydrated verbatim as libb-222.rlib (NOT substituted with .rmeta),
+        // and transitive dependency via b_rlib -> wait: let's test transitive .rlib -> .rmeta preference
+        // using a second direct extern C whose DAG records liba-111.rlib!
+        let c_rlib_path = deps.join("libc-333.rlib");
+        let c_rlib_stub = write_stub_with_mtime(&c_rlib_path, b"c-rlib-bytes", false, None);
+        dag.record(
+            &c_rlib_stub.digest,
+            &[DepEntry {
+                filename: "liba-111.rlib".to_string(),
+                digest: a_rlib_stub.digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+        )
+        .unwrap();
+
+        let non_linking_parsed = ParsedLocalInputs {
+            direct_externs: vec![c_rlib_path.clone()],
+            search_dirs: vec![deps.clone()],
+            is_linking: false,
+            has_untracked_externs: false,
+        };
+        let non_linking_plan = plan_local_hydration(&non_linking_parsed, &dag, None).await;
+        assert!(!non_linking_plan.used_search_dir_fallback);
+        let non_linking_paths: Vec<PathBuf> = non_linking_plan
+            .targets
+            .iter()
+            .map(|t| t.path.clone())
+            .collect();
+        // Direct libc-333.rlib verbatim + transitive liba-111.rmeta preferred over liba-111.rlib,
+        // and unrelated stub untouched.
+        assert_eq!(non_linking_paths, vec![c_rlib_path.clone(), a_rmeta_path.clone()]);
+
+        // Rule 1 & 3: Linking run with direct --extern libb-222.rlib (which has companion .rmeta
+        // and transitive pipelined .rmeta edge to A):
+        // Direct B includes libb-222.rlib + companion libb-222.rmeta,
+        // transitive .rmeta edge upgrades to liba-111.rlib + companion liba-111.rmeta,
+        // and used_search_dir_fallback == false (unrelated stub untouched!).
+        let linking_parsed = ParsedLocalInputs {
+            direct_externs: vec![b_rlib_path.clone()],
+            search_dirs: vec![deps.clone()],
+            is_linking: true,
+            has_untracked_externs: false,
+        };
+        let linking_plan = plan_local_hydration(&linking_parsed, &dag, None).await;
+        assert!(!linking_plan.used_search_dir_fallback);
+        let linking_paths: Vec<PathBuf> = linking_plan
+            .targets
+            .iter()
+            .map(|t| t.path.clone())
+            .collect();
+        assert_eq!(
+            linking_paths,
+            vec![
+                b_rlib_path.clone(),
+                b_rmeta_path.clone(),
+                a_rlib_path.clone(),
+                a_rmeta_path.clone(),
+            ]
+        );
+
+        // Rule 4a: Missing DagStore entry on a direct REAL file triggers -L scan fallback
+        let real_unknown_path = deps.join("libreal_nodag-444.rlib");
+        write_real_file(&real_unknown_path, b"real bytes with no dag entry");
+        let missing_dag_parsed = ParsedLocalInputs {
+            direct_externs: vec![real_unknown_path],
+            search_dirs: vec![deps.clone()],
+            is_linking: true,
+            has_untracked_externs: false,
+        };
+        let missing_dag_plan = plan_local_hydration(&missing_dag_parsed, &dag, None).await;
+        assert!(missing_dag_plan.used_search_dir_fallback);
+        assert!(
+            missing_dag_plan
+                .targets
+                .iter()
+                .any(|t| t.path == unrelated_path)
+        );
+
+        // Rule 4b: has_untracked_externs == true triggers -L scan fallback
+        let untracked_parsed = ParsedLocalInputs {
+            direct_externs: vec![c_rlib_path],
+            search_dirs: vec![deps],
+            is_linking: false,
+            has_untracked_externs: true,
+        };
+        let untracked_plan = plan_local_hydration(&untracked_parsed, &dag, None).await;
+        assert!(untracked_plan.used_search_dir_fallback);
+        assert!(
+            untracked_plan
+                .targets
+                .iter()
+                .any(|t| t.path == unrelated_path)
+        );
+    }
+
+    #[test]
+    fn resolve_real_rustdoc_skips_wrapper_symlink_and_honors_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let config = Config {
+            data_dir: Some(data_dir),
+            ..Default::default()
+        };
+
+        let bin_dir = config.client_bin_dir();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let self_exe = dir.path().join("many-rusts");
+        fs::write(&self_exe, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&self_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapper_symlink = bin_dir.join("many-rusts-rustdoc");
+        symlink(&self_exe, &wrapper_symlink).unwrap();
+
+        let real_dir = dir.path().join("real-toolchain/bin");
+        fs::create_dir_all(&real_dir).unwrap();
+        let real_rustdoc = real_dir.join("rustdoc");
+        fs::write(&real_rustdoc, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real_rustdoc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let explicit_rustdoc = dir.path().join("custom/rustdoc-alt");
+        fs::create_dir_all(explicit_rustdoc.parent().unwrap()).unwrap();
+        fs::write(&explicit_rustdoc, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&explicit_rustdoc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Also place a wrapper-named symlink named "rustdoc" in a higher-precedence PATH dir
+        // that points to self_exe -> must be skipped!
+        let fake_path_dir = dir.path().join("fake-bin");
+        fs::create_dir_all(&fake_path_dir).unwrap();
+        let wrapper_as_rustdoc = fake_path_dir.join("rustdoc");
+        symlink(&self_exe, &wrapper_as_rustdoc).unwrap();
+
+        let path_env = std::env::join_paths([&bin_dir, &fake_path_dir, &real_dir]).unwrap();
+
+        // 1. Non-wrapper MANY_RUSTS_REAL_RUSTDOC is honored directly.
+        let resolved_explicit = resolve_real_rustdoc_with_env(
+            &config,
+            dir.path(),
+            Some(explicit_rustdoc.as_os_str()),
+            Some(&path_env),
+            &self_exe,
+        );
+        assert_eq!(resolved_explicit, explicit_rustdoc);
+
+        // 2. Wrapper MANY_RUSTS_REAL_RUSTDOC is ignored and PATH scan skips wrapper to find real rustdoc.
+        let resolved_skip_wrapper_env = resolve_real_rustdoc_with_env(
+            &config,
+            dir.path(),
+            Some(wrapper_symlink.as_os_str()),
+            Some(&path_env),
+            &self_exe,
+        );
+        assert_eq!(resolved_skip_wrapper_env, real_rustdoc);
+
+        // 3. No MANY_RUSTS_REAL_RUSTDOC -> PATH scan skips wrapper symlink / self_exe and finds real rustdoc.
+        let resolved_from_path =
+            resolve_real_rustdoc_with_env(&config, dir.path(), None, Some(&path_env), &self_exe);
+        assert_eq!(resolved_from_path, real_rustdoc);
+    }
+
+    #[tokio::test]
+    async fn run_hydrate_recursively_hydrates_target_dir_and_preserves_mtime() {
+        use crate::cas::encode_blob_chunks;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, DownloadBlobRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
+            UploadBlobResponse, batch_download_blob_event,
+        };
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct MockHydrateCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for MockHydrateCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                let digests = request.into_inner().digests;
+                let blobs = Arc::clone(&self.blobs);
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    for digest in digests {
+                        if let Some(bytes) = blobs.get(&digest) {
+                            let chunks = encode_blob_chunks(&digest, bytes).unwrap();
+                            for c in chunks {
+                                let _ = tx
+                                    .send(Ok(BatchDownloadBlobEvent {
+                                        event: Some(batch_download_blob_event::Event::Chunk(c)),
+                                    }))
+                                    .await;
+                            }
+                        } else {
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(
+                                        batch_download_blob_event::Event::NotFoundDigest(digest),
+                                    ),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+        }
+
+        let top_bytes = b"top-level-hardlink-like-rlib-bytes".to_vec();
+        let top_digest = blake3::hash(&top_bytes).to_hex().to_string();
+        let nested_bytes = b"nested-deps-rmeta-bytes".to_vec();
+        let nested_digest = blake3::hash(&nested_bytes).to_hex().to_string();
+
+        let mut blob_map = HashMap::new();
+        blob_map.insert(top_digest, top_bytes.clone());
+        blob_map.insert(nested_digest, nested_bytes.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let mock_cas = MockHydrateCas {
+            blobs: Arc::new(blob_map),
+        };
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target/bwob/debug");
+        let deps_dir = target_dir.join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let real_file = deps_dir.join("libreal.d");
+        write_real_file(&real_file, b"real dep info");
+
+        let t_top = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        let t_nested = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_200);
+
+        let top_stub = target_dir.join("libtop.rlib");
+        let nested_stub = deps_dir.join("libnested.rmeta");
+        write_stub_with_mtime(&top_stub, &top_bytes, false, Some(t_top));
+        write_stub_with_mtime(&nested_stub, &nested_bytes, false, Some(t_nested));
+
+        let exact_top_mtime = fs::metadata(&top_stub).unwrap().modified().unwrap();
+        let exact_nested_mtime = fs::metadata(&nested_stub).unwrap().modified().unwrap();
+
+        let mut config = Config::default();
+        config.client.coordinator_url = coord_url;
+        config.client.daemon_socket = Some(dir.path().join("no-daemon.sock"));
+
+        // 1. Hydrates both stubs and preserves exact original mtime.
+        let code = run_hydrate(&config, Some(&target_dir), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(fs::read(&top_stub).unwrap(), top_bytes);
+        assert_eq!(fs::read(&nested_stub).unwrap(), nested_bytes);
+        assert_eq!(fs::read(&real_file).unwrap(), b"real dep info");
+        assert_eq!(fs::metadata(&top_stub).unwrap().modified().unwrap(), exact_top_mtime);
+        assert_eq!(
+            fs::metadata(&nested_stub).unwrap().modified().unwrap(),
+            exact_nested_mtime
+        );
+
+        // 2. Missing CAS blob returns non-zero (1).
+        let missing_stub = deps_dir.join("libmissing.rlib");
+        write_stub_with_mtime(&missing_stub, b"not-in-cas-bytes", false, None);
+        let missing_code = run_hydrate(&config, Some(&target_dir), dir.path())
+            .await
+            .unwrap();
+        assert_ne!(missing_code, 0);
+        assert!(read_stub_file(&missing_stub).unwrap().is_some());
+
+        server_task.abort();
+    }
+}
