@@ -30,6 +30,10 @@ fn run() -> anyhow::Result<i32> {
         Err(e) => e.exit(),
     };
 
+    if let Invocation::LldDriver { args } = invocation {
+        return Ok(many_rusts::worker::lld_driver::run_lld_driver_from_env(&args));
+    }
+
     let is_wrapper = matches!(
         invocation,
         Invocation::Wrapper { .. }
@@ -55,6 +59,7 @@ fn run() -> anyhow::Result<i32> {
             let config = Config::load(None)?;
             rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
         }
+        Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
         Invocation::Command(cli) => {
             let mut config = Config::load(cli.config.as_deref())?;
             if cli.no_cache {

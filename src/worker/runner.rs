@@ -490,7 +490,10 @@ fn update_rtt_ewma(prev_ms: f64, sample_ms: f64) -> f64 {
     }
 }
 
-fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<ToolchainInfo> {
+fn aggregate_toolchain_infos(
+    toolchains: &[DiscoveredToolchain],
+    allow_sysroot_lld: bool,
+) -> Vec<ToolchainInfo> {
     let mut aggregated: Vec<ToolchainInfo> = Vec::new();
     let mut index: HashMap<(String, String, String, String), usize> = HashMap::new();
     for tc in toolchains {
@@ -502,6 +505,8 @@ fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<Toolchai
         );
         if let Some(&idx) = index.get(&key) {
             aggregated[idx].cgu_sharding_supported |= tc.info.cgu_sharding_supported;
+            aggregated[idx].supports_sysroot_lld_linking |=
+                allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
@@ -510,6 +515,8 @@ fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<Toolchai
             }
         } else {
             let mut info = tc.info.clone();
+            info.supports_sysroot_lld_linking =
+                allow_sysroot_lld && info.supports_sysroot_lld_linking;
             let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
             for triple in info.target_triples {
                 if !dedup_targets.contains(&triple) {
@@ -524,9 +531,12 @@ fn aggregate_toolchain_infos(toolchains: &[DiscoveredToolchain]) -> Vec<Toolchai
     aggregated
 }
 
-fn snapshot_toolchain_infos(toolchains: &RwLock<Vec<DiscoveredToolchain>>) -> Vec<ToolchainInfo> {
+fn snapshot_toolchain_infos(
+    toolchains: &RwLock<Vec<DiscoveredToolchain>>,
+    allow_sysroot_lld: bool,
+) -> Vec<ToolchainInfo> {
     let guard = toolchains.read().expect("toolchains rwlock poisoned");
-    aggregate_toolchain_infos(&guard)
+    aggregate_toolchain_infos(&guard, allow_sysroot_lld)
 }
 
 fn hydrate_cached_cgu_plugins(toolchains: &mut [DiscoveredToolchain], plugins_dir: &Path) {
@@ -546,6 +556,7 @@ fn hydrate_cached_cgu_plugins(toolchains: &mut [DiscoveredToolchain], plugins_di
 fn spawn_plugin_warmup_task(
     plugins_dir: PathBuf,
     auto_install_toolchains: bool,
+    allow_sysroot_lld: bool,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
     toolchain_gen: Arc<AtomicU64>,
@@ -631,7 +642,7 @@ fn spawn_plugin_warmup_task(
                         }
                         if transitioned {
                             toolchain_gen.fetch_add(1, Ordering::SeqCst);
-                            Some(aggregate_toolchain_infos(&guard))
+                            Some(aggregate_toolchain_infos(&guard, allow_sysroot_lld))
                         } else {
                             None
                         }
@@ -683,7 +694,7 @@ fn cleanup_stale_jobserver_fifos(dir: &std::path::Path) {
 
 pub async fn run_worker(config: &Config) -> anyhow::Result<()> {
     let (_tx, rx) = oneshot::channel();
-    run_worker_with_shutdown(config, rx).await
+    run_worker_with_shutdown_with_driver_exe(config, rx, std::env::current_exe().ok()).await
 }
 
 fn persist_worker_id_file(path: &Path, worker_id: &str) -> std::io::Result<()> {
@@ -712,7 +723,15 @@ fn persist_worker_id_file(path: &Path, worker_id: &str) -> std::io::Result<()> {
 
 pub async fn run_worker_with_shutdown(
     config: &Config,
+    shutdown: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    run_worker_with_shutdown_with_driver_exe(config, shutdown, None).await
+}
+
+pub async fn run_worker_with_shutdown_with_driver_exe(
+    config: &Config,
     mut shutdown: oneshot::Receiver<()>,
+    driver_target_exe: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let worker_id = config
         .worker
@@ -731,12 +750,37 @@ pub async fn run_worker_with_shutdown(
     let plugins_dir = config.worker_codegen_plugins_dir();
     let enable_cgu_sharding = config.worker.enable_cgu_sharding;
 
+    let driver_bin = match driver_target_exe {
+        Some(exe) => match crate::worker::lld_driver::ensure_lld_driver_symlink(
+            &config.worker_bin_dir(),
+            &exe,
+        ) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    bin_dir = %config.worker_bin_dir().display(),
+                    "failed to create many-rusts-lld-driver symlink; disabling ClientVirtualSysroot linking"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let allow_sysroot_lld = driver_bin.is_some();
+
     let mut discovered = discover_toolchains();
     if discovered.is_empty() {
         tracing::warn!("no rustc toolchains discovered on worker");
     }
     if enable_cgu_sharding {
         hydrate_cached_cgu_plugins(&mut discovered, &plugins_dir);
+    }
+    if !allow_sysroot_lld {
+        for tc in &mut discovered {
+            tc.info.supports_sysroot_lld_linking = false;
+            tc.lld_bin = None;
+        }
     }
     let toolchains = Arc::new(RwLock::new(discovered));
     let toolchain_gen = Arc::new(AtomicU64::new(0));
@@ -776,6 +820,7 @@ pub async fn run_worker_with_shutdown(
         Some(AbortOnDrop(spawn_plugin_warmup_task(
             plugins_dir.clone(),
             config.worker.auto_install_toolchains,
+            allow_sysroot_lld,
             Arc::clone(&install_lock),
             Arc::clone(&toolchains),
             Arc::clone(&toolchain_gen),
@@ -898,7 +943,7 @@ pub async fn run_worker_with_shutdown(
         let (reg_gen, toolchain_infos) = {
             let guard = toolchains.read().expect("toolchains rwlock poisoned");
             let gen_val = toolchain_gen.load(Ordering::SeqCst);
-            let infos = aggregate_toolchain_infos(&guard);
+            let infos = aggregate_toolchain_infos(&guard, allow_sysroot_lld);
             (gen_val, infos)
         };
         let toolchain_count = toolchain_infos.len();
@@ -1006,7 +1051,7 @@ pub async fn run_worker_with_shutdown(
             continue;
         }
         if toolchain_gen.load(Ordering::SeqCst) != reg_gen {
-            let infos = snapshot_toolchain_infos(&toolchains);
+            let infos = snapshot_toolchain_infos(&toolchains, allow_sysroot_lld);
             if out_tx
                 .send(WorkerToCoordinator {
                     msg: Some(worker_to_coordinator::Msg::UpdateToolchains(
@@ -1143,6 +1188,7 @@ pub async fn run_worker_with_shutdown(
                                 let executor_c = Arc::clone(&executor);
                                 let out_tx_c = out_tx.clone();
                                 let speed_score_c = Arc::clone(&speed_score);
+                                let driver_bin_c = driver_bin.clone();
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -1165,6 +1211,7 @@ pub async fn run_worker_with_shutdown(
                                         speed_score_c,
                                         base_score,
                                         glibc_version,
+                                        driver_bin_c,
                                     )
                                     .await;
                                 });
@@ -1201,7 +1248,7 @@ pub async fn run_worker_with_shutdown(
                                                 .any(|t| t == &req.target_triple)
                                     });
                                     if already_installed {
-                                        Some(aggregate_toolchain_infos(&guard))
+                                        Some(aggregate_toolchain_infos(&guard, allow_sysroot_lld))
                                     } else {
                                         None
                                     }
@@ -1300,14 +1347,18 @@ pub async fn run_worker_with_shutdown(
                                     .await;
 
                                     match res {
-                                        Ok(Ok(Some(tc))) => {
+                                        Ok(Ok(Some(mut tc))) => {
+                                            if !allow_sysroot_lld {
+                                                tc.info.supports_sysroot_lld_linking = false;
+                                                tc.lld_bin = None;
+                                            }
                                             let infos = {
                                                 let mut guard = toolchains_c
                                                     .write()
                                                     .expect("toolchains rwlock poisoned");
                                                 merge_toolchain_into(&mut guard, tc);
                                                 toolchain_gen_c.fetch_add(1, Ordering::SeqCst);
-                                                aggregate_toolchain_infos(&guard)
+                                                aggregate_toolchain_infos(&guard, allow_sysroot_lld)
                                             };
                                             let maybe_tx = active_out_tx_c
                                                 .lock()
@@ -1927,6 +1978,7 @@ async fn run_assigned_job(
     speed_score: Arc<AtomicU64>,
     base_score: f64,
     glibc_version: Option<GlibcVersion>,
+    driver_bin: Option<PathBuf>,
 ) {
     let validated_shard = match shard_spec {
         Some(spec) => match validate_shard_spec(&job_id, spec, assemble_mailbox.is_some()) {
@@ -1964,7 +2016,7 @@ async fn run_assigned_job(
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
         find_matching_toolchain(&guard, &req, require_cgu_plugin)
     };
-    let Some((rustc_bin, tc_host_triple, cgu_plugin_path)) = matched else {
+    let Some(matched) = matched else {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
             &out_tx,
@@ -1982,6 +2034,12 @@ async fn run_assigned_job(
         .await;
         return;
     };
+    let MatchedToolchain {
+        rustc_bin,
+        host_triple: tc_host_triple,
+        cgu_plugin_path,
+        lld_bin: matched_lld_bin,
+    } = matched;
     let plugin_path = if require_cgu_plugin {
         match cgu_plugin_path {
             Some(p) => Some(p),
@@ -2279,6 +2337,16 @@ async fn run_assigned_job(
                 shard_execution,
                 link_mode,
                 worker_glibc: glibc_version,
+                sysroot_lld: if link_mode == LinkMode::ClientVirtualSysroot {
+                    matched_lld_bin.zip(driver_bin).map(|(lld_bin, driver_bin)| {
+                        crate::worker::executor::SysrootLldConfig {
+                            lld_bin,
+                            driver_bin,
+                        }
+                    })
+                } else {
+                    None
+                },
             },
             exec_cancel_rx,
             uploader,
@@ -2451,24 +2519,34 @@ async fn send_job_error(
         .await;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MatchedToolchain {
+    rustc_bin: PathBuf,
+    host_triple: String,
+    cgu_plugin_path: Option<PathBuf>,
+    lld_bin: Option<PathBuf>,
+}
+
 fn find_matching_toolchain(
     toolchains: &[DiscoveredToolchain],
     req: &ExecuteRequest,
     require_cgu_plugin: bool,
-) -> Option<(PathBuf, String, Option<PathBuf>)> {
+) -> Option<MatchedToolchain> {
     if req.rustc_commit_hash == "unknown" {
         return None;
     }
-    let (require_native_host, requires_host_abi) = match LinkMode::try_from(req.link_mode) {
-        Ok(LinkMode::None) => (false, request_requires_host_abi(req)),
-        Ok(LinkMode::WorkerNativeLibc) => {
-            if req.target_triple != req.host_triple {
-                return None;
+    let (require_native_host, requires_host_abi, require_lld) =
+        match LinkMode::try_from(req.link_mode) {
+            Ok(LinkMode::None) => (false, request_requires_host_abi(req), false),
+            Ok(LinkMode::WorkerNativeLibc) => {
+                if req.target_triple != req.host_triple {
+                    return None;
+                }
+                (true, true, false)
             }
-            (true, true)
-        }
-        Ok(LinkMode::ClientVirtualSysroot) | Err(_) => return None,
-    };
+            Ok(LinkMode::ClientVirtualSysroot) => (false, request_requires_host_abi(req), true),
+            Err(_) => return None,
+        };
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
@@ -2481,6 +2559,9 @@ fn find_matching_toolchain(
                 .iter()
                 .any(|t| t == &req.target_triple)
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
+            && (!require_lld
+                || (tc.info.supports_sysroot_lld_linking
+                    && tc.lld_bin.as_ref().is_some_and(|p| p.is_file())))
     };
     // Prefer exact host match when present; fall back to cross-host match when !requires_host_abi.
     toolchains
@@ -2493,12 +2574,11 @@ fn find_matching_toolchain(
                 toolchains.iter().find(|tc| matches(tc, false))
             }
         })
-        .map(|tc| {
-            (
-                tc.rustc_bin.clone(),
-                tc.info.host_triple.clone(),
-                tc.cgu_plugin_path.clone(),
-            )
+        .map(|tc| MatchedToolchain {
+            rustc_bin: tc.rustc_bin.clone(),
+            host_triple: tc.info.host_triple.clone(),
+            cgu_plugin_path: tc.cgu_plugin_path.clone(),
+            lld_bin: tc.lld_bin.clone(),
         })
 }
 
@@ -3879,6 +3959,7 @@ mod tests {
                 info: base_info(vec!["x86_64-unknown-linux-gnu"]),
                 rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
                 cgu_plugin_path: None,
+                lld_bin: None,
                 rustup_toolchain_name: None,
             },
             DiscoveredToolchain {
@@ -3888,6 +3969,7 @@ mod tests {
                 ]),
                 rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
                 cgu_plugin_path: None,
+                lld_bin: None,
                 rustup_toolchain_name: None,
             },
         ];
@@ -3902,11 +3984,12 @@ mod tests {
         };
         assert_eq!(
             find_matching_toolchain(&toolchains, &cross_req, false),
-            Some((
-                PathBuf::from("/opt/sysroot-cross/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string(),
-                None
-            ))
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+            })
         );
 
         let host_req = ExecuteRequest {
@@ -3915,15 +3998,16 @@ mod tests {
         };
         assert_eq!(
             find_matching_toolchain(&toolchains, &host_req, false),
-            Some((
-                PathBuf::from("/opt/sysroot-host/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string(),
-                None
-            ))
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+            })
         );
 
         let lock = RwLock::new(toolchains);
-        let aggregated = snapshot_toolchain_infos(&lock);
+        let aggregated = snapshot_toolchain_infos(&lock, true);
         assert_eq!(aggregated.len(), 1);
         assert_eq!(
             aggregated[0].target_triples,
@@ -3965,6 +4049,7 @@ mod tests {
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
+            lld_bin: None,
             rustup_toolchain_name: None,
         };
 
@@ -3984,11 +4069,12 @@ mod tests {
         };
         assert_eq!(
             find_matching_toolchain(&linux_only, &pure_mac_req, false),
-            Some((
-                PathBuf::from("/opt/linux/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string(),
-                None
-            ))
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/linux/bin/rustc"),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+            })
         );
 
         let mut dylib_req = pure_mac_req.clone();
@@ -4026,11 +4112,12 @@ mod tests {
         ];
         assert_eq!(
             find_matching_toolchain(&both, &pure_mac_req, false),
-            Some((
-                PathBuf::from("/opt/macos/bin/rustc"),
-                "aarch64-apple-darwin".to_string(),
-                None
-            ))
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/macos/bin/rustc"),
+                host_triple: "aarch64-apple-darwin".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+            })
         );
 
         // Target arg injection tests.
@@ -4229,23 +4316,28 @@ mod tests {
                 llvm_version: "22.0.0".to_string(),
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
                 cgu_sharding_supported: supported,
-                supports_sysroot_lld_linking: false,
+                supports_sysroot_lld_linking: supported,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libmany_rusts_codegen.so")),
+            lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
             rustup_toolchain_name: None,
         };
 
-        let aggregated = aggregate_toolchain_infos(&[
-            make_tc(vec!["x86_64-unknown-linux-gnu"], "/opt/a/bin/rustc", false),
-            make_tc(
-                vec!["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
-                "/opt/b/bin/rustc",
-                true,
-            ),
-        ]);
+        let aggregated = aggregate_toolchain_infos(
+            &[
+                make_tc(vec!["x86_64-unknown-linux-gnu"], "/opt/a/bin/rustc", false),
+                make_tc(
+                    vec!["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"],
+                    "/opt/b/bin/rustc",
+                    true,
+                ),
+            ],
+            true,
+        );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cgu_sharding_supported);
+        assert!(aggregated[0].supports_sysroot_lld_linking);
         assert_eq!(
             aggregated[0].target_triples,
             vec![
@@ -4254,12 +4346,26 @@ mod tests {
             ]
         );
 
-        let aggregated_false = aggregate_toolchain_infos(&[
-            make_tc(vec!["x86_64-unknown-linux-gnu"], "/opt/a/bin/rustc", false),
-            make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", false),
-        ]);
+        let aggregated_disallowed = aggregate_toolchain_infos(
+            &[
+                make_tc(vec!["x86_64-unknown-linux-gnu"], "/opt/a/bin/rustc", false),
+                make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", true),
+            ],
+            false,
+        );
+        assert_eq!(aggregated_disallowed.len(), 1);
+        assert!(!aggregated_disallowed[0].supports_sysroot_lld_linking);
+
+        let aggregated_false = aggregate_toolchain_infos(
+            &[
+                make_tc(vec!["x86_64-unknown-linux-gnu"], "/opt/a/bin/rustc", false),
+                make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", false),
+            ],
+            true,
+        );
         assert_eq!(aggregated_false.len(), 1);
         assert!(!aggregated_false[0].cgu_sharding_supported);
+        assert!(!aggregated_false[0].supports_sysroot_lld_linking);
     }
 
     #[test]
@@ -4295,6 +4401,7 @@ mod tests {
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
                 cgu_plugin_path: None,
+                lld_bin: None,
                 rustup_toolchain_name: None,
             },
             DiscoveredToolchain {
@@ -4310,6 +4417,7 @@ mod tests {
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
                 cgu_plugin_path: None,
+                lld_bin: None,
                 rustup_toolchain_name: None,
             },
             DiscoveredToolchain {
@@ -4325,6 +4433,7 @@ mod tests {
                 },
                 rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
                 cgu_plugin_path: None,
+                lld_bin: None,
                 rustup_toolchain_name: None,
             },
         ];
@@ -4361,6 +4470,7 @@ mod tests {
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: plugin,
+            lld_bin: None,
             rustup_toolchain_name: None,
         };
 
@@ -4382,21 +4492,23 @@ mod tests {
         // Unsharded matches the first sysroot even without plugin.
         assert_eq!(
             find_matching_toolchain(&toolchains, &req, false),
-            Some((
-                PathBuf::from("/opt/no-plugin/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string(),
-                None
-            ))
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/no-plugin/bin/rustc"),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+            })
         );
 
         // Sharded skips both `None` and non-existent file, selecting the ready sysroot.
         assert_eq!(
             find_matching_toolchain(&toolchains, &req, true),
-            Some((
-                PathBuf::from("/opt/ready-plugin/bin/rustc"),
-                "x86_64-unknown-linux-gnu".to_string(),
-                Some(ready_plugin)
-            ))
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/ready-plugin/bin/rustc"),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: Some(ready_plugin),
+                lld_bin: None,
+            })
         );
 
         // If no sysroot has an existing plugin file, sharded lookup returns None.
@@ -5189,6 +5301,7 @@ mod tests {
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
+            lld_bin: None,
             rustup_toolchain_name: None,
         };
 
@@ -5223,11 +5336,12 @@ mod tests {
         // When both toolchains are present, WorkerNativeLibc selects only tc.host_triple == req.target_triple.
         assert_eq!(
             find_matching_toolchain(&toolchains, &aarch64_native_req, false),
-            Some((
-                PathBuf::from("/opt/aarch64/bin/rustc"),
-                "aarch64-unknown-linux-gnu".to_string(),
-                None
-            ))
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
+                host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: None,
+            })
         );
 
         // Cross-target request (target != host) is rejected under WorkerNativeLibc.
@@ -5241,7 +5355,8 @@ mod tests {
             None
         );
 
-        // ClientVirtualSysroot and unknown LinkMode values fail closed.
+        // ClientVirtualSysroot requires both supports_sysroot_lld_linking and an existing lld_bin file,
+        // and permits cross-host linking when !requires_host_abi.
         let virtual_sysroot_req = ExecuteRequest {
             link_mode: LinkMode::ClientVirtualSysroot as i32,
             ..aarch64_native_req.clone()
@@ -5250,6 +5365,35 @@ mod tests {
             find_matching_toolchain(&toolchains, &virtual_sysroot_req, false),
             None
         );
+
+        let lld_dir = tempfile::tempdir().unwrap();
+        let real_lld = lld_dir.path().join("rust-lld");
+        std::fs::write(&real_lld, b"lld").unwrap();
+        let mut vsys_toolchains = vec![DiscoveredToolchain {
+            info: ToolchainInfo {
+                supports_sysroot_lld_linking: true,
+                ..toolchains[0].info.clone()
+            },
+            rustc_bin: toolchains[0].rustc_bin.clone(),
+            cgu_plugin_path: None,
+            lld_bin: Some(real_lld.clone()),
+            rustup_toolchain_name: None,
+        }];
+        assert_eq!(
+            find_matching_toolchain(&vsys_toolchains, &virtual_sysroot_req, false),
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: Some(real_lld),
+            })
+        );
+        vsys_toolchains[0].lld_bin = Some(lld_dir.path().join("missing-lld"));
+        assert_eq!(
+            find_matching_toolchain(&vsys_toolchains, &virtual_sysroot_req, false),
+            None
+        );
+
         let unknown_mode_req = ExecuteRequest {
             link_mode: 99,
             ..aarch64_native_req
@@ -5312,6 +5456,7 @@ mod tests {
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             cgu_plugin_path: None,
+            lld_bin: None,
             rustup_toolchain_name: None,
         };
         let toolchains = Arc::new(RwLock::new(vec![tc]));
@@ -5365,6 +5510,7 @@ mod tests {
                 major: 2,
                 minor: 35,
             }),
+            None,
         )
         .await;
 

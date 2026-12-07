@@ -13,6 +13,9 @@ pub enum Invocation {
     Rustdoc {
         args: Vec<String>,
     },
+    LldDriver {
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, clap::Parser)]
@@ -100,13 +103,17 @@ pub fn parse_invocation(
     raw_args: &[String],
     wrapper_mode_env: bool,
 ) -> Result<Invocation, clap::Error> {
-    if raw_args
+    let argv0_name = raw_args
         .first()
         .and_then(|a| Path::new(a).file_name())
-        .and_then(|n| n.to_str())
-        == Some("many-rusts-rustdoc")
-    {
+        .and_then(|n| n.to_str());
+    if argv0_name == Some("many-rusts-rustdoc") {
         return Ok(Invocation::Rustdoc {
+            args: raw_args[1..].to_vec(),
+        });
+    }
+    if argv0_name == Some("many-rusts-lld-driver") {
+        return Ok(Invocation::LldDriver {
             args: raw_args[1..].to_vec(),
         });
     }
@@ -160,7 +167,7 @@ mod tests {
                 assert_eq!(rustc_path, PathBuf::from("/usr/bin/rustc"));
                 assert_eq!(args, vec!["--crate-name", "foo"]);
             }
-            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+            Invocation::Command(_) | Invocation::Rustdoc { .. } | Invocation::LldDriver { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -175,7 +182,7 @@ mod tests {
                 assert_eq!(rustc_path, PathBuf::from("clippy-driver"));
                 assert_eq!(args, vec!["--crate-name", "bar"]);
             }
-            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+            Invocation::Command(_) | Invocation::Rustdoc { .. } | Invocation::LldDriver { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -202,7 +209,7 @@ mod tests {
                 assert_eq!(rustc_path, exe);
                 assert_eq!(args, vec!["--version"]);
             }
-            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+            Invocation::Command(_) | Invocation::Rustdoc { .. } | Invocation::LldDriver { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -240,7 +247,9 @@ mod tests {
                     other => panic!("expected Cargo subcommand, got {other:?}"),
                 }
             }
-            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => {
+            Invocation::Wrapper { .. }
+            | Invocation::Rustdoc { .. }
+            | Invocation::LldDriver { .. } => {
                 panic!("expected Command invocation")
             }
         }
@@ -255,7 +264,9 @@ mod tests {
                 Command::Cargo { args } => assert_eq!(args, vec!["--help"]),
                 other => panic!("expected Cargo, got {other:?}"),
             },
-            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. }
+            | Invocation::Rustdoc { .. }
+            | Invocation::LldDriver { .. } => panic!("expected Command"),
         }
 
         let inv_wrap =
@@ -265,7 +276,9 @@ mod tests {
                 Command::Wrap { args } => assert_eq!(args, vec!["rustc", "-V"]),
                 other => panic!("expected Wrap, got {other:?}"),
             },
-            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. }
+            | Invocation::Rustdoc { .. }
+            | Invocation::LldDriver { .. } => panic!("expected Command"),
         }
     }
 
@@ -277,7 +290,9 @@ mod tests {
                 assert_eq!(rustc_path, PathBuf::from("status"));
                 assert!(args.is_empty());
             }
-            Invocation::Command(_) | Invocation::Rustdoc { .. } => {
+            Invocation::Command(_)
+            | Invocation::Rustdoc { .. }
+            | Invocation::LldDriver { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -308,7 +323,9 @@ mod tests {
                 }
                 other => panic!("expected Daemon, got {other:?}"),
             },
-            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. }
+            | Invocation::Rustdoc { .. }
+            | Invocation::LldDriver { .. } => panic!("expected Command"),
         }
     }
 
@@ -350,7 +367,9 @@ mod tests {
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
-            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. }
+            | Invocation::Rustdoc { .. }
+            | Invocation::LldDriver { .. } => panic!("expected Command"),
         }
 
         let inv_default =
@@ -367,7 +386,9 @@ mod tests {
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
-            Invocation::Wrapper { .. } | Invocation::Rustdoc { .. } => panic!("expected Command"),
+            Invocation::Wrapper { .. }
+            | Invocation::Rustdoc { .. }
+            | Invocation::LldDriver { .. } => panic!("expected Command"),
         }
     }
 
@@ -435,6 +456,21 @@ mod tests {
                 other => panic!("expected Command::Hydrate, got {other:?}"),
             },
             other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_dispatches_many_rusts_lld_driver_before_wrapper_mode() {
+        let lld_inv = parse_invocation(
+            &args(&["/some/dir/many-rusts-lld-driver", "-pie", "main.o", "-o", "app"]),
+            true,
+        )
+        .unwrap();
+        match lld_inv {
+            Invocation::LldDriver { args } => {
+                assert_eq!(args, vec!["-pie", "main.o", "-o", "app"]);
+            }
+            other => panic!("expected Invocation::LldDriver, got {other:?}"),
         }
     }
 }

@@ -601,6 +601,7 @@ impl LegacyWorkerHandle {
                                                     shard_execution: None,
                                                     link_mode: LinkMode::None,
                                                     worker_glibc: None,
+                                                    sysroot_lld: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,
