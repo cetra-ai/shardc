@@ -68,6 +68,13 @@ pub struct PackedTreeMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedBaseSysrootMeta {
+    pub digest: String,
+    pub byte_len: u64,
+    pub metadata: crate::client::sysroot::SysrootMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HydrateTarget {
     pub path: PathBuf,
     pub stub: StubMetadata,
@@ -157,6 +164,9 @@ pub enum DaemonRequest {
         exclusions: TreePackExclusions,
         track_rel_path: Option<String>,
         max_bytes: u64,
+    },
+    GetBaseSysroot {
+        target_triple: String,
     },
     Shutdown,
 }
@@ -280,9 +290,14 @@ pub enum DaemonResponse {
         supports_crates_io_fetch: bool,
         #[serde(default)]
         has_native_linking_worker: bool,
+        #[serde(default)]
+        has_sysroot_lld_worker: bool,
+        #[serde(default)]
+        min_native_linking_glibc: Option<(u32, u32)>,
     },
     ClusterStatusInvalidated,
     PackedTreeBundle { result: Option<PackedTreeMeta> },
+    BaseSysroot { result: Option<CachedBaseSysrootMeta> },
     ShutdownAck,
     Error { message: String },
 }
@@ -551,6 +566,34 @@ pub struct ClusterCapabilities {
     pub has_tree_bundle_worker: bool,
     pub supports_crates_io_fetch: bool,
     pub has_native_linking_worker: bool,
+    pub has_sysroot_lld_worker: bool,
+    pub min_native_linking_glibc: Option<(u32, u32)>,
+}
+
+impl ClusterCapabilities {
+    pub fn from_status(status: &ClusterStatus) -> Self {
+        let has_tree_bundle_worker = status.workers.iter().any(|w| w.supports_tree_bundles);
+        let has_native_linking_worker = status.workers.iter().any(|w| w.supports_native_linking);
+        let has_sysroot_lld_worker = status.workers.iter().any(|w| {
+            w.supports_tree_bundles
+                && w.toolchains
+                    .iter()
+                    .any(|tc| tc.supports_sysroot_lld_linking)
+        });
+        let min_native_linking_glibc = status
+            .workers
+            .iter()
+            .filter(|w| w.supports_native_linking)
+            .filter_map(|w| w.glibc_version.map(|g| (g.major, g.minor)))
+            .min();
+        Self {
+            has_tree_bundle_worker,
+            supports_crates_io_fetch: status.supports_crates_io_fetch,
+            has_native_linking_worker,
+            has_sysroot_lld_worker,
+            min_native_linking_glibc,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -559,9 +602,7 @@ struct ClusterHostSnapshot {
     host_triples: HashSet<String>,
     has_unprobed_auto_install: bool,
     min_worker_rtt_ms: u64,
-    has_tree_bundle_worker: bool,
-    supports_crates_io_fetch: bool,
-    has_native_linking_worker: bool,
+    capabilities: ClusterCapabilities,
 }
 
 impl ClusterHostSnapshot {
@@ -569,15 +610,7 @@ impl ClusterHostSnapshot {
         let mut host_triples = HashSet::new();
         let mut has_unprobed_auto_install = false;
         let mut min_rtt: Option<f64> = None;
-        let mut has_tree_bundle_worker = false;
-        let mut has_native_linking_worker = false;
         for w in &status.workers {
-            if w.supports_tree_bundles {
-                has_tree_bundle_worker = true;
-            }
-            if w.supports_native_linking {
-                has_native_linking_worker = true;
-            }
             if w.toolchains.is_empty() && w.auto_install_toolchains {
                 has_unprobed_auto_install = true;
             }
@@ -595,9 +628,7 @@ impl ClusterHostSnapshot {
             host_triples,
             has_unprobed_auto_install,
             min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
-            has_tree_bundle_worker,
-            supports_crates_io_fetch: status.supports_crates_io_fetch,
-            has_native_linking_worker,
+            capabilities: ClusterCapabilities::from_status(status),
         }
     }
 
@@ -903,6 +934,8 @@ struct DaemonState {
     session_lease_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     session_lease_in_flight: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     next_session_seq: AtomicU64,
+    base_sysroots: Mutex<HashMap<String, Option<CachedBaseSysrootMeta>>>,
+    base_sysroot_bytes: std::sync::RwLock<HashMap<String, Arc<Vec<u8>>>>,
 }
 
 impl DaemonState {
@@ -1285,12 +1318,64 @@ impl DaemonState {
             guard
                 .get(coordinator_url)
                 .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
-                .map(|snap| ClusterCapabilities {
-                    has_tree_bundle_worker: snap.has_tree_bundle_worker,
-                    supports_crates_io_fetch: snap.supports_crates_io_fetch,
-                    has_native_linking_worker: snap.has_native_linking_worker,
-                })
+                .map(|snap| snap.capabilities)
         })
+    }
+
+    async fn get_or_build_base_sysroot(
+        &self,
+        target_triple: &str,
+    ) -> Option<CachedBaseSysrootMeta> {
+        let mut guard = self.base_sysroots.lock().await;
+        if let Some(cached) = guard.get(target_triple) {
+            return cached.clone();
+        }
+        let target = target_triple.to_string();
+        let built = tokio::task::spawn_blocking(move || {
+            crate::client::sysroot::build_client_base_sysroot(&target)
+        })
+        .await;
+        let cached = match built {
+            Ok(Ok(bundle)) => {
+                let bytes = Arc::new(bundle.bytes);
+                let mut bytes_guard = self
+                    .base_sysroot_bytes
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                bytes_guard.insert(bundle.digest.clone(), bytes);
+                Some(CachedBaseSysrootMeta {
+                    digest: bundle.digest,
+                    byte_len: bundle.byte_len,
+                    metadata: bundle.metadata,
+                })
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    target_triple,
+                    error = %err,
+                    "failed to build client base sysroot"
+                );
+                None
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target_triple,
+                    error = %err,
+                    "base sysroot build task failed"
+                );
+                None
+            }
+        };
+        guard.insert(target_triple.to_string(), cached.clone());
+        cached
+    }
+
+    fn get_base_sysroot_bytes(&self, digest: &str) -> Option<Arc<Vec<u8>>> {
+        self.base_sysroot_bytes
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(digest)
+            .cloned()
     }
 
     fn invalidate_cluster_status(&self, coordinator_url: &str) {
@@ -1534,6 +1619,8 @@ pub async fn run_daemon_with_shutdown(
         session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
         session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         next_session_seq: AtomicU64::new(1),
+        base_sysroots: Mutex::new(HashMap::new()),
+        base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
     });
 
     let tick_interval = idle_timeout
@@ -2271,12 +2358,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 } else if let Some(status) =
                     fetch_cluster_status_for_probe(&state, &coordinator_url).await
                 {
-                    let snap = ClusterHostSnapshot::from_status(&status);
-                    let caps = ClusterCapabilities {
-                        has_tree_bundle_worker: snap.has_tree_bundle_worker,
-                        supports_crates_io_fetch: snap.supports_crates_io_fetch,
-                        has_native_linking_worker: snap.has_native_linking_worker,
-                    };
+                    let caps = ClusterCapabilities::from_status(&status);
                     state.record_cluster_status(&coordinator_url, &status);
                     caps
                 } else {
@@ -2288,6 +2370,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     supported: caps.has_tree_bundle_worker,
                     supports_crates_io_fetch: caps.supports_crates_io_fetch,
                     has_native_linking_worker: caps.has_native_linking_worker,
+                    has_sysroot_lld_worker: caps.has_sysroot_lld_worker,
+                    min_native_linking_glibc: caps.min_native_linking_glibc,
                 },
             )
             .await?;
@@ -2334,6 +2418,11 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     .await?;
                 }
             }
+        }
+
+        DaemonRequest::GetBaseSysroot { target_triple } => {
+            let result = state.get_or_build_base_sysroot(&target_triple).await;
+            write_json_frame(&mut write_half, &DaemonResponse::BaseSysroot { result }).await?;
         }
 
         DaemonRequest::Shutdown => {
@@ -2422,6 +2511,7 @@ fn is_transport_status(status: &tonic::Status) -> bool {
 enum InputSource {
     File(PathBuf),
     Bundle(TreeBundleSpec),
+    InMemory(Arc<Vec<u8>>),
     Stub,
 }
 
@@ -2454,6 +2544,7 @@ fn classify_inline_inputs_blocking(
                 meta.len()
             }
             InputSource::Bundle(spec) => spec.byte_len,
+            InputSource::InMemory(bytes) => bytes.len() as u64,
             InputSource::Stub => unreachable!("handled above"),
         };
         if size <= MAX_INLINE_INPUT_FILE_BYTES as u64
@@ -2524,6 +2615,7 @@ fn resolve_input_bytes_blocking(
             }
             Ok(packed.bytes)
         }
+        InputSource::InMemory(bytes) => Ok(bytes.as_ref().clone()),
         InputSource::Stub => Err(format!("refusing to read or upload stub input digest {digest}")),
     }
 }
@@ -2569,13 +2661,16 @@ fn collect_unique_input_sources(
                 continue;
             }
             let source = if entry.kind == InputKind::TreeBundle as i32 {
-                let Some(spec) = tree_bundle_specs.get(&entry.digest).cloned() else {
+                if let Some(spec) = tree_bundle_specs.get(&entry.digest).cloned() {
+                    InputSource::Bundle(spec)
+                } else if let Some(bytes) = state.get_base_sysroot_bytes(&entry.digest) {
+                    InputSource::InMemory(bytes)
+                } else {
                     return Err(format!(
                         "missing TreeBundleSpec for input digest {}",
                         entry.digest
                     ));
-                };
-                InputSource::Bundle(spec)
+                }
             } else if let Some(path) = input_blob_paths.get(&entry.digest).cloned() {
                 InputSource::File(path)
             } else if stub_input_paths.contains_key(&entry.digest) {
@@ -2613,18 +2708,24 @@ fn find_missing_stub_inputs(
 }
 
 /// Verifies client-side that an ActionResult's `linked_glibc` is compatible with the
-/// request's `max_worker_glibc` when `link_mode == LinkMode::WorkerNativeLibc`.
+/// request's `max_worker_glibc` (for `WorkerNativeLibc`) or `client_glibc` (for
+/// `ClientVirtualSysroot`).
 pub(crate) fn linked_glibc_compatible_for_request(
     req: &ExecuteRequest,
     result: &ActionResult,
 ) -> bool {
-    if req.link_mode != crate::proto::LinkMode::WorkerNativeLibc as i32 {
-        return true;
+    match crate::proto::LinkMode::try_from(req.link_mode) {
+        Ok(crate::proto::LinkMode::None) => true,
+        Ok(crate::proto::LinkMode::WorkerNativeLibc) => matches!(
+            (result.linked_glibc, req.max_worker_glibc),
+            (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
+        ),
+        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => matches!(
+            (result.linked_glibc, req.client_glibc),
+            (Some(built), Some(c)) if (built.major, built.minor) <= (c.major, c.minor)
+        ),
+        Err(_) => false,
     }
-    matches!(
-        (result.linked_glibc, req.max_worker_glibc),
-        (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2952,8 +3053,9 @@ async fn execute_remote_pipeline(
                 if is_transport_status(&status) {
                     state.evict_channel(coordinator_url, channel_gen).await;
                 }
-                let retry_without_tree_bundles =
-                    has_tree_bundles && status.code() == Code::InvalidArgument;
+                let retry_without_tree_bundles = has_tree_bundles
+                    && status.code() == Code::InvalidArgument
+                    && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("Execute RPC failed: {status}"),
                     retry_without_tree_bundles,
@@ -2971,8 +3073,9 @@ async fn execute_remote_pipeline(
                     if is_transport_status(&status) {
                         state.evict_channel(coordinator_url, channel_gen).await;
                     }
-                    let retry_without_tree_bundles =
-                        has_tree_bundles && status.code() == Code::InvalidArgument;
+                    let retry_without_tree_bundles = has_tree_bundles
+                        && status.code() == Code::InvalidArgument
+                        && req.link_mode != crate::proto::LinkMode::ClientVirtualSysroot as i32;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("Execute stream error: {status}"),
                         retry_without_tree_bundles,
@@ -3122,7 +3225,7 @@ async fn execute_remote_pipeline(
                     if result.exit_code == 0 {
                         if !linked_glibc_compatible_for_request(&req, &result) {
                             return RemotePipelineOutcome::Fallback {
-                                reason: "remote linked_glibc incompatible with client max_worker_glibc"
+                                reason: "remote linked_glibc incompatible with client glibc"
                                     .into(),
                                 retry_without_tree_bundles: false,
                             };
@@ -3763,6 +3866,8 @@ async fn upload_missing_blobs_from_paths(
         if seen.insert(digest.clone()) {
             let source = if let Some(spec) = tree_bundle_specs.get(digest).cloned() {
                 InputSource::Bundle(spec)
+            } else if let Some(bytes) = state.get_base_sysroot_bytes(digest) {
+                InputSource::InMemory(bytes)
             } else if let Some(path) = input_blob_paths.get(digest).cloned() {
                 InputSource::File(path)
             } else {
@@ -3787,7 +3892,7 @@ async fn upload_missing_blobs_from_paths(
             .iter()
             .map(|(_, source)| match source {
                 InputSource::File(p) => Some(p.clone()),
-                InputSource::Bundle(_) | InputSource::Stub => None,
+                InputSource::Bundle(_) | InputSource::InMemory(_) | InputSource::Stub => None,
             })
             .collect();
         let bundle_sizes: Vec<u64> = upload_items
@@ -3795,6 +3900,7 @@ async fn upload_missing_blobs_from_paths(
             .map(|(_, source)| match source {
                 InputSource::File(_) | InputSource::Stub => 0,
                 InputSource::Bundle(spec) => spec.byte_len,
+                InputSource::InMemory(bytes) => bytes.len() as u64,
             })
             .collect();
         let item_count = upload_items.len();
@@ -5315,11 +5421,41 @@ impl DaemonClient {
                 supported,
                 supports_crates_io_fetch,
                 has_native_linking_worker,
+                has_sysroot_lld_worker,
+                min_native_linking_glibc,
             } => Ok(ClusterCapabilities {
                 has_tree_bundle_worker: supported,
                 supports_crates_io_fetch,
                 has_native_linking_worker,
+                has_sysroot_lld_worker,
+                min_native_linking_glibc,
             }),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn get_base_sysroot(
+        &self,
+        target_triple: &str,
+    ) -> anyhow::Result<Option<CachedBaseSysrootMeta>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::GetBaseSysroot {
+                target_triple: target_triple.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::BaseSysroot { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -5989,6 +6125,8 @@ esac
             session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_session_seq: AtomicU64::new(1),
+            base_sysroots: Mutex::new(HashMap::new()),
+            base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -6068,6 +6206,8 @@ esac
             session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_session_seq: AtomicU64::new(1),
+            base_sysroots: Mutex::new(HashMap::new()),
+            base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -6221,6 +6361,8 @@ esac
             session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_session_seq: AtomicU64::new(1),
+            base_sysroots: Mutex::new(HashMap::new()),
+            base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -6838,6 +6980,8 @@ esac
             session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_session_seq: AtomicU64::new(1),
+            base_sysroots: Mutex::new(HashMap::new()),
+            base_sysroot_bytes: std::sync::RwLock::new(HashMap::new()),
         })
     }
 
@@ -8442,6 +8586,8 @@ esac
                 has_tree_bundle_worker: true,
                 supports_crates_io_fetch: true,
                 has_native_linking_worker: false,
+                has_sysroot_lld_worker: false,
+                min_native_linking_glibc: None,
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -8457,6 +8603,8 @@ esac
                 has_tree_bundle_worker: false,
                 supports_crates_io_fetch: false,
                 has_native_linking_worker: false,
+                has_sysroot_lld_worker: false,
+                min_native_linking_glibc: None,
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -10789,6 +10937,742 @@ esac
                 ..
             } => assert!(!retry_without_tree_bundles),
             _ => panic!("expected Fallback on UnavailableReason"),
+        }
+
+        accept_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster_capabilities_tracks_sysroot_lld_and_min_native_glibc() {
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, GetActionResultResponse,
+            ToolchainInfo, WorkerSummary,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        fn make_tc(supports_sysroot_lld_linking: bool) -> ToolchainInfo {
+            ToolchainInfo {
+                rustc_release: "1.99.1".to_string(),
+                commit_hash: "deadbeef".to_string(),
+                commit_date: "2026-11-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "23.1.5".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: true,
+                supports_sysroot_lld_linking,
+            }
+        }
+
+        // 1. Direct ClusterCapabilities::from_status checks.
+        let empty = ClusterStatus {
+            workers: Vec::new(),
+            cluster_cores: 0,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+        };
+        assert_eq!(
+            ClusterCapabilities::from_status(&empty),
+            ClusterCapabilities::default()
+        );
+
+        // Worker with supports_sysroot_lld_linking=true but supports_tree_bundles=false does NOT
+        // enable has_sysroot_lld_worker; worker with supports_native_linking=false is ignored for
+        // min_native_linking_glibc even when its glibc is older.
+        let gated_status = ClusterStatus {
+            workers: vec![WorkerSummary {
+                worker_id: "w-no-bundle".to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                active_jobs: 0,
+                toolchains: vec![make_tc(true)],
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 28,
+                }),
+                speed_score: 1.0,
+                auto_install_toolchains: false,
+                last_heartbeat_ms_ago: 0,
+                rtt_ms: 1.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+            }],
+            cluster_cores: 8,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+        };
+        assert_eq!(
+            ClusterCapabilities::from_status(&gated_status),
+            ClusterCapabilities {
+                has_tree_bundle_worker: false,
+                supports_crates_io_fetch: false,
+                has_native_linking_worker: false,
+                has_sysroot_lld_worker: false,
+                min_native_linking_glibc: None,
+            }
+        );
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                WorkerSummary {
+                    worker_id: "w-non-native-old".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    active_jobs: 0,
+                    toolchains: vec![make_tc(true)],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 31,
+                    }),
+                    speed_score: 1.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                },
+                WorkerSummary {
+                    worker_id: "w-native-new".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![make_tc(false)],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 39,
+                    }),
+                    speed_score: 1.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: true,
+                },
+                WorkerSummary {
+                    worker_id: "w-native-mid-lld".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![make_tc(false), make_tc(true)],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    speed_score: 1.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: true,
+                },
+            ],
+            cluster_cores: 20,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: true,
+        };
+        assert_eq!(
+            ClusterCapabilities::from_status(&mixed_status),
+            ClusterCapabilities {
+                has_tree_bundle_worker: true,
+                supports_crates_io_fetch: true,
+                has_native_linking_worker: true,
+                has_sysroot_lld_worker: true,
+                min_native_linking_glibc: Some((2, 35)),
+            }
+        );
+
+        // 2. Round-trip through DaemonClient::cluster_capabilities over UDS.
+        #[derive(Clone)]
+        struct DynamicCapsExec {
+            status: Arc<std::sync::Mutex<ClusterStatus>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for DynamicCapsExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(self.status.lock().unwrap().clone()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let shared_status = Arc::new(std::sync::Mutex::new(mixed_status));
+        let mock_exec = DynamicCapsExec {
+            status: Arc::clone(&shared_status),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+        let caps1 = client.cluster_capabilities(&coord_url).await.unwrap();
+        assert_eq!(
+            caps1,
+            ClusterCapabilities {
+                has_tree_bundle_worker: true,
+                supports_crates_io_fetch: true,
+                has_native_linking_worker: true,
+                has_sysroot_lld_worker: true,
+                min_native_linking_glibc: Some((2, 35)),
+            }
+        );
+
+        *shared_status.lock().unwrap() = gated_status;
+        client.invalidate_cluster_status(&coord_url).await.unwrap();
+        let caps2 = client.cluster_capabilities(&coord_url).await.unwrap();
+        assert_eq!(
+            caps2,
+            ClusterCapabilities {
+                has_tree_bundle_worker: false,
+                supports_crates_io_fetch: false,
+                has_native_linking_worker: false,
+                has_sysroot_lld_worker: false,
+                min_native_linking_glibc: None,
+            }
+        );
+
+        accept_task.abort();
+        server_task.abort();
+    }
+
+    #[test]
+    fn linked_glibc_compatible_checks_client_virtual_sysroot() {
+        use crate::proto::LinkMode;
+
+        let g231 = GlibcVersion {
+            major: 2,
+            minor: 31,
+        };
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let g239 = GlibcVersion {
+            major: 2,
+            minor: 39,
+        };
+
+        let make_res = |linked_glibc: Option<GlibcVersion>| ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: Vec::new(),
+            linked_glibc,
+        };
+
+        // LinkMode::None always passes.
+        let mut req_none = make_client_test_request("1.99.1", false);
+        req_none.link_mode = LinkMode::None as i32;
+        assert!(linked_glibc_compatible_for_request(
+            &req_none,
+            &make_res(None)
+        ));
+        assert!(linked_glibc_compatible_for_request(
+            &req_none,
+            &make_res(Some(g239))
+        ));
+
+        // LinkMode::WorkerNativeLibc checks max_worker_glibc.
+        let mut req_native = make_client_test_request("1.99.1", false);
+        req_native.link_mode = LinkMode::WorkerNativeLibc as i32;
+        req_native.max_worker_glibc = Some(g235);
+        assert!(linked_glibc_compatible_for_request(
+            &req_native,
+            &make_res(Some(g235))
+        ));
+        assert!(linked_glibc_compatible_for_request(
+            &req_native,
+            &make_res(Some(g231))
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &req_native,
+            &make_res(Some(g239))
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &req_native,
+            &make_res(None)
+        ));
+        req_native.max_worker_glibc = None;
+        assert!(!linked_glibc_compatible_for_request(
+            &req_native,
+            &make_res(Some(g235))
+        ));
+
+        // LinkMode::ClientVirtualSysroot checks client_glibc and fails closed on None.
+        let mut req_sysroot = make_client_test_request("1.99.1", false);
+        req_sysroot.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        req_sysroot.client_glibc = Some(g235);
+        assert!(linked_glibc_compatible_for_request(
+            &req_sysroot,
+            &make_res(Some(g235))
+        ));
+        assert!(linked_glibc_compatible_for_request(
+            &req_sysroot,
+            &make_res(Some(g231))
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &req_sysroot,
+            &make_res(Some(g239))
+        ));
+        assert!(!linked_glibc_compatible_for_request(
+            &req_sysroot,
+            &make_res(None)
+        ));
+        req_sysroot.client_glibc = None;
+        assert!(!linked_glibc_compatible_for_request(
+            &req_sysroot,
+            &make_res(Some(g235))
+        ));
+
+        // Unknown link_mode fails closed.
+        let mut req_invalid = make_client_test_request("1.99.1", false);
+        req_invalid.link_mode = 999;
+        assert!(!linked_glibc_compatible_for_request(
+            &req_invalid,
+            &make_res(Some(g235))
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_memory_sysroot_input_source_resolves_and_caches() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, InputFile, LinkMode, MAX_INLINE_INPUT_FILE_BYTES,
+            UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct InMemMockCas {
+            uploaded_bytes: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for InMemMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut raw = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest.clone();
+                    }
+                    let part = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    raw.extend_from_slice(&part);
+                }
+                let committed_bytes = raw.len() as u64;
+                self.uploaded_bytes
+                    .lock()
+                    .unwrap()
+                    .insert(digest.clone(), raw);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct InvalidArgExec;
+
+        #[tonic::async_trait]
+        impl ExecutionService for InvalidArgExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::invalid_argument(
+                    "unknown TreeBundle root sysroot",
+                ))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let uploaded_bytes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mock_cas = InMemMockCas {
+            uploaded_bytes: Arc::clone(&uploaded_bytes),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(InvalidArgExec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        // 1. Small and large InMemory entries resolve via collect_unique_input_sources, classify
+        //    inline vs non-inline, resolve bytes, and upload via upload_missing_blobs_from_paths.
+        let small_bytes = b"small-virtual-sysroot-bundle".to_vec();
+        let small_digest = blake3::hash(&small_bytes).to_hex().to_string();
+        let large_bytes = vec![0x5au8; MAX_INLINE_INPUT_FILE_BYTES + 128];
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+        {
+            let mut guard = state.base_sysroot_bytes.write().unwrap();
+            guard.insert(small_digest.clone(), Arc::new(small_bytes.clone()));
+            guard.insert(large_digest.clone(), Arc::new(large_bytes.clone()));
+        }
+
+        let manifest = vec![
+            InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: small_digest.clone(),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "out".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: large_digest.clone(),
+                symlink_target: String::new(),
+            },
+        ];
+        let empty_paths = HashMap::new();
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+        let resolved = collect_unique_input_sources(
+            &state,
+            &coord_url,
+            &manifest,
+            &empty_paths,
+            &empty_specs,
+            &empty_stubs,
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+
+        let tree_cache = Arc::clone(&state.tree_cache);
+        for (d, src) in &resolved {
+            let bytes = resolve_input_bytes_blocking(d, src, &tree_cache).unwrap();
+            if d == &small_digest {
+                assert_eq!(bytes, small_bytes);
+            } else {
+                assert_eq!(bytes, large_bytes);
+            }
+        }
+
+        let classified = classify_inline_inputs_blocking(resolved, &HashSet::new()).unwrap();
+        assert_eq!(classified.small_sources.len(), 1);
+        assert_eq!(classified.small_sources[0].0, small_digest);
+        assert_eq!(classified.non_inlined_digests, vec![large_digest.clone()]);
+
+        // Missing TreeBundle digest not in specs or base_sysroot_bytes still errors.
+        let missing_manifest = vec![InputFile {
+            canonical_path: "sysroot".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: "0".repeat(64),
+            symlink_target: String::new(),
+        }];
+        assert!(
+            collect_unique_input_sources(
+                &state,
+                &coord_url,
+                &missing_manifest,
+                &empty_paths,
+                &empty_specs,
+                &empty_stubs,
+            )
+            .is_err()
+        );
+
+        upload_missing_blobs_from_paths(
+            &state,
+            &coord_url,
+            1,
+            &cas_client,
+            &empty_paths,
+            &empty_specs,
+            std::slice::from_ref(&large_digest),
+            "",
+        )
+        .await
+        .unwrap_or_else(|e| match e {
+            UploadError::Transport(s) => panic!("unexpected transport error: {s}"),
+            UploadError::Other(s) => panic!("unexpected upload error: {s}"),
+        });
+        assert_eq!(
+            uploaded_bytes.lock().unwrap().get(&large_digest),
+            Some(&large_bytes)
+        );
+
+        // 2. ClientVirtualSysroot rejected with Code::InvalidArgument does NOT set retry_without_tree_bundles.
+        let mut req_sysroot = make_client_test_request("1.99.1", false);
+        req_sysroot.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        req_sysroot.client_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+        req_sysroot.input_manifest = vec![InputFile {
+            canonical_path: "sysroot".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: small_digest,
+            symlink_target: String::new(),
+        }];
+        let key_sysroot = compute_action_key(&req_sysroot);
+        let out = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req_sysroot,
+            &key_sysroot,
+            &empty_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+        )
+        .await;
+        match out {
+            RemotePipelineOutcome::Fallback {
+                retry_without_tree_bundles,
+                ..
+            } => assert!(!retry_without_tree_bundles),
+            _ => panic!("expected Fallback on InvalidArgument"),
+        }
+
+        // 3. GetBaseSysroot UDS RPC caches failures (None) and real Linux sysroot bundles.
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+
+        assert_eq!(client.get_base_sysroot("../bad").await.unwrap(), None);
+        assert!(state.base_sysroots.lock().await.contains_key("../bad"));
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let vv = std::process::Command::new("rustc")
+                .arg("-vV")
+                .output()
+                .expect("rustc -vV");
+            assert!(vv.status.success());
+            let (_, _, _, host_triple, _) =
+                crate::worker::toolchain::parse_rustc_vv(&String::from_utf8_lossy(&vv.stdout))
+                    .expect("parse rustc -vV");
+
+            let (r1, r2) = tokio::join!(
+                client.get_base_sysroot(&host_triple),
+                client.get_base_sysroot(&host_triple)
+            );
+            let meta1 = r1.unwrap().expect("expected cached Linux base sysroot");
+            let meta2 = r2.unwrap().expect("expected cached Linux base sysroot");
+            assert_eq!(meta1, meta2);
+            assert!(meta1.byte_len > 0);
+            let cached_bytes = state
+                .get_base_sysroot_bytes(&meta1.digest)
+                .expect("base_sysroot_bytes populated");
+            assert_eq!(cached_bytes.len() as u64, meta1.byte_len);
+
+            let sysroot_manifest = vec![InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: meta1.digest.clone(),
+                symlink_target: String::new(),
+            }];
+            let resolved_sysroot = collect_unique_input_sources(
+                &state,
+                &coord_url,
+                &sysroot_manifest,
+                &empty_paths,
+                &empty_specs,
+                &empty_stubs,
+            )
+            .unwrap();
+            assert_eq!(resolved_sysroot.len(), 1);
+            assert_eq!(resolved_sysroot[0].0, meta1.digest);
+            let roundtrip_bytes =
+                resolve_input_bytes_blocking(&meta1.digest, &resolved_sysroot[0].1, &tree_cache)
+                    .unwrap();
+            assert_eq!(roundtrip_bytes, *cached_bytes);
         }
 
         accept_task.abort();
