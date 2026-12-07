@@ -3187,7 +3187,9 @@ async fn run_batch_download_or_fallback(
                         }
                         let sink_res: anyhow::Result<BatchBlobSink> = if target.tree_guard.is_some()
                         {
-                            let cap = usize::try_from(chunk.total_size).unwrap_or(0);
+                            let cap = usize::try_from(chunk.total_size)
+                                .unwrap_or(0)
+                                .min(4 * 1024 * 1024);
                             Ok(BatchBlobSink::TreeBuffer {
                                 buf: Vec::with_capacity(cap),
                             })
@@ -3508,7 +3510,11 @@ async fn download_tree_blob_single(
                         "DownloadBlob zero-progress chunk 0 for non-empty blob {digest_owned}"
                     );
                 }
-                buf = Vec::with_capacity(usize::try_from(expected_total).unwrap_or(0));
+                buf = Vec::with_capacity(
+                    usize::try_from(expected_total)
+                        .unwrap_or(0)
+                        .min(4 * 1024 * 1024),
+                );
             } else {
                 if !chunk.digest.is_empty() && chunk.digest != digest_owned {
                     anyhow::bail!(

@@ -252,18 +252,42 @@ impl WorkerTreeCache {
                 })?;
             }
 
+            let mut pre_trash_dirs = Vec::new();
+            if final_dir.exists() || fs::symlink_metadata(&final_dir).is_ok() {
+                if fs::symlink_metadata(&final_dir).is_ok_and(|m| m.file_type().is_dir()) {
+                    let _ = fs::set_permissions(&final_dir, fs::Permissions::from_mode(0o700));
+                }
+                let trash_dir = self.tmp_dir.join(format!("evict-{}", Uuid::new_v4()));
+                fs::rename(&final_dir, &trash_dir).with_context(|| {
+                    format!(
+                        "failed to move orphaned tree dir {} -> {}",
+                        final_dir.display(),
+                        trash_dir.display()
+                    )
+                })?;
+                pre_trash_dirs.push(trash_dir);
+            }
+
             // Linux rename(2) across parent directories requires owner write (0o200) on the moved
             // directory to update its `..` entry; restore 0o700 on `tmp_dir` ONLY before rename.
-            fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700)).with_context(
-                || format!("failed to set 0o700 on tmp tree dir {}", tmp_dir.display()),
-            )?;
-            fs::rename(&tmp_dir, &final_dir).with_context(|| {
-                format!(
-                    "failed to commit tree dir {} -> {}",
-                    tmp_dir.display(),
-                    final_dir.display()
-                )
-            })?;
+            if let Err(err) = fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o700))
+                .with_context(|| {
+                    format!("failed to set 0o700 on tmp tree dir {}", tmp_dir.display())
+                })
+                .and_then(|()| {
+                    fs::rename(&tmp_dir, &final_dir).with_context(|| {
+                        format!(
+                            "failed to commit tree dir {} -> {}",
+                            tmp_dir.display(),
+                            final_dir.display()
+                        )
+                    })
+                })
+            {
+                drop(inner);
+                Self::cleanup_trash_dirs(pre_trash_dirs);
+                return Err(err);
+            }
             tmp_guard.disarm();
             fs::set_permissions(&final_dir, fs::Permissions::from_mode(0o555)).with_context(
                 || format!("failed to restore 0o555 on {}", final_dir.display()),
@@ -282,9 +306,10 @@ impl WorkerTreeCache {
             );
             inner.total_bytes = inner.total_bytes.saturating_add(size_bytes);
 
-            let (_evicted, trash_dirs, remaining) =
+            let (_evicted, mut trash_dirs, remaining) =
                 self.evict_locked(&mut inner, blob_cas_bytes, Some(expected_digest));
-            (trash_dirs, remaining)
+            pre_trash_dirs.append(&mut trash_dirs);
+            (pre_trash_dirs, remaining)
         };
 
         Self::cleanup_trash_dirs(evicted_trash_dirs);
@@ -315,8 +340,12 @@ impl WorkerTreeCache {
 
     fn cleanup_trash_dirs(trash_dirs: Vec<PathBuf>) {
         for trash_dir in trash_dirs {
-            make_dirs_writable(&trash_dir);
-            let _ = fs::remove_dir_all(&trash_dir);
+            if fs::symlink_metadata(&trash_dir).is_ok_and(|m| !m.file_type().is_dir()) {
+                let _ = fs::remove_file(&trash_dir);
+            } else {
+                make_dirs_writable(&trash_dir);
+                let _ = fs::remove_dir_all(&trash_dir);
+            }
         }
     }
 
@@ -530,5 +559,29 @@ mod tests {
         let reopened = WorkerTreeCache::open(&cas_dir, 150).unwrap();
         assert_eq!(reopened.stats(), expected_stats);
         assert!(!stale_tmp.exists());
+
+        // 6. Orphaned read-only final_dir on disk (not indexed) is moved out of the way before commit.
+        let (d_orphan, b_orphan) = make_bundle(&[("src/orphan.rs", false, &[b'z'; 40])]);
+        let orphan_dir = reopened.tree_path(&d_orphan).unwrap();
+        fs::create_dir_all(orphan_dir.join("src")).unwrap();
+        fs::write(orphan_dir.join("src/stale.rs"), b"stale").unwrap();
+        fs::set_permissions(
+            orphan_dir.join("src/stale.rs"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::set_permissions(orphan_dir.join("src"), fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&orphan_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let pin_orphan = reopened
+            .put_bundle(&d_orphan, &b_orphan, Duration::ZERO, &blob_cas)
+            .unwrap();
+        assert!(orphan_dir.join("src/orphan.rs").is_file());
+        assert!(!orphan_dir.join("src/stale.rs").exists());
+        assert_eq!(
+            fs::read_dir(cas_dir.join("trees_tmp")).unwrap().count(),
+            0
+        );
+        drop(pin_orphan);
     }
 }

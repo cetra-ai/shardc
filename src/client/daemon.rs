@@ -3099,9 +3099,44 @@ async fn upload_missing_blobs_from_paths(
     struct OwnedUploadItem {
         digest: String,
         source: InputSource,
+        est_bytes: u64,
         guard: InFlightUploadGuard,
         rx: UploadOutcomeRx,
     }
+
+    let est_sizes: Vec<u64> = {
+        let sources_for_stat: Vec<Option<PathBuf>> = upload_items
+            .iter()
+            .map(|(_, source)| match source {
+                InputSource::File(p) => Some(p.clone()),
+                InputSource::Bundle(_) => None,
+            })
+            .collect();
+        let bundle_sizes: Vec<u64> = upload_items
+            .iter()
+            .map(|(_, source)| match source {
+                InputSource::File(_) => 0,
+                InputSource::Bundle(spec) => spec.byte_len,
+            })
+            .collect();
+        let item_count = upload_items.len();
+        let file_sizes = tokio::task::spawn_blocking(move || {
+            sources_for_stat
+                .into_iter()
+                .map(|opt| {
+                    opt.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                        .unwrap_or(0)
+                })
+                .collect::<Vec<u64>>()
+        })
+        .await
+        .unwrap_or_else(|_| vec![0; item_count]);
+        bundle_sizes
+            .into_iter()
+            .zip(file_sizes)
+            .map(|(b, f)| b.max(f))
+            .collect()
+    };
 
     let mut waiters: Vec<(String, UploadOutcomeRx)> = Vec::new();
     let mut owned: Vec<OwnedUploadItem> = Vec::new();
@@ -3110,7 +3145,7 @@ async fn upload_missing_blobs_from_paths(
             .in_flight_uploads
             .lock()
             .expect("in_flight_uploads mutex poisoned");
-        for (digest, source) in upload_items {
+        for ((digest, source), est_bytes) in upload_items.into_iter().zip(est_sizes) {
             let key = (coordinator_url.to_string(), digest.clone());
             if let Some(existing_rx) = map.get(&key) {
                 waiters.push((digest, existing_rx.clone()));
@@ -3125,6 +3160,7 @@ async fn upload_missing_blobs_from_paths(
                 owned.push(OwnedUploadItem {
                     digest,
                     source,
+                    est_bytes,
                     guard,
                     rx,
                 });
@@ -3137,53 +3173,20 @@ async fn upload_missing_blobs_from_paths(
             Vec::with_capacity(waiters.len() + owned.len());
         all_receivers.extend(waiters);
 
-        let est_sizes: Vec<u64> = {
-            let sources_for_stat: Vec<Option<PathBuf>> = owned
-                .iter()
-                .map(|item| match &item.source {
-                    InputSource::File(p) => Some(p.clone()),
-                    InputSource::Bundle(_) => None,
-                })
-                .collect();
-            let bundle_sizes: Vec<u64> = owned
-                .iter()
-                .map(|item| match &item.source {
-                    InputSource::File(_) => 0,
-                    InputSource::Bundle(spec) => spec.byte_len,
-                })
-                .collect();
-            let file_sizes = tokio::task::spawn_blocking(move || {
-                sources_for_stat
-                    .into_iter()
-                    .map(|opt| {
-                        opt.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-                            .unwrap_or(0)
-                    })
-                    .collect::<Vec<u64>>()
-            })
-            .await
-            .unwrap_or_else(|_| vec![0; owned.len()]);
-            bundle_sizes
-                .into_iter()
-                .zip(file_sizes)
-                .map(|(b, f)| b.max(f))
-                .collect()
-        };
-
         let mut batches: Vec<Vec<(String, InputSource, InFlightUploadGuard)>> = Vec::new();
         let mut current_batch: Vec<(String, InputSource, InFlightUploadGuard)> = Vec::new();
         let mut current_bytes: u64 = 0;
 
-        for (item, est_bytes) in owned.into_iter().zip(est_sizes) {
+        for item in owned {
             all_receivers.push((item.digest.clone(), item.rx));
             if !current_batch.is_empty()
                 && (current_batch.len() >= MAX_BATCH_UPLOAD_BLOBS
-                    || current_bytes.saturating_add(est_bytes) > MAX_BATCH_UPLOAD_BYTES)
+                    || current_bytes.saturating_add(item.est_bytes) > MAX_BATCH_UPLOAD_BYTES)
             {
                 batches.push(std::mem::take(&mut current_batch));
                 current_bytes = 0;
             }
-            current_bytes = current_bytes.saturating_add(est_bytes);
+            current_bytes = current_bytes.saturating_add(item.est_bytes);
             current_batch.push((item.digest, item.source, item.guard));
         }
         if !current_batch.is_empty() {

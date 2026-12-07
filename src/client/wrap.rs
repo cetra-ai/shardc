@@ -1045,9 +1045,19 @@ async fn run_wrap_inner(
                                     drop(remote_fut);
                                     break AttemptOutcome::RetryWithoutTreeBundles;
                                 }
-                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                | FinalizeRemoteOutcome::Fallback => {
+                                outcome @ (FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                | FinalizeRemoteOutcome::Fallback) => {
                                     drop(remote_fut);
+                                    if matches!(
+                                        outcome,
+                                        FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                    ) {
+                                        let _ = dc
+                                            .invalidate_cluster_status(
+                                                &config.client.coordinator_url,
+                                            )
+                                            .await;
+                                    }
                                     if pipelined_emitted.is_none()
                                         && !hedge_done
                                         && hedge_started.load(Ordering::Acquire)
@@ -1200,8 +1210,18 @@ async fn run_wrap_inner(
                                 {
                                     break AttemptOutcome::RetryWithoutTreeBundles;
                                 }
-                                FinalizeRemoteOutcome::RetryWithoutTreeBundles
-                                | FinalizeRemoteOutcome::Fallback => {
+                                outcome @ (FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                | FinalizeRemoteOutcome::Fallback) => {
+                                    if matches!(
+                                        outcome,
+                                        FinalizeRemoteOutcome::RetryWithoutTreeBundles
+                                    ) {
+                                        let _ = dc
+                                            .invalidate_cluster_status(
+                                                &config.client.coordinator_url,
+                                            )
+                                            .await;
+                                    }
                                     break AttemptOutcome::Fallback;
                                 }
                             }
