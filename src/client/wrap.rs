@@ -485,7 +485,11 @@ async fn run_wrap_inner(
         &config.client.exclude_crates,
     ) {
         Classification::RemoteEligible(c) => c,
-        Classification::ShardableLocalLink(local_link) => {
+        Classification::ShardableLocalLink(local_link)
+        | Classification::RemoteLinkable {
+            shardable_fallback: Some(local_link),
+            ..
+        } => {
             let fallback_dag_ctx = local_link.dag_ctx.clone();
             let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
                 && !fallback_dag_ctx.is_proc_macro_crate
@@ -635,6 +639,38 @@ async fn run_wrap_inner(
                 daemon,
                 None,
                 crate_time_key.as_deref(),
+            )
+            .await;
+        }
+        Classification::RemoteLinkable {
+            shardable_fallback: None,
+            dag_ctx,
+            ..
+        } => {
+            tracing::debug!(
+                "rustc invocation classified as remote-linkable without local shard fallback"
+            );
+            let dag_ctx_opt = if dag_ctx.has_untracked_externs && !dag_ctx.is_proc_macro_crate {
+                tracing::debug!(
+                    "skipping local DAG recording for invocation with untracked externs"
+                );
+                None
+            } else {
+                Some(&dag_ctx)
+            };
+            return run_local_with_dag(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                dag_ctx_opt,
+                daemon,
+                None,
+                None,
             )
             .await;
         }
@@ -4765,7 +4801,10 @@ mod tests {
                 None,
                 &[]
             ),
-            Classification::ShardableLocalLink(_)
+            Classification::RemoteLinkable {
+                shardable_fallback: Some(_),
+                ..
+            }
         ));
     }
 
