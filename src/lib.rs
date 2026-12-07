@@ -6,6 +6,7 @@ pub mod client;
 pub mod config;
 pub mod coordinator;
 pub mod elf;
+pub mod elf_stub;
 pub mod jobserver;
 pub mod proto;
 pub mod stub;
