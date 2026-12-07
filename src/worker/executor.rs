@@ -20,6 +20,8 @@ use crate::worker::codegen_plugin::{
 use crate::worker::sandbox::MaterializedSandbox;
 
 const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
+const MAX_MISSING_NATIVE_LIBS: usize = 64;
+const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
 
 #[async_trait::async_trait]
 pub trait OutputUploader: Send + Sync {
@@ -274,6 +276,103 @@ pub(crate) fn normalize_worker_stderr(stderr_raw: &[u8], sandbox_root_str: &str)
         out.extend_from_slice(ending);
     }
     out
+}
+
+fn strip_ansi_csi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn collect_diagnostic_texts_from_json(val: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if let Some(serde_json::Value::String(msg)) = obj.get("message") {
+        out.push(strip_ansi_csi(msg));
+    }
+    if let Some(serde_json::Value::String(rendered)) = obj.get("rendered") {
+        out.push(strip_ansi_csi(rendered));
+    }
+    if let Some(serde_json::Value::Array(children)) = obj.get("children") {
+        for child in children {
+            collect_diagnostic_texts_from_json(child, out);
+        }
+    }
+}
+
+fn is_valid_missing_native_lib_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MISSING_NATIVE_LIB_NAME_BYTES
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '\0' | '"') || c.is_control())
+}
+
+pub(crate) fn parse_lld_missing_native_libs(stderr: &[u8]) -> Vec<String> {
+    const NEEDLE: &str = "unable to find library -l";
+
+    let lossy = String::from_utf8_lossy(stderr);
+    let mut texts = Vec::new();
+    for line in lossy.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{')
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        {
+            collect_diagnostic_texts_from_json(&val, &mut texts);
+            continue;
+        }
+        texts.push(strip_ansi_csi(line));
+    }
+
+    let mut libs = Vec::new();
+    let mut seen = HashSet::new();
+    for text in &texts {
+        for diag_line in text.lines() {
+            let mut offset = 0;
+            while let Some(pos) = diag_line[offset..].find(NEEDLE) {
+                let start = offset + pos + NEEDLE.len();
+                let rest = &diag_line[start..];
+                let token_end = rest
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(rest.len());
+                let token = rest[..token_end].trim_end_matches(['\r', ',', ';', ')', '"', '\'']);
+                let valid = match token.strip_prefix(':') {
+                    Some(verbatim_name) => is_valid_missing_native_lib_component(verbatim_name),
+                    None => is_valid_missing_native_lib_component(token),
+                };
+                if valid && seen.insert(token.to_string()) {
+                    libs.push(token.to_string());
+                    if libs.len() >= MAX_MISSING_NATIVE_LIBS {
+                        return libs;
+                    }
+                }
+                offset = start + token_end;
+            }
+        }
+    }
+
+    libs
 }
 
 fn collect_shard_env_dep_lines(
@@ -853,9 +952,10 @@ impl Executor for LocalProcessExecutor {
                     .lines()
                     .any(|line| line.contains("linking with ") && line.contains("failed"))
                 {
+                    let missing_native_libs = parse_lld_missing_native_libs(&stderr);
                     return ExecutionOutcome::LinkFallback {
                         reason: "virtual sysroot lld linking failed".to_string(),
-                        missing_native_libs: Vec::new(),
+                        missing_native_libs,
                     };
                 }
             }
@@ -1077,6 +1177,9 @@ impl Executor for LocalProcessExecutor {
         let mut seen_digests = HashSet::new();
         let mut inline_outputs: Vec<InlineBlob> = Vec::new();
         let mut inline_total_bytes = 0usize;
+        let enforce_os_dt_needed = ctx.link_mode == LinkMode::WorkerNativeLibc
+            || (ctx.link_mode == LinkMode::ClientVirtualSysroot
+                && crate::action_key::args_are_proc_macro(&ctx.normalized_args));
         let mut to_upload: Vec<(String, Vec<u8>)> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
         for (rel_path, full_path, is_executable) in emitted {
@@ -1108,24 +1211,33 @@ impl Executor for LocalProcessExecutor {
                 LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
             ) && crate::elf::is_elf_bytes(&data)
             {
-                match crate::elf::check_native_elf_dt_needed(&data) {
-                    Ok(disallowed) if !disallowed.is_empty() => {
-                        return ExecutionOutcome::LinkFallback {
-                            reason: format!(
-                                "disallowed DT_NEEDED in {}: {}",
-                                rel_path,
-                                disallowed.join(", ")
-                            ),
-                            missing_native_libs: Vec::new(),
-                        };
+                if enforce_os_dt_needed {
+                    match crate::elf::check_native_elf_dt_needed(&data) {
+                        Ok(disallowed) if !disallowed.is_empty() => {
+                            return ExecutionOutcome::LinkFallback {
+                                reason: format!(
+                                    "disallowed DT_NEEDED in {}: {}",
+                                    rel_path,
+                                    disallowed.join(", ")
+                                ),
+                                missing_native_libs: Vec::new(),
+                            };
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            return ExecutionOutcome::LinkFallback {
+                                reason: format!(
+                                    "failed to parse ELF DT_NEEDED in {rel_path}: {err}"
+                                ),
+                                missing_native_libs: Vec::new(),
+                            };
+                        }
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        return ExecutionOutcome::LinkFallback {
-                            reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
-                            missing_native_libs: Vec::new(),
-                        };
-                    }
+                } else if let Err(err) = crate::elf::parse_dt_needed(&data) {
+                    return ExecutionOutcome::LinkFallback {
+                        reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
+                        missing_native_libs: Vec::new(),
+                    };
                 }
             }
 
@@ -3213,5 +3325,442 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
             ExecutionOutcome::LinkFallback { ref reason, .. }
                 if reason.contains("invalid client virtual sysroot")
         ));
+    }
+
+    fn make_minimal_sysroot_bundle(
+        mgr: &SandboxManager,
+    ) -> (String, crate::worker::tree_cache::TreePinGuard) {
+        let meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            client_glibc: (2, 35),
+            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            has_pie_crt: true,
+            has_non_pie_crt: false,
+            ext_dirs: Vec::new(),
+        };
+        let meta_bytes = serde_json::to_vec(&meta).unwrap();
+        let mut entries = vec![crate::tree_bundle::TreeEntry {
+            rel_path: crate::client::sysroot::SYSROOT_METADATA_REL_PATH.to_string(),
+            kind: crate::tree_bundle::TreeEntryKind::Regular {
+                is_executable: false,
+                data: meta_bytes,
+            },
+        }];
+        let bundle_bytes = crate::tree_bundle::encode_tree_bundle(&mut entries).unwrap();
+        let digest = blake3::hash(&bundle_bytes).to_hex().to_string();
+        let pin = mgr
+            .tree_cache
+            .put_bundle(&digest, &bundle_bytes, Duration::from_secs(60), &mgr.cas)
+            .unwrap();
+        (digest, pin)
+    }
+
+    #[test]
+    fn parse_lld_missing_native_libs_extracts_standard_verbatim_and_rejects_unsafe() {
+        // 1. Plain stderr with trailing punctuation, duplicates, unsafe paths, and verbatim libs.
+        let plain = b"\
+rust-lld: error: unable to find library -lssl\n\
+ld.lld: error: unable to find library -l:libcustom.so.1,\n\
+ld.lld: error: unable to find library -lssl; unable to find library -lcrypto)\n\
+rust-lld: error: unable to find library -l../evil\n\
+rust-lld: error: unable to find library -l:dir/libbad.so\n\
+rust-lld: error: unable to find library -lfoo\\bar\n\
+rust-lld: error: unable to find library -l:\n\
+rust-lld: error: unable to find library -l..\n\
+rust-lld: error: unable to find library -l.\n\
+rust-lld: error: unable to find library -l\"quoted\n\
+";
+        assert_eq!(
+            parse_lld_missing_native_libs(plain),
+            vec![
+                "ssl".to_string(),
+                ":libcustom.so.1".to_string(),
+                "crypto".to_string(),
+            ]
+        );
+
+        // 2. Cargo --error-format=json & --json=diagnostic-rendered-ansi single-line JSON with escaped \n,
+        //    children diagnostics, and ANSI CSI sequences.
+        let json_line = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "linking with `cc` failed: exit status: 1",
+            "rendered": "\u{001b}[1;31merror\u{001b}[0m: linking with `cc` failed\n  = note: rust-lld: error: unable to find library -l\u{001b}[33mfoo\u{001b}[0m\n          rust-lld: error: unable to find library -l:libbar.so.1\r\n          rust-lld: error: unable to find library -lfoo\n",
+            "children": [
+                {
+                    "message": "rust-lld: error: unable to find library -lbaz'",
+                    "rendered": null,
+                    "children": []
+                },
+                {
+                    "message": "rust-lld: error: unable to find library -l/abs/libbad.a",
+                    "rendered": null,
+                    "children": []
+                }
+            ]
+        });
+        let json_stderr = format!("{json_line}\n{{malformed json\n");
+        assert_eq!(
+            parse_lld_missing_native_libs(json_stderr.as_bytes()),
+            vec![
+                "foo".to_string(),
+                ":libbar.so.1".to_string(),
+                "baz".to_string(),
+            ]
+        );
+
+        // 3. Rejects >128-byte names and caps results at 64 entries.
+        let too_long = format!("unable to find library -l{}\n", "a".repeat(129));
+        let ok_128 = format!("unable to find library -l:{}\n", "b".repeat(128));
+        assert!(parse_lld_missing_native_libs(too_long.as_bytes()).is_empty());
+        assert_eq!(
+            parse_lld_missing_native_libs(ok_128.as_bytes()),
+            vec![format!(":{}", "b".repeat(128))]
+        );
+
+        let mut many = String::new();
+        for i in 0..80 {
+            many.push_str(&format!("rust-lld: error: unable to find library -llib{i}\n"));
+        }
+        let parsed_many = parse_lld_missing_native_libs(many.as_bytes());
+        assert_eq!(parsed_many.len(), 64);
+        assert_eq!(parsed_many[0], "lib0");
+        assert_eq!(parsed_many[63], "lib63");
+    }
+
+    #[tokio::test]
+    async fn executor_virtual_sysroot_missing_lib_returns_link_fallback_with_hints() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let (sysroot_digest, _sysroot_pin) = make_minimal_sysroot_bundle(&mgr);
+
+        let tc_bin = dir.path().join("tc/bin");
+        std::fs::create_dir_all(&tc_bin).unwrap();
+
+        // 1. Cargo JSON linker failure without sentinel yields LinkFallback + missing_native_libs hints.
+        let missing_lib_rustc = tc_bin.join("missing-lib-rustc.sh");
+        let json_diag = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "linking with `lld-driver` failed: exit status: 1",
+            "rendered": "error: linking with `lld-driver` failed: exit status: 1\n  = note: rust-lld: error: unable to find library -lfoo\n          rust-lld: error: unable to find library -l:libbar.so.1\n",
+            "children": []
+        })
+        .to_string();
+        std::fs::write(
+            &missing_lib_rustc,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{}' >&2\nexit 1\n",
+                json_diag.replace('\'', "'\\''")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&missing_lib_rustc, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let sb1 = mgr
+            .materialize(
+                "job_vsys_missing_lib",
+                &[InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: sysroot_digest.clone(),
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let uploader1 = Arc::new(BatchTrackingUploader::default());
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let out1 = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_vsys_missing_lib".to_string(),
+                    rustc_bin: missing_lib_rustc,
+                    sandbox: sb1,
+                    normalized_args: vec!["--crate-type".to_string(), "bin".to_string()],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: PathBuf::from("/usr/bin/ld.lld"),
+                        driver_bin: PathBuf::from("/usr/bin/false"),
+                    }),
+                },
+                rx1,
+                uploader1.clone(),
+            )
+            .await;
+        match out1 {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert!(reason.contains("linking failed"), "got {reason}");
+                assert_eq!(
+                    missing_native_libs,
+                    vec!["foo".to_string(), ":libbar.so.1".to_string()]
+                );
+            }
+            other => panic!("expected LinkFallback with missing_native_libs, got {other:?}"),
+        }
+        assert!(uploader1.batches.lock().unwrap().is_empty());
+
+        // 2. When fallback sentinel file exists, it takes precedence with empty missing_native_libs.
+        let sentinel_rustc = tc_bin.join("sentinel-rustc.sh");
+        std::fs::write(
+            &sentinel_rustc,
+            "#!/bin/sh\nprintf 'unsupported flag -static\\n' > \"$MANY_RUSTS_LLD_FALLBACK_FILE\"\nprintf 'error: linking with `cc` failed\\nrust-lld: error: unable to find library -lfoo\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sentinel_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb2 = mgr
+            .materialize(
+                "job_vsys_sentinel_wins",
+                &[InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: sysroot_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        let out2 = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_vsys_sentinel_wins".to_string(),
+                    rustc_bin: sentinel_rustc,
+                    sandbox: sb2,
+                    normalized_args: vec!["--crate-type".to_string(), "bin".to_string()],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: PathBuf::from("/usr/bin/ld.lld"),
+                        driver_bin: PathBuf::from("/usr/bin/false"),
+                    }),
+                },
+                rx2,
+                Arc::new(BatchTrackingUploader::default()),
+            )
+            .await;
+        match out2 {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert_eq!(reason, "unsupported flag -static");
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected sentinel LinkFallback, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_virtual_sysroot_dt_needed_strict_for_proc_macro_and_open_for_bin() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let (sysroot_digest, _sysroot_pin) = make_minimal_sysroot_bundle(&mgr);
+
+        let tc_bin = dir.path().join("tc/bin");
+        std::fs::create_dir_all(&tc_bin).unwrap();
+
+        let ext_elf = build_synthetic_elf64_with_dt_needed(
+            &["libc.so.6", "libssl.so.3", "libm6d2ext.so.1"],
+            4096,
+        );
+        let os_only_elf = build_synthetic_elf64_with_dt_needed(
+            &["libc.so.6", "libdl.so.2", "libpthread.so.0"],
+            4096,
+        );
+        let corrupt_elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+
+        let ext_elf_path = dir.path().join("ext_elf");
+        let os_elf_path = dir.path().join("os_elf");
+        let corrupt_elf_path = dir.path().join("corrupt_elf");
+        std::fs::write(&ext_elf_path, &ext_elf).unwrap();
+        std::fs::write(&os_elf_path, &os_only_elf).unwrap();
+        std::fs::write(&corrupt_elf_path, &corrupt_elf).unwrap();
+
+        let make_emit_script = |name: &str, src_file: &Path, out_name: &str| {
+            let script = tc_bin.join(name);
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nset -e\nout_dir=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--out-dir\" ]; then out_dir=\"$a\"; break; fi\n  prev=\"$a\"\ndone\ncp \"{}\" \"$out_dir/{}\"\nchmod +x \"$out_dir/{}\"\n",
+                    src_file.display(),
+                    out_name,
+                    out_name
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+
+        let emit_ext_bin = make_emit_script("emit_ext_bin.sh", &ext_elf_path, "demo_bin");
+        let emit_ext_pm = make_emit_script("emit_ext_pm.sh", &ext_elf_path, "libdemo_pm.so");
+        let emit_os_pm = make_emit_script("emit_os_pm.sh", &os_elf_path, "libdemo_pm.so");
+        let emit_corrupt_bin =
+            make_emit_script("emit_corrupt_bin.sh", &corrupt_elf_path, "bad_bin");
+
+        let run_case = |job_id: &str, script: PathBuf, crate_args: Vec<&str>| {
+            let mgr = &mgr;
+            let sysroot_digest = sysroot_digest.clone();
+            let job_id = job_id.to_string();
+            let mut args: Vec<String> = crate_args.into_iter().map(String::from).collect();
+            args.push("--out-dir".to_string());
+            args.push(format!("{CANONICAL_PREFIX}/emit"));
+            async move {
+                let sb = mgr
+                    .materialize(
+                        &job_id,
+                        &[InputFile {
+                            canonical_path: "sysroot".to_string(),
+                            kind: InputKind::TreeBundle as i32,
+                            is_executable: false,
+                            digest: sysroot_digest,
+                            symlink_target: String::new(),
+                        }],
+                    )
+                    .unwrap();
+                let uploader = Arc::new(BatchTrackingUploader::default());
+                let (_tx, rx) = tokio::sync::oneshot::channel();
+                let out = LocalProcessExecutor
+                    .execute(
+                        ExecutionContext {
+                            job_id,
+                            rustc_bin: script,
+                            sandbox: sb,
+                            normalized_args: args,
+                            normalized_env: Vec::new(),
+                            timeout: Duration::from_secs(10),
+                            jobserver_fifo: None,
+                            pipelined_tx: None,
+                            shard_execution: None,
+                            link_mode: LinkMode::ClientVirtualSysroot,
+                            worker_glibc: None,
+                            sysroot_lld: Some(SysrootLldConfig {
+                                lld_bin: PathBuf::from("/usr/bin/ld.lld"),
+                                driver_bin: PathBuf::from("/usr/bin/true"),
+                            }),
+                        },
+                        rx,
+                        uploader.clone(),
+                    )
+                    .await;
+                (out, uploader)
+            }
+        };
+
+        // 1. bin allows external DT_NEEDED (libssl.so.3, libm6d2ext.so.1) -> Completed.
+        let (out_bin, _) = run_case(
+            "job_dt_bin",
+            emit_ext_bin.clone(),
+            vec!["--crate-type", "bin"],
+        )
+        .await;
+        match out_bin {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                assert_eq!(
+                    result.linked_glibc,
+                    Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    })
+                );
+                assert!(result.outputs.iter().any(|o| o.rel_path == "demo_bin"));
+            }
+            other => panic!("expected Completed for bin with external DT_NEEDED, got {other:?}"),
+        }
+
+        // 2. proc-macro rejects external DT_NEEDED -> LinkFallback with 0 uploads.
+        let (out_pm_ext, up_pm_ext) = run_case(
+            "job_dt_pm_ext",
+            emit_ext_pm,
+            vec!["--crate-type", "proc-macro"],
+        )
+        .await;
+        match out_pm_ext {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert!(reason.contains("disallowed DT_NEEDED"), "got {reason}");
+                assert!(reason.contains("libssl.so.3"), "got {reason}");
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback for proc-macro external DT_NEEDED, got {other:?}"),
+        }
+        assert!(up_pm_ext.batches.lock().unwrap().is_empty());
+
+        // 3. proc-macro allows standard OS runtime DT_NEEDED -> Completed.
+        let (out_pm_os, _) = run_case(
+            "job_dt_pm_os",
+            emit_os_pm,
+            vec!["--crate-type=proc-macro"],
+        )
+        .await;
+        assert!(
+            matches!(out_pm_os, ExecutionOutcome::Completed { ref result, .. } if result.exit_code == 0),
+            "expected Completed for proc-macro with OS runtime DT_NEEDED, got {out_pm_os:?}"
+        );
+
+        // 4. --crate-type proc-macro --test is a test binary, so external DT_NEEDED is allowed.
+        let (out_pm_test, _) = run_case(
+            "job_dt_pm_test",
+            emit_ext_bin,
+            vec!["--crate-type", "proc-macro", "--test"],
+        )
+        .await;
+        assert!(
+            matches!(out_pm_test, ExecutionOutcome::Completed { ref result, .. } if result.exit_code == 0),
+            "expected Completed for proc-macro --test harness, got {out_pm_test:?}"
+        );
+
+        // 5. Corrupt ELF in bin still fails sanity check -> LinkFallback with 0 uploads.
+        let (out_corrupt, up_corrupt) = run_case(
+            "job_dt_corrupt_bin",
+            emit_corrupt_bin,
+            vec!["--crate-type", "bin"],
+        )
+        .await;
+        match out_corrupt {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert!(
+                    reason.contains("failed to parse ELF DT_NEEDED"),
+                    "got {reason}"
+                );
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback for corrupt ELF bin, got {other:?}"),
+        }
+        assert!(up_corrupt.batches.lock().unwrap().is_empty());
     }
 }
