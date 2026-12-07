@@ -390,6 +390,7 @@ impl MockWorkerHandle {
                     auto_install_toolchains: false,
                     speed_score: opts.speed_score,
                     rtt_ms: opts.rtt_ms,
+                    supports_tree_bundles: false,
                 })),
             })
             .await

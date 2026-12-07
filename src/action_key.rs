@@ -21,19 +21,27 @@ fn write_str(h: &mut blake3::Hasher, s: &str) {
     h.update(s.as_bytes());
 }
 
+/// Returns `true` when any manifest entry is a `TreeBundle` archive.
+pub fn request_has_tree_bundles(req: &ExecuteRequest) -> bool {
+    req.input_manifest
+        .iter()
+        .any(|f| f.kind == crate::proto::InputKind::TreeBundle as i32)
+}
+
 /// Returns `true` when any manifest input is a host-loaded dynamic library
 /// (`.so` or `.dylib`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
 pub fn request_requires_host_abi(req: &ExecuteRequest) -> bool {
     req.input_manifest.iter().any(|f| {
-        f.canonical_path.ends_with(".so") || f.canonical_path.ends_with(".dylib")
+        f.kind == crate::proto::InputKind::Regular as i32
+            && (f.canonical_path.ends_with(".so") || f.canonical_path.ends_with(".dylib"))
     })
 }
 
 /// Returns `true` when any manifest input is a Linux `.so` requiring glibc version matching.
 pub fn request_needs_glibc(req: &ExecuteRequest) -> bool {
-    req.input_manifest
-        .iter()
-        .any(|f| f.canonical_path.ends_with(".so"))
+    req.input_manifest.iter().any(|f| {
+        f.kind == crate::proto::InputKind::Regular as i32 && f.canonical_path.ends_with(".so")
+    })
 }
 
 pub fn compute_action_key(req: &ExecuteRequest) -> String {
@@ -661,5 +669,56 @@ mod tests {
             "bin",
         ]));
         assert!(analyze_cgu_sharding(&after_sep).eligible);
+    }
+
+    #[test]
+    fn action_key_tree_bundle_detection_and_deterministic_hashing() {
+        let regular_req = sample_request();
+        assert!(!request_has_tree_bundles(&regular_req));
+        assert!(!request_requires_host_abi(&regular_req));
+        assert!(!request_needs_glibc(&regular_req));
+
+        let mut bundle_req = sample_request();
+        bundle_req.input_manifest[0] = InputFile {
+            canonical_path: "src".to_string(),
+            kind: InputKind::TreeBundle as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        };
+        assert!(request_has_tree_bundles(&bundle_req));
+        assert_ne!(
+            compute_action_key(&regular_req),
+            compute_action_key(&bundle_req)
+        );
+
+        let mut bundle_same_path_as_regular = sample_request();
+        bundle_same_path_as_regular.input_manifest[0].kind = InputKind::TreeBundle as i32;
+        assert_ne!(
+            compute_action_key(&regular_req),
+            compute_action_key(&bundle_same_path_as_regular)
+        );
+
+        // TreeBundle entries must never trigger host ABI or glibc matching even if named .so/.dylib.
+        let mut bundle_so_dylib = sample_request();
+        bundle_so_dylib.input_manifest = vec![
+            InputFile {
+                canonical_path: "fake.so".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: "b".repeat(64),
+                symlink_target: String::new(),
+            },
+            InputFile {
+                canonical_path: "fake.dylib".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: "c".repeat(64),
+                symlink_target: String::new(),
+            },
+        ];
+        assert!(request_has_tree_bundles(&bundle_so_dylib));
+        assert!(!request_requires_host_abi(&bundle_so_dylib));
+        assert!(!request_needs_glibc(&bundle_so_dylib));
     }
 }
