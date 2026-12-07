@@ -4,7 +4,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -35,8 +35,9 @@ use crate::proto::{
     GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, RemapOverride, ShardObjectsEvent,
-    batch_download_blob_event, execute_event, execute_shards_event,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ReleaseSessionLeaseRequest, RemapOverride,
+    RenewSessionLeaseRequest, ShardObjectsEvent, batch_download_blob_event, execute_event,
+    execute_shards_event,
 };
 use crate::stub::{StubMetadata, hydrate_stub_atomic, is_stub_eligible_output};
 use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
@@ -860,6 +861,14 @@ type UploadOutcomeRx = watch::Receiver<Option<Result<(), UploadOutcome>>>;
 
 type InFlightUploadMap = Arc<std::sync::Mutex<HashMap<(String, String), UploadOutcomeRx>>>;
 
+#[derive(Debug, Clone)]
+struct CoordinatorSessionLease {
+    session_id: String,
+    channel_gen: u64,
+    ttl_secs: u64,
+    last_renewed: Instant,
+}
+
 struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
@@ -881,6 +890,10 @@ struct DaemonState {
     upload_sem: Arc<Semaphore>,
     tree_cache: Arc<TreeBundleCache>,
     batch_cas_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    session_leases: Arc<Mutex<HashMap<String, CoordinatorSessionLease>>>,
+    session_lease_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    session_lease_in_flight: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    next_session_seq: AtomicU64,
 }
 
 impl DaemonState {
@@ -1003,6 +1016,219 @@ impl DaemonState {
             if let Ok(mut guard) = self.batch_cas_unsupported.lock() {
                 guard.remove(coordinator_url);
             }
+            {
+                let mut guard = self.session_leases.lock().await;
+                guard.remove(coordinator_url);
+            }
+            if let Ok(mut guard) = self.session_lease_unsupported.lock() {
+                guard.remove(coordinator_url);
+            }
+        }
+    }
+
+    async fn ensure_session_lease(
+        &self,
+        coordinator_url: &str,
+        channel_gen: u64,
+        cas_client: &CasServiceClient<Channel>,
+    ) -> String {
+        // Fast path (no RPC, no per-coordinator singleflight lock).
+        {
+            let unsupported = self
+                .session_lease_unsupported
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if unsupported.get(coordinator_url).copied() == Some(channel_gen) {
+                return String::new();
+            }
+        }
+        {
+            let leases = self.session_leases.lock().await;
+            if let Some(entry) = leases.get(coordinator_url)
+                && entry.channel_gen == channel_gen
+                && entry.last_renewed.elapsed() < Duration::from_secs((entry.ttl_secs / 3).max(1))
+            {
+                return entry.session_id.clone();
+            }
+        }
+
+        // Slow path: serialized per coordinator_url.
+        let coord_lock = {
+            let mut map = self
+                .session_lease_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                map.entry(coordinator_url.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _singleflight = coord_lock.lock().await;
+
+        {
+            let unsupported = self
+                .session_lease_unsupported
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if unsupported.get(coordinator_url).copied() == Some(channel_gen) {
+                return String::new();
+            }
+        }
+
+        let sid = {
+            let leases = self.session_leases.lock().await;
+            if let Some(entry) = leases.get(coordinator_url)
+                && entry.channel_gen == channel_gen
+            {
+                if entry.last_renewed.elapsed()
+                    < Duration::from_secs((entry.ttl_secs / 3).max(1))
+                {
+                    return entry.session_id.clone();
+                }
+                entry.session_id.clone()
+            } else {
+                let now_nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!(
+                    "mr-{}-{}-{}",
+                    std::process::id(),
+                    now_nanos,
+                    self.next_session_seq.fetch_add(1, Ordering::Relaxed)
+                )
+            }
+        };
+
+        let mut rpc_client = cas_client.clone();
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            rpc_client.renew_session_lease(RenewSessionLeaseRequest {
+                session_id: sid.clone(),
+            }),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                // Strict lock-ordering: inspect channels first, drop before locking session_leases.
+                let channel_still_current = {
+                    let guard = self.channels.lock().await;
+                    guard
+                        .get(coordinator_url)
+                        .is_some_and(|(g, _)| *g == channel_gen)
+                };
+                if !channel_still_current {
+                    return String::new();
+                }
+                let ttl_secs = resp.into_inner().ttl_secs.max(1);
+                {
+                    let mut leases = self.session_leases.lock().await;
+                    leases.insert(
+                        coordinator_url.to_string(),
+                        CoordinatorSessionLease {
+                            session_id: sid.clone(),
+                            channel_gen,
+                            ttl_secs,
+                            last_renewed: Instant::now(),
+                        },
+                    );
+                }
+                sid
+            }
+            Ok(Err(status)) if status.code() == Code::Unimplemented => {
+                {
+                    let mut unsupported = self
+                        .session_lease_unsupported
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    unsupported.insert(coordinator_url.to_string(), channel_gen);
+                }
+                {
+                    let mut leases = self.session_leases.lock().await;
+                    leases.remove(coordinator_url);
+                }
+                String::new()
+            }
+            Ok(Err(status)) => {
+                tracing::debug!(
+                    %coordinator_url,
+                    %status,
+                    "RenewSessionLease failed; proceeding without session lease"
+                );
+                String::new()
+            }
+            Err(_) => {
+                tracing::debug!(
+                    %coordinator_url,
+                    "RenewSessionLease timed out; proceeding without session lease"
+                );
+                String::new()
+            }
+        }
+    }
+
+    async fn renew_due_session_leases(&self) {
+        let due: Vec<(String, u64)> = {
+            let leases = self.session_leases.lock().await;
+            leases
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.last_renewed.elapsed()
+                        >= Duration::from_secs((entry.ttl_secs / 3).max(1))
+                })
+                .map(|(url, entry)| (url.clone(), entry.channel_gen))
+                .collect()
+        };
+
+        for (url, channel_gen) in due {
+            let channel = {
+                let guard = self.channels.lock().await;
+                guard
+                    .get(&url)
+                    .filter(|(g, _)| *g == channel_gen)
+                    .map(|(_, ch)| ch.clone())
+            };
+            let Some(channel) = channel else {
+                continue;
+            };
+            let cas_client = CasServiceClient::new(channel)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let _ = self.ensure_session_lease(&url, channel_gen, &cas_client).await;
+        }
+    }
+
+    async fn release_all_session_leases(&self) {
+        let entries: Vec<(String, u64, String)> = {
+            let mut leases = self.session_leases.lock().await;
+            leases
+                .drain()
+                .map(|(url, lease)| (url, lease.channel_gen, lease.session_id))
+                .collect()
+        };
+
+        for (url, channel_gen, session_id) in entries {
+            if session_id.is_empty() {
+                continue;
+            }
+            let channel = {
+                let guard = self.channels.lock().await;
+                guard
+                    .get(&url)
+                    .filter(|(g, _)| *g == channel_gen)
+                    .map(|(_, ch)| ch.clone())
+            };
+            let Some(channel) = channel else {
+                continue;
+            };
+            let mut cas_client = CasServiceClient::new(channel)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                cas_client.release_session_lease(ReleaseSessionLeaseRequest { session_id }),
+            )
+            .await;
         }
     }
 
@@ -1277,6 +1503,10 @@ pub async fn run_daemon_with_shutdown(
             TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
         )),
         batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        session_leases: Arc::new(Mutex::new(HashMap::new())),
+        session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        next_session_seq: AtomicU64::new(1),
     });
 
     let tick_interval = idle_timeout
@@ -1288,6 +1518,11 @@ pub async fn run_daemon_with_shutdown(
     let mut flush_tick = tokio::time::interval(Duration::from_secs(5));
     flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     flush_tick.tick().await;
+
+    let mut lease_tick = tokio::time::interval(Duration::from_secs(15));
+    lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    lease_tick.tick().await;
+    let lease_renew_in_flight = Arc::new(AtomicBool::new(false));
 
     loop {
         tokio::select! {
@@ -1336,8 +1571,36 @@ pub async fn run_daemon_with_shutdown(
                 let ct = Arc::clone(&state.crate_times);
                 let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
             }
+            _ = lease_tick.tick() => {
+                let last_elapsed = state
+                    .last_activity
+                    .lock()
+                    .expect("daemon last_activity mutex poisoned")
+                    .elapsed();
+                if (state.active_conns.load(Ordering::SeqCst) > 0
+                    || last_elapsed < Duration::from_secs(60))
+                    && lease_renew_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    struct LeaseRenewResetGuard(Arc<AtomicBool>);
+                    impl Drop for LeaseRenewResetGuard {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    let renew_state = Arc::clone(&state);
+                    let flag_guard = LeaseRenewResetGuard(Arc::clone(&lease_renew_in_flight));
+                    tokio::spawn(async move {
+                        let _guard = flag_guard;
+                        renew_state.renew_due_session_leases().await;
+                    });
+                }
+            }
         }
     }
+
+    state.release_all_session_leases().await;
 
     let ct = Arc::clone(&state.crate_times);
     let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
@@ -1580,6 +1843,10 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             let local_claim = if colocated_worker {
                 exec_req.local_idle_slots = 0;
                 exec_req.local_speed_score = 0.0;
+                None
+            } else if exec_req.prefer_remote_queue {
+                exec_req.local_idle_slots = 0;
+                exec_req.local_speed_score = state.local_speed_score;
                 None
             } else if let Some((claim, slots)) = state.try_claim_local_slot() {
                 exec_req.local_idle_slots = slots;
@@ -2346,6 +2613,11 @@ async fn execute_remote_pipeline(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
+    let session_id = state
+        .ensure_session_lease(coordinator_url, channel_gen, &cas_client)
+        .await;
+    req.session_id = session_id.clone();
+
     let unique_entries = match collect_unique_input_sources(
         state,
         coordinator_url,
@@ -2432,7 +2704,7 @@ async fn execute_remote_pipeline(
                     action_key: action_key.to_string(),
                     secondary_action_key,
                     omit_output_blobs: req.omit_output_blobs,
-                    session_id: String::new(),
+                    session_id: session_id.clone(),
                 })
                 .await
             {
@@ -2552,7 +2824,7 @@ async fn execute_remote_pipeline(
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: non_inlined_digests.clone(),
                 crates_io_hints: find_hints,
-                session_id: String::new(),
+                session_id: session_id.clone(),
             })
             .await
         {
@@ -2597,6 +2869,7 @@ async fn execute_remote_pipeline(
             input_blob_paths,
             tree_bundle_specs,
             &missing,
+            &session_id,
         )
         .await
         {
@@ -2898,6 +3171,7 @@ async fn execute_remote_pipeline(
                 input_blob_paths,
                 tree_bundle_specs,
                 missing_digests,
+                &session_id,
             )
             .await
             {
@@ -3059,6 +3333,11 @@ async fn run_execute_shards_uds(
     let mut exec_client = ExecutionServiceClient::new(channel)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let session_id = state
+        .ensure_session_lease(coordinator_url, channel_gen, &cas_client)
+        .await;
+    exec_req.session_id = session_id.clone();
 
     let proto_overrides: Vec<RemapOverride> = remap_overrides
         .into_iter()
@@ -3288,6 +3567,7 @@ async fn run_execute_shards_uds(
                 input_blob_paths,
                 tree_bundle_specs,
                 missing_digests,
+                &session_id,
             )
             .await
             {
@@ -3394,6 +3674,7 @@ async fn wait_upload_rx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_missing_blobs_from_paths(
     state: &DaemonState,
     coordinator_url: &str,
@@ -3402,6 +3683,7 @@ async fn upload_missing_blobs_from_paths(
     input_blob_paths: &HashMap<String, PathBuf>,
     tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
     missing_digests: &[String],
+    session_id: &str,
 ) -> Result<(), UploadError> {
     if missing_digests.is_empty() {
         return Ok(());
@@ -3526,6 +3808,7 @@ async fn upload_missing_blobs_from_paths(
             let tree_cache = Arc::clone(&state.tree_cache);
             let batch_cas_unsupported = Arc::clone(&state.batch_cas_unsupported);
             let coord_url = coordinator_url.to_string();
+            let sid = session_id.to_string();
             let mut client = cas_client.clone();
 
             tokio::spawn(async move {
@@ -3576,7 +3859,14 @@ async fn upload_missing_blobs_from_paths(
                     Vec::with_capacity(guards.len());
                 for ((digest, guard), res) in guards.into_iter().zip(encoded_vec) {
                     match res {
-                        Ok(chunks) => valid_blobs.push((digest, chunks, guard)),
+                        Ok(mut chunks) => {
+                            if !sid.is_empty()
+                                && let Some(first) = chunks.first_mut()
+                            {
+                                first.session_id = sid.clone();
+                            }
+                            valid_blobs.push((digest, chunks, guard));
+                        }
                         Err(msg) => guard.complete(Err(UploadOutcome::Other(msg))),
                     }
                 }
@@ -5489,6 +5779,7 @@ esac
             &blob_paths,
             &empty_specs,
             &missing_digests,
+            "",
         )
         .await
         .map_err(|e| match e {
@@ -5513,6 +5804,7 @@ esac
             &blob_paths,
             &empty_specs,
             &[first_digest],
+            "",
         )
         .await;
         assert!(matches!(toctou_res, Err(UploadError::Other(msg)) if msg.contains("TOCTOU")));
@@ -5620,6 +5912,10 @@ esac
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
             )),
             batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_leases: Arc::new(Mutex::new(HashMap::new())),
+            session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_seq: AtomicU64::new(1),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -5695,6 +5991,10 @@ esac
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
             )),
             batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_leases: Arc::new(Mutex::new(HashMap::new())),
+            session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_seq: AtomicU64::new(1),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -5844,6 +6144,10 @@ esac
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
             )),
             batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_leases: Arc::new(Mutex::new(HashMap::new())),
+            session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_seq: AtomicU64::new(1),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -6447,6 +6751,10 @@ esac
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
             )),
             batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_leases: Arc::new(Mutex::new(HashMap::new())),
+            session_lease_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_lease_in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_seq: AtomicU64::new(1),
         })
     }
 
@@ -7178,7 +7486,16 @@ esac
             let m = missing.clone();
             tasks.spawn(async move {
                 let empty_specs = HashMap::new();
-                upload_missing_blobs_from_paths(&st, &url, 1, &client, &paths, &empty_specs, &m)
+                upload_missing_blobs_from_paths(
+                    &st,
+                    &url,
+                    1,
+                    &client,
+                    &paths,
+                    &empty_specs,
+                    &m,
+                    "",
+                )
                     .await
             });
         }
@@ -7522,6 +7839,7 @@ esac
             &paths,
             &empty_specs,
             &[d1.clone(), d2.clone(), d_big.clone()],
+            "",
         )
         .await
         .map_err(|e| match e {
@@ -7569,6 +7887,7 @@ esac
                 &paths_a,
                 &empty,
                 &[d_bad_c, d3_c],
+                "",
             )
             .await
         });
@@ -7580,7 +7899,7 @@ esac
         let d3_c2 = d3.clone();
         let job_b = tokio::spawn(async move {
             let empty = HashMap::new();
-            upload_missing_blobs_from_paths(&st_b, &url_b, 1, &cli_b, &paths_b, &empty, &[d3_c2])
+            upload_missing_blobs_from_paths(&st_b, &url_b, 1, &cli_b, &paths_b, &empty, &[d3_c2], "")
                 .await
         });
 
@@ -7608,7 +7927,7 @@ esac
             let d4_c = d4.clone();
             tasks.spawn(async move {
                 let empty = HashMap::new();
-                upload_missing_blobs_from_paths(&st, &url, 2, &cli, &ps, &empty, &[d4_c]).await
+                upload_missing_blobs_from_paths(&st, &url, 2, &cli, &ps, &empty, &[d4_c], "").await
             });
         }
         while let Some(res) = tasks.join_next().await {
@@ -7633,6 +7952,7 @@ esac
                 &paths,
                 &empty_specs,
                 std::slice::from_ref(&d5),
+                "",
             )
             .await
             .is_ok()
@@ -9141,6 +9461,838 @@ esac
             *download_calls.lock().unwrap(),
             vec![small1_digest.clone(), small1_digest, small2_digest]
         );
+
+        accept_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn session_lease_attaches_session_id_and_releases_on_shutdown() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, InputFile, MAX_INLINE_INPUT_FILE_BYTES,
+            ReleaseSessionLeaseResponse, RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct LeaseMockCas {
+            renew_calls: Arc<std::sync::Mutex<Vec<String>>>,
+            release_calls: Arc<std::sync::Mutex<Vec<String>>>,
+            find_missing_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            upload_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            stored: Arc<std::sync::Mutex<HashSet<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for LeaseMockCas {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                let req = request.into_inner();
+                self.find_missing_session_ids
+                    .lock()
+                    .unwrap()
+                    .push(req.session_id);
+                let stored = self.stored.lock().unwrap();
+                let missing_digests = req
+                    .digests
+                    .into_iter()
+                    .filter(|d| !stored.contains(d))
+                    .collect();
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut total = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest.clone();
+                        total = chunk.total_size;
+                        self.upload_session_ids
+                            .lock()
+                            .unwrap()
+                            .push(chunk.session_id.clone());
+                    }
+                }
+                self.stored.lock().unwrap().insert(digest.clone());
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: total,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut uploaded = Vec::new();
+                let mut cur_digest = String::new();
+                let mut cur_total = 0u64;
+                let mut cur_offset = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    if cur_digest.is_empty() {
+                        cur_digest = chunk.digest.clone();
+                        cur_total = chunk.total_size;
+                        cur_offset = 0;
+                        self.upload_session_ids
+                            .lock()
+                            .unwrap()
+                            .push(chunk.session_id.clone());
+                    }
+                    cur_offset += u64::from(chunk.raw_len);
+                    if cur_offset == cur_total {
+                        let d = std::mem::take(&mut cur_digest);
+                        self.stored.lock().unwrap().insert(d.clone());
+                        uploaded.push(UploadBlobResponse {
+                            digest: d,
+                            committed_bytes: cur_total,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(BatchUploadBlobsResponse { uploaded }))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                self.renew_calls
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().session_id);
+                Ok(tonic::Response::new(RenewSessionLeaseResponse {
+                    ttl_secs: 300,
+                }))
+            }
+
+            async fn release_session_lease(
+                &self,
+                request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                self.release_calls
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().session_id);
+                Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
+            }
+        }
+
+        #[derive(Clone)]
+        struct LeaseMockExec {
+            ac_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            execute_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for LeaseMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                self.ac_session_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().session_id);
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.execute_session_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().session_id);
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 1,
+                            is_sharded: false,
+                            was_sharded: false,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let renew_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let release_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let find_missing_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let upload_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ac_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let execute_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let mock_cas = LeaseMockCas {
+            renew_calls: Arc::clone(&renew_calls),
+            release_calls: Arc::clone(&release_calls),
+            find_missing_session_ids: Arc::clone(&find_missing_session_ids),
+            upload_session_ids: Arc::clone(&upload_session_ids),
+            stored: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        };
+        let mock_exec = LeaseMockExec {
+            ac_session_ids: Arc::clone(&ac_session_ids),
+            execute_session_ids: Arc::clone(&execute_session_ids),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("lease-daemon.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&sock_path).await;
+
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // Distinct non-inlined inputs (> MAX_INLINE_INPUT_FILE_BYTES) ensure both calls
+        // exercise GetActionResult, FindMissingBlobs, BatchUploadBlobs, and Execute.
+        for idx in 0..2u8 {
+            let src_bytes = vec![b'x' + idx; MAX_INLINE_INPUT_FILE_BYTES + 128];
+            let src_path = dir.path().join(format!("big_lib_{idx}.rs"));
+            std::fs::write(&src_path, &src_bytes).unwrap();
+            let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+
+            let mut req = make_client_test_request("1.88.0", false);
+            req.input_manifest = vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_digest.clone(),
+                symlink_target: String::new(),
+            }];
+            let mut blob_paths = HashMap::new();
+            blob_paths.insert(src_digest, src_path);
+            let empty_specs = HashMap::new();
+            let empty_stubs = HashMap::new();
+
+            let outcome = client
+                .execute_remote_streaming(
+                    &coord_url,
+                    &req,
+                    &blob_paths,
+                    &empty_specs,
+                    &empty_stubs,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                RemoteDaemonOutcome::Completed { ref result, .. } if result.exit_code == 0
+            ));
+        }
+
+        let renewed = renew_calls.lock().unwrap().clone();
+        assert_eq!(renewed.len(), 1, "RenewSessionLease must be called once");
+        let sid = renewed[0].clone();
+        assert!(!sid.is_empty());
+
+        assert_eq!(*ac_session_ids.lock().unwrap(), vec![sid.clone(), sid.clone()]);
+        assert_eq!(
+            *find_missing_session_ids.lock().unwrap(),
+            vec![sid.clone(), sid.clone()]
+        );
+        assert_eq!(
+            *upload_session_ids.lock().unwrap(),
+            vec![sid.clone(), sid.clone()]
+        );
+        assert_eq!(
+            *execute_session_ids.lock().unwrap(),
+            vec![sid.clone(), sid.clone()]
+        );
+
+        let _ = shutdown_tx.send(());
+        daemon_task.await.unwrap().unwrap();
+        assert_eq!(*release_calls.lock().unwrap(), vec![sid]);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn session_lease_disables_cleanly_on_legacy_unimplemented() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, InputFile, MAX_INLINE_INPUT_FILE_BYTES,
+            ReleaseSessionLeaseResponse, RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct LegacyMockCas {
+            renew_attempts: Arc<AtomicUsize>,
+            find_missing_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            upload_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            stored: Arc<std::sync::Mutex<HashSet<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for LegacyMockCas {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                let req = request.into_inner();
+                self.find_missing_session_ids
+                    .lock()
+                    .unwrap()
+                    .push(req.session_id);
+                let stored = self.stored.lock().unwrap();
+                let missing_digests = req
+                    .digests
+                    .into_iter()
+                    .filter(|d| !stored.contains(d))
+                    .collect();
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut total = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest.clone();
+                        total = chunk.total_size;
+                        self.upload_session_ids
+                            .lock()
+                            .unwrap()
+                            .push(chunk.session_id.clone());
+                    }
+                }
+                self.stored.lock().unwrap().insert(digest.clone());
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: total,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut uploaded = Vec::new();
+                let mut cur_digest = String::new();
+                let mut cur_total = 0u64;
+                let mut cur_offset = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    if cur_digest.is_empty() {
+                        cur_digest = chunk.digest.clone();
+                        cur_total = chunk.total_size;
+                        cur_offset = 0;
+                        self.upload_session_ids
+                            .lock()
+                            .unwrap()
+                            .push(chunk.session_id.clone());
+                    }
+                    cur_offset += u64::from(chunk.raw_len);
+                    if cur_offset == cur_total {
+                        let d = std::mem::take(&mut cur_digest);
+                        self.stored.lock().unwrap().insert(d.clone());
+                        uploaded.push(UploadBlobResponse {
+                            digest: d,
+                            committed_bytes: cur_total,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(BatchUploadBlobsResponse { uploaded }))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                self.renew_attempts.fetch_add(1, Ordering::SeqCst);
+                Err(tonic::Status::unimplemented(
+                    "legacy coordinator has no session leases",
+                ))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "legacy coordinator has no session leases",
+                ))
+            }
+        }
+
+        #[derive(Clone)]
+        struct LegacyMockExec {
+            ac_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+            execute_session_ids: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for LegacyMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                self.ac_session_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().session_id);
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.execute_session_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().session_id);
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 1,
+                            is_sharded: false,
+                            was_sharded: false,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let renew_attempts = Arc::new(AtomicUsize::new(0));
+        let find_missing_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let upload_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ac_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let execute_session_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let mock_cas = LegacyMockCas {
+            renew_attempts: Arc::clone(&renew_attempts),
+            find_missing_session_ids: Arc::clone(&find_missing_session_ids),
+            upload_session_ids: Arc::clone(&upload_session_ids),
+            stored: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        };
+        let mock_exec = LegacyMockExec {
+            ac_session_ids: Arc::clone(&ac_session_ids),
+            execute_session_ids: Arc::clone(&execute_session_ids),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let src_bytes = vec![b'l'; MAX_INLINE_INPUT_FILE_BYTES + 128];
+        let src_path = dir.path().join("legacy_lib.rs");
+        std::fs::write(&src_path, &src_bytes).unwrap();
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+
+        let mut req = make_client_test_request("1.88.0", false);
+        req.input_manifest = vec![InputFile {
+            canonical_path: "src/lib.rs".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: src_digest.clone(),
+            symlink_target: String::new(),
+        }];
+        let action_key = compute_action_key(&req);
+        let mut blob_paths = HashMap::new();
+        blob_paths.insert(src_digest, src_path);
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+
+        for _ in 0..2 {
+            let outcome = execute_remote_pipeline(
+                &state,
+                &coord_url,
+                req.clone(),
+                &action_key,
+                &blob_paths,
+                &empty_specs,
+                &empty_stubs,
+                None,
+                None,
+            )
+            .await;
+            assert!(matches!(
+                outcome,
+                RemotePipelineOutcome::Completed { ref result, .. } if result.exit_code == 0
+            ));
+        }
+
+        assert_eq!(renew_attempts.load(Ordering::SeqCst), 1);
+        assert!(ac_session_ids.lock().unwrap().iter().all(String::is_empty));
+        assert!(
+            find_missing_session_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .all(String::is_empty)
+        );
+        assert!(
+            upload_session_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .all(String::is_empty)
+        );
+        assert!(
+            execute_session_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .all(String::is_empty)
+        );
+
+        let channel_gen = state.channels.lock().await.get(&coord_url).unwrap().0;
+        state.evict_channel(&coord_url, channel_gen).await;
+
+        let outcome3 = execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req,
+            &action_key,
+            &blob_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            outcome3,
+            RemotePipelineOutcome::Completed { ref result, .. } if result.exit_code == 0
+        ));
+        assert_eq!(renew_attempts.load(Ordering::SeqCst), 2);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn prefer_remote_queue_keeps_local_idle_slots_zero() {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, GetActionResultResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct QueueMockExec {
+            recorded_executes: Arc<std::sync::Mutex<Vec<ExecuteRequest>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for QueueMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                self.recorded_executes
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 1,
+                            is_sharded: false,
+                            was_sharded: false,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let recorded_executes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_exec = QueueMockExec {
+            recorded_executes: Arc::clone(&recorded_executes),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(MockCoordCas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let u_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = u_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+
+        let empty_paths = HashMap::new();
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+
+        let mut req_prefer = make_client_test_request("1.88.0", false);
+        req_prefer.prefer_remote_queue = true;
+        let out_prefer = client
+            .execute_remote_streaming(
+                &coord_url,
+                &req_prefer,
+                &empty_paths,
+                &empty_specs,
+                &empty_stubs,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_prefer,
+            RemoteDaemonOutcome::Completed { ref result, .. } if result.exit_code == 0
+        ));
+        assert_eq!(state.pending_local_claims.load(Ordering::SeqCst), 0);
+
+        let mut req_normal = make_client_test_request("1.88.0", false);
+        req_normal.prefer_remote_queue = false;
+        let out_normal = client
+            .execute_remote_streaming(
+                &coord_url,
+                &req_normal,
+                &empty_paths,
+                &empty_specs,
+                &empty_stubs,
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_normal,
+            RemoteDaemonOutcome::Completed { ref result, .. } if result.exit_code == 0
+        ));
+
+        let execs = recorded_executes.lock().unwrap();
+        assert_eq!(execs.len(), 2);
+        assert!(execs[0].prefer_remote_queue);
+        assert_eq!(execs[0].local_idle_slots, 0);
+        assert!(!execs[1].prefer_remote_queue);
+        assert!(execs[1].local_idle_slots > 0);
 
         accept_task.abort();
         server_task.abort();

@@ -612,7 +612,8 @@ async fn e2e_many_rusts_cargo_amplifies_build_jobs_from_cluster() {
     )
     .unwrap_or(u32::MAX);
     let max_cargo_jobs = local_cores.saturating_add(12).max(64);
-    let expected_jobs = compute_cargo_build_jobs(12, local_cores, max_cargo_jobs, false).unwrap();
+    let expected_jobs =
+        compute_cargo_build_jobs(12, local_cores, max_cargo_jobs, false, false).unwrap();
     assert!(expected_jobs > local_cores);
 
     let cfg_path = ws.path().join("jobs-config.toml");
