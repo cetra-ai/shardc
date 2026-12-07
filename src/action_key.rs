@@ -32,13 +32,12 @@ pub fn request_link_mode(req: &ExecuteRequest) -> crate::proto::LinkMode {
     crate::proto::LinkMode::try_from(req.link_mode).unwrap_or(crate::proto::LinkMode::None)
 }
 
-/// Returns `true` ONLY when `req.normalized_args` (before `"--"`) has NO `--test` flag AND
+/// Returns `true` ONLY when `args` (before `"--"`) has NO `--test` flag AND
 /// specifies at least one `--crate-type` / `--crate-type=<csv>` item AND ALL specified crate
 /// types are `"proc-macro"` (skipping `"--"` as a `--crate-type` value, matching
 /// `analyze_cgu_sharding`). This ensures `--crate-type proc-macro --test` and
 /// `--crate-type=bin,proc-macro` are NEVER misclassified as cacheable proc-macros!
-pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool {
-    let args = &req.normalized_args;
+pub fn args_are_proc_macro(args: &[String]) -> bool {
     let mut crate_types: Vec<&str> = Vec::new();
     let mut is_test = false;
     let mut i = 0;
@@ -75,6 +74,12 @@ pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool {
         i += 1;
     }
     !is_test && !crate_types.is_empty() && crate_types.iter().all(|ct| *ct == "proc-macro")
+}
+
+/// Returns `true` ONLY when `req.normalized_args` is a proc-macro invocation.
+/// See [`args_are_proc_macro`] for exact rules.
+pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool {
+    args_are_proc_macro(&req.normalized_args)
 }
 
 /// Returns `true` when any `deps/` manifest input is a host-loaded dynamic library
@@ -993,5 +998,46 @@ mod tests {
         test_after_sep.normalized_args.push("--test".to_string());
         assert!(analyze_cgu_sharding(&test_after_sep).eligible);
         assert!(compute_sharded_action_key(&test_after_sep).is_some());
+    }
+
+    #[test]
+    fn args_are_proc_macro_matches_proc_macro_and_excludes_test_and_bin() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert!(args_are_proc_macro(&s(&[
+            "--crate-type",
+            "proc-macro",
+            "src/lib.rs"
+        ])));
+        assert!(args_are_proc_macro(&s(&[
+            "--crate-type=proc-macro",
+            "src/lib.rs"
+        ])));
+        assert!(args_are_proc_macro(&s(&[
+            "--crate-type",
+            "proc-macro",
+            "--",
+            "--test",
+            "--crate-type=bin"
+        ])));
+
+        assert!(!args_are_proc_macro(&s(&["src/lib.rs"])));
+        assert!(!args_are_proc_macro(&s(&["--crate-type", "bin", "src/main.rs"])));
+        assert!(!args_are_proc_macro(&s(&["--crate-type=rlib", "src/lib.rs"])));
+        assert!(!args_are_proc_macro(&s(&[
+            "--crate-type",
+            "proc-macro",
+            "--test",
+            "src/lib.rs"
+        ])));
+        assert!(!args_are_proc_macro(&s(&[
+            "--crate-type=bin,proc-macro",
+            "src/lib.rs"
+        ])));
+        assert!(!args_are_proc_macro(&s(&[
+            "--crate-type",
+            "--",
+            "proc-macro"
+        ])));
     }
 }

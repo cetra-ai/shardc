@@ -105,6 +105,65 @@ pub struct ResolvedDepFile {
     pub linked_glibc: Option<(u32, u32)>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeLibKind {
+    Dylib,
+    Static,
+}
+
+/// Path-independent native library link requirement observed from `-l` CLI flags.
+/// Never contains checkout-specific `-L native=` paths!
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NativeLibSpec {
+    pub kind: NativeLibKind,
+    /// Resolved library name (`rename` when `-l NAME:RENAME` was passed, else `NAME`).
+    pub name: String,
+    /// True when `+verbatim` modifier was set (exact filename, not `lib<name>.{so,a}`).
+    #[serde(default)]
+    pub verbatim: bool,
+    /// Relevant for `NativeLibKind::Static`: true when `+bundle` (default in rustc),
+    /// false when `-bundle`.
+    #[serde(default = "default_true")]
+    pub bundle: bool,
+}
+
+/// Returns true for standard Linux glibc OS runtime libraries already shipped in the
+/// Client Base Sysroot (`sysroot/lib/`).
+pub fn is_standard_os_runtime_lib(name: &str) -> bool {
+    matches!(name, "c" | "m" | "dl" | "pthread" | "rt" | "util" | "gcc_s")
+}
+
+/// Filters CLI native libs for recording on an emitted crate artifact:
+/// - If `is_proc_macro_output`: returns empty `Vec::new()` (never leak host proc-macro
+///   link flags into downstream `bin`/`--test` links).
+/// - Otherwise (e.g. `.rlib` / `.rmeta`): omits `NativeLibKind::Static` entries with
+///   `bundle == true` (already embedded inside the `.rlib`), deduplicating while
+///   preserving first-seen order.
+pub fn filter_native_libs_for_dag_record(
+    cli_libs: &[NativeLibSpec],
+    is_proc_macro_output: bool,
+) -> Vec<NativeLibSpec> {
+    if is_proc_macro_output {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for spec in cli_libs {
+        if spec.kind == NativeLibKind::Static && spec.bundle {
+            continue;
+        }
+        if seen.insert(spec.clone()) {
+            out.push(spec.clone());
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedDeps {
     pub files: Vec<ResolvedDepFile>,
@@ -114,6 +173,7 @@ pub struct ResolvedDeps {
     pub has_so_inputs: bool,
     pub has_dylib_inputs: bool,
     pub stub_bytes_to_hydrate: u64,
+    pub native_libs: Vec<NativeLibSpec>,
 }
 
 impl ResolvedDeps {
@@ -173,6 +233,8 @@ struct ResolvedDepAccum {
     seen_canonical: HashSet<String>,
     has_so_inputs: bool,
     has_dylib_inputs: bool,
+    native_libs: Vec<NativeLibSpec>,
+    seen_native_libs: HashSet<NativeLibSpec>,
 }
 
 impl ResolvedDepAccum {
@@ -182,6 +244,8 @@ impl ResolvedDepAccum {
             seen_canonical: HashSet::new(),
             has_so_inputs: false,
             has_dylib_inputs: false,
+            native_libs: Vec::new(),
+            seen_native_libs: HashSet::new(),
         }
     }
 
@@ -218,6 +282,36 @@ impl ResolvedDepAccum {
                 is_stub: info.is_stub,
                 linked_glibc,
             });
+            if !kind.is_host_dylib() {
+                let libs = dag_store
+                    .load_native_libs(&info.digest)
+                    .ok()
+                    .flatten()
+                    .or_else(|| match kind {
+                        ArtifactKind::Rlib => dag_store
+                            .load_rmeta_pair(&info.digest)
+                            .ok()
+                            .flatten()
+                            .and_then(|pair| {
+                                dag_store.load_native_libs(&pair.digest).ok().flatten()
+                            }),
+                        ArtifactKind::Rmeta => dag_store
+                            .load_rlib_pair(&info.digest)
+                            .ok()
+                            .flatten()
+                            .and_then(|pair| {
+                                dag_store.load_native_libs(&pair.digest).ok().flatten()
+                            }),
+                        ArtifactKind::So | ArtifactKind::Dylib | ArtifactKind::Other => None,
+                    });
+                if let Some(libs) = libs {
+                    for spec in libs {
+                        if self.seen_native_libs.insert(spec.clone()) {
+                            self.native_libs.push(spec);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -430,6 +524,40 @@ impl DagStore {
         };
         let record: LinkedGlibcRecord = serde_json::from_slice(&bytes)?;
         Ok(Some((record.major, record.minor)))
+    }
+
+    fn native_libs_path(&self, digest: &str) -> anyhow::Result<PathBuf> {
+        CasStore::validate_digest(digest)?;
+        let ab = &digest[0..2];
+        let cd = &digest[2..4];
+        Ok(self
+            .root
+            .join(ab)
+            .join(cd)
+            .join(format!("{digest}.libs.json")))
+    }
+
+    /// Atomically persists `<output_digest>.libs.json` recording path-independent `-l` specs.
+    /// Automatically covered by `prune_expired_dag_files` (which sweeps all `*.json` files).
+    pub fn record_native_libs(
+        &self,
+        output_digest: &str,
+        libs: &[NativeLibSpec],
+    ) -> anyhow::Result<()> {
+        let final_path = self.native_libs_path(output_digest)?;
+        Self::write_json_atomic(&final_path, &libs)
+    }
+
+    /// Loads persisted `-l` specs for `digest`, or `Ok(None)` if absent.
+    pub fn load_native_libs(&self, digest: &str) -> anyhow::Result<Option<Vec<NativeLibSpec>>> {
+        let path = self.native_libs_path(digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let libs: Vec<NativeLibSpec> = serde_json::from_slice(&bytes)?;
+        Ok(Some(libs))
     }
 
     pub fn record_bidirectional_pair(
@@ -762,6 +890,7 @@ impl DagStore {
             has_so_inputs: accum.has_so_inputs,
             has_dylib_inputs: accum.has_dylib_inputs,
             stub_bytes_to_hydrate,
+            native_libs: accum.native_libs,
         })
     }
 
@@ -1216,6 +1345,7 @@ impl DagStore {
             has_so_inputs: accum.has_so_inputs,
             has_dylib_inputs: accum.has_dylib_inputs,
             stub_bytes_to_hydrate,
+            native_libs: accum.native_libs,
         })
     }
 }
@@ -2494,5 +2624,229 @@ mod tests {
                 minor: 35,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn dag_native_libs_sidecar_filtering_and_transitive_propagation() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+        let deps0 = tmp.path().join("deps0");
+        let deps1 = tmp.path().join("deps1");
+
+        // 1. Standard OS runtime helper & filtering rules.
+        for std_lib in ["c", "m", "dl", "pthread", "rt", "util", "gcc_s"] {
+            assert!(is_standard_os_runtime_lib(std_lib));
+        }
+        assert!(!is_standard_os_runtime_lib("ssl"));
+        assert!(!is_standard_os_runtime_lib("z"));
+
+        let bundled_static = NativeLibSpec {
+            kind: NativeLibKind::Static,
+            name: "bundled_foo".to_string(),
+            verbatim: false,
+            bundle: true,
+        };
+        let unbundled_static = NativeLibSpec {
+            kind: NativeLibKind::Static,
+            name: "unbundled_bar".to_string(),
+            verbatim: false,
+            bundle: false,
+        };
+        let ext_dylib = NativeLibSpec {
+            kind: NativeLibKind::Dylib,
+            name: "ssl".to_string(),
+            verbatim: false,
+            bundle: false,
+        };
+        let verbatim_dylib = NativeLibSpec {
+            kind: NativeLibKind::Dylib,
+            name: "libcustom.so.1".to_string(),
+            verbatim: true,
+            bundle: false,
+        };
+
+        // Proc-macro output records empty native libs regardless of CLI -l flags.
+        assert!(
+            filter_native_libs_for_dag_record(
+                &[
+                    bundled_static.clone(),
+                    unbundled_static.clone(),
+                    ext_dylib.clone(),
+                ],
+                true,
+            )
+            .is_empty()
+        );
+
+        // .rlib / .rmeta output drops static:+bundle and deduplicates while preserving order.
+        let filtered = filter_native_libs_for_dag_record(
+            &[
+                bundled_static,
+                unbundled_static.clone(),
+                ext_dylib.clone(),
+                unbundled_static.clone(),
+                verbatim_dylib.clone(),
+            ],
+            false,
+        );
+        assert_eq!(
+            filtered,
+            vec![
+                unbundled_static.clone(),
+                ext_dylib.clone(),
+                verbatim_dylib.clone(),
+            ]
+        );
+
+        // 2. Sidecar roundtrip, missing None, invalid digest error, and serde defaults.
+        let missing_digest = blake3::hash(b"missing").to_hex().to_string();
+        assert_eq!(dag.load_native_libs(&missing_digest).unwrap(), None);
+        assert!(dag.record_native_libs("bad-digest", &filtered).is_err());
+        assert!(dag.load_native_libs("bad-digest").is_err());
+
+        let roundtrip_digest = blake3::hash(b"roundtrip").to_hex().to_string();
+        dag.record_native_libs(&roundtrip_digest, &filtered).unwrap();
+        assert_eq!(
+            dag.load_native_libs(&roundtrip_digest).unwrap(),
+            Some(filtered.clone())
+        );
+
+        // Verify serde defaults: omitted `verbatim` -> false, omitted `bundle` -> true.
+        let parsed_default: NativeLibSpec =
+            serde_json::from_str(r#"{"kind":"static","name":"foo"}"#).unwrap();
+        assert_eq!(
+            parsed_default,
+            NativeLibSpec {
+                kind: NativeLibKind::Static,
+                name: "foo".to_string(),
+                verbatim: false,
+                bundle: true,
+            }
+        );
+
+        // 3. Transitive propagation: A (.rlib + .rmeta) -> B (.rlib + .rmeta) -> bin, plus proc-macro .so & .dylib.
+        let a_rlib_path = deps0.join("liba-111.rlib");
+        let a_rmeta_path = deps0.join("liba-111.rmeta");
+        let a_rlib_digest = write_and_hash(&a_rlib_path, b"crate a rlib");
+        let a_rmeta_digest = write_and_hash(&a_rmeta_path, b"crate a rmeta");
+        dag.record(&a_rlib_digest, &[]).unwrap();
+        dag.record(&a_rmeta_digest, &[]).unwrap();
+        dag.record_bidirectional_pair("liba-111.rlib", &a_rlib_digest, "liba-111.rmeta", &a_rmeta_digest)
+            .unwrap();
+        // Record native libs ONLY on a_rlib_digest (testing sibling rlib_pair fallback when prefer_rmeta = true!).
+        dag.record_native_libs(&a_rlib_digest, &[unbundled_static.clone(), ext_dylib.clone()])
+            .unwrap();
+
+        // Proc-macro .so & .dylib: even if someone wrote a sidecar for them, they MUST NEVER propagate!
+        let pm_so_path = deps0.join("libpm-222.so");
+        let pm_so_digest = write_and_hash(&pm_so_path, b"proc macro so");
+        dag.record(&pm_so_digest, &[]).unwrap();
+        let pm_leaked = NativeLibSpec {
+            kind: NativeLibKind::Dylib,
+            name: "never_leak_from_pm".to_string(),
+            verbatim: false,
+            bundle: false,
+        };
+        dag.record_native_libs(&pm_so_digest, std::slice::from_ref(&pm_leaked))
+            .unwrap();
+        // Also check realistic proc-macro recording: filter_native_libs_for_dag_record(..., true) -> []
+        let pm_empty = filter_native_libs_for_dag_record(std::slice::from_ref(&pm_leaked), true);
+        assert!(pm_empty.is_empty());
+
+        let pm_dylib_path = deps0.join("libpm-222.dylib");
+        let pm_dylib_digest = write_and_hash(&pm_dylib_path, b"proc macro dylib");
+        dag.record(&pm_dylib_digest, &[]).unwrap();
+        dag.record_native_libs(&pm_dylib_digest, &[pm_leaked]).unwrap();
+
+        // Crate B: depends on A, pm_so, and pm_dylib; records its own native libs ONLY on b_rmeta_digest
+        // (testing sibling rmeta_pair fallback when prefer_rmeta = false!).
+        let b_rlib_path = deps1.join("libb-333.rlib");
+        let b_rmeta_path = deps1.join("libb-333.rmeta");
+        let b_rlib_digest = write_and_hash(&b_rlib_path, b"crate b rlib");
+        let b_rmeta_digest = write_and_hash(&b_rmeta_path, b"crate b rmeta");
+        let b_deps = vec![
+            DepEntry {
+                filename: "liba-111.rlib".to_string(),
+                digest: a_rlib_digest,
+                artifact_kind: ArtifactKind::Rlib,
+            },
+            DepEntry {
+                filename: "libpm-222.so".to_string(),
+                digest: pm_so_digest,
+                artifact_kind: ArtifactKind::So,
+            },
+            DepEntry {
+                filename: "libpm-222.dylib".to_string(),
+                digest: pm_dylib_digest,
+                artifact_kind: ArtifactKind::Dylib,
+            },
+        ];
+        dag.record(&b_rlib_digest, &b_deps).unwrap();
+        dag.record(&b_rmeta_digest, &b_deps).unwrap();
+        dag.record_bidirectional_pair("libb-333.rlib", &b_rlib_digest, "libb-333.rmeta", &b_rmeta_digest)
+            .unwrap();
+        // Includes duplicate ext_dylib to verify deduplication across crates.
+        dag.record_native_libs(&b_rmeta_digest, &[ext_dylib.clone(), verbatim_dylib.clone()])
+            .unwrap();
+
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "b=".to_string(),
+            crate_name: "b".to_string(),
+            path: b_rlib_path,
+        }];
+        let search_dirs = vec![
+            SearchDir {
+                path: deps0,
+                idx: 0,
+            },
+            SearchDir {
+                path: deps1,
+                idx: 1,
+            },
+        ];
+        let daemon = DaemonClient::for_socket(tmp.path().join("unused-daemon.sock"));
+
+        let expected_libs = vec![ext_dylib, verbatim_dylib, unbundled_static];
+        for (label, resolved) in [
+            (
+                "sync !prefer_rmeta",
+                dag.resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, false)
+                    .unwrap(),
+            ),
+            (
+                "daemon !prefer_rmeta",
+                dag.resolve_transitive_closure_with_daemon_mode(
+                    &direct_externs,
+                    &search_dirs,
+                    &daemon,
+                    false,
+                )
+                .await
+                .unwrap(),
+            ),
+            (
+                "sync prefer_rmeta",
+                dag.resolve_transitive_closure_with_mode(&direct_externs, &search_dirs, true)
+                    .unwrap(),
+            ),
+            (
+                "daemon prefer_rmeta",
+                dag.resolve_transitive_closure_with_daemon_mode(
+                    &direct_externs,
+                    &search_dirs,
+                    &daemon,
+                    true,
+                )
+                .await
+                .unwrap(),
+            ),
+        ] {
+            assert_eq!(
+                resolved.native_libs, expected_libs,
+                "native_libs mismatch in {label}"
+            );
+        }
     }
 }

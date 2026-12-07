@@ -12,6 +12,8 @@ pub struct Config {
     pub worker: WorkerConfig,
 }
 
+pub const DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -31,6 +33,7 @@ pub struct ClientConfig {
     pub bwob: Option<bool>,
     pub bwob_local_overflow: bool,
     pub bwob_max_local_hydrate_bytes: u64,
+    pub bwob_max_external_static_bytes: u64,
 }
 
 impl Default for ClientConfig {
@@ -52,6 +55,7 @@ impl Default for ClientConfig {
             bwob: None,
             bwob_local_overflow: true,
             bwob_max_local_hydrate_bytes: 4 * 1024 * 1024,
+            bwob_max_external_static_bytes: DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES,
         }
     }
 }
@@ -277,6 +281,10 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.bwob_max_local_hydrate_bytes =
                 parse_env_int("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES") {
+            config.client.bwob_max_external_static_bytes =
+                parse_env_int("MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES", &val)?;
         }
         if let Some(val) = env("MANY_RUSTS_WORKER_CGU_SHARDING") {
             config.worker.enable_cgu_sharding =
@@ -1138,6 +1146,43 @@ session_lease_max_fraction = 0.25
                 })
                 .is_ok(),
                 "expected ok for session_lease_max_fraction={ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_bwob_max_external_static_bytes_default_toml_and_env() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.client.bwob_max_external_static_bytes,
+            DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES
+        );
+        assert_eq!(cfg.client.bwob_max_external_static_bytes, 64 * 1024 * 1024);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            "[client]\nbwob_max_external_static_bytes = 12582912\n"
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.client.bwob_max_external_static_bytes, 12_582_912);
+
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some("33554432".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_cfg.client.bwob_max_external_static_bytes, 33_554_432);
+
+        for bad in ["not-an-int", "-1", ""] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some(bad.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected error for MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES={bad:?}"
             );
         }
     }

@@ -5269,6 +5269,7 @@ mod tests {
             has_so_inputs: false,
             has_dylib_inputs: false,
             stub_bytes_to_hydrate: 0,
+            native_libs: Vec::new(),
         };
 
         let Classification::RemoteEligible(classified) = classify_rustc_args(
