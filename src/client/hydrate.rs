@@ -998,16 +998,28 @@ fn resolve_real_rustdoc(config: &Config, cwd: &Path) -> PathBuf {
 }
 
 fn is_rustdoc_fast_probe(args: &[String]) -> bool {
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
         if arg == "--" {
             break;
         }
         if matches!(
-            arg.as_str(),
+            arg,
             "--version" | "-V" | "-vV" | "-Vv" | "--help" | "-h"
         ) {
             return true;
         }
+        if is_two_arg_local_flag(arg)
+            || matches!(
+                arg,
+                "--extern" | "-L" | "--crate-type" | "--emit" | "-C" | "--codegen"
+            )
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
     false
 }
@@ -1082,10 +1094,19 @@ async fn resolve_hydrate_target_root(path: Option<&Path>, cwd: &Path) -> (PathBu
     (lexical_normalize(&cwd.join("target/bwob")), false)
 }
 
-async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarget> {
+async fn discover_stubs_recursively(mut root: PathBuf) -> Vec<HydrateTarget> {
     tokio::task::spawn_blocking(move || {
+        if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink())
+            && root.is_dir()
+        {
+            root = std::fs::canonicalize(&root).unwrap_or(root);
+        }
         let mut targets = Vec::new();
-        for entry in WalkDir::new(&root).into_iter().filter_map(Result::ok) {
+        for entry in WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -1725,6 +1746,50 @@ mod tests {
         assert_ne!(missing_code, 0);
         assert!(read_stub_file(&missing_stub).unwrap().is_some());
 
+        // 3. Symlinked root directory resolves and hydrates stubs, while nested symlinks are ignored.
+        let sym_target_dir = dir.path().join("sym-target");
+        fs::create_dir_all(&sym_target_dir).unwrap();
+        let sym_stub = sym_target_dir.join("libtop_via_sym.rlib");
+        write_stub_with_mtime(&sym_stub, &top_bytes, false, Some(t_top));
+        let nested_outside_dir = dir.path().join("outside-dir");
+        fs::create_dir_all(&nested_outside_dir).unwrap();
+        let outside_stub = nested_outside_dir.join("liboutside.rlib");
+        write_stub_with_mtime(&outside_stub, &nested_bytes, false, None);
+        symlink(&nested_outside_dir, sym_target_dir.join("nested-link")).unwrap();
+        let root_symlink = dir.path().join("target-link");
+        symlink(&sym_target_dir, &root_symlink).unwrap();
+
+        let sym_code = run_hydrate(&config, Some(&root_symlink), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(sym_code, 0);
+        assert_eq!(fs::read(&sym_stub).unwrap(), top_bytes);
+        assert!(read_stub_file(&outside_stub).unwrap().is_some());
+
         server_task.abort();
+    }
+
+    #[test]
+    fn is_rustdoc_fast_probe_skips_two_arg_flag_values() {
+        assert!(is_rustdoc_fast_probe(&vec_args(&["--version"])));
+        assert!(is_rustdoc_fast_probe(&vec_args(&["--help"])));
+        assert!(!is_rustdoc_fast_probe(&vec_args(&[
+            "--test",
+            "--test-args",
+            "--help",
+            "src/lib.rs",
+        ])));
+        assert!(!is_rustdoc_fast_probe(&vec_args(&[
+            "--crate-name",
+            "foo",
+            "--test",
+            "--test-args",
+            "-V",
+        ])));
+        assert!(!is_rustdoc_fast_probe(&vec_args(&[
+            "--test",
+            "--",
+            "--help",
+        ])));
     }
 }

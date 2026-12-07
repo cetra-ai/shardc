@@ -3877,14 +3877,14 @@ async fn finish_and_hydrate_blob(
             buf.len()
         )));
     }
-    let actual_digest = blake3::hash(&buf).to_hex().to_string();
-    if actual_digest != digest {
-        return Err(OutputDownloadError::Other(anyhow::anyhow!(
-            "hydrated blob BLAKE3 mismatch: expected {digest}, got {actual_digest}"
-        )));
-    }
-
+    let expected_digest = digest.to_string();
     tokio::task::spawn_blocking(move || {
+        let actual_digest = blake3::hash(&buf).to_hex();
+        if actual_digest.as_str() != expected_digest {
+            anyhow::bail!(
+                "hydrated blob BLAKE3 mismatch: expected {expected_digest}, got {actual_digest}"
+            );
+        }
         let mut count = 0usize;
         let mut bytes_total = 0u64;
         for target in group_targets {
