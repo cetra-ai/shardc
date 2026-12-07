@@ -1,0 +1,1449 @@
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Context;
+use walkdir::{DirEntry, WalkDir};
+
+use crate::client::classify::lexical_normalize;
+
+pub const TREE_BUNDLE_MAGIC: &[u8; 8] = b"MRTB0001";
+pub const MAX_TREE_BUNDLE_ENTRIES: u32 = 200_000;
+pub const MAX_TREE_BUNDLE_PATH_BYTES: usize = 4096;
+pub const MAX_TREE_BUNDLE_SYMLINK_BYTES: usize = 4096;
+pub const MAX_TREE_BUNDLE_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
+
+const KIND_REGULAR_NON_EXEC: u8 = 0;
+const KIND_REGULAR_EXEC: u8 = 1;
+const KIND_SYMLINK: u8 = 2;
+const STAT_FINGERPRINT_DOMAIN: &str = "many-rusts-tree-stat-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct TreePackExclusions {
+    /// Skip `.git`, `node_modules`, `.venv` at any depth, plus depth-1 `target`.
+    pub skip_standard_dirs: bool,
+    /// Skip depth-1 `.cargo-checksum.json` and `.cargo-ok` regular files.
+    pub skip_cargo_markers: bool,
+    /// Sorted, deduplicated lexically normalized absolute directory paths to prune.
+    pub excluded_abs_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeEntryKind {
+    Regular { is_executable: bool, data: Vec<u8> },
+    Symlink { target: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub rel_path: String,
+    pub kind: TreeEntryKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackedTreeBundle {
+    pub digest: String,
+    pub bytes: Vec<u8>,
+    pub total_file_bytes: u64,
+    pub entry_count: u32,
+    pub saw_tracked_path: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeStatFingerprint {
+    /// 64-char lowercase BLAKE3 hex over sorted stat metadata of all included entries.
+    pub fingerprint: String,
+    pub total_file_bytes: u64,
+    pub entry_count: u32,
+    pub saw_tracked_path: bool,
+    /// True if any included regular file's mtime is within 1 second of `now` or in the future.
+    pub is_racy: bool,
+}
+
+/// Validates a relative path inside a `TreeBundle` archive.
+pub fn validate_bundle_rel_path(rel_path: &str) -> anyhow::Result<()> {
+    if rel_path.is_empty()
+        || rel_path.len() > MAX_TREE_BUNDLE_PATH_BYTES
+        || rel_path.contains('\0')
+    {
+        anyhow::bail!("invalid tree bundle rel_path: {rel_path:?}");
+    }
+    if rel_path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        anyhow::bail!(
+            "tree bundle rel_path contains empty segment, '.', or '..': {rel_path:?}"
+        );
+    }
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => anyhow::bail!("non-normal component in tree bundle rel_path: {rel_path:?}"),
+        }
+    }
+    Ok(())
+}
+
+/// Validates that a symlink target is normalized, relative, and resolves strictly inside the bundle root.
+pub fn validate_bundle_symlink_target(rel_path: &str, target: &str) -> anyhow::Result<()> {
+    validate_bundle_rel_path(rel_path)?;
+    if target.is_empty()
+        || target.len() > MAX_TREE_BUNDLE_SYMLINK_BYTES
+        || target.contains('\0')
+    {
+        anyhow::bail!("invalid tree bundle symlink target: {target:?}");
+    }
+    if target.split('/').any(|seg| seg.is_empty() || seg == ".") {
+        anyhow::bail!(
+            "tree bundle symlink target must not contain '.' or empty segments: {target:?}"
+        );
+    }
+    let target_path = Path::new(target);
+    if !target_path.is_relative() {
+        anyhow::bail!("tree bundle symlink target must be relative: {target:?}");
+    }
+
+    let mut stack: Vec<std::ffi::OsString> = match Path::new(rel_path).parent() {
+        Some(parent) => parent
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let mut saw_normal = false;
+    for comp in target_path.components() {
+        match comp {
+            Component::CurDir => {
+                anyhow::bail!("tree bundle symlink target must not contain '.': {target:?}");
+            }
+            Component::ParentDir => {
+                if saw_normal {
+                    anyhow::bail!(
+                        "tree bundle symlink target {target:?} contains '..' after normal component"
+                    );
+                }
+                if stack.pop().is_none() {
+                    anyhow::bail!(
+                        "tree bundle symlink target {target:?} escapes bundle root from {rel_path:?}"
+                    );
+                }
+            }
+            Component::Normal(s) => {
+                saw_normal = true;
+                stack.push(s.to_os_string());
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("tree bundle symlink target must be relative: {target:?}");
+            }
+        }
+    }
+
+    if stack.is_empty() {
+        anyhow::bail!(
+            "tree bundle symlink target {target:?} resolves to bundle root rather than strictly inside it"
+        );
+    }
+
+    Ok(())
+}
+
+fn check_no_prefix_collisions(entries: &[TreeEntry]) -> anyhow::Result<()> {
+    let mut ancestor_dirs: HashSet<&str> = HashSet::new();
+    for entry in entries {
+        for (idx, b) in entry.rel_path.bytes().enumerate() {
+            if b == b'/' {
+                ancestor_dirs.insert(&entry.rel_path[..idx]);
+            }
+        }
+    }
+    for entry in entries {
+        if ancestor_dirs.contains(entry.rel_path.as_str()) {
+            anyhow::bail!(
+                "tree bundle path collision: {:?} is both an entry and an ancestor directory",
+                entry.rel_path
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Encodes entries into canonical deterministic `MRTB0001` binary format, sorting `entries` in place.
+pub fn encode_tree_bundle(entries: &mut [TreeEntry]) -> anyhow::Result<Vec<u8>> {
+    if entries.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
+        anyhow::bail!(
+            "tree bundle entry count {} exceeds max {}",
+            entries.len(),
+            MAX_TREE_BUNDLE_ENTRIES
+        );
+    }
+
+    for entry in entries.iter() {
+        validate_bundle_rel_path(&entry.rel_path)?;
+        if let TreeEntryKind::Symlink { target } = &entry.kind {
+            validate_bundle_symlink_target(&entry.rel_path, target)?;
+        }
+    }
+
+    entries.sort_by(|a, b| a.rel_path.as_bytes().cmp(b.rel_path.as_bytes()));
+    for pair in entries.windows(2) {
+        if pair[0].rel_path == pair[1].rel_path {
+            anyhow::bail!("duplicate tree bundle rel_path: {:?}", pair[0].rel_path);
+        }
+    }
+    check_no_prefix_collisions(entries)?;
+
+    let mut payload_hint = 12usize;
+    for entry in entries.iter() {
+        payload_hint = payload_hint.saturating_add(1 + 4 + entry.rel_path.len());
+        match &entry.kind {
+            TreeEntryKind::Regular { data, .. } => {
+                payload_hint = payload_hint.saturating_add(8 + data.len());
+            }
+            TreeEntryKind::Symlink { target } => {
+                payload_hint = payload_hint.saturating_add(4 + target.len());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(payload_hint);
+    out.extend_from_slice(TREE_BUNDLE_MAGIC);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+
+    for entry in entries.iter() {
+        match &entry.kind {
+            TreeEntryKind::Regular {
+                is_executable,
+                data,
+            } => {
+                out.push(if *is_executable {
+                    KIND_REGULAR_EXEC
+                } else {
+                    KIND_REGULAR_NON_EXEC
+                });
+                out.extend_from_slice(&(entry.rel_path.len() as u32).to_le_bytes());
+                out.extend_from_slice(entry.rel_path.as_bytes());
+                out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                out.extend_from_slice(data);
+            }
+            TreeEntryKind::Symlink { target } => {
+                out.push(KIND_SYMLINK);
+                out.extend_from_slice(&(entry.rel_path.len() as u32).to_le_bytes());
+                out.extend_from_slice(entry.rel_path.as_bytes());
+                out.extend_from_slice(&(target.len() as u32).to_le_bytes());
+                out.extend_from_slice(target.as_bytes());
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+struct ByteCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_exact_slice(&mut self, len: usize) -> anyhow::Result<&'a [u8]> {
+        if self.remaining() < len {
+            anyhow::bail!(
+                "truncated tree bundle: need {len} bytes, only {} remaining",
+                self.remaining()
+            );
+        }
+        let end = self.pos + len;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> anyhow::Result<u8> {
+        Ok(self.read_exact_slice(1)?[0])
+    }
+
+    fn read_u32_le(&mut self) -> anyhow::Result<u32> {
+        let bytes: [u8; 4] = self
+            .read_exact_slice(4)?
+            .try_into()
+            .expect("slice length is 4");
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_u64_le(&mut self) -> anyhow::Result<u64> {
+        let bytes: [u8; 8] = self
+            .read_exact_slice(8)?
+            .try_into()
+            .expect("slice length is 8");
+        Ok(u64::from_le_bytes(bytes))
+    }
+}
+
+/// Decodes and validates a canonical `MRTB0001` binary buffer.
+pub fn decode_tree_bundle(bytes: &[u8], max_total_file_bytes: u64) -> anyhow::Result<Vec<TreeEntry>> {
+    let mut cur = ByteCursor::new(bytes);
+    let magic = cur
+        .read_exact_slice(TREE_BUNDLE_MAGIC.len())
+        .context("truncated tree bundle header")?;
+    if magic != TREE_BUNDLE_MAGIC {
+        anyhow::bail!("invalid tree bundle magic");
+    }
+
+    let entry_count = cur
+        .read_u32_le()
+        .context("truncated tree bundle entry_count")?;
+    if entry_count > MAX_TREE_BUNDLE_ENTRIES {
+        anyhow::bail!(
+            "tree bundle entry_count {entry_count} exceeds max {MAX_TREE_BUNDLE_ENTRIES}"
+        );
+    }
+
+    let mut entries: Vec<TreeEntry> = Vec::with_capacity((entry_count as usize).min(1024));
+    let mut total_file_bytes: u64 = 0;
+
+    for _ in 0..entry_count {
+        let kind_tag = cur.read_u8()?;
+        let path_len = cur.read_u32_le()? as usize;
+        if path_len == 0 || path_len > MAX_TREE_BUNDLE_PATH_BYTES {
+            anyhow::bail!("invalid tree bundle path_len: {path_len}");
+        }
+        let path_bytes = cur.read_exact_slice(path_len)?;
+        let rel_path = std::str::from_utf8(path_bytes)
+            .context("invalid UTF-8 in tree bundle rel_path")?
+            .to_owned();
+        validate_bundle_rel_path(&rel_path)?;
+
+        if let Some(prev) = entries.last()
+            && rel_path.as_bytes() <= prev.rel_path.as_bytes()
+        {
+            anyhow::bail!(
+                "tree bundle entries not strictly ascending: {:?} after {:?}",
+                rel_path,
+                prev.rel_path
+            );
+        }
+
+        let kind = match kind_tag {
+            KIND_REGULAR_NON_EXEC | KIND_REGULAR_EXEC => {
+                let data_len = cur.read_u64_le()?;
+                total_file_bytes = total_file_bytes
+                    .checked_add(data_len)
+                    .ok_or_else(|| anyhow::anyhow!("tree bundle file byte total overflow"))?;
+                if total_file_bytes > max_total_file_bytes {
+                    anyhow::bail!(
+                        "tree bundle total file bytes {total_file_bytes} exceeds max {max_total_file_bytes}"
+                    );
+                }
+                let data_len_usize = usize::try_from(data_len)
+                    .context("tree bundle entry length exceeds platform usize")?;
+                let data = cur.read_exact_slice(data_len_usize)?.to_vec();
+                TreeEntryKind::Regular {
+                    is_executable: kind_tag == KIND_REGULAR_EXEC,
+                    data,
+                }
+            }
+            KIND_SYMLINK => {
+                let target_len = cur.read_u32_le()? as usize;
+                if target_len == 0 || target_len > MAX_TREE_BUNDLE_SYMLINK_BYTES {
+                    anyhow::bail!("invalid tree bundle symlink target_len: {target_len}");
+                }
+                let target_bytes = cur.read_exact_slice(target_len)?;
+                let target = std::str::from_utf8(target_bytes)
+                    .context("invalid UTF-8 in tree bundle symlink target")?
+                    .to_owned();
+                validate_bundle_symlink_target(&rel_path, &target)?;
+                TreeEntryKind::Symlink { target }
+            }
+            _ => anyhow::bail!("unknown tree bundle entry kind tag: {kind_tag}"),
+        };
+
+        entries.push(TreeEntry { rel_path, kind });
+    }
+
+    if cur.remaining() != 0 {
+        anyhow::bail!(
+            "trailing {} bytes after tree bundle entries",
+            cur.remaining()
+        );
+    }
+
+    check_no_prefix_collisions(&entries)?;
+    Ok(entries)
+}
+
+fn all_normal_components(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(s) => {
+                let s_str = s.to_str()?;
+                if s_str.contains('\0') {
+                    return None;
+                }
+                parts.push(s_str);
+            }
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn relative_path_from_to(base_rel: &Path, target_rel: &Path) -> String {
+    let base_comps: Vec<_> = base_rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let target_comps: Vec<_> = target_rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+
+    let mut common = 0;
+    while common < base_comps.len()
+        && common < target_comps.len()
+        && base_comps[common] == target_comps[common]
+    {
+        common += 1;
+    }
+
+    let mut out = PathBuf::new();
+    for _ in 0..(base_comps.len() - common) {
+        out.push("..");
+    }
+    for comp in &target_comps[common..] {
+        out.push(comp);
+    }
+    if out.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        out.to_string_lossy().into_owned()
+    }
+}
+
+fn resolve_bundle_symlink_target(
+    entry_path: &Path,
+    root_norm: &Path,
+    rel_path: &Path,
+    rel_str: &str,
+) -> anyhow::Result<Option<String>> {
+    let raw_target = fs::read_link(entry_path)
+        .with_context(|| format!("failed to read symlink {}", entry_path.display()))?;
+    let base_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+    let resolved_rel: PathBuf = if raw_target.is_absolute() {
+        let resolved = lexical_normalize(&raw_target);
+        let Ok(stripped) = resolved.strip_prefix(root_norm) else {
+            return Ok(None);
+        };
+        if all_normal_components(stripped).is_none() {
+            return Ok(None);
+        }
+        stripped.to_path_buf()
+    } else {
+        let mut stack: Vec<std::ffi::OsString> = base_rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        let mut escaped = false;
+        for comp in raw_target.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if stack.pop().is_none() {
+                        escaped = true;
+                        break;
+                    }
+                }
+                Component::Normal(s) => {
+                    if s.to_str().is_none_or(|st| st.contains('\0')) {
+                        escaped = true;
+                        break;
+                    }
+                    stack.push(s.to_os_string());
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    escaped = true;
+                    break;
+                }
+            }
+        }
+        if escaped || stack.is_empty() {
+            return Ok(None);
+        }
+        let mut p = PathBuf::new();
+        for s in stack {
+            p.push(s);
+        }
+        p
+    };
+
+    let target_str = relative_path_from_to(base_rel, &resolved_rel);
+    if validate_bundle_symlink_target(rel_str, &target_str).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(target_str))
+}
+
+fn dir_filter_allows(e: &DirEntry, exclusions: &TreePackExclusions) -> bool {
+    if e.depth() > 0 && e.file_type().is_dir() {
+        if exclusions.skip_standard_dirs {
+            let name = e.file_name();
+            if name == ".git"
+                || name == "node_modules"
+                || name == ".venv"
+                || (e.depth() == 1 && name == "target")
+            {
+                return false;
+            }
+        }
+        if !exclusions.excluded_abs_dirs.is_empty() {
+            let dir_norm = lexical_normalize(e.path());
+            if exclusions.excluded_abs_dirs.contains(&dir_norm) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+enum WalkTreeItem<'a> {
+    Regular {
+        rel_str: String,
+        path: &'a Path,
+        meta: fs::Metadata,
+    },
+    Symlink {
+        rel_str: String,
+        target: String,
+    },
+}
+
+fn walk_tree_items<F>(
+    root_norm: &Path,
+    exclusions: &TreePackExclusions,
+    track_rel_path: Option<&str>,
+    mut on_item: F,
+) -> anyhow::Result<Option<bool>>
+where
+    F: FnMut(WalkTreeItem<'_>) -> anyhow::Result<bool>,
+{
+    let root_norm = lexical_normalize(root_norm);
+    let mut saw_tracked_path = false;
+
+    let walker = WalkDir::new(&root_norm)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| dir_filter_allows(e, exclusions));
+
+    for entry_res in walker {
+        let entry = entry_res
+            .with_context(|| format!("failed walking directory {}", root_norm.display()))?;
+        let ft = entry.file_type();
+        if ft.is_dir() || (!ft.is_file() && !ft.is_symlink()) {
+            continue;
+        }
+        if exclusions.skip_cargo_markers
+            && entry.depth() == 1
+            && ft.is_file()
+            && matches!(
+                entry.file_name().to_str(),
+                Some(".cargo-checksum.json" | ".cargo-ok")
+            )
+        {
+            continue;
+        }
+
+        let rel_path = entry
+            .path()
+            .strip_prefix(&root_norm)
+            .with_context(|| format!("entry {} not under root {}", entry.path().display(), root_norm.display()))?;
+        let Some(rel_str) = all_normal_components(rel_path) else {
+            continue;
+        };
+
+        if ft.is_file() {
+            let meta = entry
+                .metadata()
+                .with_context(|| format!("failed to stat {}", entry.path().display()))?;
+            if track_rel_path == Some(rel_str.as_str()) {
+                saw_tracked_path = true;
+            }
+            if !on_item(WalkTreeItem::Regular {
+                rel_str,
+                path: entry.path(),
+                meta,
+            })? {
+                return Ok(None);
+            }
+        } else if ft.is_symlink()
+            && let Some(target) =
+                resolve_bundle_symlink_target(entry.path(), &root_norm, rel_path, &rel_str)?
+        {
+            if track_rel_path == Some(rel_str.as_str()) {
+                saw_tracked_path = true;
+            }
+            if !on_item(WalkTreeItem::Symlink { rel_str, target })? {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some(saw_tracked_path))
+}
+
+fn is_racy_mtime(meta: &fs::Metadata, now: SystemTime) -> bool {
+    let Ok(mtime) = meta.modified() else {
+        return true;
+    };
+    match now.duration_since(mtime) {
+        Ok(elapsed) => elapsed < Duration::from_secs(1),
+        Err(_) => true,
+    }
+}
+
+enum StatRecord {
+    Regular {
+        rel_path: String,
+        len: u64,
+        dev: u64,
+        ino: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+        is_executable: u8,
+    },
+    Symlink {
+        rel_path: String,
+        target: String,
+    },
+}
+
+impl StatRecord {
+    fn rel_path(&self) -> &str {
+        match self {
+            Self::Regular { rel_path, .. } | Self::Symlink { rel_path, .. } => rel_path,
+        }
+    }
+}
+
+fn write_str(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+/// Computes a deterministic stat-only BLAKE3 fingerprint and racy-mtime flag for a directory tree.
+pub fn fingerprint_directory(
+    root_norm: &Path,
+    exclusions: &TreePackExclusions,
+    track_rel_path: Option<&str>,
+    max_file_bytes: u64,
+) -> anyhow::Result<Option<TreeStatFingerprint>> {
+    let mut records: Vec<StatRecord> = Vec::new();
+    let mut total_file_bytes: u64 = 0;
+    let mut is_racy = false;
+    let now = SystemTime::now();
+
+    let Some(saw_tracked_path) =
+        walk_tree_items(root_norm, exclusions, track_rel_path, |item| {
+            match item {
+                WalkTreeItem::Regular { rel_str, meta, .. } => {
+                    let Some(next_total) = total_file_bytes.checked_add(meta.len()) else {
+                        return Ok(false);
+                    };
+                    if next_total > max_file_bytes {
+                        return Ok(false);
+                    }
+                    total_file_bytes = next_total;
+                    if is_racy_mtime(&meta, now) {
+                        is_racy = true;
+                    }
+                    let is_executable = u8::from((meta.permissions().mode() & 0o111) != 0);
+                    records.push(StatRecord::Regular {
+                        rel_path: rel_str,
+                        len: meta.len(),
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                        mtime: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec(),
+                        ctime: meta.ctime(),
+                        ctime_nsec: meta.ctime_nsec(),
+                        is_executable,
+                    });
+                }
+                WalkTreeItem::Symlink { rel_str, target } => {
+                    records.push(StatRecord::Symlink {
+                        rel_path: rel_str,
+                        target,
+                    });
+                }
+            }
+            Ok(true)
+        })?
+    else {
+        return Ok(None);
+    };
+
+    if records.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
+        anyhow::bail!(
+            "directory entry count {} exceeds max {}",
+            records.len(),
+            MAX_TREE_BUNDLE_ENTRIES
+        );
+    }
+
+    records.sort_by(|a, b| a.rel_path().as_bytes().cmp(b.rel_path().as_bytes()));
+
+    let mut h = blake3::Hasher::new();
+    write_str(&mut h, STAT_FINGERPRINT_DOMAIN);
+    h.update(&(records.len() as u64).to_le_bytes());
+    for rec in &records {
+        match rec {
+            StatRecord::Regular {
+                rel_path,
+                len,
+                dev,
+                ino,
+                mtime,
+                mtime_nsec,
+                ctime,
+                ctime_nsec,
+                is_executable,
+            } => {
+                h.update(&[0u8]);
+                write_str(&mut h, rel_path);
+                h.update(&len.to_le_bytes());
+                h.update(&dev.to_le_bytes());
+                h.update(&ino.to_le_bytes());
+                h.update(&mtime.to_le_bytes());
+                h.update(&mtime_nsec.to_le_bytes());
+                h.update(&ctime.to_le_bytes());
+                h.update(&ctime_nsec.to_le_bytes());
+                h.update(&[*is_executable]);
+            }
+            StatRecord::Symlink { rel_path, target } => {
+                h.update(&[1u8]);
+                write_str(&mut h, rel_path);
+                write_str(&mut h, target);
+            }
+        }
+    }
+
+    Ok(Some(TreeStatFingerprint {
+        fingerprint: h.finalize().to_hex().to_string(),
+        total_file_bytes,
+        entry_count: records.len() as u32,
+        saw_tracked_path,
+        is_racy,
+    }))
+}
+
+/// Packs a directory tree into a canonical `MRTB0001` `TreeBundle`, returning `Ok(None)` if `max_file_bytes` is exceeded.
+pub fn pack_directory(
+    root_norm: &Path,
+    exclusions: &TreePackExclusions,
+    track_rel_path: Option<&str>,
+    max_file_bytes: u64,
+) -> anyhow::Result<Option<PackedTreeBundle>> {
+    let mut entries: Vec<TreeEntry> = Vec::new();
+    let mut total_file_bytes: u64 = 0;
+
+    let Some(saw_tracked_path) =
+        walk_tree_items(root_norm, exclusions, track_rel_path, |item| {
+            match item {
+                WalkTreeItem::Regular {
+                    rel_str,
+                    path,
+                    meta,
+                } => {
+                    let Some(projected_total) = total_file_bytes.checked_add(meta.len()) else {
+                        return Ok(false);
+                    };
+                    if projected_total > max_file_bytes {
+                        return Ok(false);
+                    }
+                    let data = fs::read(path)
+                        .with_context(|| format!("failed to read {}", path.display()))?;
+                    let Some(actual_total) = total_file_bytes.checked_add(data.len() as u64) else {
+                        return Ok(false);
+                    };
+                    if actual_total > max_file_bytes {
+                        return Ok(false);
+                    }
+                    total_file_bytes = actual_total;
+                    let is_executable = (meta.permissions().mode() & 0o111) != 0;
+                    entries.push(TreeEntry {
+                        rel_path: rel_str,
+                        kind: TreeEntryKind::Regular {
+                            is_executable,
+                            data,
+                        },
+                    });
+                }
+                WalkTreeItem::Symlink { rel_str, target } => {
+                    entries.push(TreeEntry {
+                        rel_path: rel_str,
+                        kind: TreeEntryKind::Symlink { target },
+                    });
+                }
+            }
+            Ok(true)
+        })?
+    else {
+        return Ok(None);
+    };
+
+    let bytes = encode_tree_bundle(&mut entries)?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+
+    Ok(Some(PackedTreeBundle {
+        digest,
+        bytes,
+        total_file_bytes,
+        entry_count: entries.len() as u32,
+        saw_tracked_path,
+    }))
+}
+
+/// Unpacks a validated `MRTB0001` bundle into `dest_dir` and marks files, subdirs, and `dest_dir` read-only.
+pub fn unpack_to_readonly_dir(
+    bundle_bytes: &[u8],
+    dest_dir: &Path,
+    max_total_file_bytes: u64,
+) -> anyhow::Result<u64> {
+    let entries = decode_tree_bundle(bundle_bytes, max_total_file_bytes)?;
+    fs::create_dir_all(dest_dir)
+        .with_context(|| format!("failed to create unpack dest_dir {}", dest_dir.display()))?;
+
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut total_file_bytes: u64 = 0;
+
+    for entry in &entries {
+        let rel_path = Path::new(&entry.rel_path);
+        let dest = dest_dir.join(rel_path);
+
+        let mut cur = dest_dir.to_path_buf();
+        let mut missing = false;
+        let comps: Vec<_> = rel_path.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            cur.push(comp);
+            let is_last = idx + 1 == comps.len();
+            if !is_last {
+                created_dirs.insert(cur.clone());
+            }
+            if !missing {
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            anyhow::bail!(
+                                "symlink encountered along unpack path {}",
+                                cur.display()
+                            );
+                        }
+                        if is_last {
+                            anyhow::bail!("destination already exists: {}", cur.display());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create parent dirs for {}", dest.display())
+            })?;
+        }
+
+        match &entry.kind {
+            TreeEntryKind::Regular {
+                is_executable,
+                data,
+            } => {
+                fs::write(&dest, data)
+                    .with_context(|| format!("failed to write unpacked file {}", dest.display()))?;
+                let mode = if *is_executable { 0o555 } else { 0o444 };
+                fs::set_permissions(&dest, fs::Permissions::from_mode(mode)).with_context(
+                    || format!("failed to chmod unpacked file {}", dest.display()),
+                )?;
+                total_file_bytes = total_file_bytes
+                    .checked_add(data.len() as u64)
+                    .ok_or_else(|| anyhow::anyhow!("unpacked byte count overflow"))?;
+            }
+            TreeEntryKind::Symlink { target } => {
+                symlink(target, &dest).with_context(|| {
+                    format!("failed to create symlink {} -> {target}", dest.display())
+                })?;
+            }
+        }
+    }
+
+    let mut dirs: Vec<PathBuf> = created_dirs.into_iter().collect();
+    dirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.cmp(a))
+    });
+    for dir in dirs {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))
+            .with_context(|| format!("failed to chmod 0o555 dir {}", dir.display()))?;
+    }
+    fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o555))
+        .with_context(|| format!("failed to chmod 0o555 root dir {}", dest_dir.display()))?;
+
+    Ok(total_file_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    fn make_dirs_writable(root: &Path) {
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .contents_first(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_dir()
+                && let Ok(meta) = entry.metadata()
+            {
+                let mode = meta.permissions().mode();
+                if (mode & 0o700) != 0o700 {
+                    let _ = fs::set_permissions(
+                        entry.path(),
+                        fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tree_bundle_roundtrip_sorted_deterministic() {
+        let mut entries_a = vec![
+            TreeEntry {
+                rel_path: "src/lib.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"pub fn hi() {}\n".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "bin/tool.sh".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: true,
+                    data: b"#!/bin/sh\necho ok\n".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "src/alias.rs".to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: "lib.rs".to_string(),
+                },
+            },
+            TreeEntry {
+                rel_path: "empty.txt".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: Vec::new(),
+                },
+            },
+        ];
+
+        let mut entries_b = entries_a.clone();
+        entries_b.reverse();
+
+        let bytes_a = encode_tree_bundle(&mut entries_a).unwrap();
+        let bytes_b = encode_tree_bundle(&mut entries_b).unwrap();
+        assert_eq!(bytes_a, bytes_b);
+
+        let decoded = decode_tree_bundle(&bytes_a, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
+        assert_eq!(decoded, entries_a);
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|e| e.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bin/tool.sh", "empty.txt", "src/alias.rs", "src/lib.rs"]
+        );
+    }
+
+    #[test]
+    fn tree_bundle_rejects_bad_magic_unsorted_duplicates_and_non_adjacent_prefix_collision() {
+        let mut valid = vec![
+            TreeEntry {
+                rel_path: "a.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"a".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "b.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"b".to_vec(),
+                },
+            },
+        ];
+        let good_bytes = encode_tree_bundle(&mut valid).unwrap();
+
+        // Bad magic
+        let mut bad_magic = good_bytes.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_tree_bundle(&bad_magic, MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+
+        // Truncated buffer
+        assert!(decode_tree_bundle(&good_bytes[..good_bytes.len() - 1], MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+        assert!(decode_tree_bundle(&good_bytes[..8], MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+
+        // Trailing bytes
+        let mut trailing = good_bytes.clone();
+        trailing.push(0);
+        assert!(decode_tree_bundle(&trailing, MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+
+        // Huge entry_count in truncated buffer must fail cleanly without OOM
+        let mut huge_count = Vec::new();
+        huge_count.extend_from_slice(TREE_BUNDLE_MAGIC);
+        huge_count.extend_from_slice(&199_999u32.to_le_bytes());
+        assert!(decode_tree_bundle(&huge_count, MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+
+        // Duplicate paths in encode
+        let mut dup = vec![
+            TreeEntry {
+                rel_path: "a.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"1".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"2".to_vec(),
+                },
+            },
+        ];
+        assert!(encode_tree_bundle(&mut dup).is_err());
+
+        // Unsorted and duplicate raw wire streams
+        let mut unsorted_wire = Vec::new();
+        unsorted_wire.extend_from_slice(TREE_BUNDLE_MAGIC);
+        unsorted_wire.extend_from_slice(&2u32.to_le_bytes());
+        for path in ["b.rs", "a.rs"] {
+            unsorted_wire.push(KIND_REGULAR_NON_EXEC);
+            unsorted_wire.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            unsorted_wire.extend_from_slice(path.as_bytes());
+            unsorted_wire.extend_from_slice(&0u64.to_le_bytes());
+        }
+        assert!(decode_tree_bundle(&unsorted_wire, MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+
+        let mut dup_wire = Vec::new();
+        dup_wire.extend_from_slice(TREE_BUNDLE_MAGIC);
+        dup_wire.extend_from_slice(&2u32.to_le_bytes());
+        for path in ["a.rs", "a.rs"] {
+            dup_wire.push(KIND_REGULAR_NON_EXEC);
+            dup_wire.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            dup_wire.extend_from_slice(path.as_bytes());
+            dup_wire.extend_from_slice(&0u64.to_le_bytes());
+        }
+        assert!(decode_tree_bundle(&dup_wire, MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+
+        // Invalid relative paths
+        for bad_path in ["../escape", "/abs", "a//b", "a/", ".", "..", "a/./b", ""] {
+            let mut bad = vec![TreeEntry {
+                rel_path: bad_path.to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: Vec::new(),
+                },
+            }];
+            assert!(
+                encode_tree_bundle(&mut bad).is_err(),
+                "expected rel_path {bad_path:?} to be rejected"
+            );
+        }
+
+        // Non-adjacent prefix collision: "a", "a.rs", "a/b" ('.' sorts before '/')
+        let mut regular_collision = vec![
+            TreeEntry {
+                rel_path: "a".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"file".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"rs".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a/b".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"nested".to_vec(),
+                },
+            },
+        ];
+        assert!(encode_tree_bundle(&mut regular_collision).is_err());
+
+        let mut symlink_collision = vec![
+            TreeEntry {
+                rel_path: "a".to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: "a.rs".to_string(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a.rs".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"rs".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a/b".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"nested".to_vec(),
+                },
+            },
+        ];
+        assert!(encode_tree_bundle(&mut symlink_collision).is_err());
+
+        // Same non-adjacent prefix collision crafted directly in wire format must fail decode
+        let mut wire_collision = Vec::new();
+        wire_collision.extend_from_slice(TREE_BUNDLE_MAGIC);
+        wire_collision.extend_from_slice(&3u32.to_le_bytes());
+        for path in ["a", "a.rs", "a/b"] {
+            wire_collision.push(KIND_REGULAR_NON_EXEC);
+            wire_collision.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            wire_collision.extend_from_slice(path.as_bytes());
+            wire_collision.extend_from_slice(&0u64.to_le_bytes());
+        }
+        assert!(decode_tree_bundle(&wire_collision, MAX_TREE_BUNDLE_EXTRACT_BYTES).is_err());
+    }
+
+    #[test]
+    fn tree_bundle_rejects_escaping_and_non_normalized_symlink_targets() {
+        assert!(validate_bundle_symlink_target("src/link", "../Cargo.toml").is_ok());
+        assert!(validate_bundle_symlink_target("src/sub/link", "..").is_ok());
+
+        for (rel, target) in [
+            ("src/link", "../../outside"),
+            ("src/link", "/etc/passwd"),
+            ("src/link", "."),
+            ("src/link", "./lib.rs"),
+            ("src/link", "sub/../file"),
+            ("src/link", ".."),
+            ("link", ".."),
+            ("src/link", "a//b"),
+            ("src/link", ""),
+        ] {
+            assert!(
+                validate_bundle_symlink_target(rel, target).is_err(),
+                "expected ({rel:?}, {target:?}) to fail validation"
+            );
+            let mut entries = vec![TreeEntry {
+                rel_path: rel.to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: target.to_string(),
+                },
+            }];
+            assert!(encode_tree_bundle(&mut entries).is_err());
+        }
+    }
+
+    #[test]
+    fn pack_directory_applies_exclusions_and_cargo_markers() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src/target")).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.join(".venv/lib")).unwrap();
+        fs::create_dir_all(root.join("excluded_member")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
+        fs::write(root.join("src/target/mod.rs"), "pub fn t() {}\n").unwrap();
+        fs::write(root.join("target/debug/junk"), "junk").unwrap();
+        fs::write(root.join(".git/objects/obj"), "obj").unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), "js").unwrap();
+        fs::write(root.join(".venv/lib/py.py"), "py").unwrap();
+        fs::write(root.join("excluded_member/Cargo.toml"), "excluded").unwrap();
+        fs::write(root.join(".cargo-checksum.json"), "{}").unwrap();
+        fs::write(root.join(".cargo-ok"), "").unwrap();
+        fs::write(root.join("sub/.cargo-ok"), "keep-nested").unwrap();
+        fs::write(root.join("README.md"), "# readme\n").unwrap();
+
+        // Valid internal absolute symlink -> converted to canonical relative target
+        symlink(root.join("src/lib.rs"), root.join("sub/abs_link.rs")).unwrap();
+        // Escaping symlinks -> skipped
+        symlink("/etc/passwd", root.join("sub/outside_abs")).unwrap();
+        symlink("../../outside", root.join("sub/outside_rel")).unwrap();
+        // Root-pointing symlink -> skipped
+        symlink("..", root.join("sub/root_rel")).unwrap();
+
+        let exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs: vec![lexical_normalize(&root.join("excluded_member"))],
+        };
+
+        let packed = pack_directory(root, &exclusions, Some("src/lib.rs"), 10 * 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert!(packed.saw_tracked_path);
+
+        let decoded = decode_tree_bundle(&packed.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
+        let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "Cargo.toml",
+                "README.md",
+                "src/lib.rs",
+                "src/target/mod.rs",
+                "sub/.cargo-ok",
+                "sub/abs_link.rs",
+            ]
+        );
+        assert_eq!(
+            decoded
+                .iter()
+                .find(|e| e.rel_path == "sub/abs_link.rs")
+                .unwrap()
+                .kind,
+            TreeEntryKind::Symlink {
+                target: "../src/lib.rs".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn pack_directory_enforces_max_file_bytes_and_tracks_path() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), b"12345").unwrap();
+        fs::write(root.join("src/extra.rs"), b"67890").unwrap();
+
+        let exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs: Vec::new(),
+        };
+
+        // Total is 10 bytes: budget 9 returns Ok(None)
+        assert!(
+            pack_directory(root, &exclusions, Some("src/lib.rs"), 9)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 9)
+                .unwrap()
+                .is_none()
+        );
+
+        // Budget 10 succeeds, tracks existing path, misses non-existent tracked path
+        let packed = pack_directory(root, &exclusions, Some("src/lib.rs"), 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(packed.total_file_bytes, 10);
+        assert_eq!(packed.entry_count, 2);
+        assert!(packed.saw_tracked_path);
+
+        let packed_miss = pack_directory(root, &exclusions, Some("src/main.rs"), 10)
+            .unwrap()
+            .unwrap();
+        assert!(!packed_miss.saw_tracked_path);
+    }
+
+    #[test]
+    fn fingerprint_directory_changes_on_edit_and_flags_racy_or_future_mtime() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file_path = root.join("src/lib.rs");
+        fs::write(&file_path, b"fn a() {}\n").unwrap();
+
+        let exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs: Vec::new(),
+        };
+
+        // Freshly written file has racy mtime (< 1s old)
+        let racy_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert!(racy_fp.is_racy);
+        assert!(racy_fp.saw_tracked_path);
+
+        // Set mtime to 10s in the past -> non-racy
+        let past = SystemTime::now() - Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let clean_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert!(!clean_fp.is_racy);
+
+        // Edit file content -> fingerprint changes
+        fs::write(&file_path, b"fn a_edited() {}\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let edited_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_ne!(clean_fp.fingerprint, edited_fp.fingerprint);
+
+        // Flip executable mode -> fingerprint changes
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let mode_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_ne!(edited_fp.fingerprint, mode_fp.fingerprint);
+
+        // Add and edit symlink -> fingerprint changes
+        let link_path = root.join("src/link.rs");
+        symlink("lib.rs", &link_path).unwrap();
+        let link_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_ne!(mode_fp.fingerprint, link_fp.fingerprint);
+
+        // Future mtime -> is_racy = true
+        let future = SystemTime::now() + Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        let future_fp = fingerprint_directory(root, &exclusions, Some("src/lib.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert!(future_fp.is_racy);
+    }
+
+    #[test]
+    fn unpack_to_readonly_dir_sets_permissions_and_preserves_symlinks() {
+        let mut entries = vec![
+            TreeEntry {
+                rel_path: "a/b/file.txt".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: false,
+                    data: b"hello".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "bin/run".to_string(),
+                kind: TreeEntryKind::Regular {
+                    is_executable: true,
+                    data: b"#!/bin/sh\n".to_vec(),
+                },
+            },
+            TreeEntry {
+                rel_path: "a/link.txt".to_string(),
+                kind: TreeEntryKind::Symlink {
+                    target: "b/file.txt".to_string(),
+                },
+            },
+        ];
+        let bundle = encode_tree_bundle(&mut entries).unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("extracted");
+
+        let total_bytes =
+            unpack_to_readonly_dir(&bundle, &dest, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
+        assert_eq!(total_bytes, 15);
+
+        let file_mode = fs::symlink_metadata(dest.join("a/b/file.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o444);
+
+        let exec_mode = fs::symlink_metadata(dest.join("bin/run"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(exec_mode, 0o555);
+
+        for subdir in ["a/b", "a", "bin"] {
+            let dir_mode = fs::symlink_metadata(dest.join(subdir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o555, "subdir {subdir} must be 0o555");
+        }
+
+        let root_mode = fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(root_mode, 0o555);
+
+        let link_meta = fs::symlink_metadata(dest.join("a/link.txt")).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(dest.join("a/link.txt")).unwrap(),
+            PathBuf::from("b/file.txt")
+        );
+
+        make_dirs_writable(&dest);
+    }
+}

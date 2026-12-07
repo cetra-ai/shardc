@@ -7,4 +7,5 @@ pub mod config;
 pub mod coordinator;
 pub mod jobserver;
 pub mod proto;
+pub mod tree_bundle;
 pub mod worker;
