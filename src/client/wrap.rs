@@ -7309,6 +7309,15 @@ mod tests {
             min_native_linking_glibc: None,
             ..older_or_equal_caps
         };
+        let unknown_native_glibc_caps = ClusterCapabilities {
+            has_native_linking_worker: true,
+            min_native_linking_glibc: None,
+            ..older_or_equal_caps
+        };
+        let strictly_older_worker_caps = ClusterCapabilities {
+            min_native_linking_glibc: Some((2, 31)),
+            ..older_or_equal_caps
+        };
 
         // 1. bin / --test (`is_proc_macro == false`): prefers CLIENT_VIRTUAL_SYSROOT whenever
         //    sysroot_compatible, even if an equal/older-glibc WORKER_NATIVE_LIBC worker exists.
@@ -7407,6 +7416,35 @@ mod tests {
         assert_eq!(
             select_remote_link_mode(true, client_glibc, ClusterCapabilities::default(), true),
             None
+        );
+
+        // Native-linking worker with unknown glibc (`min_native_linking_glibc: None`) is treated as
+        // incompatible for native linking and falls back to ClientVirtualSysroot / None.
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, unknown_native_glibc_caps, false),
+            None
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, unknown_native_glibc_caps, false),
+            None
+        );
+
+        // Strictly older worker glibc (2.31 < 2.35): proc-macro picks WorkerNativeLibc, bin picks ClientVirtualSysroot.
+        assert_eq!(
+            select_remote_link_mode(true, client_glibc, strictly_older_worker_caps, true),
+            Some(LinkMode::WorkerNativeLibc)
+        );
+        assert_eq!(
+            select_remote_link_mode(false, client_glibc, strictly_older_worker_caps, true),
+            Some(LinkMode::ClientVirtualSysroot)
         );
 
         // 3. Lazy base sysroot preparation gate: zero synthesis cost for proc-macros when

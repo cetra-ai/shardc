@@ -1357,7 +1357,51 @@ async fn e2e_m6d1_artifact_aware_precedence_proc_macro_native_bin_virtual_sysroo
         "app_bin in CLIENT_VIRTUAL_SYSROOT mode must attach \"sysroot\" TreeBundle"
     );
 
+    let completions = client_proxy.recorded_completions().await;
+    assert!(
+        completions.iter().any(|c| {
+            c.crate_name.as_deref() == Some("my_macro")
+                && c.exit_code == 0
+                && c.link_mode == LinkMode::WorkerNativeLibc as i32
+        }),
+        "expected exit_code==0 completion for my_macro in WORKER_NATIVE_LIBC mode, got {completions:?}"
+    );
+    assert!(
+        completions.iter().any(|c| {
+            c.crate_name.as_deref() == Some("app_bin")
+                && c.exit_code == 0
+                && c.link_mode == LinkMode::ClientVirtualSysroot as i32
+        }),
+        "expected exit_code==0 completion for app_bin in CLIENT_VIRTUAL_SYSROOT mode, got {completions:?}"
+    );
+
     let bwob_profile = ws.path().join("target/bwob/release");
+    let core_rlibs = find_crate_artifacts(&bwob_profile, "core_lib", "rlib");
+    assert!(!core_rlibs.is_empty(), "expected core_lib .rlib stub");
+    let mut rlib_digests = Vec::new();
+    for p in &core_rlibs {
+        rlib_digests.push(assert_is_stub(p).digest);
+    }
+
+    let macro_sos = find_crate_artifacts(&bwob_profile, "my_macro", "so");
+    assert!(!macro_sos.is_empty(), "expected my_macro .so stub");
+    for p in &macro_sos {
+        assert_is_stub(p);
+    }
+
+    let downloaded = client_proxy.downloaded_digests().await;
+    let inlined = client_proxy.inlined_output_digests().await;
+    for digest in &rlib_digests {
+        assert!(
+            !downloaded.contains(digest),
+            "intermediate .rlib stub digest {digest} must NOT be downloaded"
+        );
+        assert!(
+            !inlined.contains(digest),
+            "intermediate .rlib stub digest {digest} must NOT be inlined"
+        );
+    }
+
     let app_bin = bwob_profile.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(run_binary_stdout(&app_bin).await, "sysroot-lld-ok:42");
@@ -1447,16 +1491,43 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
             .all(|j| j.crate_name.as_deref() != Some("my_macro")),
         "warm second-build my_macro must hit Action Cache with 0 new worker executions, got {assigned2:?}"
     );
+    assert!(
+        assigned2.iter().any(|j| {
+            j.crate_name.as_deref() == Some("app_bin")
+                && j.link_mode == LinkMode::ClientVirtualSysroot as i32
+        }),
+        "expected warm build to execute app_bin on worker via ClientVirtualSysroot, got {assigned2:?}"
+    );
 
     let st_after_warm = coord.status().await;
     assert!(
-        st_after_warm.action_cache_hits > st_before_warm.action_cache_hits,
-        "expected Coordinator AC hit counter to increase (before={}, after={})",
+        st_after_warm.action_cache_hits >= st_before_warm.action_cache_hits + 2,
+        "expected Coordinator AC hit counter to increase by at least 2 (before={}, after={})",
         st_before_warm.action_cache_hits,
         st_after_warm.action_cache_hits
     );
+    assert_eq!(
+        st_after_warm.action_cache_misses, st_before_warm.action_cache_misses,
+        "expected 0 new AC misses on warm build (before={}, after={})",
+        st_before_warm.action_cache_misses, st_after_warm.action_cache_misses
+    );
 
-    let app_bin2 = target2_bwob.join("release/app_bin");
+    let target2_release = target2_bwob.join("release");
+    let macro_sos2 = find_crate_artifacts(&target2_release, "my_macro", "so");
+    assert!(
+        !macro_sos2.is_empty(),
+        "expected my_macro .so stub in warm target2/bwob/release"
+    );
+    for p in &macro_sos2 {
+        let meta = assert_is_stub(p);
+        assert_eq!(
+            meta.linked_glibc,
+            Some((host_glibc.major, host_glibc.minor)),
+            "warm AC-hit my_macro stub must record real client linked_glibc, not spoofed 2.99"
+        );
+    }
+
+    let app_bin2 = target2_release.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin2);
     assert_eq!(run_binary_stdout(&app_bin2).await, "sysroot-lld-ok:42");
 
@@ -1511,10 +1582,8 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
 
         let execs = client_proxy.recorded_executes().await;
         assert!(
-            execs
-                .iter()
-                .all(|r| r.link_mode != LinkMode::ClientVirtualSysroot as i32),
-            "client must NOT send ClientVirtualSysroot when supports_sysroot_lld_linking=false, got {execs:?}"
+            execs.iter().all(|r| r.link_mode == LinkMode::None as i32),
+            "client must NOT attempt any remote link mode when supports_sysroot_lld_linking=false and worker glibc is 2.99, got {execs:?}"
         );
         assert!(
             execs
@@ -1578,11 +1647,8 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
 
         let execs = client_proxy.recorded_executes().await;
         assert!(
-            execs.iter().all(|r| {
-                r.crate_name.as_deref() != Some("app_bin")
-                    || r.link_mode != LinkMode::ClientVirtualSysroot as i32
-            }),
-            "disqualified app_bin must NOT use ClientVirtualSysroot, got {execs:?}"
+            execs.iter().all(|r| r.crate_name.as_deref() != Some("app_bin")),
+            "disqualified app_bin must fall back locally without sending any ExecuteRequest RPC, got {execs:?}"
         );
         assert!(
             execs
