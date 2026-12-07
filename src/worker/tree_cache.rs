@@ -583,5 +583,6 @@ mod tests {
             0
         );
         drop(pin_orphan);
+        make_dirs_writable(&cas_dir);
     }
 }

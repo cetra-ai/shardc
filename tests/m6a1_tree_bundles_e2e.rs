@@ -242,9 +242,44 @@ impl TestCoordinator {
     }
 }
 
+struct WritableTempDir(TempDir);
+
+impl WritableTempDir {
+    fn new() -> Self {
+        Self(TempDir::new().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for WritableTempDir {
+    fn drop(&mut self) {
+        for entry in WalkDir::new(self.0.path())
+            .follow_links(false)
+            .contents_first(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_dir()
+                && let Ok(meta) = entry.metadata()
+            {
+                let mode = meta.permissions().mode();
+                if (mode & 0o700) != 0o700 {
+                    let _ = fs::set_permissions(
+                        entry.path(),
+                        fs::Permissions::from_mode(mode | 0o700),
+                    );
+                }
+            }
+        }
+    }
+}
+
 struct RealWorkerHandle {
     data_dir: PathBuf,
-    _owned_dir: Option<TempDir>,
+    _owned_dir: Option<WritableTempDir>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
@@ -262,7 +297,7 @@ impl Drop for RealWorkerHandle {
 
 impl RealWorkerHandle {
     fn spawn(coord_url: &str, worker_id: Option<&str>, max_concurrent_jobs: u32) -> Self {
-        let owned = TempDir::new().unwrap();
+        let owned = WritableTempDir::new();
         let data_dir = owned.path().to_path_buf();
         Self::spawn_in_dir(
             coord_url,
@@ -297,7 +332,7 @@ impl RealWorkerHandle {
         max_concurrent_jobs: u32,
         cas_max_bytes: u64,
         data_dir: PathBuf,
-        owned_dir: Option<TempDir>,
+        owned_dir: Option<WritableTempDir>,
     ) -> Self {
         let mut worker_cfg = Config {
             data_dir: Some(data_dir.clone()),
@@ -976,6 +1011,8 @@ async fn e2e_batch_cas_upload_and_download_mixed_found_and_not_found() {
     let mut reassembled: HashMap<String, Vec<u8>> = HashMap::new();
     let mut chunk_counts: HashMap<String, usize> = HashMap::new();
     let mut current_digest: Option<String> = None;
+    let mut current_total_size: u64 = 0;
+    let mut event_order: Vec<String> = Vec::new();
 
     while let Some(ev) = dl_stream
         .message()
@@ -984,7 +1021,8 @@ async fn e2e_batch_cas_upload_and_download_mixed_found_and_not_found() {
     {
         match ev.event.expect("BatchDownloadBlobEvent missing payload") {
             batch_download_blob_event::Event::NotFoundDigest(digest) => {
-                current_digest = None;
+                assert!(current_digest.is_none(), "NotFoundDigest received mid-blob");
+                event_order.push(digest.clone());
                 not_found.push(digest);
             }
             batch_download_blob_event::Event::Chunk(chunk) => {
@@ -993,7 +1031,12 @@ async fn e2e_batch_cas_upload_and_download_mixed_found_and_not_found() {
                         !chunk.digest.is_empty(),
                         "chunk 0 must carry blob digest"
                     );
+                    assert!(
+                        current_digest.is_none(),
+                        "chunk 0 received mid-blob"
+                    );
                     current_digest = Some(chunk.digest.clone());
+                    current_total_size = chunk.total_size;
                     reassembled.entry(chunk.digest.clone()).or_default();
                     chunk.digest.clone()
                 } else {
@@ -1006,13 +1049,25 @@ async fn e2e_batch_cas_upload_and_download_mixed_found_and_not_found() {
                 let buf = reassembled.get_mut(&digest).unwrap();
                 assert_eq!(buf.len() as u64, chunk.offset);
                 buf.extend_from_slice(&raw);
-                if buf.len() as u64 == chunk.total_size {
+                if buf.len() as u64 == current_total_size {
+                    event_order.push(digest);
                     current_digest = None;
+                    current_total_size = 0;
                 }
             }
         }
     }
 
+    assert!(current_digest.is_none(), "stream ended mid-blob");
+    assert_eq!(
+        event_order,
+        vec![
+            zero_digest.clone(),
+            missing_digest.clone(),
+            large_digest.clone(),
+            small_digest.clone(),
+        ]
+    );
     assert_eq!(not_found, vec![missing_digest]);
     assert_eq!(reassembled.get(&zero_digest), Some(&zero_blob));
     assert_eq!(reassembled.get(&small_digest), Some(&small_blob));
@@ -1193,7 +1248,6 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
         .await
         .unwrap();
     assert_output_ok(&out1, "initial bundle build warming ClusterHostSnapshot");
-    let warmup_finished_at = Instant::now();
     assert_eq!(
         run_binary_stdout(&ws.path().join("target/release/app_a")).await,
         "a:11"
@@ -1208,21 +1262,57 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
         "expected bundle_worker to extract crate_a TreeBundle"
     );
 
+    let daemon = DaemonClient::for_socket(&env.daemon_socket);
+    daemon
+        .get_cluster_status(&coord.coord_url, None, Duration::from_secs(2))
+        .await
+        .expect("refresh daemon ClusterHostSnapshot")
+        .expect("expected live ClusterStatus from coordinator");
+    let snapshot_warmed_at = Instant::now();
+
     // 2. Disconnect bundle_worker while the daemon's 5s ClusterHostSnapshot is still warm.
     bundle_worker.shutdown().await;
     coord.wait_for_worker_count(1).await;
     assert!(
-        warmup_finished_at.elapsed() < Duration::from_secs(4),
-        "test setup took too long before Build 2: {:?}",
-        warmup_finished_at.elapsed()
+        daemon
+            .has_tree_bundle_worker(&coord.coord_url)
+            .await
+            .unwrap(),
+        "expected stale ClusterHostSnapshot to still report a tree-bundle worker"
     );
 
-    // 3. Build 2 triggers TreeBundle attempt -> Coordinator UnavailableReason("no eligible...")
-    //    -> client invalidates snapshot and retries per-file remotely on legacy_worker.
+    // 3. Build 2 passes `-j 1` so `many-rusts cargo` sets `should_amplify_jobs = false`
+    //    and skips refreshing `get_cluster_status`. Build 2 therefore attempts TreeBundle
+    //    against Coordinator -> UnavailableReason("no eligible...") -> client invalidates
+    //    snapshot and retries per-file remotely on legacy_worker.
+    let crate_b_dir = many_rusts::client::classify::lexical_normalize(&ws.path().join("crate_b"));
+    let crate_b_packed = many_rusts::tree_bundle::pack_directory(
+        &crate_b_dir,
+        &many_rusts::tree_bundle::TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs: Vec::new(),
+        },
+        Some("src/lib.rs"),
+        Config::default().client.max_source_bytes,
+    )
+    .unwrap()
+    .expect("crate_b should pack into a TreeBundle");
+
     let out2 = env
         .many_rusts_command(
             ws.path(),
-            &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_b"],
+            &[
+                "--config",
+                cfg_arg,
+                "cargo",
+                "build",
+                "--release",
+                "-j",
+                "1",
+                "-p",
+                "app_b",
+            ],
         )
         .output()
         .await
@@ -1231,6 +1321,27 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
     assert_eq!(
         run_binary_stdout(&ws.path().join("target/release/app_b")).await,
         "b:22"
+    );
+
+    assert!(
+        coord
+            .state
+            .cas
+            .contains_and_touch(&CasBlobKey::new(&crate_b_packed.digest, false)),
+        "expected crate_b TreeBundle digest {} in coordinator CAS from initial attempt",
+        crate_b_packed.digest
+    );
+    assert!(
+        !daemon
+            .has_tree_bundle_worker(&coord.coord_url)
+            .await
+            .unwrap(),
+        "expected invalidate_cluster_status to evict stale tree-bundle snapshot"
+    );
+    assert!(
+        snapshot_warmed_at.elapsed() < Duration::from_secs(5),
+        "snapshot TTL elapsed naturally ({:?}); did not exercise mid-TTL invalidation",
+        snapshot_warmed_at.elapsed()
     );
 
     assert_eq!(
@@ -1257,7 +1368,7 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_worker_tree_cache_lru_eviction_and_pin_protection() {
     let mut coord = TestCoordinator::start().await;
-    let worker_dir = TempDir::new().unwrap();
+    let worker_dir = WritableTempDir::new();
     let worker_data_dir = worker_dir.path().to_path_buf();
     let worker_cas_dir = worker_data_dir.join("worker").join("cas");
     let worker_trees_dir = worker_cas_dir.join("trees");
