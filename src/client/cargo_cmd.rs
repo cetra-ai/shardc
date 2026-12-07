@@ -279,6 +279,7 @@ mod tests {
             auto_install_toolchains: false,
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
+            supports_tree_bundles: false,
         };
 
         let status = ClusterStatus {
@@ -381,6 +382,7 @@ mod tests {
             auto_install_toolchains: false,
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
+            supports_tree_bundles: false,
         };
         let linux_only_worker = WorkerSummary {
             worker_id: "w-linux-only".to_string(),
@@ -401,6 +403,7 @@ mod tests {
             auto_install_toolchains: false,
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
+            supports_tree_bundles: false,
         };
         let status = ClusterStatus {
             workers: vec![linux_cross_worker, linux_only_worker],

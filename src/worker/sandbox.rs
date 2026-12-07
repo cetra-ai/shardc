@@ -274,6 +274,9 @@ impl SandboxManager {
                         )
                     })?;
                 }
+                InputKind::TreeBundle => {
+                    anyhow::bail!("tree bundle materialization not yet implemented");
+                }
             }
         }
 

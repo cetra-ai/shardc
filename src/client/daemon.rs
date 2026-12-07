@@ -4216,6 +4216,7 @@ esac
                     auto_install_toolchains: false,
                     speed_score: 10.0,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 })),
             })
             .await
@@ -4423,6 +4424,7 @@ esac
                 auto_install_toolchains: true,
                 last_heartbeat_ms_ago: 0,
                 rtt_ms: 1.0,
+                supports_tree_bundles: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -4451,6 +4453,7 @@ esac
             auto_install_toolchains: true,
             last_heartbeat_ms_ago: 0,
             rtt_ms: 1.0,
+            supports_tree_bundles: false,
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -4600,6 +4603,24 @@ esac
             _request: tonic::Request<DownloadBlobRequest>,
         ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
             Err(tonic::Status::not_found("download_blob not needed in mock"))
+        }
+
+        async fn batch_upload_blobs(
+            &self,
+            _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
+        }
+
+        type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+        >;
+
+        async fn batch_download_blobs(
+            &self,
+            _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+        ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
         }
     }
 
@@ -5028,6 +5049,25 @@ esac
                     tokio_stream::wrappers::ReceiverStream::new(rx),
                 ))
             }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -5214,6 +5254,25 @@ esac
                 _request: tonic::Request<DownloadBlobRequest>,
             ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
                 Err(tonic::Status::not_found("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
             }
         }
 

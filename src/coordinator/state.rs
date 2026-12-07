@@ -916,6 +916,7 @@ impl CoordinatorState {
                     last_heartbeat_ms_ago: u64::try_from(w.last_heartbeat.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
                     rtt_ms: w.last_rtt_ms,
+                    supports_tree_bundles: false,
                 });
             }
             workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -1178,6 +1179,7 @@ mod tests {
                 auto_install_toolchains: false,
                 speed_score,
                 rtt_ms: 0.0,
+                supports_tree_bundles: false,
             },
             tx,
             shutdown_tx,

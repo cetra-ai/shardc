@@ -903,6 +903,7 @@ pub async fn run_worker_with_shutdown(
                 auto_install_toolchains: config.worker.auto_install_toolchains,
                 speed_score: load_speed_score(&speed_score),
                 rtt_ms: 0.0,
+                supports_tree_bundles: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -3607,6 +3608,25 @@ mod tests {
                     }
                 });
                 Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("batch CAS not yet implemented"))
             }
         }
 

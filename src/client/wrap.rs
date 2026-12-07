@@ -4718,6 +4718,7 @@ mod tests {
                     auto_install_toolchains: true,
                     last_heartbeat_ms_ago: 250,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -4730,6 +4731,7 @@ mod tests {
                     auto_install_toolchains: false,
                     last_heartbeat_ms_ago: 1500,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 },
             ],
             cluster_cores: 12,
@@ -4764,6 +4766,7 @@ mod tests {
                 auto_install_toolchains: false,
                 last_heartbeat_ms_ago: 120,
                 rtt_ms: 191.0,
+                supports_tree_bundles: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -5076,6 +5079,7 @@ mod tests {
                     auto_install_toolchains: true,
                     last_heartbeat_ms_ago: 100,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -5096,6 +5100,7 @@ mod tests {
                     auto_install_toolchains: false,
                     last_heartbeat_ms_ago: 200,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 },
             ],
             cluster_cores: 24,
@@ -5137,6 +5142,7 @@ mod tests {
                     auto_install_toolchains: true,
                     last_heartbeat_ms_ago: 50,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -5160,6 +5166,7 @@ mod tests {
                     auto_install_toolchains: false,
                     last_heartbeat_ms_ago: 50,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -5180,6 +5187,7 @@ mod tests {
                     auto_install_toolchains: false,
                     last_heartbeat_ms_ago: 50,
                     rtt_ms: 0.0,
+                    supports_tree_bundles: false,
                 },
             ],
             cluster_cores: 28,

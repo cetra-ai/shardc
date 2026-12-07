@@ -21,6 +21,7 @@ message ToolchainInfo {
 enum InputKind {
   INPUT_KIND_REGULAR = 0;
   INPUT_KIND_SYMLINK = 1;
+  INPUT_KIND_TREE_BUNDLE = 2;
 }
 
 message InputFile {
@@ -84,10 +85,27 @@ message DownloadBlobRequest {
   string digest = 1;
 }
 
+message BatchUploadBlobsResponse {
+  repeated UploadBlobResponse uploaded = 1;
+}
+
+message BatchDownloadBlobsRequest {
+  repeated string digests = 1;
+}
+
+message BatchDownloadBlobEvent {
+  oneof event {
+    BlobChunk chunk = 1;
+    string not_found_digest = 2;
+  }
+}
+
 service CasService {
   rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
   rpc UploadBlob(stream BlobChunk) returns (UploadBlobResponse);
   rpc DownloadBlob(DownloadBlobRequest) returns (stream BlobChunk);
+  rpc BatchUploadBlobs(stream BlobChunk) returns (BatchUploadBlobsResponse);
+  rpc BatchDownloadBlobs(BatchDownloadBlobsRequest) returns (stream BatchDownloadBlobEvent);
 }
 
 // --- Execution Service (Client -> Coordinator) ---
@@ -107,6 +125,7 @@ message WorkerSummary {
   bool auto_install_toolchains = 8;
   uint64 last_heartbeat_ms_ago = 9;
   double rtt_ms = 10;
+  bool supports_tree_bundles = 11;
 }
 
 message ClusterStatus {
@@ -231,6 +250,7 @@ message WorkerRegister {
   bool auto_install_toolchains = 6;
   double speed_score = 7;
   double rtt_ms = 8;
+  bool supports_tree_bundles = 9;
 }
 
 message WorkerHeartbeat {

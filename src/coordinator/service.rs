@@ -25,7 +25,8 @@ use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
-    ActionResult, AssignJob, BlobChunk, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
+    ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
+    BatchUploadBlobsResponse, BlobChunk, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, HTTP2_CONN_WINDOW_BYTES,
@@ -451,6 +452,22 @@ impl CasService for CasServiceImpl {
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn batch_upload_blobs(
+        &self,
+        _request: Request<Streaming<BlobChunk>>,
+    ) -> Result<Response<BatchUploadBlobsResponse>, Status> {
+        Err(Status::unimplemented("batch CAS not yet implemented"))
+    }
+
+    type BatchDownloadBlobsStream = ReceiverStream<Result<BatchDownloadBlobEvent, Status>>;
+
+    async fn batch_download_blobs(
+        &self,
+        _request: Request<BatchDownloadBlobsRequest>,
+    ) -> Result<Response<Self::BatchDownloadBlobsStream>, Status> {
+        Err(Status::unimplemented("batch CAS not yet implemented"))
     }
 }
 
@@ -2550,6 +2567,7 @@ mod tests {
                 auto_install_toolchains,
                 speed_score,
                 rtt_ms: 0.0,
+                supports_tree_bundles: false,
             })),
         })
         .await
