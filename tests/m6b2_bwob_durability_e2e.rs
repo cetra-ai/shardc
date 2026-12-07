@@ -1018,7 +1018,10 @@ async fn e2e_m6b2_session_lease_protects_stubs_under_cas_pressure_and_releases_o
     let cfg_path = ws.path().join("many-rusts.toml");
     write_file(
         &cfg_path,
-        &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nexclude_crates = [\"app_bin\"]\n",
+            coord.coord_url
+        ),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 

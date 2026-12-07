@@ -17,15 +17,15 @@ use tonic::transport::{Channel, Endpoint};
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
-    Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
+    Classification, ClassifiedLocalLink, ClassifiedRemote, DagLocalContext, RemoteLinkKind,
     classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
 };
 use crate::client::collect::{
     collect_cargo_inputs, collect_cargo_inputs_with_daemon_mode, detect_crates_io_hint,
 };
 use crate::client::daemon::{
-    ClientShardsEvent, DaemonClient, ExecuteRemoteStreamEvent, LocalPermitHandle,
-    PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
+    ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
+    LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
 };
 use crate::client::dag::{ArtifactKind, DagStore, DepEntry};
 use crate::client::env::collect_normalized_env;
@@ -44,8 +44,8 @@ use crate::proto::{
     ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, CratesIoHint, DownloadBlobRequest,
     ExecuteRequest, FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
     GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
-    InputKind, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION,
-    execute_event,
+    InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+    PROTOCOL_VERSION, execute_event,
 };
 use crate::stub::{
     StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
@@ -428,6 +428,198 @@ fn collect_crates_io_hints(
     }
 }
 
+fn is_native_linux_glibc_link_eligible(
+    host_triple: &str,
+    target_triple: &str,
+    client_glibc: Option<GlibcVersion>,
+) -> bool {
+    target_triple == host_triple
+        && client_glibc.is_some()
+        && target_triple.contains("linux")
+        && !target_triple.contains("musl")
+}
+
+fn linked_glibc_compatible_for_request(req: &ExecuteRequest, result: &ActionResult) -> bool {
+    if req.link_mode != LinkMode::WorkerNativeLibc as i32 {
+        return true;
+    }
+    matches!(
+        (result.linked_glibc, req.max_worker_glibc),
+        (Some(built), Some(max_g)) if (built.major, built.minor) <= (max_g.major, max_g.minor)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shardable_or_local_fallback(
+    shardable_fallback: Option<ClassifiedLocalLink>,
+    fallback_dag_ctx: DagLocalContext,
+    daemon: Option<&DaemonClient>,
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    dag_store: &DagStore,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    suppress_emitted_metadata_path: Option<&str>,
+    fallback_crate_time_key: Option<&str>,
+) -> anyhow::Result<WrapOutput> {
+    let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
+        && !fallback_dag_ctx.is_proc_macro_crate
+    {
+        tracing::debug!("skipping local DAG recording for invocation with untracked externs");
+        None
+    } else {
+        Some(&fallback_dag_ctx)
+    };
+
+    if let Some(local_link) = shardable_fallback
+        && let Some(dc) = daemon
+    {
+        let (toolchain, daemon_glibc) = match dc.probe_driver(rustc_path, cwd, client_env).await {
+            Ok((Some(tc), glibc)) => (
+                ProbedToolchain {
+                    release: tc.release,
+                    commit_hash: tc.commit_hash,
+                    commit_date: tc.commit_date,
+                    host_triple: tc.host_triple,
+                    llvm_version: tc.llvm_version,
+                    sysroot_rustc: Some(tc.sysroot_rustc),
+                },
+                glibc,
+            ),
+            Ok((None, _)) => {
+                return run_local_with_dag(
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    dag_store,
+                    dag_ctx_opt,
+                    daemon,
+                    suppress_emitted_metadata_path,
+                    fallback_crate_time_key,
+                )
+                .await;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "daemon ProbeDriver failed for ShardableLocalLink; falling back locally"
+                );
+                return run_local_with_dag(
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    dag_store,
+                    dag_ctx_opt,
+                    daemon,
+                    suppress_emitted_metadata_path,
+                    fallback_crate_time_key,
+                )
+                .await;
+            }
+        };
+
+        let target_triple = local_link
+            .remote_shard
+            .target_triple
+            .clone()
+            .unwrap_or_else(|| toolchain.host_triple.clone());
+        let local_crate_time_key = local_link.remote_shard.crate_name.as_deref().map(|n| {
+            crate_time_key(
+                n,
+                local_link.crate_time_kind,
+                &local_link.remote_shard.opt_level,
+                &target_triple,
+                false,
+            )
+        });
+
+        if config.client.cgu_sharding
+            && is_nightly_release(&toolchain.release)
+            && let Some(ref sysroot_rustc) = toolchain.sysroot_rustc
+        {
+            match try_client_assembler_sharding(
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                dag_store,
+                dag_ctx_opt,
+                dc,
+                &toolchain,
+                sysroot_rustc,
+                daemon_glibc,
+                target_triple,
+                manifest_dir,
+                out_dir_env,
+                out_dir_env.map(Path::to_path_buf),
+                local_crate_time_key.as_deref(),
+                local_link,
+            )
+            .await
+            {
+                Ok(Some(out)) => return Ok(out),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "client-assembler sharding failed; falling back to local rustc"
+                    );
+                }
+            }
+        }
+
+        return run_local_with_dag(
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            dag_store,
+            dag_ctx_opt,
+            daemon,
+            suppress_emitted_metadata_path,
+            local_crate_time_key
+                .as_deref()
+                .or(fallback_crate_time_key),
+        )
+        .await;
+    }
+
+    run_local_with_dag(
+        config,
+        rustc_path,
+        args,
+        cwd,
+        client_env,
+        inherit_os_env,
+        stream_stdio,
+        dag_store,
+        dag_ctx_opt,
+        daemon,
+        suppress_emitted_metadata_path,
+        fallback_crate_time_key,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_wrap_inner(
     config: &Config,
@@ -476,7 +668,9 @@ async fn run_wrap_inner(
     let out_dir_env = out_dir_env_norm.as_deref();
     let cargo_target_dir_env = cargo_target_dir_norm.as_deref();
 
-    let classified = match classify_rustc_args(
+    let bwob_enabled = config.resolved_bwob(false);
+
+    let (classified, shardable_fallback, fallback_dag_ctx, is_remote_link) = match classify_rustc_args(
         args,
         cwd,
         manifest_dir,
@@ -484,26 +678,25 @@ async fn run_wrap_inner(
         cargo_target_dir_env,
         &config.client.exclude_crates,
     ) {
-        Classification::RemoteEligible(c) => c,
-        Classification::ShardableLocalLink(local_link)
-        | Classification::RemoteLinkable {
-            shardable_fallback: Some(local_link),
-            ..
+        Classification::RemoteEligible(c) => {
+            let dag_ctx = dag_context_from_classified(&c);
+            (c, None, dag_ctx, false)
+        }
+        Classification::RemoteLinkable {
+            remote,
+            shardable_fallback,
+            dag_ctx,
         } => {
-            let fallback_dag_ctx = local_link.dag_ctx.clone();
-            let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
-                && !fallback_dag_ctx.is_proc_macro_crate
-            {
-                tracing::debug!(
-                    "skipping local DAG recording for invocation with untracked externs"
-                );
-                None
-            } else {
-                Some(&fallback_dag_ctx)
+            let want_remote_link = match remote.remote_link_kind {
+                RemoteLinkKind::ProcMacro => true,
+                RemoteLinkKind::Bin | RemoteLinkKind::Test => bwob_enabled,
+                RemoteLinkKind::None => false,
             };
-
-            let Some(dc) = daemon else {
-                return run_local_with_dag(
+            if !want_remote_link {
+                return run_shardable_or_local_fallback(
+                    shardable_fallback,
+                    dag_ctx,
+                    daemon,
                     config,
                     rustc_path,
                     args,
@@ -512,153 +705,21 @@ async fn run_wrap_inner(
                     inherit_os_env,
                     stream_stdio,
                     &dag_store,
-                    dag_ctx_opt,
-                    None,
+                    manifest_dir,
+                    out_dir_env,
                     None,
                     None,
                 )
                 .await;
-            };
-
-            let (toolchain, daemon_glibc) = match dc.probe_driver(rustc_path, cwd, client_env).await
-            {
-                Ok((Some(tc), glibc)) => (
-                    ProbedToolchain {
-                        release: tc.release,
-                        commit_hash: tc.commit_hash,
-                        commit_date: tc.commit_date,
-                        host_triple: tc.host_triple,
-                        llvm_version: tc.llvm_version,
-                        sysroot_rustc: Some(tc.sysroot_rustc),
-                    },
-                    glibc,
-                ),
-                Ok((None, _)) => {
-                    return run_local_with_dag(
-                        config,
-                        rustc_path,
-                        args,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                        stream_stdio,
-                        &dag_store,
-                        dag_ctx_opt,
-                        daemon,
-                        None,
-                        None,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        error = %err,
-                        "daemon ProbeDriver failed for ShardableLocalLink; falling back locally"
-                    );
-                    return run_local_with_dag(
-                        config,
-                        rustc_path,
-                        args,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                        stream_stdio,
-                        &dag_store,
-                        dag_ctx_opt,
-                        daemon,
-                        None,
-                        None,
-                    )
-                    .await;
-                }
-            };
-
-            let target_triple = local_link
-                .remote_shard
-                .target_triple
-                .clone()
-                .unwrap_or_else(|| toolchain.host_triple.clone());
-            let crate_time_key = local_link.remote_shard.crate_name.as_deref().map(|n| {
-                crate_time_key(
-                    n,
-                    local_link.crate_time_kind,
-                    &local_link.remote_shard.opt_level,
-                    &target_triple,
-                    false,
-                )
-            });
-
-            if config.client.cgu_sharding
-                && is_nightly_release(&toolchain.release)
-                && let Some(ref sysroot_rustc) = toolchain.sysroot_rustc
-            {
-                match try_client_assembler_sharding(
-                    config,
-                    rustc_path,
-                    args,
-                    cwd,
-                    client_env,
-                    inherit_os_env,
-                    stream_stdio,
-                    &dag_store,
-                    dag_ctx_opt,
-                    dc,
-                    &toolchain,
-                    sysroot_rustc,
-                    daemon_glibc,
-                    target_triple,
-                    manifest_dir,
-                    out_dir_env,
-                    out_dir_env_norm.clone(),
-                    crate_time_key.as_deref(),
-                    local_link,
-                )
-                .await
-                {
-                    Ok(Some(out)) => return Ok(out),
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "client-assembler sharding failed; falling back to local rustc"
-                        );
-                    }
-                }
             }
-
-            return run_local_with_dag(
-                config,
-                rustc_path,
-                args,
-                cwd,
-                client_env,
-                inherit_os_env,
-                stream_stdio,
-                &dag_store,
-                dag_ctx_opt,
-                daemon,
-                None,
-                crate_time_key.as_deref(),
-            )
-            .await;
+            (remote, shardable_fallback, dag_ctx, true)
         }
-        Classification::RemoteLinkable {
-            shardable_fallback: None,
-            dag_ctx,
-            ..
-        } => {
-            tracing::debug!(
-                "rustc invocation classified as remote-linkable without local shard fallback"
-            );
-            let dag_ctx_opt = if dag_ctx.has_untracked_externs && !dag_ctx.is_proc_macro_crate {
-                tracing::debug!(
-                    "skipping local DAG recording for invocation with untracked externs"
-                );
-                None
-            } else {
-                Some(&dag_ctx)
-            };
-            return run_local_with_dag(
+        Classification::ShardableLocalLink(local_link) => {
+            let fallback_dag_ctx = local_link.dag_ctx.clone();
+            return run_shardable_or_local_fallback(
+                Some(local_link),
+                fallback_dag_ctx,
+                daemon,
                 config,
                 rustc_path,
                 args,
@@ -667,8 +728,8 @@ async fn run_wrap_inner(
                 inherit_os_env,
                 stream_stdio,
                 &dag_store,
-                dag_ctx_opt,
-                daemon,
+                manifest_dir,
+                out_dir_env,
                 None,
                 None,
             )
@@ -676,15 +737,10 @@ async fn run_wrap_inner(
         }
         Classification::LocalOnly { reason, dag_ctx } => {
             tracing::debug!(reason, "rustc invocation classified as local-only");
-            let dag_ctx_opt = if dag_ctx.has_untracked_externs && !dag_ctx.is_proc_macro_crate {
-                tracing::debug!(
-                    "skipping local DAG recording for invocation with untracked externs"
-                );
-                None
-            } else {
-                Some(&dag_ctx)
-            };
-            return run_local_with_dag(
+            return run_shardable_or_local_fallback(
+                None,
+                dag_ctx,
+                daemon,
                 config,
                 rustc_path,
                 args,
@@ -693,16 +749,14 @@ async fn run_wrap_inner(
                 inherit_os_env,
                 stream_stdio,
                 &dag_store,
-                dag_ctx_opt,
-                daemon,
+                manifest_dir,
+                out_dir_env,
                 None,
                 None,
             )
             .await;
         }
     };
-
-    let fallback_dag_ctx = dag_context_from_classified(&classified);
 
     let (toolchain, daemon_glibc) = if let Some(dc) = daemon {
         match dc.probe_driver(rustc_path, cwd, client_env).await {
@@ -718,7 +772,10 @@ async fn run_wrap_inner(
                 Some(glibc),
             ),
             Ok((None, _)) => {
-                return run_local_with_dag(
+                return run_shardable_or_local_fallback(
+                    shardable_fallback,
+                    fallback_dag_ctx,
+                    daemon,
                     config,
                     rustc_path,
                     args,
@@ -727,8 +784,8 @@ async fn run_wrap_inner(
                     inherit_os_env,
                     stream_stdio,
                     &dag_store,
-                    Some(&fallback_dag_ctx),
-                    daemon,
+                    manifest_dir,
+                    out_dir_env,
                     None,
                     None,
                 )
@@ -739,7 +796,10 @@ async fn run_wrap_inner(
                 let Some(tc) =
                     verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
                 else {
-                    return run_local_with_dag(
+                    return run_shardable_or_local_fallback(
+                        shardable_fallback,
+                        fallback_dag_ctx,
+                        daemon,
                         config,
                         rustc_path,
                         args,
@@ -748,8 +808,8 @@ async fn run_wrap_inner(
                         inherit_os_env,
                         stream_stdio,
                         &dag_store,
-                        Some(&fallback_dag_ctx),
-                        daemon,
+                        manifest_dir,
+                        out_dir_env,
                         None,
                         None,
                     )
@@ -761,7 +821,10 @@ async fn run_wrap_inner(
     } else {
         let Some(tc) = verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
         else {
-            return run_local_with_dag(
+            return run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
                 config,
                 rustc_path,
                 args,
@@ -770,8 +833,8 @@ async fn run_wrap_inner(
                 inherit_os_env,
                 stream_stdio,
                 &dag_store,
-                Some(&fallback_dag_ctx),
-                daemon,
+                manifest_dir,
+                out_dir_env,
                 None,
                 None,
             )
@@ -795,7 +858,10 @@ async fn run_wrap_inner(
             is_metadata_only = classified.is_metadata_only,
             "split-debuginfo mode unsupported for remote target; falling back locally"
         );
-        return run_local_with_dag(
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
             config,
             rustc_path,
             args,
@@ -804,33 +870,105 @@ async fn run_wrap_inner(
             inherit_os_env,
             stream_stdio,
             &dag_store,
-            Some(&fallback_dag_ctx),
-            daemon,
+            manifest_dir,
+            out_dir_env,
             None,
             None,
         )
         .await;
     }
 
+    let client_glibc = match daemon_glibc {
+        Some(g) => g,
+        None => detect_glibc_version(),
+    };
+    if is_remote_link
+        && !is_native_linux_glibc_link_eligible(&toolchain.host_triple, &target_triple, client_glibc)
+    {
+        tracing::debug!(
+            host_triple = %toolchain.host_triple,
+            %target_triple,
+            ?client_glibc,
+            "target not eligible for native Linux glibc remote linking; falling back"
+        );
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            None,
+        )
+        .await;
+    }
+
+    let daemon_caps: Option<ClusterCapabilities> = if is_remote_link
+        && let Some(dc) = daemon
+    {
+        let caps = dc
+            .cluster_capabilities(&config.client.coordinator_url)
+            .await
+            .unwrap_or_default();
+        if !caps.has_native_linking_worker {
+            tracing::debug!(
+                "cluster has no online worker supporting native linking; falling back"
+            );
+            return run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                manifest_dir,
+                out_dir_env,
+                None,
+                None,
+            )
+            .await;
+        }
+        Some(caps)
+    } else {
+        None
+    };
+
+    let prefer_rmeta = !is_remote_link;
     let resolved_deps_opt = if let Some(dc) = daemon {
         dag_store
             .resolve_transitive_closure_with_daemon_mode(
                 &classified.direct_externs,
                 &classified.dep_search_dirs,
                 dc,
-                true,
+                prefer_rmeta,
             )
             .await
     } else {
         dag_store.resolve_transitive_closure_with_mode(
             &classified.direct_externs,
             &classified.dep_search_dirs,
-            true,
+            prefer_rmeta,
         )
     };
     let Some(resolved_deps) = resolved_deps_opt else {
         tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
-        return run_local_with_dag(
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
             config,
             rustc_path,
             args,
@@ -839,36 +977,40 @@ async fn run_wrap_inner(
             inherit_os_env,
             stream_stdio,
             &dag_store,
-            Some(&fallback_dag_ctx),
-            daemon,
+            manifest_dir,
+            out_dir_env,
             None,
             None,
         )
         .await;
     };
 
-    let client_glibc = match daemon_glibc {
-        Some(g) => g,
-        None => detect_glibc_version(),
+    let min_worker_glibc = if resolved_deps.has_so_inputs {
+        let Some(g) = resolved_deps.min_worker_glibc(client_glibc) else {
+            tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
+            return run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
+                config,
+                rustc_path,
+                args,
+                cwd,
+                client_env,
+                inherit_os_env,
+                stream_stdio,
+                &dag_store,
+                manifest_dir,
+                out_dir_env,
+                None,
+                None,
+            )
+            .await;
+        };
+        Some(g)
+    } else {
+        None
     };
-    if resolved_deps.has_so_inputs && client_glibc.is_none() {
-        tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
-        return run_local_with_dag(
-            config,
-            rustc_path,
-            args,
-            cwd,
-            client_env,
-            inherit_os_env,
-            stream_stdio,
-            &dag_store,
-            Some(&fallback_dag_ctx),
-            daemon,
-            None,
-            None,
-        )
-        .await;
-    }
 
     if resolved_deps.has_host_dylib_inputs()
         && let Some(dc) = daemon
@@ -882,7 +1024,10 @@ async fn run_wrap_inner(
             host_triple = %toolchain.host_triple,
             "proc-macro host-dylib input has no matching-host online worker; short-circuiting locally"
         );
-        return run_local_with_dag(
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
             config,
             rustc_path,
             args,
@@ -891,8 +1036,8 @@ async fn run_wrap_inner(
             inherit_os_env,
             stream_stdio,
             &dag_store,
-            Some(&fallback_dag_ctx),
-            daemon,
+            manifest_dir,
+            out_dir_env,
             None,
             None,
         )
@@ -902,7 +1047,10 @@ async fn run_wrap_inner(
     let mut base_normalized_args = classified.normalized_args.clone();
     for ext in &classified.direct_externs {
         let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
-            return run_local_with_dag(
+            return run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
                 config,
                 rustc_path,
                 args,
@@ -911,8 +1059,8 @@ async fn run_wrap_inner(
                 inherit_os_env,
                 stream_stdio,
                 &dag_store,
-                Some(&fallback_dag_ctx),
-                daemon,
+                manifest_dir,
+                out_dir_env,
                 None,
                 None,
             )
@@ -946,18 +1094,19 @@ async fn run_wrap_inner(
     let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
         crate_time_key(
             name,
-            CrateTimeKind::Lib,
+            classified.crate_time_kind,
             &classified.opt_level,
             &target_triple,
             classified.is_metadata_only,
         )
     });
 
-    let allow_cgu_sharding = should_allow_cgu_sharding(
-        config.client.cgu_sharding,
-        classified.is_metadata_only,
-        &toolchain.release,
-    );
+    let allow_cgu_sharding = !is_remote_link
+        && should_allow_cgu_sharding(
+            config.client.cgu_sharding,
+            classified.is_metadata_only,
+            &toolchain.release,
+        );
 
     let rustup_toolchain_hint = client_env
         .get("RUSTUP_TOOLCHAIN")
@@ -981,7 +1130,23 @@ async fn run_wrap_inner(
         .map(|d| (d.idx, d.path.clone()))
         .collect();
 
-    let bwob_enabled = config.resolved_bwob(false);
+    let is_proc_macro_crate = classified.is_proc_macro_crate;
+    let omit_output_blobs = if is_remote_link && !is_proc_macro_crate {
+        false
+    } else {
+        bwob_enabled
+    };
+    let no_cache = if is_remote_link && !is_proc_macro_crate {
+        true
+    } else {
+        config.client.no_cache
+    };
+    let link_mode = if is_remote_link {
+        LinkMode::WorkerNativeLibc as i32
+    } else {
+        LinkMode::None as i32
+    };
+    let max_worker_glibc = if is_remote_link { client_glibc } else { None };
     let stub_bytes_to_hydrate = resolved_deps.stub_bytes_to_hydrate;
     let prefer_remote_queue = should_prefer_remote_queue(
         bwob_enabled,
@@ -997,10 +1162,13 @@ async fn run_wrap_inner(
             Fallback,
         }
 
-        let caps = dc
-            .cluster_capabilities(&config.client.coordinator_url)
-            .await
-            .unwrap_or_default();
+        let caps = match daemon_caps {
+            Some(c) => c,
+            None => dc
+                .cluster_capabilities(&config.client.coordinator_url)
+                .await
+                .unwrap_or_default(),
+        };
         let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
 
         for bundle_attempt in 0..2 {
@@ -1051,7 +1219,7 @@ async fn run_wrap_inner(
                 normalized_args,
                 normalized_env: normalized_env.clone(),
                 input_manifest: collected.input_manifest,
-                no_cache: config.client.no_cache,
+                no_cache,
                 client_glibc,
                 local_idle_slots: 0,
                 rustup_toolchain_hint: rustup_toolchain_hint.clone(),
@@ -1060,12 +1228,12 @@ async fn run_wrap_inner(
                 estimated_duration_ms: 0,
                 allow_cgu_sharding,
                 crates_io_hints,
-                omit_output_blobs: bwob_enabled,
+                omit_output_blobs,
                 session_id: String::new(),
                 prefer_remote_queue,
-                link_mode: crate::proto::LinkMode::None as i32,
-                min_worker_glibc: None,
-                max_worker_glibc: None,
+                link_mode,
+                min_worker_glibc,
+                max_worker_glibc,
             };
 
             let mapping = PathMapping {
@@ -1081,7 +1249,8 @@ async fn run_wrap_inner(
             let mut stream_closed = false;
             let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
 
-            let allow_speculative_hedge = !resolved_deps.has_stub_inputs()
+            let allow_speculative_hedge = !is_remote_link
+                && !resolved_deps.has_stub_inputs()
                 && should_allow_speculative_hedge(
                     config.client.colocated_worker,
                     config.client.speculative_hedge_delay_ms,
@@ -1193,7 +1362,8 @@ async fn run_wrap_inner(
                                 &resolved_deps.direct_dep_entries,
                                 pipelined_emitted.as_ref(),
                                 stream_stdio,
-                                bwob_enabled,
+                                req.omit_output_blobs,
+                                is_proc_macro_crate,
                             ) {
                                 FinalizeRemoteOutcome::Completed(out) => {
                                     if let Some(tx) = hedge_cancel_tx.take() {
@@ -1375,7 +1545,8 @@ async fn run_wrap_inner(
                                 &resolved_deps.direct_dep_entries,
                                 pipelined_emitted.as_ref(),
                                 stream_stdio,
-                                bwob_enabled,
+                                req.omit_output_blobs,
+                                is_proc_macro_crate,
                             ) {
                                 FinalizeRemoteOutcome::Completed(out) => {
                                     break AttemptOutcome::Completed(out);
@@ -1427,7 +1598,10 @@ async fn run_wrap_inner(
         } else {
             None
         };
-        return run_local_with_dag(
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
             config,
             rustc_path,
             args,
@@ -1436,8 +1610,8 @@ async fn run_wrap_inner(
             inherit_os_env,
             stream_stdio,
             &dag_store,
-            Some(&fallback_dag_ctx),
-            daemon,
+            manifest_dir,
+            out_dir_env,
             suppress_emitted_metadata_path,
             crate_time_key.as_deref(),
         )
@@ -1452,7 +1626,10 @@ async fn run_wrap_inner(
         config.client.max_source_bytes,
     ) else {
         tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
-        return run_local_with_dag(
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
             config,
             rustc_path,
             args,
@@ -1461,8 +1638,8 @@ async fn run_wrap_inner(
             inherit_os_env,
             stream_stdio,
             &dag_store,
-            Some(&fallback_dag_ctx),
-            daemon,
+            manifest_dir,
+            out_dir_env,
             None,
             None,
         )
@@ -1492,7 +1669,7 @@ async fn run_wrap_inner(
         normalized_args,
         normalized_env,
         input_manifest: collected.input_manifest,
-        no_cache: config.client.no_cache,
+        no_cache,
         client_glibc,
         local_idle_slots: 0,
         rustup_toolchain_hint,
@@ -1501,17 +1678,17 @@ async fn run_wrap_inner(
         estimated_duration_ms: 0,
         allow_cgu_sharding,
         crates_io_hints: Vec::new(),
-        omit_output_blobs: bwob_enabled,
+        omit_output_blobs,
         session_id: String::new(),
         prefer_remote_queue,
-        link_mode: crate::proto::LinkMode::None as i32,
-        min_worker_glibc: None,
-        max_worker_glibc: None,
+        link_mode,
+        min_worker_glibc,
+        max_worker_glibc,
     };
 
     let mapping = PathMapping {
         src_root: collected.client_src_root,
-        out_dir_root: out_dir_env_norm,
+        out_dir_root: out_dir_env_norm.clone(),
         emit_root: classified.client_out_dir,
         dep_dirs,
         native_dirs,
@@ -1525,7 +1702,8 @@ async fn run_wrap_inner(
         &action_key,
         &collected.blob_bytes,
         &collected.stub_input_paths,
-        bwob_enabled,
+        req.omit_output_blobs,
+        is_proc_macro_crate,
         &mapping,
         manifest_dir,
         cwd,
@@ -1540,7 +1718,10 @@ async fn run_wrap_inner(
             Ok(missing_stub_wrap_output(&missing_stubs, &dag_store, stream_stdio))
         }
         Ok(RemoteExecuteOutcome::Fallback) => {
-            run_local_with_dag(
+            run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
                 config,
                 rustc_path,
                 args,
@@ -1549,16 +1730,19 @@ async fn run_wrap_inner(
                 inherit_os_env,
                 stream_stdio,
                 &dag_store,
-                Some(&fallback_dag_ctx),
-                daemon,
+                manifest_dir,
+                out_dir_env,
                 None,
-                None,
+                crate_time_key.as_deref(),
             )
             .await
         }
         Err(err) => {
             tracing::warn!(error = %err, "remote execution failed; falling back to local rustc");
-            run_local_with_dag(
+            run_shardable_or_local_fallback(
+                shardable_fallback,
+                fallback_dag_ctx,
+                daemon,
                 config,
                 rustc_path,
                 args,
@@ -1567,10 +1751,10 @@ async fn run_wrap_inner(
                 inherit_os_env,
                 stream_stdio,
                 &dag_store,
-                Some(&fallback_dag_ctx),
-                daemon,
+                manifest_dir,
+                out_dir_env,
                 None,
-                None,
+                crate_time_key.as_deref(),
             )
             .await
         }
@@ -1813,6 +1997,7 @@ fn maybe_record_local_json_artifact(
     cwd: &Path,
     dag_store: &DagStore,
     entries: &[DepEntry],
+    local_glibc: Option<(u32, u32)>,
 ) -> Option<(PathBuf, ArtifactKind, String)> {
     let trimmed = line.trim_ascii();
     if !trimmed.starts_with(b"{") {
@@ -1857,6 +2042,19 @@ fn maybe_record_local_json_artifact(
             %digest,
             "failed to record local DAG entry"
         );
+    }
+    if kind == ArtifactKind::So {
+        let glibc = local_glibc.or_else(|| detect_glibc_version().map(|g| (g.major, g.minor)));
+        if let Some(g) = glibc
+            && let Err(err) = dag_store.record_linked_glibc(&digest, g)
+        {
+            tracing::warn!(
+                error = %err,
+                path = %artifact_path.display(),
+                %digest,
+                "failed to record local .so linked_glibc"
+            );
+        }
     }
     Some((artifact_path, kind, digest))
 }
@@ -2506,6 +2704,7 @@ fn try_finalize_remote(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
+    is_proc_macro_crate: bool,
 ) -> FinalizeRemoteOutcome {
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
@@ -2524,6 +2723,7 @@ fn try_finalize_remote(
                     pipelined_emitted,
                     stream_stdio,
                     emit_stubs,
+                    is_proc_macro_crate,
                 ) {
                     Ok(out) => return FinalizeRemoteOutcome::Completed(out),
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -2806,7 +3006,8 @@ async fn run_local_with_dag(
             break;
         }
         if let Some(ref entries) = dep_entries
-            && let Some(item) = maybe_record_local_json_artifact(&line_buf, cwd, dag_store, entries)
+            && let Some(item) =
+                maybe_record_local_json_artifact(&line_buf, cwd, dag_store, entries, None)
         {
             emitted.push(item);
         }
@@ -3015,10 +3216,15 @@ async fn try_client_assembler_sharding(
 
     // 3. Host-ABI and glibc checks.
     let client_glibc = daemon_glibc.or_else(detect_glibc_version);
-    if resolved_deps.has_so_inputs && client_glibc.is_none() {
-        tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
-        return Ok(None);
-    }
+    let min_worker_glibc = if resolved_deps.has_so_inputs {
+        let Some(g) = resolved_deps.min_worker_glibc(client_glibc) else {
+            tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
+            return Ok(None);
+        };
+        Some(g)
+    } else {
+        None
+    };
     if resolved_deps.has_host_dylib_inputs()
         && matches!(
             dc.has_matching_host_worker(&config.client.coordinator_url, &toolchain.host_triple)
@@ -3223,8 +3429,8 @@ async fn try_client_assembler_sharding(
             omit_output_blobs: false,
             session_id: String::new(),
             prefer_remote_queue: false,
-            link_mode: crate::proto::LinkMode::None as i32,
-            min_worker_glibc: None,
+            link_mode: LinkMode::None as i32,
+            min_worker_glibc,
             max_worker_glibc: None,
         };
 
@@ -3849,6 +4055,7 @@ async fn try_client_assembler_sharding(
                                 cwd,
                                 dag_store,
                                 &resolved_deps.direct_dep_entries,
+                                daemon_glibc.map(|g| (g.major, g.minor)),
                             ) {
                                 emitted.push(item);
                             }
@@ -4018,7 +4225,8 @@ async fn try_remote_execute(
     action_key: &str,
     blobs: &HashMap<String, Vec<u8>>,
     stub_input_paths: &HashMap<String, PathBuf>,
-    bwob_enabled: bool,
+    emit_stubs: bool,
+    is_proc_macro_crate: bool,
     mapping: &PathMapping,
     manifest_dir: Option<&Path>,
     cwd: &Path,
@@ -4040,21 +4248,58 @@ async fn try_remote_execute(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
+    if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
+        let has_native_linking_worker = match tokio::time::timeout(
+            Duration::from_secs(2),
+            exec_client.get_cluster_status(GetClusterStatusRequest { host_triple: None }),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => resp
+                .into_inner()
+                .workers
+                .iter()
+                .any(|w| w.supports_native_linking),
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    error = %err,
+                    "GetClusterStatus failed for native-link capability check; falling back"
+                );
+                false
+            }
+            Err(_) => {
+                tracing::debug!(
+                    "GetClusterStatus timed out for native-link capability check; falling back"
+                );
+                false
+            }
+        };
+        if !has_native_linking_worker {
+            tracing::debug!("cluster has no native-linking worker; falling back locally");
+            return Ok(RemoteExecuteOutcome::Fallback);
+        }
+    }
+
     if !req.no_cache {
         let secondary_action_key = crate::action_key::compute_sharded_action_key(req);
         let resp = exec_client
             .get_action_result(GetActionResultRequest {
                 action_key: action_key.to_string(),
                 secondary_action_key,
-                omit_output_blobs: bwob_enabled,
+                omit_output_blobs: emit_stubs,
                 session_id: String::new(),
-                max_worker_glibc: None,
+                max_worker_glibc: if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
+                    req.max_worker_glibc
+                } else {
+                    None
+                },
             })
             .await?
             .into_inner();
         if resp.hit
             && let Some(result) = resp.result
             && result.exit_code == 0
+            && linked_glibc_compatible_for_request(req, &result)
         {
             match finalize_remote_success(
                 &cas_client,
@@ -4064,7 +4309,8 @@ async fn try_remote_execute(
                 client_env,
                 dag_store,
                 direct_dep_entries,
-                bwob_enabled,
+                emit_stubs,
+                is_proc_macro_crate,
             )
             .await
             {
@@ -4136,6 +4382,12 @@ async fn try_remote_execute(
                 }
                 Some(execute_event::Event::Completed(result)) => {
                     if result.exit_code == 0 {
+                        if !linked_glibc_compatible_for_request(req, &result) {
+                            tracing::warn!(
+                                "remote linked_glibc incompatible with client max_worker_glibc; falling back locally"
+                            );
+                            return Ok(RemoteExecuteOutcome::Fallback);
+                        }
                         match finalize_remote_success(
                             &cas_client,
                             &result,
@@ -4144,7 +4396,8 @@ async fn try_remote_execute(
                             client_env,
                             dag_store,
                             direct_dep_entries,
-                            bwob_enabled,
+                            emit_stubs,
+                            is_proc_macro_crate,
                         )
                         .await
                         {
@@ -4432,6 +4685,7 @@ fn materialize_remote_outputs(
     pipelined_emitted: Option<&EmittedPipelinedMetadata>,
     stream_stdio: bool,
     emit_stubs: bool,
+    is_proc_macro_crate: bool,
 ) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
         Stub(StubMetadata),
@@ -4457,12 +4711,17 @@ fn materialize_remote_outputs(
         let content = if emit_stubs && is_stub_eligible_output(&output.rel_path) {
             CasStore::validate_digest(&output.digest)
                 .map_err(|e| MaterializeError::Other(e.into()))?;
+            let linked_glibc = if kind == ArtifactKind::So {
+                result.linked_glibc.map(|g| (g.major, g.minor))
+            } else {
+                None
+            };
             StagedContent::Stub(StubMetadata {
                 digest: output.digest.clone(),
                 size_bytes: output.size_bytes,
                 is_executable: output.is_executable,
                 artifact_kind: StubArtifactKind::from_path(&rel_path),
-                linked_glibc: None,
+                linked_glibc,
             })
         } else {
             let raw = output_blobs
@@ -4551,15 +4810,37 @@ fn materialize_remote_outputs(
         {
             continue;
         }
-        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib)
-            && let Err(err) = dag_store.record(entry.digest, direct_dep_entries)
+        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
+            if let Err(err) = dag_store.record(entry.digest, direct_dep_entries) {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote DAG entry"
+                );
+            }
+        } else if is_proc_macro_crate
+            && matches!(entry.kind, ArtifactKind::So | ArtifactKind::Dylib)
         {
-            tracing::warn!(
-                error = %err,
-                output = %entry.rel_path.display(),
-                digest = %entry.digest,
-                "failed to record remote DAG entry"
-            );
+            if let Err(err) = dag_store.record(entry.digest, &[]) {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote proc-macro DAG entry"
+                );
+            }
+            if entry.kind == ArtifactKind::So
+                && let Some(g) = result.linked_glibc
+                && let Err(err) = dag_store.record_linked_glibc(entry.digest, (g.major, g.minor))
+            {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote proc-macro linked_glibc"
+                );
+            }
         }
     }
     record_emitted_rmeta_pairs(dag_store, &emitted);
@@ -4587,6 +4868,7 @@ async fn finalize_remote_success(
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
     omit_stub_eligible: bool,
+    is_proc_macro_crate: bool,
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
     for blob in inline_blobs {
@@ -4637,6 +4919,7 @@ async fn finalize_remote_success(
         None,
         false,
         omit_stub_eligible,
+        is_proc_macro_crate,
     )
 }
 
@@ -5270,6 +5553,7 @@ mod tests {
             &dag_store,
             &[],
             false,
+            false,
         )
         .await;
         assert!(matches!(fin_res, Err(MaterializeError::EnvDepMismatch(_))));
@@ -5707,7 +5991,13 @@ mod tests {
             r#"{{"$message_type":"artifact","artifact":"{}","emit":"link"}}"#,
             dylib_path.display()
         );
-        maybe_record_local_json_artifact(json_line.as_bytes(), cwd, &dag_store, &pm_entries);
+        maybe_record_local_json_artifact(
+            json_line.as_bytes(),
+            cwd,
+            &dag_store,
+            &pm_entries,
+            None,
+        );
         let recorded = dag_store
             .load(&dylib_digest)
             .unwrap()
@@ -6449,6 +6739,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         );
         assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
         assert!(!emit_root.join("libbwob_dep.rlib").exists());
@@ -6468,6 +6759,7 @@ mod tests {
             None,
             false,
             true,
+            false,
         )
         .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
         assert_eq!(ok_out.exit_code, 0);
@@ -6699,5 +6991,178 @@ mod tests {
         assert!(!should_allow_speculative_hedge(
             false, 20, true, true, 0, false, true
         ));
+    }
+
+    #[test]
+    fn materialize_remote_outputs_records_proc_macro_linked_glibc_and_empty_dag() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let so_bytes = b"\x7fELF-fake-proc-macro-so".to_vec();
+        let so_digest = blake3::hash(&so_bytes).to_hex().to_string();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "libmy_macro.so".to_string(),
+                digest: so_digest.clone(),
+                size_bytes: so_bytes.len() as u64,
+                is_executable: true,
+            }],
+            linked_glibc: Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+        };
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+        };
+        let direct_deps = vec![DepEntry {
+            filename: "libsyn.rlib".to_string(),
+            digest: blake3::hash(b"syn").to_hex().to_string(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+
+        // 1. emit_stubs = true (BwoB proc-macro): stub `.so` carries linked_glibc == (2, 35),
+        //    DagStore records empty edges [] and `.glibc.json == (2, 35)`.
+        let empty_blobs = HashMap::new();
+        let out_stub = materialize_remote_outputs(
+            &result,
+            &empty_blobs,
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &direct_deps,
+            None,
+            false,
+            true,
+            true,
+        )
+        .unwrap_or_else(|_| panic!("stub proc-macro materialization should succeed"));
+        assert_eq!(out_stub.exit_code, 0);
+
+        let so_path = emit_root.join("libmy_macro.so");
+        let stub_meta = read_stub_file(&so_path)
+            .unwrap()
+            .expect("proc-macro .so should be written as MRSTUB01 stub when emit_stubs=true");
+        assert_eq!(stub_meta.digest, so_digest);
+        assert_eq!(stub_meta.artifact_kind, StubArtifactKind::So);
+        assert!(stub_meta.is_executable);
+        assert_eq!(stub_meta.linked_glibc, Some((2, 35)));
+        assert_eq!(dag_store.load(&so_digest).unwrap(), Some(Vec::new()));
+        assert_eq!(dag_store.load_linked_glibc(&so_digest).unwrap(), Some((2, 35)));
+
+        // 2. emit_stubs = false (non-BwoB proc-macro): real `.so` written with mode 0o755,
+        //    DagStore still records empty edges [] and `.glibc.json == (2, 35)`.
+        let dag_store2 = DagStore::new(tmp.path().join("dag2"));
+        let emit_root2 = tmp.path().join("emit2");
+        fs::create_dir_all(&emit_root2).unwrap();
+        let mapping2 = PathMapping {
+            emit_root: emit_root2.clone(),
+            ..mapping
+        };
+        let mut real_blobs = HashMap::new();
+        real_blobs.insert(so_digest.clone(), so_bytes.clone());
+        let out_real = materialize_remote_outputs(
+            &result,
+            &real_blobs,
+            &mapping2,
+            &HashMap::new(),
+            &dag_store2,
+            &direct_deps,
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap_or_else(|_| panic!("real proc-macro materialization should succeed"));
+        assert_eq!(out_real.exit_code, 0);
+
+        let so_path2 = emit_root2.join("libmy_macro.so");
+        assert_eq!(read_stub_file(&so_path2).unwrap(), None);
+        assert_eq!(fs::read(&so_path2).unwrap(), so_bytes);
+        assert_eq!(
+            fs::metadata(&so_path2).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(dag_store2.load(&so_digest).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            dag_store2.load_linked_glibc(&so_digest).unwrap(),
+            Some((2, 35))
+        );
+    }
+
+    #[test]
+    fn materialize_remote_outputs_writes_real_executable_bin_with_emit_stubs_false() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let bin_bytes = b"\x7fELF-fake-linked-bin".to_vec();
+        let bin_digest = blake3::hash(&bin_bytes).to_hex().to_string();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "my_app".to_string(),
+                digest: bin_digest.clone(),
+                size_bytes: bin_bytes.len() as u64,
+                is_executable: true,
+            }],
+            linked_glibc: Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            }),
+        };
+
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(bin_digest, bin_bytes.clone());
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+        };
+
+        let out = materialize_remote_outputs(
+            &result,
+            &output_blobs,
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap_or_else(|_| panic!("bin materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+
+        let bin_path = emit_root.join("my_app");
+        assert_eq!(read_stub_file(&bin_path).unwrap(), None);
+        assert_eq!(fs::read(&bin_path).unwrap(), bin_bytes);
+        assert_eq!(
+            fs::metadata(&bin_path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }

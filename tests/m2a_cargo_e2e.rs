@@ -473,14 +473,18 @@ pub fn answer(_input: TokenStream) -> TokenStream {
     );
 
     let out = cluster
-        .run_cargo(ws.path(), &["build", "--release"])
+        .run_cargo(ws.path(), &["build", "--release", "-p", "app"])
         .await;
     assert_cargo_ok(&out, "cargo build --release with proc-macro");
 
     let st = cluster.status().await;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let expected_ac_entries = 2;
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let expected_ac_entries = 1;
     assert_eq!(
-        st.action_cache_entries, 1,
-        "expected exactly 1 remote action cache entry (consumer, with my_macro local and app local bin), got {}",
+        st.action_cache_entries, expected_ac_entries,
+        "expected {expected_ac_entries} remote action cache entries (consumer + global remote my_macro on Linux glibc), got {}",
         st.action_cache_entries
     );
 

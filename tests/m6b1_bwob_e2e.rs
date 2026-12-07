@@ -804,7 +804,10 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
     let cfg_path = ws.path().join("many-rusts.toml");
     write_file(
         &cfg_path,
-        &format!("[client]\ncoordinator_url = \"{}\"\n", proxy.proxy_url),
+        &format!(
+            "[client]\ncoordinator_url = \"{}\"\nexclude_crates = [\"app_bin\"]\n",
+            proxy.proxy_url
+        ),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
