@@ -14,7 +14,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::action_key::{
     BitcodeShardingAnalysis, analyze_bitcode_sharding, analyze_cgu_sharding,
-    compute_bitcode_sharded_action_key, compute_sharded_action_key,
+    compute_bitcode_sharded_action_key, compute_sharded_action_key, request_is_linked_binary,
     should_allow_overlapped_upload, should_skip_action_cache,
 };
 use crate::cas::{
@@ -124,6 +124,60 @@ fn verify_and_pin_outputs_or_live(
         }
     }
     Ok(pins)
+}
+
+fn total_output_bytes(outputs: &[OutputFile]) -> u64 {
+    outputs
+        .iter()
+        .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes))
+}
+
+/// Evaluates whether a completed job may satisfy CAS verification via in-flight
+/// `UploadBlobLive` (`allow_live`) and whether its result should be written to
+/// Action Cache (`should_write_ac`).
+fn evaluate_completion_cache_policy(
+    req: &ExecuteRequest,
+    worker_supports_conditional_overlapped_upload: bool,
+    max_cached_binary_bytes: u64,
+    outputs: &[OutputFile],
+) -> (bool, bool) {
+    if !request_is_linked_binary(req) {
+        return (
+            should_allow_overlapped_upload(req),
+            !should_skip_action_cache(req),
+        );
+    }
+    if should_skip_action_cache(req) {
+        return (!req.omit_output_blobs, false);
+    }
+    if !worker_supports_conditional_overlapped_upload {
+        // Pre-M8b worker always uses UploadBlobLive for linked binaries when
+        // !omit_output_blobs; accept live completion and skip AC write.
+        return (!req.omit_output_blobs, false);
+    }
+    if max_cached_binary_bytes == 0 || total_output_bytes(outputs) > max_cached_binary_bytes {
+        // Oversized binary (or coordinator cap == 0): worker used UploadBlobLive;
+        // accept live completion and skip AC write.
+        return (!req.omit_output_blobs, false);
+    }
+    // M8b worker with output <= cap: outputs committed to CAS before JobCompleted;
+    // require committed CAS verification and persist AC entry.
+    (false, true)
+}
+
+fn assign_max_cached_binary_bytes(
+    req: &ExecuteRequest,
+    worker_supports_conditional_overlapped_upload: bool,
+    max_cached_binary_bytes: u64,
+) -> Option<u64> {
+    if request_is_linked_binary(req)
+        && !should_skip_action_cache(req)
+        && worker_supports_conditional_overlapped_upload
+    {
+        Some(max_cached_binary_bytes)
+    } else {
+        None
+    }
 }
 
 type IngestedInlineBlobs = (Vec<PinGuard>, HashMap<String, Vec<u8>>);
@@ -281,10 +335,15 @@ async fn try_lookup_single_key(
     key: &str,
     omit_output_blobs: bool,
     max_worker_glibc: Option<&GlibcVersion>,
+    is_linked_binary: bool,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
     let Some(result) = state.action_cache.get(key)? else {
         return Ok(None);
     };
+    if is_linked_binary && total_output_bytes(&result.outputs) > state.config.max_cached_binary_bytes
+    {
+        return Ok(None);
+    }
     if let Some(max_g) = max_worker_glibc {
         let compatible = result
             .linked_glibc
@@ -327,9 +386,20 @@ async fn lookup_action_cache_entry(
     bitcode_key: Option<&str>,
     omit_output_blobs: bool,
     max_worker_glibc: Option<&GlibcVersion>,
+    is_linked_binary: bool,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
-    if let Some(hit) =
-        try_lookup_single_key(state, primary_key, omit_output_blobs, max_worker_glibc).await?
+    if is_linked_binary && state.config.max_cached_binary_bytes == 0 {
+        state.record_cache_miss();
+        return Ok(None);
+    }
+    if let Some(hit) = try_lookup_single_key(
+        state,
+        primary_key,
+        omit_output_blobs,
+        max_worker_glibc,
+        is_linked_binary,
+    )
+    .await?
     {
         state.record_cache_hit();
         return Ok(Some(hit));
@@ -337,8 +407,14 @@ async fn lookup_action_cache_entry(
     if let Some(sec) = secondary_key
         && !sec.is_empty()
         && sec != primary_key
-        && let Some(hit) =
-            try_lookup_single_key(state, sec, omit_output_blobs, max_worker_glibc).await?
+        && let Some(hit) = try_lookup_single_key(
+            state,
+            sec,
+            omit_output_blobs,
+            max_worker_glibc,
+            is_linked_binary,
+        )
+        .await?
     {
         state.record_cache_hit();
         return Ok(Some(hit));
@@ -347,8 +423,14 @@ async fn lookup_action_cache_entry(
         && !bc.is_empty()
         && bc != primary_key
         && Some(bc) != secondary_key
-        && let Some(hit) =
-            try_lookup_single_key(state, bc, omit_output_blobs, max_worker_glibc).await?
+        && let Some(hit) = try_lookup_single_key(
+            state,
+            bc,
+            omit_output_blobs,
+            max_worker_glibc,
+            is_linked_binary,
+        )
+        .await?
     {
         state.record_cache_hit();
         return Ok(Some(hit));
@@ -1676,6 +1758,7 @@ impl ExecutionService for ExecutionServiceImpl {
             req.bitcode_action_key.as_deref(),
             req.omit_output_blobs,
             req.max_worker_glibc.as_ref(),
+            req.is_linked_binary,
         )
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
@@ -2421,6 +2504,7 @@ async fn run_bitcode_sharded_attempt(
         worker_id: shard0_worker_id,
         session_id: shard0_session_id,
         speed_score: _,
+        supports_conditional_overlapped_upload: shard0_supports_conditional_overlapped_upload,
         worker_tx: shard0_tx,
         event_rx: mut shard0_event_rx,
     } = shard0;
@@ -2448,7 +2532,11 @@ async fn run_bitcode_sharded_attempt(
                 codegen_spec: Some(analysis.codegen_spec.to_proto()),
                 explicit_codegen_units: analysis.explicit_codegen_units.unwrap_or(0),
             }),
-            max_cached_binary_bytes: None,
+            max_cached_binary_bytes: assign_max_cached_binary_bytes(
+                req,
+                shard0_supports_conditional_overlapped_upload,
+                state.config.max_cached_binary_bytes,
+            ),
         })),
     };
     let send_res = tokio::select! {
@@ -2721,7 +2809,12 @@ async fn run_bitcode_sharded_attempt(
                             (Vec::new(), HashMap::new())
                         };
 
-                        let allow_live = should_allow_overlapped_upload(req);
+                        let (allow_live, should_write_ac) = evaluate_completion_cache_policy(
+                            req,
+                            shard0_supports_conditional_overlapped_upload,
+                            state.config.max_cached_binary_bytes,
+                            &result.outputs,
+                        );
                         let _output_pins = match verify_and_pin_outputs_or_live(
                             state,
                             &result.outputs,
@@ -2738,7 +2831,7 @@ async fn run_bitcode_sharded_attempt(
                             }
                         };
 
-                        if !should_skip_action_cache(req)
+                        if should_write_ac
                             && let Some(bk) = bitcode_key
                             && let Err(e) = state.action_cache.put(bk, &result)
                         {
@@ -3226,6 +3319,7 @@ async fn run_execute_task(
             bitcode_key.as_deref(),
             req.omit_output_blobs,
             max_worker_glibc,
+            request_is_linked_binary(&req),
         )
         .await
         {
@@ -3511,6 +3605,7 @@ async fn run_execute_task(
             worker_id,
             session_id: worker_session_id,
             speed_score: assigned_speed_score,
+            supports_conditional_overlapped_upload,
             worker_tx,
             mut event_rx,
         } = assigned;
@@ -3522,7 +3617,11 @@ async fn run_execute_task(
                 disable_pipelining: false,
                 shard_spec: None,
                 bitcode_shard_spec: None,
-                max_cached_binary_bytes: None,
+                max_cached_binary_bytes: assign_max_cached_binary_bytes(
+                    &req,
+                    supports_conditional_overlapped_upload,
+                    state.config.max_cached_binary_bytes,
+                ),
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -3741,14 +3840,19 @@ async fn run_execute_task(
                             (Vec::new(), HashMap::new())
                         };
 
-                        let allow_live = should_allow_overlapped_upload(&req);
+                        let (allow_live, should_write_ac) = evaluate_completion_cache_policy(
+                            &req,
+                            supports_conditional_overlapped_upload,
+                            state.config.max_cached_binary_bytes,
+                            &result.outputs,
+                        );
                         match verify_and_pin_outputs_or_live(&state, &result.outputs, allow_live) {
                             Ok(_output_pins) => {
                                 state.pin_digests_for_session(
                                     &req.session_id,
                                     result.outputs.iter().map(|o| o.digest.as_str()),
                                 );
-                                if !should_skip_action_cache(&req)
+                                if should_write_ac
                                     && let Err(e) = state.action_cache.put(&action_key, &result)
                                 {
                                     tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
@@ -9324,7 +9428,9 @@ mod tests {
                 .is_err()
         );
 
-        // Complete bin1 with linked_glibc=2.31; verify bin skips AC (entry_count stays 0).
+        // Complete bin1 with linked_glibc=2.31; w-lld is a pre-M8b mock worker
+        // (supports_conditional_overlapped_upload: false), so its binary completion
+        // intentionally skips AC write for mixed-version compatibility (entry_count stays 0).
         w_lld_tx
             .send(WorkerToCoordinator {
                 msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
@@ -9351,6 +9457,8 @@ mod tests {
             recv_terminal_event(&mut s_bin1).await,
             execute_event::Event::Completed(r) if r.exit_code == 0 && r.linked_glibc == Some(g231)
         ));
+        // w-lld is a pre-M8b mock worker (`supports_conditional_overlapped_upload: false`),
+        // so its binary completion intentionally skips AC write for mixed-version compatibility.
         assert_eq!(coord.state.action_cache.entry_count().unwrap(), 0);
 
         let aj_bin2 = match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
@@ -9371,7 +9479,7 @@ mod tests {
         assert_eq!(
             coord.state.action_cache.entry_count().unwrap(),
             0,
-            "ClientVirtualSysroot bin must never populate ActionCache"
+            "pre-M8b worker binary completion must skip ActionCache write"
         );
 
         // 4. ClientVirtualSysroot proc-macro IS cacheable and keyed by sysroot digest.
@@ -11243,5 +11351,655 @@ mod tests {
             other => panic!("expected Completed, got {other:?}"),
         }
         assert!(stream.message().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn m8b_binary_ac_size_cap_live_fallback_and_pre_m8b_worker_compat() {
+        async fn spawn_coord_at_dir(
+            dir: &std::path::Path,
+            max_cached_binary_bytes: u64,
+        ) -> (Arc<CoordinatorState>, Channel, JoinHandle<()>) {
+            let mut config = Config {
+                data_dir: Some(dir.to_path_buf()),
+                ..Config::default()
+            };
+            config.coordinator.queue_wait_ms = 200;
+            config.coordinator.max_cached_binary_bytes = max_cached_binary_bytes;
+            let state = CoordinatorState::open(&config).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_state = Arc::clone(&state);
+            let server_task = tokio::spawn(async move {
+                let _ = serve_coordinator_on_listener(listener, server_state).await;
+            });
+            let channel = Endpoint::from_shared(format!("http://{addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            (state, channel, server_task)
+        }
+
+        async fn connect_sysroot_worker_with_m8b(
+            ch: Channel,
+            worker_id: &str,
+            supports_conditional_overlapped_upload: bool,
+        ) -> (
+            mpsc::Sender<WorkerToCoordinator>,
+            tonic::Streaming<CoordinatorToWorker>,
+        ) {
+            let mut tc = sample_toolchain();
+            tc.supports_sysroot_lld_linking = true;
+            let mut client = worker_client(ch);
+            let (tx, rx) = mpsc::channel(32);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![tc],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score: 10.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload,
+                })),
+            })
+            .await
+            .unwrap();
+            let mut resp = client
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                resp.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            (tx, resp)
+        }
+
+        let dir = TempDir::new().unwrap();
+        let (state100, ch100, srv100) = spawn_coord_at_dir(dir.path(), 100).await;
+        let mut exec = exec_client(ch100.clone());
+
+        let sysroot_digest = state100
+            .cas
+            .put_bytes(None, false, b"MRTB0001-sysroot", Duration::from_secs(60))
+            .unwrap();
+        let src_bin_small = state100
+            .cas
+            .put_bytes(None, false, b"fn main() { /* small */ }", Duration::from_secs(60))
+            .unwrap();
+        let src_bin_big = state100
+            .cas
+            .put_bytes(None, false, b"fn main() { /* big */ }", Duration::from_secs(60))
+            .unwrap();
+        let src_bin_prem8b = state100
+            .cas
+            .put_bytes(None, false, b"fn main() { /* prem8b */ }", Duration::from_secs(60))
+            .unwrap();
+        let src_rlib = state100
+            .cas
+            .put_bytes(None, false, b"pub fn lib() {}", Duration::from_secs(60))
+            .unwrap();
+        let src_pm = state100
+            .cas
+            .put_bytes(None, false, b"pub fn pm() {}", Duration::from_secs(60))
+            .unwrap();
+
+        let make_sysroot_bin_req = |src_digest: String| -> ExecuteRequest {
+            let mut req = sample_execute_request(
+                vec![
+                    InputFile {
+                        canonical_path: "src/main.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: src_digest,
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot".to_string(),
+                        kind: InputKind::TreeBundle as i32,
+                        is_executable: false,
+                        digest: sysroot_digest.clone(),
+                        symlink_target: String::new(),
+                    },
+                ],
+                Some(GlibcVersion {
+                    major: 2,
+                    minor: 31,
+                }),
+            );
+            req.normalized_args = vec![
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "/__many_rusts__/src/main.rs".to_string(),
+            ];
+            req.link_mode = LinkMode::ClientVirtualSysroot as i32;
+            req
+        };
+
+        let bin_small_req = make_sysroot_bin_req(src_bin_small);
+        let bin_small_key = crate::action_key::compute_action_key(&bin_small_req);
+        let bin_big_req = make_sysroot_bin_req(src_bin_big);
+        let bin_big_key = crate::action_key::compute_action_key(&bin_big_req);
+        let bin_prem8b_req = make_sysroot_bin_req(src_bin_prem8b);
+        let bin_prem8b_key = crate::action_key::compute_action_key(&bin_prem8b_req);
+
+        // Unit check policy & assignment helpers directly.
+        let out_100 = vec![OutputFile {
+            rel_path: "app".to_string(),
+            digest: "a".repeat(64),
+            size_bytes: 100,
+            is_executable: true,
+        }];
+        let out_101 = vec![OutputFile {
+            rel_path: "app".to_string(),
+            digest: "b".repeat(64),
+            size_bytes: 101,
+            is_executable: true,
+        }];
+        assert_eq!(assign_max_cached_binary_bytes(&bin_small_req, true, 100), Some(100));
+        assert_eq!(assign_max_cached_binary_bytes(&bin_small_req, false, 100), None);
+        assert_eq!(evaluate_completion_cache_policy(&bin_small_req, true, 100, &out_100), (false, true));
+        assert_eq!(evaluate_completion_cache_policy(&bin_small_req, true, 100, &out_101), (true, false));
+        assert_eq!(evaluate_completion_cache_policy(&bin_small_req, true, 0, &out_100), (true, false));
+        assert_eq!(evaluate_completion_cache_policy(&bin_small_req, false, 100, &out_100), (true, false));
+
+        // 1. M8b worker + ClientVirtualSysroot bin <= cap:
+        //    - receives max_cached_binary_bytes == Some(100)
+        //    - rejects live-only completion
+        //    - persists AC on committed CAS
+        //    - hits AC on GetActionResult(is_linked_binary: true) and Execute.
+        let (w_m8b_tx, mut w_m8b_rx) =
+            connect_sysroot_worker_with_m8b(ch100.clone(), "w-m8b", true).await;
+
+        let bin_100_bytes = vec![0x42u8; 100];
+        let bin_100_digest = blake3::hash(&bin_100_bytes).to_hex().to_string();
+        let bin_100_chunk = encode_blob_chunks(&bin_100_digest, &bin_100_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let _live_100_guard = state100.live_uploads.register(
+            bin_100_digest.clone(),
+            100,
+            dir.path().join("live-100.tmp"),
+            bin_100_chunk,
+        );
+
+        let mut s_reject = exec.execute(bin_small_req.clone()).await.unwrap().into_inner();
+        let aj_reject = match tokio::time::timeout(Duration::from_secs(2), w_m8b_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w-m8b, got {other:?}"),
+        };
+        assert_eq!(aj_reject.max_cached_binary_bytes, Some(100));
+
+        w_m8b_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_reject.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_100_digest.clone(),
+                            size_bytes: 100,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+
+        match recv_terminal_event(&mut s_reject).await {
+            execute_event::Event::UnavailableReason(reason) => {
+                assert!(
+                    reason.contains("missing from CAS"),
+                    "expected live-only rejection for <= cap binary, got: {reason}"
+                );
+            }
+            other => panic!("expected UnavailableReason rejecting live-only completion, got {other:?}"),
+        }
+        assert_eq!(state100.action_cache.entry_count().unwrap(), 0);
+        drop(_live_100_guard);
+
+        // Now commit the 100-byte binary to CAS and execute again -> succeeds and writes AC.
+        state100
+            .cas
+            .put_bytes(
+                Some(&bin_100_digest),
+                true,
+                &bin_100_bytes,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let mut s_commit = exec.execute(bin_small_req.clone()).await.unwrap().into_inner();
+        let aj_commit = match tokio::time::timeout(Duration::from_secs(2), w_m8b_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w-m8b, got {other:?}"),
+        };
+        assert_eq!(aj_commit.max_cached_binary_bytes, Some(100));
+        w_m8b_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_commit.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_100_digest.clone(),
+                            size_bytes: 100,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_commit).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert_eq!(state100.action_cache.entry_count().unwrap(), 1);
+
+        let gar_hit = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: bin_small_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar_hit.hit);
+
+        let mut s_hit = exec.execute(bin_small_req.clone()).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut s_hit).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_m8b_rx.message())
+                .await
+                .is_err(),
+            "AC hit for <= cap binary must not dispatch AssignJob"
+        );
+
+        // 2. M8b worker + ClientVirtualSysroot bin > cap (101 > 100):
+        //    accepts live-only completion, skips AC write, returns Completed.
+        let bin_101_bytes = vec![0x77u8; 101];
+        let bin_101_digest = blake3::hash(&bin_101_bytes).to_hex().to_string();
+        let bin_101_chunk = encode_blob_chunks(&bin_101_digest, &bin_101_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let _live_101_guard = state100.live_uploads.register(
+            bin_101_digest.clone(),
+            101,
+            dir.path().join("live-101.tmp"),
+            bin_101_chunk,
+        );
+
+        let mut s_big = exec.execute(bin_big_req.clone()).await.unwrap().into_inner();
+        let aj_big = match tokio::time::timeout(Duration::from_secs(2), w_m8b_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for > cap binary, got {other:?}"),
+        };
+        assert_eq!(aj_big.max_cached_binary_bytes, Some(100));
+        w_m8b_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_big.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_101_digest.clone(),
+                            size_bytes: 101,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_big).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert_eq!(state100.action_cache.entry_count().unwrap(), 1);
+        let gar_big = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: bin_big_key,
+                secondary_action_key: None,
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gar_big.hit);
+        drop(_live_101_guard);
+
+        // 4. Pre-M8b worker (supports_conditional_overlapped_upload: false) + ClientVirtualSysroot bin
+        //    with no_cache: false -> receives None, accepts live-only completion, skips AC write.
+        drop(w_m8b_tx);
+        drop(w_m8b_rx);
+        let (w_old_tx, mut w_old_rx) =
+            connect_sysroot_worker_with_m8b(ch100.clone(), "w-prem8b", false).await;
+
+        let bin_50_bytes = vec![0x55u8; 50];
+        let bin_50_digest = blake3::hash(&bin_50_bytes).to_hex().to_string();
+        let bin_50_chunk = encode_blob_chunks(&bin_50_digest, &bin_50_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let _live_50_guard = state100.live_uploads.register(
+            bin_50_digest.clone(),
+            50,
+            dir.path().join("live-50.tmp"),
+            bin_50_chunk,
+        );
+
+        let mut s_old = exec.execute(bin_prem8b_req).await.unwrap().into_inner();
+        let aj_old = match tokio::time::timeout(Duration::from_secs(2), w_old_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on pre-M8b worker, got {other:?}"),
+        };
+        assert_eq!(aj_old.max_cached_binary_bytes, None);
+        w_old_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_old.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_50_digest,
+                            size_bytes: 50,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_old).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        assert_eq!(state100.action_cache.entry_count().unwrap(), 1);
+        let gar_old = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: bin_prem8b_key,
+                secondary_action_key: None,
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gar_old.hit);
+        drop(_live_50_guard);
+        drop(w_old_tx);
+        drop(w_old_rx);
+
+        // 3. Lookup-side cap enforcement:
+        //    Seed a large .rlib (200 bytes) and a ClientVirtualSysroot proc-macro .so (200 bytes)
+        //    into the same persisted AC/CAS alongside the 100-byte binary.
+        let rlib_req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                is_executable: false,
+                digest: src_rlib,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        let rlib_key = crate::action_key::compute_action_key(&rlib_req);
+        let rlib_bytes = vec![0x91u8; 200];
+        let rlib_digest = state100
+            .cas
+            .put_bytes(None, false, &rlib_bytes, Duration::from_secs(60))
+            .unwrap();
+        state100
+            .action_cache
+            .put(
+                &rlib_key,
+                &ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libfoo.rlib".to_string(),
+                        digest: rlib_digest,
+                        size_bytes: 200,
+                        is_executable: false,
+                    }],
+                    linked_glibc: None,
+                },
+            )
+            .unwrap();
+
+        let mut pm_req = make_sysroot_bin_req(src_pm);
+        pm_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        let pm_key = crate::action_key::compute_action_key(&pm_req);
+        let pm_bytes = vec![0x92u8; 200];
+        let pm_digest = state100
+            .cas
+            .put_bytes(None, true, &pm_bytes, Duration::from_secs(60))
+            .unwrap();
+        state100
+            .action_cache
+            .put(
+                &pm_key,
+                &ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libpm.so".to_string(),
+                        digest: pm_digest,
+                        size_bytes: 200,
+                        is_executable: true,
+                    }],
+                    linked_glibc: None,
+                },
+            )
+            .unwrap();
+
+        srv100.abort();
+        drop(exec);
+        drop(ch100);
+        drop(state100);
+
+        // Lower max_cached_binary_bytes to 50 (< 100): binary misses on both GetActionResult and Execute
+        // and increments action_cache_misses.
+        let (state50, ch50, srv50) = spawn_coord_at_dir(dir.path(), 50).await;
+        let mut exec50 = exec_client(ch50.clone());
+        let before_misses_50 = exec50
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner()
+            .action_cache_misses;
+        let gar_50 = exec50
+            .get_action_result(GetActionResultRequest {
+                action_key: bin_small_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gar_50.hit);
+        let mut exec_50_stream = exec50.execute(bin_small_req.clone()).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut exec_50_stream).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        let after_misses_50 = exec50
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner()
+            .action_cache_misses;
+        assert_eq!(after_misses_50, before_misses_50 + 2);
+        srv50.abort();
+        drop(exec50);
+        drop(ch50);
+        drop(state50);
+
+        // Set max_cached_binary_bytes == 0: binary misses on GetActionResult + Execute (with
+        // action_cache_misses incremented), while 200-byte rlib and proc-macro .so still hit!
+        let (state0, ch0, srv0) = spawn_coord_at_dir(dir.path(), 0).await;
+        let mut exec0 = exec_client(ch0.clone());
+        let before_misses_0 = exec0
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner()
+            .action_cache_misses;
+        let gar_0 = exec0
+            .get_action_result(GetActionResultRequest {
+                action_key: bin_small_key,
+                secondary_action_key: None,
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gar_0.hit);
+        let mut exec_0_stream = exec0.execute(bin_small_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut exec_0_stream).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        let after_misses_0 = exec0
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner()
+            .action_cache_misses;
+        assert_eq!(after_misses_0, before_misses_0 + 2);
+
+        let gar_rlib_0 = exec0
+            .get_action_result(GetActionResultRequest {
+                action_key: rlib_key,
+                secondary_action_key: None,
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar_rlib_0.hit);
+
+        let gar_pm_0 = exec0
+            .get_action_result(GetActionResultRequest {
+                action_key: pm_key,
+                secondary_action_key: None,
+                omit_output_blobs: true,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(gar_pm_0.hit);
+
+        let mut exec_rlib_stream = exec0.execute(rlib_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut exec_rlib_stream).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+        let mut exec_pm_stream = exec0.execute(pm_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut exec_pm_stream).await,
+            execute_event::Event::Completed(r) if r.exit_code == 0
+        ));
+
+        srv0.abort();
+        drop(state0);
     }
 }

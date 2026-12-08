@@ -82,6 +82,16 @@ pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool {
     args_are_proc_macro(&req.normalized_args)
 }
 
+/// Returns `true` when `req` is a remote-linked non-`proc-macro` executable
+/// (`--crate-type bin` or `--test` with `LinkMode::WorkerNativeLibc` or
+/// `LinkMode::ClientVirtualSysroot`).
+pub fn request_is_linked_binary(req: &ExecuteRequest) -> bool {
+    let Ok(mode) = crate::proto::LinkMode::try_from(req.link_mode) else {
+        return false;
+    };
+    mode != crate::proto::LinkMode::None && !request_is_proc_macro(req)
+}
+
 /// Returns `true` when an execution request must bypass the Action Cache.
 pub fn should_skip_action_cache(req: &ExecuteRequest) -> bool {
     if req.no_cache {
@@ -90,10 +100,9 @@ pub fn should_skip_action_cache(req: &ExecuteRequest) -> bool {
     let Ok(mode) = crate::proto::LinkMode::try_from(req.link_mode) else {
         return true;
     };
-    if mode != crate::proto::LinkMode::None && !request_is_proc_macro(req) {
-        return true;
-    }
-    if mode == crate::proto::LinkMode::WorkerNativeLibc && req.max_worker_glibc.is_none() {
+    if mode == crate::proto::LinkMode::WorkerNativeLibc
+        && (!request_is_proc_macro(req) || req.max_worker_glibc.is_none())
+    {
         return true;
     }
     false
@@ -656,7 +665,9 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
 }
 
 pub fn compute_bitcode_sharded_action_key(req: &ExecuteRequest) -> Option<String> {
-    if req.link_mode != crate::proto::LinkMode::None as i32 {
+    let link_mode_ok = req.link_mode == crate::proto::LinkMode::None as i32
+        || req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32;
+    if !link_mode_ok {
         return None;
     }
     let analysis = analyze_bitcode_sharding(req);
@@ -1483,7 +1494,7 @@ mod tests {
         base.rustc_release = "1.99.1".to_string();
         base.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
 
-        // Eligible: explicit --crate-type bin with opt-level=2 -> embed_bitcode=false, no action key.
+        // Eligible: explicit --crate-type bin with opt-level=2 -> embed_bitcode=false, bitcode action key Some.
         let mut explicit_bin = base.clone();
         explicit_bin.normalized_args = vec![
             "--crate-type".to_string(),
@@ -1496,7 +1507,10 @@ mod tests {
         assert!(a_bin.eligible);
         assert!(!a_bin.codegen_spec.embed_bitcode);
         assert_eq!(a_bin.codegen_spec.opt_level, "2");
-        assert_eq!(compute_bitcode_sharded_action_key(&explicit_bin), None);
+        let k_bin = compute_bitcode_sharded_action_key(&explicit_bin)
+            .expect("ClientVirtualSysroot bin should produce bitcode_action_key");
+        assert_eq!(k_bin.len(), 64);
+        assert_ne!(k_bin, compute_action_key(&explicit_bin));
 
         // Eligible: implicit empty crate-types (defaults to bin) with opt-level=2.
         let mut implicit_bin = base.clone();
@@ -1508,7 +1522,7 @@ mod tests {
         let a_imp = analyze_bitcode_sharding(&implicit_bin);
         assert!(a_imp.eligible);
         assert!(!a_imp.codegen_spec.embed_bitcode);
-        assert_eq!(compute_bitcode_sharded_action_key(&implicit_bin), None);
+        assert!(compute_bitcode_sharded_action_key(&implicit_bin).is_some());
 
         // Eligible: --test (both with explicit --crate-type bin and implicit empty crate-types).
         let mut test_explicit = explicit_bin.clone();
@@ -1516,14 +1530,14 @@ mod tests {
         let a_test_exp = analyze_bitcode_sharding(&test_explicit);
         assert!(a_test_exp.eligible);
         assert!(!a_test_exp.codegen_spec.embed_bitcode);
-        assert_eq!(compute_bitcode_sharded_action_key(&test_explicit), None);
+        assert!(compute_bitcode_sharded_action_key(&test_explicit).is_some());
 
         let mut test_implicit = implicit_bin.clone();
         test_implicit.normalized_args.push("--test".to_string());
         let a_test_imp = analyze_bitcode_sharding(&test_implicit);
         assert!(a_test_imp.eligible);
         assert!(!a_test_imp.codegen_spec.embed_bitcode);
-        assert_eq!(compute_bitcode_sharded_action_key(&test_implicit), None);
+        assert!(compute_bitcode_sharded_action_key(&test_implicit).is_some());
 
         // Rejects proc-macro under ClientVirtualSysroot.
         let mut proc_macro = base.clone();
@@ -1535,11 +1549,13 @@ mod tests {
             "/__many_rusts__/src/lib.rs".to_string(),
         ];
         assert!(!analyze_bitcode_sharding(&proc_macro).eligible);
+        assert_eq!(compute_bitcode_sharded_action_key(&proc_macro), None);
 
         // Rejects WorkerNativeLibc even for valid bin args.
         let mut native_libc = explicit_bin.clone();
         native_libc.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
         assert!(!analyze_bitcode_sharding(&native_libc).eligible);
+        assert_eq!(compute_bitcode_sharded_action_key(&native_libc), None);
 
         // Rejects -C lto=thin, -C lto=fat, -C codegen-units=1, -C opt-level=0.
         for bad_flag in [
@@ -1570,7 +1586,20 @@ mod tests {
 
     #[test]
     fn should_allow_overlapped_upload_gates_on_uncached_and_non_bwob() {
-        // 1. ClientVirtualSysroot non-proc-macro binary (omit_output_blobs = false) -> true.
+        // 1. WorkerNativeLibc non-proc-macro binary (omit_output_blobs = false) -> true.
+        let mut native_link_bin = sample_request();
+        native_link_bin.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+        native_link_bin.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "src/main.rs".to_string(),
+        ];
+        native_link_bin.omit_output_blobs = false;
+        assert!(should_skip_action_cache(&native_link_bin));
+        assert!(should_allow_overlapped_upload(&native_link_bin));
+
+        // 1b. ClientVirtualSysroot non-proc-macro binary with no_cache = false -> cacheable;
+        // unconditional should_allow_overlapped_upload is false (worker uses conditional cap).
         let mut client_link_bin = sample_request();
         client_link_bin.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
         client_link_bin.normalized_args = vec![
@@ -1579,8 +1608,8 @@ mod tests {
             "src/main.rs".to_string(),
         ];
         client_link_bin.omit_output_blobs = false;
-        assert!(should_skip_action_cache(&client_link_bin));
-        assert!(should_allow_overlapped_upload(&client_link_bin));
+        assert!(!should_skip_action_cache(&client_link_bin));
+        assert!(!should_allow_overlapped_upload(&client_link_bin));
 
         // 2. no_cache = true non-BwoB build -> true.
         let mut no_cache_rlib = sample_request();
@@ -1612,5 +1641,109 @@ mod tests {
         no_cache_bwob.omit_output_blobs = true;
         assert!(should_skip_action_cache(&no_cache_bwob));
         assert!(!should_allow_overlapped_upload(&no_cache_bwob));
+    }
+
+    #[test]
+    fn request_is_linked_binary_and_m8b_cache_rules() {
+        // 1. LinkMode::None (rlib or even --crate-type bin without remote linking) -> not linked binary.
+        let mut rlib_req = sample_request();
+        rlib_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        assert!(!request_is_linked_binary(&rlib_req));
+        assert!(!should_skip_action_cache(&rlib_req));
+
+        let mut invalid_mode = rlib_req.clone();
+        invalid_mode.link_mode = 999;
+        assert!(!request_is_linked_binary(&invalid_mode));
+        assert!(should_skip_action_cache(&invalid_mode));
+
+        // 2. ClientVirtualSysroot bin and --test -> linked binary, cacheable iff !no_cache.
+        for args in [
+            vec![
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "-C".to_string(),
+                "opt-level=2".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            vec![
+                "--test".to_string(),
+                "-C".to_string(),
+                "opt-level=2".to_string(),
+                "tests/it.rs".to_string(),
+            ],
+        ] {
+            let mut req = sample_request();
+            req.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+            req.allow_cgu_sharding = true;
+            req.normalized_args = args;
+
+            assert!(request_is_linked_binary(&req));
+            assert!(!should_skip_action_cache(&req));
+            let bc_key = compute_bitcode_sharded_action_key(&req);
+            assert!(
+                bc_key.is_some(),
+                "non-LTO ClientVirtualSysroot bin/test must compute bitcode_action_key"
+            );
+
+            let mut req_nocache = req.clone();
+            req_nocache.no_cache = true;
+            assert!(request_is_linked_binary(&req_nocache));
+            assert!(should_skip_action_cache(&req_nocache));
+            // compute_bitcode_sharded_action_key is a pure key function independent of no_cache.
+            assert_eq!(compute_bitcode_sharded_action_key(&req_nocache), bc_key);
+        }
+
+        // 3. ClientVirtualSysroot proc-macro -> NOT a linked binary, cacheable when !no_cache.
+        let mut cvs_pm = sample_request();
+        cvs_pm.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        cvs_pm.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        assert!(!request_is_linked_binary(&cvs_pm));
+        assert!(!should_skip_action_cache(&cvs_pm));
+
+        // 4. WorkerNativeLibc bin and --test -> linked binary, ALWAYS skipped even with max_worker_glibc.
+        for args in [
+            vec![
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            vec!["--test".to_string(), "tests/it.rs".to_string()],
+        ] {
+            let mut req = sample_request();
+            req.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+            req.max_worker_glibc = Some(GlibcVersion {
+                major: 2,
+                minor: 35,
+            });
+            req.normalized_args = args;
+
+            assert!(request_is_linked_binary(&req));
+            assert!(should_skip_action_cache(&req));
+            assert_eq!(compute_bitcode_sharded_action_key(&req), None);
+        }
+
+        // 5. WorkerNativeLibc proc-macro -> NOT a linked binary, cacheable iff max_worker_glibc is Some.
+        let mut native_pm = sample_request();
+        native_pm.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+        native_pm.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        assert!(!request_is_linked_binary(&native_pm));
+        assert!(should_skip_action_cache(&native_pm));
+        native_pm.max_worker_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+        assert!(!should_skip_action_cache(&native_pm));
     }
 }

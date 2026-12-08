@@ -68,6 +68,13 @@ pub trait OutputUploader: Send + Sync {
         false
     }
 
+    /// Whether outputs of combined size `total_output_bytes` should use overlapped
+    /// live upload (`upload_blob_entries_live`). Default delegates to
+    /// `supports_overlapped_upload()`.
+    fn should_use_overlapped_upload(&self, _total_output_bytes: u64) -> bool {
+        self.supports_overlapped_upload()
+    }
+
     async fn upload_blob_entries_live(
         &self,
         entries: Vec<OutputUploadEntry>,
@@ -2880,9 +2887,12 @@ impl Executor for LocalProcessExecutor {
             }
         }
 
+        let total_output_bytes: u64 = outputs
+            .iter()
+            .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes));
         if !to_upload.is_empty() {
             let upload_fut = async {
-                if cas_uploader.supports_overlapped_upload() {
+                if cas_uploader.should_use_overlapped_upload(total_output_bytes) {
                     cas_uploader.upload_blob_entries_live(to_upload).await
                 } else {
                     cas_uploader.upload_blob_entries(to_upload).await

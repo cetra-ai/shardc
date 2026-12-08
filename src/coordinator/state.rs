@@ -322,6 +322,7 @@ pub struct AssignedJob {
     pub worker_id: String,
     pub session_id: u64,
     pub speed_score: f64,
+    pub supports_conditional_overlapped_upload: bool,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
 }
@@ -382,6 +383,7 @@ struct WorkerSessionEntry {
     auto_install_toolchains: bool,
     supports_tree_bundles: bool,
     supports_native_linking: bool,
+    supports_conditional_overlapped_upload: bool,
     cas_advertise_url: Option<String>,
     direct_fetch_hmac_secret: Option<DirectFetchSecret>,
     last_heartbeat: Instant,
@@ -679,6 +681,7 @@ impl CoordinatorState {
                 auto_install_toolchains: reg.auto_install_toolchains,
                 supports_tree_bundles: reg.supports_tree_bundles,
                 supports_native_linking: reg.supports_native_linking,
+                supports_conditional_overlapped_upload: reg.supports_conditional_overlapped_upload,
                 cas_advertise_url,
                 direct_fetch_hmac_secret,
                 last_heartbeat: Instant::now(),
@@ -972,6 +975,8 @@ impl CoordinatorState {
             let worker_id = worker.worker_id.clone();
             let speed_score = effective_worker_speed(worker.last_speed_score);
             let session_id = worker.session_id;
+            let supports_conditional_overlapped_upload =
+                worker.supports_conditional_overlapped_upload;
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
                 job_id.clone(),
@@ -988,6 +993,7 @@ impl CoordinatorState {
                 worker_id,
                 session_id,
                 speed_score,
+                supports_conditional_overlapped_upload,
                 worker_tx,
                 event_rx,
             });
@@ -1355,6 +1361,8 @@ impl CoordinatorState {
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
         let session_id = worker.session_id;
+        let supports_conditional_overlapped_upload =
+            worker.supports_conditional_overlapped_upload;
         let worker_tx = worker.tx.clone();
         inner.in_flight_jobs.insert(
             job_id.clone(),
@@ -1370,6 +1378,7 @@ impl CoordinatorState {
             worker_id,
             session_id,
             speed_score,
+            supports_conditional_overlapped_upload,
             worker_tx,
             event_rx,
         })

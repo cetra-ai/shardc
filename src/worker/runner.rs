@@ -589,6 +589,7 @@ struct GrpcOutputUploader {
     cas: Arc<CasStore>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
     allow_overlapped_upload: bool,
+    conditional_overlapped_upload_cap: Option<u64>,
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
 }
 
@@ -756,8 +757,25 @@ impl OutputUploader for GrpcOutputUploader {
             && self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
     }
 
+    fn should_use_overlapped_upload(&self, total_output_bytes: u64) -> bool {
+        if self.bg_uploads.is_none()
+            || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        if self.allow_overlapped_upload {
+            return true;
+        }
+        if let Some(cap) = self.conditional_overlapped_upload_cap {
+            return cap == 0 || total_output_bytes > cap;
+        }
+        false
+    }
+
     async fn upload_blob_entries_live(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
-        if !self.supports_overlapped_upload() {
+        if !(self.allow_overlapped_upload || self.conditional_overlapped_upload_cap.is_some())
+            || !self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
+        {
             return self.upload_blob_entries(entries).await;
         }
         let Some(supervisor) = self.bg_uploads.as_ref() else {
@@ -2009,7 +2027,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 supports_tree_bundles: true,
                 supports_native_linking,
                 cas_advertise_url: cas_advertise_url.clone(),
-                supports_conditional_overlapped_upload: false,
+                supports_conditional_overlapped_upload: true,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -2224,6 +2242,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let disable_pipelining = assign.disable_pipelining;
                                 let shard_spec = assign.shard_spec;
                                 let bitcode_shard_spec = assign.bitcode_shard_spec;
+                                let max_cached_binary_bytes = assign.max_cached_binary_bytes;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx.send(WorkerToCoordinator {
                                         msg: Some(worker_to_coordinator::Msg::JobError(
@@ -2321,6 +2340,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         driver_bin_c,
                                         Some(bg_uploads_c),
                                         local_cas_c,
+                                        max_cached_binary_bytes,
                                     )
                                     .await;
                                 });
@@ -3464,6 +3484,7 @@ async fn run_bitcode_cgu_task(
             cas,
             bg_uploads: None,
             allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
         };
         let upload_res = tokio::select! {
@@ -3530,6 +3551,7 @@ async fn run_assigned_job(
     driver_bin: Option<PathBuf>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
+    max_cached_binary_bytes: Option<u64>,
 ) {
     if shard_spec.is_some() && bitcode_shard_spec.is_some() {
         remove_cancel(&active_cancels, &job_id);
@@ -3677,6 +3699,15 @@ async fn run_assigned_job(
     let link_mode = request_link_mode(&req);
     let allow_overlapped_upload =
         crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
+    let conditional_overlapped_upload_cap = if crate::action_key::request_is_linked_binary(&req)
+        && !crate::action_key::should_skip_action_cache(&req)
+        && !req.omit_output_blobs
+        && validated_shard.is_none()
+    {
+        max_cached_binary_bytes
+    } else {
+        None
+    };
     let job_id_clone = job_id.clone();
     let manifest = req.input_manifest;
     let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
@@ -3745,6 +3776,7 @@ async fn run_assigned_job(
         cas: Arc::clone(&sandbox_mgr.cas),
         bg_uploads,
         allow_overlapped_upload,
+        conditional_overlapped_upload_cap,
         local_cas_for_direct_fetch,
     });
     let is_sharded = validated_shard.is_some() || validated_bitcode.is_some();
@@ -6002,6 +6034,7 @@ mod tests {
             cas: Arc::clone(&worker_cas),
             bg_uploads: None,
             allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
         };
         let mut out_blobs = Vec::new();
@@ -7315,6 +7348,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -7483,6 +7517,7 @@ mod tests {
             .unwrap(),
             bg_uploads: None,
             allow_overlapped_upload: false,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
         };
 
@@ -7849,6 +7884,7 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&supervisor)),
             allow_overlapped_upload: true,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
         };
 
@@ -7940,6 +7976,7 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_1)),
             allow_overlapped_upload: true,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
         };
 
@@ -7996,6 +8033,7 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_2)),
             allow_overlapped_upload: true,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
         };
 
@@ -8054,6 +8092,7 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_3)),
             allow_overlapped_upload: true,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: None,
         };
 
@@ -8736,6 +8775,7 @@ mod tests {
             cas: Arc::clone(&local_cas),
             bg_uploads: Some(Arc::clone(&supervisor)),
             allow_overlapped_upload: true,
+            conditional_overlapped_upload_cap: None,
             local_cas_for_direct_fetch: Some(Arc::clone(&local_cas)),
         };
 
@@ -8926,5 +8966,104 @@ mod tests {
                 llvm_lib_path: Some(llvm_path),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn grpc_output_uploader_conditional_overlapped_upload_thresholds() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging").join(UPLOAD_STAGING_DIR_NAME);
+        let cap = (MAX_INLINE_OUTPUT_FILE_BYTES + 1024) as u64;
+
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas.clone()).await;
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+        let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir));
+
+        let make_uploader = |bg_uploads, allow_overlapped_upload, cap_opt| GrpcOutputUploader {
+            cas_pool: Arc::clone(&cas_pool),
+            cas: Arc::clone(&cas),
+            bg_uploads,
+            allow_overlapped_upload,
+            conditional_overlapped_upload_cap: cap_opt,
+            local_cas_for_direct_fetch: None,
+        };
+
+        // Conditional cap thresholds: < cap (false), == cap (false), > cap (true).
+        let cond = make_uploader(Some(Arc::clone(&supervisor)), false, Some(cap));
+        assert!(!cond.supports_overlapped_upload());
+        assert!(!cond.should_use_overlapped_upload(cap - 1));
+        assert!(!cond.should_use_overlapped_upload(cap));
+        assert!(cond.should_use_overlapped_upload(cap + 1));
+
+        // cap == 0 -> always uses overlapped upload.
+        let cap_zero = make_uploader(Some(Arc::clone(&supervisor)), false, Some(0));
+        assert!(cap_zero.should_use_overlapped_upload(0));
+        assert!(cap_zero.should_use_overlapped_upload(1));
+
+        // None cap and allow_overlapped_upload == false -> always false.
+        let none_cap = make_uploader(Some(Arc::clone(&supervisor)), false, None);
+        assert!(!none_cap.should_use_overlapped_upload(u64::MAX));
+
+        // Unconditional allow_overlapped_upload == true -> always true.
+        let uncond = make_uploader(Some(Arc::clone(&supervisor)), true, None);
+        assert!(uncond.should_use_overlapped_upload(0));
+
+        // bg_uploads == None -> false even with cap == 0 or allow_overlapped_upload == true.
+        let no_bg = make_uploader(None, true, Some(0));
+        assert!(!no_bg.should_use_overlapped_upload(cap + 1));
+
+        // live_upload_supported == false -> false.
+        cas_pool.live_upload_supported.store(false, Ordering::Relaxed);
+        assert!(!cond.should_use_overlapped_upload(cap + 1));
+        assert!(!uncond.should_use_overlapped_upload(cap + 1));
+        cas_pool.live_upload_supported.store(true, Ordering::Relaxed);
+
+        // Verify upload_blob_entries_live with allow_overlapped_upload: false and
+        // conditional_overlapped_upload_cap: Some(cap) on a file > MAX_INLINE_OUTPUT_FILE_BYTES
+        // invokes UploadBlobLive (NOT sync UploadBlob).
+        let file_size = (cap as usize) + 4096;
+        let payload = vec![0x3Cu8; file_size];
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let out_path = dir.path().join("big-bin");
+        std::fs::write(&out_path, &payload).unwrap();
+
+        cond.upload_blob_entries_live(vec![OutputUploadEntry {
+            digest: digest.clone(),
+            is_executable: true,
+            payload: OutputUploadPayload::File {
+                path: out_path,
+                size_bytes: file_size as u64,
+            },
+        }])
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.staged_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("conditional live upload did not complete in time");
+
+        assert_eq!(mock_cas.live_call_count.load(Ordering::Relaxed), 1);
+        assert!(mock_cas.sync_uploads.lock().unwrap().is_empty());
+        {
+            let live = mock_cas.live_uploads.lock().unwrap();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].0, digest);
+            assert_eq!(live[0].1, payload);
+        }
+
+        supervisor.shutdown().await;
+        server_task.abort();
     }
 }
