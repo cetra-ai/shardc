@@ -19,6 +19,7 @@ message ToolchainInfo {
   bool supports_sysroot_lld_linking = 8;
   bool bitcode_sharding_supported = 9;
   repeated string llvm_targets = 10;
+  bool parallel_frontend_supported = 11;
 }
 
 enum InputKind {
@@ -237,6 +238,10 @@ message ExecuteRequest {
   LinkMode link_mode = 23;
   optional GlibcVersion min_worker_glibc = 24;
   optional GlibcVersion max_worker_glibc = 25;
+  // Non-keyed cold-start sharding & parallel-frontend hints (ignored by Action Cache key).
+  uint64 source_bytes = 26;
+  bool is_workspace_crate = 27;
+  uint32 parallel_frontend_threads = 28;
 }
 
 message MissingBlobsEvent {
@@ -522,6 +527,8 @@ message AssignJob {
   optional ShardSpec shard_spec = 4;
   optional BitcodeShardSpec bitcode_shard_spec = 5;
   optional uint64 max_cached_binary_bytes = 6;
+  // 0 = disabled; 2..=8 = inject `-Z threads=N` on nightly worker without mutating normalized_args.
+  uint32 parallel_frontend_threads = 7;
 }
 
 message CancelJob {

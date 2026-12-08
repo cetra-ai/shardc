@@ -472,6 +472,7 @@ fn sample_toolchain() -> ToolchainInfo {
         supports_sysroot_lld_linking: false,
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
+        parallel_frontend_supported: false,
     }
 }
 
@@ -526,6 +527,9 @@ fn make_rs_request(
         link_mode: many_rusts::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
+        source_bytes: 0,
+        is_workspace_crate: false,
+        parallel_frontend_threads: 0,
     }
 }
 

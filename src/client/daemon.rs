@@ -8442,6 +8442,7 @@ esac
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -8562,6 +8563,9 @@ esac
             link_mode: crate::proto::LinkMode::None as i32,
             min_worker_glibc: None,
             max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: false,
+            parallel_frontend_threads: 0,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -8717,6 +8721,7 @@ esac
                     supports_sysroot_lld_linking: false,
                     bitcode_sharding_supported: false,
                     llvm_targets: Vec::new(),
+                    parallel_frontend_supported: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -8802,6 +8807,7 @@ esac
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -8814,6 +8820,7 @@ esac
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
 
         let status = ClusterStatus {
@@ -9216,6 +9223,9 @@ esac
             link_mode: crate::proto::LinkMode::None as i32,
             min_worker_glibc: None,
             max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: false,
+            parallel_frontend_threads: 0,
         }
     }
 
@@ -13452,6 +13462,7 @@ esac
                 supports_sysroot_lld_linking,
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
             }
         }
 
@@ -14988,6 +14999,7 @@ esac
                             supports_sysroot_lld_linking: true,
                             bitcode_sharding_supported: false,
                             llvm_targets: Vec::new(),
+                            parallel_frontend_supported: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,

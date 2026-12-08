@@ -15,6 +15,9 @@ pub struct Config {
 pub const DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
+pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -43,6 +46,7 @@ pub struct ClientConfig {
     pub direct_fetch: bool,
     pub direct_fetch_connect_timeout_ms: u64,
     pub cache_linked_binaries: bool,
+    pub parallel_frontend_threads: u32,
 }
 
 impl Default for ClientConfig {
@@ -73,6 +77,7 @@ impl Default for ClientConfig {
             direct_fetch_connect_timeout_ms:
                 crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
             cache_linked_binaries: true,
+            parallel_frontend_threads: 0,
         }
     }
 }
@@ -101,6 +106,9 @@ pub struct CoordinatorConfig {
     pub session_lease_max_fraction: f64,
     pub enable_bitcode_sharding: bool,
     pub max_cached_binary_bytes: u64,
+    pub cold_shard_min_workspace_source_bytes: u64,
+    pub cold_shard_min_registry_source_bytes: u64,
+    pub parallel_frontend_threads: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -124,6 +132,9 @@ impl Default for CoordinatorConfig {
             session_lease_max_fraction: 0.50,
             enable_bitcode_sharding: true,
             max_cached_binary_bytes: DEFAULT_MAX_CACHED_BINARY_BYTES,
+            cold_shard_min_workspace_source_bytes: DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES,
+            cold_shard_min_registry_source_bytes: DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES,
+            parallel_frontend_threads: 0,
         }
     }
 }
@@ -290,6 +301,24 @@ impl Config {
             config.coordinator.max_cached_binary_bytes =
                 parse_env_int("MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES") {
+            config.coordinator.cold_shard_min_workspace_source_bytes = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES") {
+            config.coordinator.cold_shard_min_registry_source_bytes = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS") {
+            config.coordinator.parallel_frontend_threads = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS",
+                &val,
+            )?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
         }
@@ -370,6 +399,10 @@ impl Config {
             config.client.cache_linked_binaries =
                 parse_env_bool("MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS") {
+            config.client.parallel_frontend_threads =
+                parse_env_int("MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS", &val)?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
         }
@@ -414,6 +447,16 @@ impl Config {
             (10..=5000).contains(&config.client.direct_fetch_connect_timeout_ms),
             "client.direct_fetch_connect_timeout_ms must be in 10..=5000, got {}",
             config.client.direct_fetch_connect_timeout_ms
+        );
+        anyhow::ensure!(
+            is_valid_parallel_frontend_threads(config.client.parallel_frontend_threads),
+            "client.parallel_frontend_threads must be 0 or in 2..={MAX_PARALLEL_FRONTEND_THREADS}, got {}",
+            config.client.parallel_frontend_threads
+        );
+        anyhow::ensure!(
+            is_valid_parallel_frontend_threads(config.coordinator.parallel_frontend_threads),
+            "coordinator.parallel_frontend_threads must be 0 or in 2..={MAX_PARALLEL_FRONTEND_THREADS}, got {}",
+            config.coordinator.parallel_frontend_threads
         );
         if let Some(listen) = &config.worker.cas_listen {
             listen.parse::<std::net::SocketAddr>().with_context(|| {
@@ -597,6 +640,10 @@ fn parse_env_bool(name: &str, val: &str) -> anyhow::Result<bool> {
     }
 }
 
+fn is_valid_parallel_frontend_threads(v: u32) -> bool {
+    v == 0 || (2..=MAX_PARALLEL_FRONTEND_THREADS).contains(&v)
+}
+
 fn parse_env_int<T>(name: &str, val: &str) -> anyhow::Result<T>
 where
     T: std::str::FromStr,
@@ -627,6 +674,16 @@ mod tests {
         assert_eq!(cfg.coordinator.cas_max_bytes, 50 * 1024 * 1024 * 1024);
         assert_eq!(cfg.coordinator.hot_cache_max_bytes, 256 * 1024 * 1024);
         assert_eq!(cfg.coordinator.queue_wait_ms, 2000);
+        assert_eq!(
+            cfg.coordinator.cold_shard_min_workspace_source_bytes,
+            65_536
+        );
+        assert_eq!(
+            cfg.coordinator.cold_shard_min_registry_source_bytes,
+            524_288
+        );
+        assert_eq!(cfg.coordinator.parallel_frontend_threads, 0);
+        assert_eq!(cfg.client.parallel_frontend_threads, 0);
         assert_eq!(cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(
             cfg.worker.max_concurrent_jobs,
@@ -1752,5 +1809,69 @@ max_cached_binary_bytes = 67108864
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn m8d_config_env_overrides_and_validation() {
+        for valid in ["0", "2", "8"] {
+            let cfg = Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
+                "MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            let expected = valid.parse::<u32>().unwrap();
+            assert_eq!(cfg.client.parallel_frontend_threads, expected);
+            assert_eq!(cfg.coordinator.parallel_frontend_threads, expected);
+        }
+
+        for invalid in ["1", "9", "abc", "-1"] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected client.parallel_frontend_threads={invalid:?} to fail"
+            );
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected coordinator.parallel_frontend_threads={invalid:?} to fail"
+            );
+        }
+
+        // TOML validation also rejects 1 and 9.
+        for invalid in [1u32, 9u32] {
+            let mut bad_client = tempfile::NamedTempFile::new().unwrap();
+            writeln!(bad_client, "[client]\nparallel_frontend_threads = {invalid}\n").unwrap();
+            assert!(Config::load_with_env(Some(bad_client.path()), &|_| None).is_err());
+
+            let mut bad_coord = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                bad_coord,
+                "[coordinator]\nparallel_frontend_threads = {invalid}\n"
+            )
+            .unwrap();
+            assert!(Config::load_with_env(Some(bad_coord.path()), &|_| None).is_err());
+        }
+
+        // Cold-shard byte thresholds parse from env (including 0 to disable).
+        let env_cfg = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES" => {
+                Some("32768".to_string())
+            }
+            "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg.coordinator.cold_shard_min_workspace_source_bytes,
+            32_768
+        );
+        assert_eq!(env_cfg.coordinator.cold_shard_min_registry_source_bytes, 0);
     }
 }

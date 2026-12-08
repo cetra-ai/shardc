@@ -167,6 +167,7 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
             supports_sysroot_lld_linking,
             bitcode_sharding_supported,
             llvm_targets,
+            parallel_frontend_supported: false,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
@@ -869,6 +870,7 @@ release: 1.88.0
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -920,6 +922,7 @@ release: 1.88.0
                 supports_sysroot_lld_linking: false,
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             cgu_plugin_path: None,
@@ -1037,6 +1040,7 @@ release: 1.88.0
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1151,6 +1155,7 @@ release: 1.88.0
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1191,6 +1196,7 @@ release: 1.88.0
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),

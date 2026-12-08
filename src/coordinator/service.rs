@@ -1976,6 +1976,7 @@ async fn run_execute_shards_task(
                 }),
                 bitcode_shard_spec: None,
                 max_cached_binary_bytes: None,
+                parallel_frontend_threads: 0,
             })),
         };
         let send_res = tokio::select! {
@@ -2537,6 +2538,7 @@ async fn run_bitcode_sharded_attempt(
                 shard0_supports_conditional_overlapped_upload,
                 state.config.max_cached_binary_bytes,
             ),
+            parallel_frontend_threads: 0,
         })),
     };
     let send_res = tokio::select! {
@@ -2965,6 +2967,7 @@ async fn run_sharded_attempt(
                 }),
                 bitcode_shard_spec: None,
                 max_cached_binary_bytes: None,
+                parallel_frontend_threads: 0,
             })),
         };
         let send_res = tokio::select! {
@@ -3622,6 +3625,7 @@ async fn run_execute_task(
                     supports_conditional_overlapped_upload,
                     state.config.max_cached_binary_bytes,
                 ),
+                parallel_frontend_threads: 0,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -4330,6 +4334,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         }
     }
 
@@ -4364,6 +4369,9 @@ mod tests {
             link_mode: crate::proto::LinkMode::None as i32,
             min_worker_glibc: None,
             max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: false,
+            parallel_frontend_threads: 0,
         }
     }
 
@@ -6836,6 +6844,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -6914,6 +6923,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -6968,6 +6978,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -10409,6 +10420,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -10421,6 +10433,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: true,
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
+            parallel_frontend_supported: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -11034,6 +11047,7 @@ mod tests {
             supports_sysroot_lld_linking: true,
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -11046,6 +11060,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: true,
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
+            parallel_frontend_supported: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,

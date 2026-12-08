@@ -1842,6 +1842,9 @@ async fn run_wrap_traced(
                 link_mode,
                 min_worker_glibc,
                 max_worker_glibc,
+                source_bytes: 0,
+                is_workspace_crate: false,
+                parallel_frontend_threads: 0,
             };
 
             let mapping = PathMapping {
@@ -2432,6 +2435,9 @@ async fn run_wrap_traced(
         link_mode,
         min_worker_glibc,
         max_worker_glibc,
+        source_bytes: 0,
+        is_workspace_crate: false,
+        parallel_frontend_threads: 0,
     };
 
     let mapping = PathMapping {
@@ -4336,6 +4342,9 @@ async fn try_client_assembler_sharding(
             link_mode: LinkMode::None as i32,
             min_worker_glibc,
             max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: false,
+            parallel_frontend_threads: 0,
         };
 
         let mapping = PathMapping {
@@ -6975,6 +6984,7 @@ mod tests {
                         supports_sysroot_lld_linking: false,
                         bitcode_sharding_supported: false,
                         llvm_targets: Vec::new(),
+                        parallel_frontend_supported: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -7360,6 +7370,7 @@ mod tests {
                         supports_sysroot_lld_linking: false,
                         bitcode_sharding_supported: false,
                         llvm_targets: Vec::new(),
+                        parallel_frontend_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -7385,6 +7396,7 @@ mod tests {
                         supports_sysroot_lld_linking: false,
                         bitcode_sharding_supported: false,
                         llvm_targets: Vec::new(),
+                        parallel_frontend_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -7432,6 +7444,7 @@ mod tests {
                         supports_sysroot_lld_linking: false,
                         bitcode_sharding_supported: false,
                         llvm_targets: Vec::new(),
+                        parallel_frontend_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -7460,6 +7473,7 @@ mod tests {
                         supports_sysroot_lld_linking: false,
                         bitcode_sharding_supported: true,
                         llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
+                        parallel_frontend_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -7485,6 +7499,7 @@ mod tests {
                         supports_sysroot_lld_linking: false,
                         bitcode_sharding_supported: false,
                         llvm_targets: Vec::new(),
+                        parallel_frontend_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -7510,6 +7525,7 @@ mod tests {
                         supports_sysroot_lld_linking: false,
                         bitcode_sharding_supported: true,
                         llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
+                        parallel_frontend_supported: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,

@@ -170,6 +170,7 @@ fn make_opposite_arch_bitcode_toolchain(
         supports_sysroot_lld_linking: false,
         bitcode_sharding_supported: true,
         llvm_targets,
+        parallel_frontend_supported: false,
     }
 }
 

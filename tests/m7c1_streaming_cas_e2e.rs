@@ -1170,6 +1170,9 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
         link_mode: LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
+        source_bytes: 0,
+        is_workspace_crate: false,
+        parallel_frontend_threads: 0,
     };
 
     let outcome = DaemonClient::for_socket(&socket_path)

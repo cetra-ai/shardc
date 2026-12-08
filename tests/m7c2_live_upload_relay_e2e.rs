@@ -700,6 +700,7 @@ fn sample_toolchain() -> ToolchainInfo {
         supports_sysroot_lld_linking: false,
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
+        parallel_frontend_supported: false,
     }
 }
 
@@ -790,6 +791,9 @@ fn make_execute_request_from_toolchain(
         link_mode: LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
+        source_bytes: 0,
+        is_workspace_crate: false,
+        parallel_frontend_threads: 0,
     }
 }
 

@@ -744,6 +744,9 @@ mod tests {
             link_mode: crate::proto::LinkMode::None as i32,
             min_worker_glibc: None,
             max_worker_glibc: None,
+            source_bytes: 0,
+            is_workspace_crate: false,
+            parallel_frontend_threads: 0,
         }
     }
 

@@ -594,6 +594,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -708,6 +709,7 @@ mod tests {
                 supports_sysroot_lld_linking: false,
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -733,6 +735,7 @@ mod tests {
                 supports_sysroot_lld_linking: false,
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
             }],
             glibc_version: None,
             speed_score: 1.0,

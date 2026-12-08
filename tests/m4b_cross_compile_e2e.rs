@@ -803,6 +803,9 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         link_mode: many_rusts::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
+        source_bytes: 0,
+        is_workspace_crate: false,
+        parallel_frontend_threads: 0,
     };
 
     let mut exec = coord.exec_client.clone();
@@ -881,6 +884,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         supports_sysroot_lld_linking: false,
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
+        parallel_frontend_supported: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -964,6 +968,9 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         link_mode: many_rusts::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
+        source_bytes: 0,
+        is_workspace_crate: false,
+        parallel_frontend_threads: 0,
     };
 
     // 1. Only Linux worker online: must return UnavailableReason, never AssignJob, never InstallToolchain.
@@ -999,6 +1006,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         supports_sysroot_lld_linking: false,
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
+        parallel_frontend_supported: false,
     };
     let mut w_macos = MockWorkerHandle::connect(
         coord.channel.clone(),
@@ -1053,6 +1061,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         supports_sysroot_lld_linking: false,
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
+        parallel_frontend_supported: false,
     };
 
     let mut w_linux = MockWorkerHandle::connect(
@@ -1122,6 +1131,9 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         link_mode: many_rusts::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
+        source_bytes: 0,
+        is_workspace_crate: false,
+        parallel_frontend_threads: 0,
     };
 
     let mut s1 = exec.execute(req.clone()).await.unwrap().into_inner();
