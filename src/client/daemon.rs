@@ -3889,8 +3889,8 @@ async fn execute_remote_pipeline(
             .cloned()
             .collect();
         let find_started = Instant::now();
-        let find_res = cas_pool
-            .next_client()
+        let find_res = lease_cas_client
+            .clone()
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: non_inlined_digests.clone(),
                 crates_io_hints: find_hints,
@@ -3904,9 +3904,7 @@ async fn execute_remote_pipeline(
             Ok(resp) => resp.into_inner().missing_digests,
             Err(status) => {
                 if is_transport_status(&status) {
-                    state
-                        .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
-                        .await;
+                    state.evict_channel(coordinator_url, channel_gen).await;
                 }
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("FindMissingBlobs failed: {status}"),

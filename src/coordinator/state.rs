@@ -1936,8 +1936,9 @@ fn glibc_at_most(worker: Option<&GlibcVersion>, max_glibc: Option<&GlibcVersion>
     }
 }
 
-const WORKER_RANK_DEFAULT_WALL_MS: f64 = 1000.0;
+const WORKER_RANK_DEFAULT_WALL_MS: f64 = 400.0;
 const WORKER_RANK_LOAD_PENALTY: f64 = 0.5;
+const WORKER_RANK_RTT_MULTIPLIER: f64 = 6.0;
 
 fn effective_worker_speed(speed_score: f64) -> f64 {
     if speed_score.is_finite() && speed_score > 0.0 {
@@ -1984,7 +1985,8 @@ fn predicted_worker_completion_ms(
     let load_factor = 1.0 + WORKER_RANK_LOAD_PENALTY * utilization;
     let speed = effective_worker_speed(w.last_speed_score);
     let rtt = effective_worker_rtt_ms(w.last_rtt_ms);
-    rtt + (unit_work_ms / speed) * load_factor
+    let network_overhead_ms = rtt * WORKER_RANK_RTT_MULTIPLIER * (1.0 + utilization);
+    network_overhead_ms + (unit_work_ms / speed) * load_factor
 }
 
 /// Orders `a` before `b` when `a` is a better candidate (lower predicted completion time,
@@ -3087,6 +3089,70 @@ mod tests {
 
         state.finish_job(s_x86, &j_tiny, JobEvent::Failed("cleanup".to_string()));
         state.finish_job(s_arm, &j_heavy, JobEvent::Failed("cleanup".to_string()));
+    }
+
+    #[test]
+    fn coordinator_speed_rtt_ranking_avoids_high_rtt_worker_for_unknown_cold_crates() {
+        let (_dir, state) = test_state();
+        let (s_local, _rx_local) = register_test_worker(&state, "w-local", 10, 10, 5.0, true);
+        state.update_heartbeat(
+            "w-local",
+            s_local,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 5.0,
+                rtt_ms: 0.4,
+                ping_seq: 0,
+            },
+        );
+        let (s_wifi, _rx_wifi) = register_test_worker(&state, "w-wifi", 10, 10, 9.37, true);
+        state.update_heartbeat(
+            "w-wifi",
+            s_wifi,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 9.37,
+                rtt_ms: 80.0,
+                ping_seq: 0,
+            },
+        );
+
+        let mut unknown_req = sharding_request();
+        unknown_req.estimated_duration_ms = 0;
+        let j1 = match state.try_assign_job(&unknown_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(
+                    a.worker_id, "w-local",
+                    "unknown cold crate should prefer low-RTT local worker over 80ms high-RTT worker"
+                );
+                a.job_id
+            }
+            other => panic!("expected unknown crate assigned to w-local, got {other:?}"),
+        };
+        state.finish_job(s_local, &j1, JobEvent::Failed("cleanup".to_string()));
+
+        // Same fast worker on low-RTT LAN (1ms) wins even for unknown crates.
+        state.update_heartbeat(
+            "w-wifi",
+            s_wifi,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 9.37,
+                rtt_ms: 1.0,
+                ping_seq: 1,
+            },
+        );
+        let j2 = match state.try_assign_job(&unknown_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(
+                    a.worker_id, "w-wifi",
+                    "fast worker on low-RTT LAN should win unknown crates"
+                );
+                a.job_id
+            }
+            other => panic!("expected unknown crate assigned to w-wifi on LAN, got {other:?}"),
+        };
+        state.finish_job(s_wifi, &j2, JobEvent::Failed("cleanup".to_string()));
     }
 
     #[test]
