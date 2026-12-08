@@ -1,5 +1,6 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,15 +15,262 @@ use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::coordinator::crates_io::CratesIoFetcher;
 use crate::proto::{
-    ActionResult, CancelJob, ClusterStatus, CoordinatorToWorker, ExecuteRequest, GlibcVersion,
-    InlineBlob, JobPipelinedMetadata, ShardCompileError, ShardCompleted, ToolchainInfo,
-    WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
+    ActionResult, BlobChunk, CancelJob, ClusterStatus, CoordinatorToWorker, ExecuteRequest,
+    GlibcVersion, InlineBlob, JobPipelinedMetadata, ShardCompileError, ShardCompleted,
+    ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
 pub(crate) const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
 const MAX_SESSION_ID_LEN: usize = 128;
+pub const LIVE_UPLOAD_RING_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum LiveUploadTerminal {
+    Committed,
+    Aborted(String),
+}
+
+#[derive(Debug)]
+pub enum LiveReadStep {
+    /// Next chunk is available directly in the bounded in-memory ring.
+    RingChunk(BlobChunk),
+    /// Reader lagged behind `ring_start_offset` (or already entered disk failover); fail over
+    /// to `tmp_path` up to `written_bytes`.
+    FailoverToDisk {
+        written_bytes: u64,
+        terminal: Option<LiveUploadTerminal>,
+    },
+    /// Reader is caught up to `written_bytes` while upload is still running; wait on `notified`.
+    WaitForMore,
+    /// Upload committed and all bytes (including chunk 0 for 0-byte blobs) have been delivered.
+    DoneCommitted,
+    /// Upload aborted before delivering all bytes.
+    Aborted(String),
+}
+
+struct LiveUploadInner {
+    ring: VecDeque<BlobChunk>,
+    ring_bytes: usize,
+    ring_start_offset: u64,
+    written_bytes: u64,
+    terminal: Option<LiveUploadTerminal>,
+}
+
+pub struct LiveUploadEntry {
+    pub upload_id: u64,
+    pub digest: String,
+    pub total_size: u64,
+    pub tmp_path: PathBuf,
+    inner: Mutex<LiveUploadInner>,
+    notify: Notify,
+}
+
+impl std::fmt::Debug for LiveUploadEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut ds = f.debug_struct("LiveUploadEntry");
+        ds.field("upload_id", &self.upload_id)
+            .field("digest", &self.digest)
+            .field("total_size", &self.total_size)
+            .field("tmp_path", &self.tmp_path);
+        if let Ok(inner) = self.inner.lock() {
+            ds.field("ring_chunks", &inner.ring.len())
+                .field("ring_bytes", &inner.ring_bytes)
+                .field("ring_start_offset", &inner.ring_start_offset)
+                .field("written_bytes", &inner.written_bytes)
+                .field("terminal", &inner.terminal);
+        }
+        ds.finish()
+    }
+}
+
+impl LiveUploadEntry {
+    pub fn terminal_state(&self) -> Option<LiveUploadTerminal> {
+        self.inner
+            .lock()
+            .expect("live_upload inner lock")
+            .terminal
+            .clone()
+    }
+
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub fn push_chunk(&self, mut chunk: BlobChunk, new_written_bytes: u64) {
+        chunk.session_id.clear();
+        let chunk_zstd_len = chunk.zstd_data.len();
+        {
+            let mut guard = self.inner.lock().expect("live_upload inner lock");
+            guard.written_bytes = new_written_bytes;
+            guard.ring.push_back(chunk);
+            guard.ring_bytes = guard.ring_bytes.saturating_add(chunk_zstd_len);
+            while guard.ring_bytes > LIVE_UPLOAD_RING_MAX_BYTES && guard.ring.len() > 1 {
+                if let Some(evicted) = guard.ring.pop_front() {
+                    guard.ring_bytes = guard.ring_bytes.saturating_sub(evicted.zstd_data.len());
+                }
+                guard.ring_start_offset = guard
+                    .ring
+                    .front()
+                    .map_or(new_written_bytes, |c| c.offset);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn mark_committed(&self, registry: &LiveUploadRegistry) {
+        {
+            let mut guard = self.inner.lock().expect("live_upload inner lock");
+            guard.terminal = Some(LiveUploadTerminal::Committed);
+        }
+        {
+            let mut active = registry.active.lock().expect("live_uploads lock");
+            if active
+                .get(&self.digest)
+                .is_some_and(|e| e.upload_id == self.upload_id)
+            {
+                active.remove(&self.digest);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn mark_aborted(&self, registry: &LiveUploadRegistry, reason: String) {
+        {
+            let mut guard = self.inner.lock().expect("live_upload inner lock");
+            if guard.terminal.is_none() {
+                guard.terminal = Some(LiveUploadTerminal::Aborted(reason));
+            }
+        }
+        {
+            let mut active = registry.active.lock().expect("live_uploads lock");
+            if active
+                .get(&self.digest)
+                .is_some_and(|e| e.upload_id == self.upload_id)
+            {
+                active.remove(&self.digest);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn poll_chunk_or_state(
+        &self,
+        next_offset: u64,
+        chunk0_sent: bool,
+        force_disk_failover: bool,
+    ) -> LiveReadStep {
+        let guard = self.inner.lock().expect("live_upload inner lock");
+        if let Some(LiveUploadTerminal::Aborted(ref reason)) = guard.terminal {
+            return LiveReadStep::Aborted(reason.clone());
+        }
+        if self.total_size == 0 {
+            if !chunk0_sent {
+                return LiveReadStep::RingChunk(
+                    guard.ring.front().expect("0-byte chunk0").clone(),
+                );
+            } else if matches!(guard.terminal, Some(LiveUploadTerminal::Committed)) {
+                return LiveReadStep::DoneCommitted;
+            } else {
+                return LiveReadStep::WaitForMore;
+            }
+        }
+        if next_offset == self.total_size {
+            if matches!(guard.terminal, Some(LiveUploadTerminal::Committed)) {
+                return LiveReadStep::DoneCommitted;
+            } else {
+                return LiveReadStep::WaitForMore;
+            }
+        }
+        if force_disk_failover || next_offset < guard.ring_start_offset {
+            return LiveReadStep::FailoverToDisk {
+                written_bytes: guard.written_bytes,
+                terminal: guard.terminal.clone(),
+            };
+        }
+        if let Some(chunk) = guard.ring.iter().find(|c| c.offset == next_offset) {
+            return LiveReadStep::RingChunk(chunk.clone());
+        }
+        if next_offset < guard.written_bytes {
+            return LiveReadStep::FailoverToDisk {
+                written_bytes: guard.written_bytes,
+                terminal: guard.terminal.clone(),
+            };
+        }
+        if matches!(guard.terminal, Some(LiveUploadTerminal::Committed)) {
+            return LiveReadStep::Aborted(
+                "live upload committed with truncated written_bytes".to_string(),
+            );
+        }
+        LiveReadStep::WaitForMore
+    }
+}
+
+#[derive(Default)]
+pub struct LiveUploadRegistry {
+    next_id: AtomicU64,
+    active: Mutex<HashMap<String, Arc<LiveUploadEntry>>>,
+}
+
+impl std::fmt::Debug for LiveUploadRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active_count = self.active.lock().map(|m| m.len()).unwrap_or(0);
+        f.debug_struct("LiveUploadRegistry")
+            .field("next_id", &self.next_id.load(Ordering::Relaxed))
+            .field("active_count", &active_count)
+            .finish()
+    }
+}
+
+impl LiveUploadRegistry {
+    pub fn register(
+        &self,
+        digest: String,
+        total_size: u64,
+        tmp_path: PathBuf,
+        mut chunk0: BlobChunk,
+    ) -> Arc<LiveUploadEntry> {
+        let upload_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        chunk0.session_id.clear();
+        let chunk0_zstd_len = chunk0.zstd_data.len();
+        let chunk0_raw_len = chunk0.raw_len as u64;
+        let entry = Arc::new(LiveUploadEntry {
+            upload_id,
+            digest: digest.clone(),
+            total_size,
+            tmp_path,
+            inner: Mutex::new(LiveUploadInner {
+                ring: VecDeque::from([chunk0]),
+                ring_bytes: chunk0_zstd_len,
+                ring_start_offset: 0,
+                written_bytes: chunk0_raw_len,
+                terminal: None,
+            }),
+            notify: Notify::new(),
+        });
+        self.active
+            .lock()
+            .expect("live_uploads lock")
+            .insert(digest, Arc::clone(&entry));
+        entry
+    }
+
+    pub fn get(&self, digest: &str) -> Option<Arc<LiveUploadEntry>> {
+        self.active
+            .lock()
+            .expect("live_uploads lock")
+            .get(digest)
+            .cloned()
+    }
+
+    pub fn verify_active(&self, digest: &str, expected_size: u64) -> bool {
+        self.get(digest).is_some_and(|e| {
+            e.total_size == expected_size
+                && !matches!(e.terminal_state(), Some(LiveUploadTerminal::Aborted(_)))
+        })
+    }
+}
 
 #[derive(Debug)]
 struct ActiveSessionLease {
@@ -194,6 +442,7 @@ pub struct CoordinatorState {
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
     pub crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+    pub live_uploads: Arc<LiveUploadRegistry>,
     inner: Mutex<RegistryInner>,
     session_leases: Mutex<SessionLeaseInner>,
     action_cache_hits: AtomicU64,
@@ -238,6 +487,7 @@ impl CoordinatorState {
             action_cache,
             config,
             crates_io_fetcher,
+            live_uploads: Arc::new(LiveUploadRegistry::default()),
             inner: Mutex::new(RegistryInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
             action_cache_hits: AtomicU64::new(0),
@@ -2460,5 +2710,104 @@ mod tests {
         drop(waiter_hi);
         state.finish_job(s_slow, &j_low, JobEvent::Failed("cleanup".to_string()));
         state.finish_job(s_fast, &j_hi, JobEvent::Failed("cleanup".to_string()));
+    }
+
+    #[tokio::test]
+    async fn live_upload_registry_ring_eviction_retry_override_and_abort_notification() {
+        use crate::cas::encode_blob_chunks;
+        use crate::proto::CHUNK_SIZE_BYTES;
+
+        let total_size = 10 * 1024 * 1024;
+        let mut raw = vec![0u8; total_size];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in raw.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&bytes[..n]);
+        }
+
+        let digest = blake3::hash(&raw).to_hex().to_string();
+        let chunks = encode_blob_chunks(&digest, &raw).unwrap();
+        assert!(chunks.len() >= 10);
+        assert_eq!(chunks[0].raw_len as usize, CHUNK_SIZE_BYTES);
+
+        let registry = LiveUploadRegistry::default();
+        let tmp1 = PathBuf::from("/tmp/fake-live-1.tmp");
+        let mut c0 = chunks[0].clone();
+        c0.session_id = "secret-session".to_string();
+        let entry1 = registry.register(digest.clone(), total_size as u64, tmp1, c0);
+        assert!(registry.verify_active(&digest, total_size as u64));
+        assert!(!registry.verify_active(&digest, (total_size + 1) as u64));
+
+        // Pushing >= 10 MiB incompressible chunks must evict old chunks to stay <= 8 MiB.
+        let mut written = chunks[0].raw_len as u64;
+        for chunk in chunks.iter().skip(1) {
+            written += chunk.raw_len as u64;
+            entry1.push_chunk(chunk.clone(), written);
+        }
+
+        {
+            let inner = entry1.inner.lock().unwrap();
+            assert!(
+                inner.ring_bytes <= LIVE_UPLOAD_RING_MAX_BYTES,
+                "ring_bytes {} exceeded limit {}",
+                inner.ring_bytes,
+                LIVE_UPLOAD_RING_MAX_BYTES
+            );
+            assert!(inner.ring_start_offset > 0);
+            assert_eq!(inner.written_bytes, total_size as u64);
+        }
+        // Manual Debug must omit raw zstd_data payload bytes.
+        let dbg_str = format!("{entry1:?} {registry:?}");
+        assert!(!dbg_str.contains("zstd_data"));
+
+        match entry1.poll_chunk_or_state(0, false, false) {
+            LiveReadStep::FailoverToDisk {
+                written_bytes,
+                terminal,
+            } => {
+                assert_eq!(written_bytes, total_size as u64);
+                assert!(terminal.is_none());
+            }
+            other => panic!("expected FailoverToDisk at offset 0, got {other:?}"),
+        }
+
+        // Duplicate digest registration: latest registration wins and old mark_aborted must not
+        // remove the newer entry.
+        let tmp2 = PathBuf::from("/tmp/fake-live-2.tmp");
+        let entry2 = registry.register(digest.clone(), total_size as u64, tmp2, chunks[0].clone());
+        assert_ne!(entry1.upload_id, entry2.upload_id);
+        assert_eq!(registry.get(&digest).unwrap().upload_id, entry2.upload_id);
+
+        // Waiter on entry2 wakes up when mark_aborted is called.
+        let notified = entry2.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        assert!(matches!(
+            entry2.poll_chunk_or_state(chunks[0].raw_len as u64, true, false),
+            LiveReadStep::WaitForMore
+        ));
+
+        // Aborting entry1 does not remove entry2 from registry.
+        entry1.mark_aborted(&registry, "stale upload".to_string());
+        assert_eq!(registry.get(&digest).unwrap().upload_id, entry2.upload_id);
+        assert!(registry.verify_active(&digest, total_size as u64));
+
+        // Aborting entry2 wakes waiter and removes entry2 from registry.
+        entry2.mark_aborted(&registry, "network reset".to_string());
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("reader should wake on mark_aborted");
+        assert!(registry.get(&digest).is_none());
+        assert!(!registry.verify_active(&digest, total_size as u64));
+        match entry2.poll_chunk_or_state(chunks[0].raw_len as u64, true, false) {
+            LiveReadStep::Aborted(reason) => assert_eq!(reason, "network reset"),
+            other => panic!("expected Aborted, got {other:?}"),
+        }
     }
 }

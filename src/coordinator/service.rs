@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,35 +13,38 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::action_key::{
-    analyze_cgu_sharding, compute_sharded_action_key, should_skip_action_cache,
+    analyze_cgu_sharding, compute_sharded_action_key, should_allow_overlapped_upload,
+    should_skip_action_cache,
 };
 use crate::cas::{
-    CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, decode_inline_blob,
-    decompress_chunk, encode_inline_blob, hot_chunks_from_inline_blob,
-    inline_blob_from_hot_chunks, spawn_stream_encode_file_chunks,
+    CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, adaptive_zstd_level,
+    compress_chunk_level, decode_inline_blob, decompress_chunk, encode_inline_blob,
+    hot_chunks_from_inline_blob, inline_blob_from_hot_chunks, spawn_stream_encode_file_chunks,
 };
 use crate::config::Config;
 use crate::coordinator::state::{
     AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
-    CoordinatorState, JobEvent, QueueWaiterGuard, ShardedAssignment,
+    CoordinatorState, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
+    LiveUploadTerminal, QueueWaiterGuard, ShardedAssignment,
 };
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
-    BatchUploadBlobsResponse, BlobChunk, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
-    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
-    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
-    LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
-    PipelinedMetadataEvent, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
-    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ShardCguArtifact, ShardObjectsEvent,
-    ShardRole, ShardSpec, ShardsAccepted, UploadBlobResponse, WorkerRegistered,
-    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, execute_event,
-    execute_shards_event, worker_to_coordinator,
+    BatchUploadBlobsResponse, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker,
+    DeliverShardObjects, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
+    ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
+    GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
+    InputKind, InstallToolchain, LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
+    PROTOCOL_VERSION, PipelinedMetadataEvent, ReleaseSessionLeaseRequest,
+    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
+    ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, UploadBlobLiveAck,
+    UploadBlobLiveStage, UploadBlobResponse, WorkerRegistered, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
+    worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::is_safe_filename;
 
@@ -89,6 +93,33 @@ fn verify_and_pin_outputs(
     for output in outputs {
         let key = CasBlobKey::new(output.digest.clone(), false);
         pins.push(cas.pin(&key, CAS_PIN_GRACE)?);
+    }
+    Ok(pins)
+}
+
+fn verify_and_pin_outputs_or_live(
+    state: &CoordinatorState,
+    outputs: &[OutputFile],
+    allow_live: bool,
+) -> Result<Vec<PinGuard>, CasError> {
+    let mut pins = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let key = CasBlobKey::new(output.digest.clone(), false);
+        match state.cas.pin(&key, CAS_PIN_GRACE) {
+            Ok(pin) => pins.push(pin),
+            Err(CasError::NotFound(_)) if allow_live => {
+                if state
+                    .live_uploads
+                    .verify_active(&output.digest, output.size_bytes)
+                {
+                    continue;
+                }
+                // Commit-boundary TOCTOU re-check: upload may have committed just as it left
+                // live_uploads.
+                pins.push(state.cas.pin(&key, CAS_PIN_GRACE)?);
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(pins)
 }
@@ -454,13 +485,207 @@ impl CasService for CasServiceImpl {
         Ok(Response::new(resp))
     }
 
-    type UploadBlobLiveStream = ReceiverStream<Result<crate::proto::UploadBlobLiveAck, Status>>;
+    type UploadBlobLiveStream = ReceiverStream<Result<UploadBlobLiveAck, Status>>;
 
     async fn upload_blob_live(
         &self,
-        _request: Request<Streaming<BlobChunk>>,
+        request: Request<Streaming<BlobChunk>>,
     ) -> Result<Response<Self::UploadBlobLiveStream>, Status> {
-        Err(Status::unimplemented("UploadBlobLive not implemented"))
+        let mut stream = request.into_inner();
+        let (out_tx, out_rx) = mpsc::channel::<Result<UploadBlobLiveAck, Status>>(4);
+        let state = Arc::clone(&self.state);
+
+        tokio::spawn(async move {
+            let first = tokio::select! {
+                biased;
+                () = out_tx.closed() => return,
+                msg = stream.message() => match msg {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => {
+                        let _ = out_tx
+                            .send(Err(Status::invalid_argument("empty upload stream")))
+                            .await;
+                        return;
+                    }
+                    Err(status) => {
+                        let _ = out_tx.send(Err(status)).await;
+                        return;
+                    }
+                }
+            };
+
+            if let Err(err) = CasStore::validate_digest(&first.digest) {
+                let _ = out_tx
+                    .send(Err(Status::invalid_argument(err.to_string())))
+                    .await;
+                return;
+            }
+            if first.offset != 0 {
+                let _ = out_tx
+                    .send(Err(Status::invalid_argument(format!(
+                        "first chunk offset must be 0, got {}",
+                        first.offset
+                    ))))
+                    .await;
+                return;
+            }
+
+            let session_id = first.session_id.clone();
+            let digest = first.digest.clone();
+            let total_size = first.total_size;
+            let mut first_for_ring = first.clone();
+            first_for_ring.session_id.clear();
+
+            let cas = Arc::clone(&state.cas);
+            let hot_cache = Arc::clone(&state.hot_cache);
+            let (mut upload, tmp_path) = match tokio::task::spawn_blocking(move || {
+                let upload = ActiveBlobUpload::start(&cas, &hot_cache, first)?;
+                let tmp_path = upload.writer.tmp_path().to_path_buf();
+                Ok::<_, Status>((upload, tmp_path))
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(status)) => {
+                    let _ = out_tx.send(Err(status)).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = out_tx
+                        .send(Err(Status::internal(format!(
+                            "upload_blob_live start task failed: {e}"
+                        ))))
+                        .await;
+                    return;
+                }
+            };
+
+            if out_tx.is_closed() {
+                drop(upload);
+                return;
+            }
+
+            let live_entry = state.live_uploads.register(
+                digest.clone(),
+                total_size,
+                tmp_path,
+                first_for_ring,
+            );
+            let mut abort_guard =
+                LiveAbortOnDrop::new(Arc::clone(&state.live_uploads), Arc::clone(&live_entry));
+
+            if out_tx
+                .send(Ok(UploadBlobLiveAck {
+                    stage: UploadBlobLiveStage::Registered as i32,
+                    digest: digest.clone(),
+                    committed_bytes: 0,
+                }))
+                .await
+                .is_err()
+            {
+                abort_guard.set_reason_and_abort("live upload ack stream closed".to_string());
+                drop(upload);
+                return;
+            }
+
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(4);
+            let hot_cache = Arc::clone(&state.hot_cache);
+            let live_entry_blocking = Arc::clone(&live_entry);
+            let blocking_handle = tokio::task::spawn_blocking(move || {
+                loop {
+                    match chunk_rx.blocking_recv() {
+                        Some(Some(chunk)) => {
+                            let chunk_for_ring = chunk.clone();
+                            upload.push_chunk(chunk)?;
+                            live_entry_blocking.push_chunk(chunk_for_ring, upload.expected_offset);
+                        }
+                        Some(None) => break,
+                        None => return Err(Status::cancelled("upload stream aborted")),
+                    }
+                }
+                upload.commit(&hot_cache)
+            });
+
+            let mut stream_err: Option<Status> = None;
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    () = out_tx.closed() => {
+                        stream_err = Some(Status::cancelled("live upload response stream closed"));
+                        break;
+                    }
+                    () = chunk_tx.closed() => break,
+                    msg = stream.message() => msg,
+                };
+                match msg {
+                    Ok(Some(chunk)) => {
+                        tokio::select! {
+                            biased;
+                            () = out_tx.closed() => {
+                                stream_err = Some(Status::cancelled("live upload response stream closed"));
+                                break;
+                            }
+                            send_res = chunk_tx.send(Some(chunk)) => {
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        tokio::select! {
+                            biased;
+                            () = out_tx.closed() => {
+                                stream_err = Some(Status::cancelled("live upload response stream closed"));
+                            }
+                            _ = chunk_tx.send(None) => {}
+                        }
+                        break;
+                    }
+                    Err(status) => {
+                        stream_err = Some(status);
+                        break;
+                    }
+                }
+            }
+            drop(chunk_tx);
+
+            let blocking_res = blocking_handle.await;
+            if let Some(status) = stream_err {
+                abort_guard.set_reason_and_abort(status.to_string());
+                let _ = out_tx.send(Err(status)).await;
+                return;
+            }
+
+            match blocking_res {
+                Ok(Ok(UploadBlobResponse {
+                    digest,
+                    committed_bytes,
+                })) => {
+                    state.pin_digests_for_session(&session_id, [digest.as_str()]);
+                    live_entry.mark_committed(&state.live_uploads);
+                    abort_guard.disarm();
+                    let _ = out_tx
+                        .send(Ok(UploadBlobLiveAck {
+                            stage: UploadBlobLiveStage::Committed as i32,
+                            digest,
+                            committed_bytes,
+                        }))
+                        .await;
+                }
+                Ok(Err(status)) => {
+                    abort_guard.set_reason_and_abort(status.to_string());
+                    let _ = out_tx.send(Err(status)).await;
+                }
+                Err(e) => {
+                    let status = Status::internal(format!("upload_blob_live task failed: {e}"));
+                    abort_guard.set_reason_and_abort(status.to_string());
+                    let _ = out_tx.send(Err(status)).await;
+                }
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(out_rx)))
     }
 
     type DownloadBlobStream = ReceiverStream<Result<BlobChunk, Status>>;
@@ -612,6 +837,44 @@ impl CasService for CasServiceImpl {
     }
 }
 
+struct LiveAbortOnDrop {
+    registry: Arc<LiveUploadRegistry>,
+    entry: Arc<LiveUploadEntry>,
+    disarmed: bool,
+}
+
+impl LiveAbortOnDrop {
+    fn new(registry: Arc<LiveUploadRegistry>, entry: Arc<LiveUploadEntry>) -> Self {
+        Self {
+            registry,
+            entry,
+            disarmed: false,
+        }
+    }
+
+    fn set_reason_and_abort(&mut self, reason: String) {
+        if !self.disarmed {
+            self.entry.mark_aborted(&self.registry, reason);
+            self.disarmed = true;
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for LiveAbortOnDrop {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.entry.mark_aborted(
+                &self.registry,
+                "live upload task dropped before commit".to_string(),
+            );
+        }
+    }
+}
+
 enum BlobStreamSource {
     Hot(Arc<Vec<BlobChunk>>),
     Disk {
@@ -619,6 +882,7 @@ enum BlobStreamSource {
         total_size: u64,
         pin: PinGuard,
     },
+    Live(Arc<LiveUploadEntry>),
 }
 
 enum BlobChunkSink<'a> {
@@ -638,6 +902,108 @@ impl BlobChunkSink<'_> {
                 .is_ok(),
         }
     }
+
+    async fn closed(&self) {
+        match self {
+            Self::Single(tx) => tx.closed().await,
+            Self::Batch(tx) => tx.closed().await,
+        }
+    }
+}
+
+fn live_abort_status(digest: &str, reason: &str) -> Status {
+    tracing::warn!(%digest, %reason, "live upload aborted during streaming download");
+    Status::data_loss(format!("live upload aborted for {digest}"))
+}
+
+async fn stream_file_range_chunks(
+    file: &Arc<std::fs::File>,
+    digest: &str,
+    total_size: u64,
+    start_offset: u64,
+    end_offset: u64,
+    sink: &BlobChunkSink<'_>,
+) -> Result<(u64, bool), Status> {
+    let mut offset = start_offset;
+    let level = adaptive_zstd_level(total_size);
+    while offset < end_offset {
+        let chunk_len = (end_offset - offset).min(CHUNK_SIZE_BYTES as u64) as usize;
+        let file_c = Arc::clone(file);
+        let chunk_digest = if offset == 0 {
+            digest.to_string()
+        } else {
+            String::new()
+        };
+        let chunk_total_size = if offset == 0 { total_size } else { 0 };
+        let chunk = tokio::task::spawn_blocking(move || -> Result<BlobChunk, Status> {
+            let mut raw = vec![0u8; chunk_len];
+            file_c
+                .read_exact_at(&mut raw, offset)
+                .map_err(|e| Status::internal(format!("blob failover read error: {e}")))?;
+            let zstd_data = compress_chunk_level(&raw, level)
+                .map_err(|e| Status::internal(format!("blob failover compress error: {e}")))?;
+            Ok(BlobChunk {
+                digest: chunk_digest,
+                total_size: chunk_total_size,
+                offset,
+                zstd_data,
+                raw_len: chunk_len as u32,
+                session_id: String::new(),
+            })
+        })
+        .await
+        .map_err(|e| Status::internal(format!("blob failover read task failed: {e}")))??;
+
+        if !sink.send_chunk(chunk).await {
+            return Ok((offset, false));
+        }
+        offset += chunk_len as u64;
+    }
+    Ok((offset, true))
+}
+
+async fn stream_remaining_from_committed_cas(
+    state: &CoordinatorState,
+    digest: &str,
+    next_offset: u64,
+    expected_total_size: u64,
+    sink: &BlobChunkSink<'_>,
+) -> Result<Option<bool>, Status> {
+    let key = CasBlobKey::new(digest.to_string(), false);
+    let (pin, cas_size) = match state.cas.pin_with_size(&key, Duration::ZERO) {
+        Ok(found) => found,
+        Err(CasError::NotFound(_)) => return Ok(None),
+        Err(err) => {
+            return Err(Status::internal(format!(
+                "committed CAS pin failed for {digest}: {err}"
+            )));
+        }
+    };
+    if cas_size != expected_total_size {
+        return Err(Status::internal(format!(
+            "committed CAS size mismatch for {digest}: expected {expected_total_size}, got {cas_size}"
+        )));
+    }
+    let path = state.cas.blob_path(&key).map_err(|err| {
+        Status::internal(format!("committed CAS path failed for {digest}: {err}"))
+    })?;
+    let file = tokio::task::spawn_blocking(move || std::fs::File::open(&path))
+        .await
+        .map_err(|e| Status::internal(format!("committed CAS open task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("committed CAS open failed for {digest}: {e}")))?;
+    let file = Arc::new(file);
+    let (_end, delivered) = stream_file_range_chunks(
+        &file,
+        digest,
+        expected_total_size,
+        next_offset,
+        expected_total_size,
+        sink,
+    )
+    .await?;
+    drop(file);
+    drop(pin);
+    Ok(Some(delivered))
 }
 
 fn prepare_blob_stream_source(
@@ -645,25 +1011,37 @@ fn prepare_blob_stream_source(
     digest: &str,
 ) -> Result<Option<BlobStreamSource>, Status> {
     let key = CasBlobKey::new(digest.to_string(), false);
-    match state.cas.pin_with_size(&key, Duration::ZERO) {
+    let pin_result = match state.cas.pin_with_size(&key, Duration::ZERO) {
+        Ok(found) => Ok(found),
         Err(CasError::NotFound(_)) => {
-            state.hot_cache.remove(digest);
-            Ok(None)
-        }
-        Err(err) => Err(cas_err_to_status(err)),
-        Ok((pin, total_size)) => {
-            if let Some(chunks) = state.hot_cache.get(digest) {
-                drop(pin);
-                return Ok(Some(BlobStreamSource::Hot(chunks)));
+            if let Some(live) = state.live_uploads.get(digest) {
+                return Ok(Some(BlobStreamSource::Live(live)));
             }
-            let path = state.cas.blob_path(&key).map_err(cas_err_to_status)?;
-            Ok(Some(BlobStreamSource::Disk {
-                path,
-                total_size,
-                pin,
-            }))
+            // Commit-boundary TOCTOU re-check: upload.commit() may have finished just before
+            // mark_committed() removed digest from live_uploads.
+            match state.cas.pin_with_size(&key, Duration::ZERO) {
+                Ok(found) => Ok(found),
+                Err(CasError::NotFound(_)) => {
+                    state.hot_cache.remove(digest);
+                    return Ok(None);
+                }
+                Err(err) => Err(err),
+            }
         }
+        Err(err) => Err(err),
+    };
+
+    let (pin, total_size) = pin_result.map_err(cas_err_to_status)?;
+    if let Some(chunks) = state.hot_cache.get(digest) {
+        drop(pin);
+        return Ok(Some(BlobStreamSource::Hot(chunks)));
     }
+    let path = state.cas.blob_path(&key).map_err(cas_err_to_status)?;
+    Ok(Some(BlobStreamSource::Disk {
+        path,
+        total_size,
+        pin,
+    }))
 }
 
 async fn stream_blob_source(
@@ -736,6 +1114,168 @@ async fn stream_blob_source(
                 state.hot_cache.insert(digest, Arc::new(acc));
             }
             Ok(true)
+        }
+        BlobStreamSource::Live(entry) => {
+            let mut next_offset: u64 = 0;
+            let mut chunk0_sent = false;
+            let mut in_disk_failover = false;
+            let mut disk_file: Option<Arc<std::fs::File>> = None;
+
+            loop {
+                let notified = entry.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                match entry.poll_chunk_or_state(next_offset, chunk0_sent, in_disk_failover) {
+                    LiveReadStep::RingChunk(chunk) => {
+                        if chunk.offset != next_offset {
+                            return Err(Status::internal(format!(
+                                "live ring chunk offset mismatch for {digest}: expected {next_offset}, got {}",
+                                chunk.offset
+                            )));
+                        }
+                        let raw_len = chunk.raw_len as u64;
+                        if !sink.send_chunk(chunk).await {
+                            return Ok(false);
+                        }
+                        chunk0_sent = true;
+                        next_offset += raw_len;
+                    }
+                    LiveReadStep::FailoverToDisk {
+                        written_bytes,
+                        terminal,
+                    } => {
+                        in_disk_failover = true;
+                        if next_offset < written_bytes {
+                            if disk_file.is_none() {
+                                let tmp_path = entry.tmp_path.clone();
+                                let open_res = tokio::task::spawn_blocking(move || {
+                                    std::fs::File::open(&tmp_path)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    Status::internal(format!(
+                                        "live disk failover open task failed: {e}"
+                                    ))
+                                })?;
+                                match open_res {
+                                    Ok(file) => {
+                                        disk_file = Some(Arc::new(file));
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                        if let Some(delivered) =
+                                            stream_remaining_from_committed_cas(
+                                                state,
+                                                &digest,
+                                                next_offset,
+                                                entry.total_size,
+                                                &sink,
+                                            )
+                                            .await?
+                                        {
+                                            return Ok(delivered);
+                                        }
+                                        loop {
+                                            let term_notified = entry.notified();
+                                            tokio::pin!(term_notified);
+                                            term_notified.as_mut().enable();
+                                            match entry.terminal_state() {
+                                                Some(LiveUploadTerminal::Committed) => {
+                                                    return match stream_remaining_from_committed_cas(
+                                                        state,
+                                                        &digest,
+                                                        next_offset,
+                                                        entry.total_size,
+                                                        &sink,
+                                                    )
+                                                    .await?
+                                                    {
+                                                        Some(delivered) => Ok(delivered),
+                                                        None => Err(live_abort_status(
+                                                            &digest,
+                                                            "committed blob missing after rename",
+                                                        )),
+                                                    };
+                                                }
+                                                Some(LiveUploadTerminal::Aborted(reason)) => {
+                                                    return Err(live_abort_status(
+                                                        &digest, &reason,
+                                                    ));
+                                                }
+                                                None => {
+                                                    tokio::select! {
+                                                        biased;
+                                                        () = sink.closed() => return Ok(false),
+                                                        () = &mut term_notified => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        return Err(Status::internal(format!(
+                                            "live disk failover open failed for {digest}: {err}"
+                                        )));
+                                    }
+                                }
+                            }
+
+                            let file = disk_file.as_ref().expect("disk_file opened above");
+                            let (new_offset, sent_all) = stream_file_range_chunks(
+                                file,
+                                &digest,
+                                entry.total_size,
+                                next_offset,
+                                written_bytes,
+                                &sink,
+                            )
+                            .await?;
+                            if !sent_all {
+                                return Ok(false);
+                            }
+                            if new_offset > next_offset {
+                                chunk0_sent = true;
+                                next_offset = new_offset;
+                            }
+                        } else {
+                            match terminal {
+                                Some(LiveUploadTerminal::Committed)
+                                    if next_offset == entry.total_size =>
+                                {
+                                    return Ok(true);
+                                }
+                                Some(LiveUploadTerminal::Committed) => {
+                                    return Err(live_abort_status(
+                                        &digest,
+                                        "live upload committed with truncated written_bytes",
+                                    ));
+                                }
+                                Some(LiveUploadTerminal::Aborted(reason)) => {
+                                    return Err(live_abort_status(&digest, &reason));
+                                }
+                                None => {
+                                    tokio::select! {
+                                        biased;
+                                        () = sink.closed() => return Ok(false),
+                                        () = &mut notified => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LiveReadStep::WaitForMore => {
+                        tokio::select! {
+                            biased;
+                            () = sink.closed() => return Ok(false),
+                            () = &mut notified => {}
+                        }
+                    }
+                    LiveReadStep::DoneCommitted => return Ok(true),
+                    LiveReadStep::Aborted(reason) => {
+                        return Err(live_abort_status(&digest, &reason));
+                    }
+                }
+            }
         }
     }
 }
@@ -2647,7 +3187,8 @@ async fn run_execute_task(
                             (Vec::new(), HashMap::new())
                         };
 
-                        match verify_and_pin_outputs(&state.cas, &result.outputs) {
+                        let allow_live = should_allow_overlapped_upload(&req);
+                        match verify_and_pin_outputs_or_live(&state, &result.outputs, allow_live) {
                             Ok(_output_pins) => {
                                 state.pin_digests_for_session(
                                     &req.session_id,
@@ -8545,5 +9086,535 @@ mod tests {
         let stats4 = coord.state.hot_cache.stats();
         assert_eq!(stats4.hits, 1);
         assert_eq!(stats4.entries, 1);
+    }
+
+    fn make_incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut x = seed;
+        for chunk in out.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&bytes[..n]);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn upload_blob_live_cut_through_disk_failover_zero_byte_and_abort_status() {
+        let coord = spawn_test_coordinator().await;
+        let mut cas = cas_client(coord.channel.clone());
+
+        // --- Test A: Cut-through streaming across UploadBlobLive -> DownloadBlob ---
+        let data_a = make_incompressible_bytes(3 * CHUNK_SIZE_BYTES + 123, 0x1111_2222_3333_4444);
+        let digest_a = blake3::hash(&data_a).to_hex().to_string();
+        let chunks_a = encode_blob_chunks(&digest_a, &data_a).unwrap();
+        assert_eq!(chunks_a.len(), 4);
+
+        let (up_tx_a, up_rx_a) = mpsc::channel::<BlobChunk>(8);
+        up_tx_a.send(chunks_a[0].clone()).await.unwrap();
+        let mut ack_stream_a = cas
+            .upload_blob_live(ReceiverStream::new(up_rx_a))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack_reg_a = tokio::time::timeout(Duration::from_secs(2), ack_stream_a.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_reg_a.stage, UploadBlobLiveStage::Registered as i32);
+        assert_eq!(ack_reg_a.digest, digest_a);
+
+        // Start DownloadBlob concurrently before chunk 1 is sent; chunk 0 must arrive immediately.
+        let mut dl_a = cas
+            .download_blob(DownloadBlobRequest {
+                digest: digest_a.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let dl_c0 = tokio::time::timeout(Duration::from_secs(2), dl_a.message())
+            .await
+            .expect("chunk 0 must be cut through immediately before chunk 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dl_c0.offset, 0);
+        let mut got_a = decompress_chunk(&dl_c0.zstd_data, dl_c0.raw_len as usize).unwrap();
+
+        // Send remaining chunks and close upload stream.
+        for chunk in chunks_a.into_iter().skip(1) {
+            up_tx_a.send(chunk).await.unwrap();
+        }
+        drop(up_tx_a);
+
+        let ack_comm_a = tokio::time::timeout(Duration::from_secs(2), ack_stream_a.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_comm_a.stage, UploadBlobLiveStage::Committed as i32);
+        assert_eq!(ack_comm_a.committed_bytes, data_a.len() as u64);
+
+        while let Some(c) = tokio::time::timeout(Duration::from_secs(2), dl_a.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            got_a.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_a, data_a);
+        assert_eq!(blake3::hash(&got_a).to_hex().as_str(), digest_a);
+
+        // --- Test B1: Incompressible 10 MiB disk failover across commit ---
+        let data_b1 = make_incompressible_bytes(10 * CHUNK_SIZE_BYTES, 0x5555_6666_7777_8888);
+        let digest_b1 = blake3::hash(&data_b1).to_hex().to_string();
+        let chunks_b1 = encode_blob_chunks(&digest_b1, &data_b1).unwrap();
+        assert_eq!(chunks_b1.len(), 10);
+
+        let (up_tx_b1, up_rx_b1) = mpsc::channel::<BlobChunk>(16);
+        up_tx_b1.send(chunks_b1[0].clone()).await.unwrap();
+        let mut ack_stream_b1 = cas
+            .upload_blob_live(ReceiverStream::new(up_rx_b1))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack_reg_b1 = tokio::time::timeout(Duration::from_secs(2), ack_stream_b1.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_reg_b1.stage, UploadBlobLiveStage::Registered as i32);
+
+        let entry_b1 = coord
+            .state
+            .live_uploads
+            .get(&digest_b1)
+            .expect("live entry registered");
+        // Upload chunks 1..9 (total 9 MiB > 8 MiB ring) while gating chunk 9.
+        for chunk in chunks_b1.iter().take(9).skip(1) {
+            up_tx_b1.send(chunk.clone()).await.unwrap();
+        }
+        loop {
+            let notified = entry_b1.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let LiveReadStep::FailoverToDisk {
+                written_bytes,
+                terminal,
+            } = entry_b1.poll_chunk_or_state(0, false, false)
+                && written_bytes == (9 * CHUNK_SIZE_BYTES) as u64
+            {
+                assert!(terminal.is_none());
+                break;
+            }
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("wait for 9 MiB ring eviction");
+        }
+
+        // Start DownloadBlob after eviction: must open tmp_path and read [0..9 MiB] while live.
+        let mut dl_b1 = cas
+            .download_blob(DownloadBlobRequest {
+                digest: digest_b1.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_b1 = Vec::with_capacity(data_b1.len());
+        while got_b1.len() < 9 * CHUNK_SIZE_BYTES {
+            let c = tokio::time::timeout(Duration::from_secs(2), dl_b1.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("expected failover chunk before commit");
+            got_b1.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_b1.len(), 9 * CHUNK_SIZE_BYTES);
+
+        // Now release chunk 9 so upload commits while reader finishes over the open fd.
+        up_tx_b1.send(chunks_b1[9].clone()).await.unwrap();
+        drop(up_tx_b1);
+        let ack_comm_b1 = tokio::time::timeout(Duration::from_secs(2), ack_stream_b1.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_comm_b1.stage, UploadBlobLiveStage::Committed as i32);
+
+        while let Some(c) = tokio::time::timeout(Duration::from_secs(2), dl_b1.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            got_b1.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_b1, data_b1);
+        assert_eq!(blake3::hash(&got_b1).to_hex().as_str(), digest_b1);
+
+        // --- Test B2: Deterministic ENOENT committed-CAS fallback ---
+        let data_b2 = make_incompressible_bytes(10 * CHUNK_SIZE_BYTES, 0x9999_aaaa_bbbb_cccc);
+        let digest_b2 = blake3::hash(&data_b2).to_hex().to_string();
+        let chunks_b2 = encode_blob_chunks(&digest_b2, &data_b2).unwrap();
+        let (up_tx_b2, up_rx_b2) = mpsc::channel::<BlobChunk>(16);
+        up_tx_b2.send(chunks_b2[0].clone()).await.unwrap();
+        let mut ack_stream_b2 = cas
+            .upload_blob_live(ReceiverStream::new(up_rx_b2))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack_reg_b2 = tokio::time::timeout(Duration::from_secs(2), ack_stream_b2.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_reg_b2.stage, UploadBlobLiveStage::Registered as i32);
+        let entry_b2 = coord
+            .state
+            .live_uploads
+            .get(&digest_b2)
+            .expect("live entry b2 registered");
+        for chunk in chunks_b2.iter().take(9).skip(1) {
+            up_tx_b2.send(chunk.clone()).await.unwrap();
+        }
+        loop {
+            let notified = entry_b2.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let LiveReadStep::FailoverToDisk { written_bytes, .. } =
+                entry_b2.poll_chunk_or_state(0, false, false)
+                && written_bytes == (9 * CHUNK_SIZE_BYTES) as u64
+            {
+                break;
+            }
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("wait for b2 ring eviction");
+        }
+        // Release chunk 9 and wait for COMMITTED before any reader opens tmp_path.
+        up_tx_b2.send(chunks_b2[9].clone()).await.unwrap();
+        drop(up_tx_b2);
+        let ack_comm_b2 = tokio::time::timeout(Duration::from_secs(2), ack_stream_b2.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_comm_b2.stage, UploadBlobLiveStage::Committed as i32);
+        assert!(
+            !entry_b2.tmp_path.exists(),
+            "tmp_path must be removed after commit"
+        );
+
+        let (b2_tx, mut b2_rx) = mpsc::channel::<Result<BlobChunk, Status>>(16);
+        let state_b2 = Arc::clone(&coord.state);
+        let digest_b2_c = digest_b2.clone();
+        let b2_task = tokio::spawn(async move {
+            stream_blob_source(
+                &state_b2,
+                digest_b2_c,
+                BlobStreamSource::Live(entry_b2),
+                BlobChunkSink::Single(&b2_tx),
+            )
+            .await
+        });
+        let mut got_b2 = Vec::with_capacity(data_b2.len());
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(2), b2_rx.recv())
+            .await
+            .unwrap()
+        {
+            let c = item.unwrap();
+            got_b2.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert!(b2_task.await.unwrap().unwrap());
+        assert_eq!(got_b2, data_b2);
+        assert_eq!(blake3::hash(&got_b2).to_hex().as_str(), digest_b2);
+
+        // --- Test C: Mid-stream abort + Status::data_loss sanitization ---
+        let data_c = make_incompressible_bytes(2 * CHUNK_SIZE_BYTES, 0x1234_5678_9abc_def0);
+        let digest_c = blake3::hash(&data_c).to_hex().to_string();
+        let chunks_c = encode_blob_chunks(&digest_c, &data_c).unwrap();
+        let (up_tx_c, up_rx_c) = mpsc::channel::<BlobChunk>(4);
+        up_tx_c.send(chunks_c[0].clone()).await.unwrap();
+        let mut ack_stream_c = cas
+            .upload_blob_live(ReceiverStream::new(up_rx_c))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack_reg_c = tokio::time::timeout(Duration::from_secs(2), ack_stream_c.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_reg_c.stage, UploadBlobLiveStage::Registered as i32);
+
+        let mut dl_c = cas
+            .download_blob(DownloadBlobRequest {
+                digest: digest_c.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let dl_c_first = tokio::time::timeout(Duration::from_secs(2), dl_c.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(dl_c_first.offset, 0);
+
+        // Drop uploader request stream prematurely after chunk 0 -> incomplete abort.
+        drop(up_tx_c);
+        let err_c = loop {
+            match tokio::time::timeout(Duration::from_secs(2), dl_c.message())
+                .await
+                .unwrap()
+            {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("aborted live upload must not end with clean EOF"),
+                Err(status) => break status,
+            }
+        };
+        assert_eq!(err_c.code(), Code::DataLoss);
+        assert_eq!(err_c.message(), format!("live upload aborted for {digest_c}"));
+        assert!(
+            coord
+                .state
+                .cas
+                .pin(&CasBlobKey::new(&digest_c, false), Duration::ZERO)
+                .is_err(),
+            "aborted blob must not exist in CAS"
+        );
+
+        // Direct sanitization check for all 4 is_transport_status substrings.
+        for raw_reason in [
+            "upstream connection reset by peer",
+            "h2 broken pipe on stream",
+            "tonic transport error: EOF",
+            "h2 protocol error: stream reset",
+        ] {
+            let status = live_abort_status(&digest_c, raw_reason);
+            assert_eq!(status.code(), Code::DataLoss);
+            let msg_lower = status.message().to_ascii_lowercase();
+            assert!(!msg_lower.contains("connection reset"));
+            assert!(!msg_lower.contains("broken pipe"));
+            assert!(!msg_lower.contains("transport error"));
+            assert!(!msg_lower.contains("h2 protocol error"));
+        }
+
+        // --- Test D: 0-byte live blob (committed and aborted) ---
+        let zero_chunk = encode_blob_chunks(EMPTY_BLAKE3_HEX, b"").unwrap().pop().unwrap();
+        let (up_tx_z1, up_rx_z1) = mpsc::channel::<BlobChunk>(2);
+        up_tx_z1.send(zero_chunk.clone()).await.unwrap();
+        let mut ack_stream_z1 = cas
+            .upload_blob_live(ReceiverStream::new(up_rx_z1))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack_reg_z1 = tokio::time::timeout(Duration::from_secs(2), ack_stream_z1.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_reg_z1.stage, UploadBlobLiveStage::Registered as i32);
+
+        let mut dl_z1 = cas
+            .download_blob(DownloadBlobRequest {
+                digest: EMPTY_BLAKE3_HEX.to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let z_c0 = tokio::time::timeout(Duration::from_secs(2), dl_z1.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(z_c0.raw_len, 0);
+        assert_eq!(z_c0.total_size, 0);
+        assert!(z_c0.zstd_data.is_empty());
+
+        // Commit 0-byte blob by closing request stream cleanly.
+        drop(up_tx_z1);
+        let ack_comm_z1 = tokio::time::timeout(Duration::from_secs(2), ack_stream_z1.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_comm_z1.stage, UploadBlobLiveStage::Committed as i32);
+        assert_eq!(ack_comm_z1.committed_bytes, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), dl_z1.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none(),
+            "0-byte live blob must deliver exactly 1 empty chunk then clean EOF"
+        );
+
+        // 0-byte live blob aborted before commit (on a fresh coordinator without 0-byte in CAS).
+        let coord_z2 = spawn_test_coordinator().await;
+        let mut cas_z2 = cas_client(coord_z2.channel.clone());
+        let (up_tx_z2, up_rx_z2) = mpsc::channel::<BlobChunk>(2);
+        up_tx_z2.send(zero_chunk).await.unwrap();
+        let mut ack_stream_z2 = cas_z2
+            .upload_blob_live(ReceiverStream::new(up_rx_z2))
+            .await
+            .unwrap()
+            .into_inner();
+        let ack_reg_z2 = tokio::time::timeout(Duration::from_secs(2), ack_stream_z2.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack_reg_z2.stage, UploadBlobLiveStage::Registered as i32);
+        let entry_z2 = coord_z2
+            .state
+            .live_uploads
+            .get(EMPTY_BLAKE3_HEX)
+            .expect("0-byte live entry");
+
+        let mut dl_z2 = cas_z2
+            .download_blob(DownloadBlobRequest {
+                digest: EMPTY_BLAKE3_HEX.to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let _ = tokio::time::timeout(Duration::from_secs(2), dl_z2.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // Abort via entry_z2 (or dropping ack_stream_z2) while downloader waits for commit.
+        entry_z2.mark_aborted(&coord_z2.state.live_uploads, "transport error".to_string());
+        let z2_err = tokio::time::timeout(Duration::from_secs(2), dl_z2.message())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(z2_err.code(), Code::DataLoss);
+        drop(up_tx_z2);
+
+        // --- Test E: Committed CAS first + verify_and_pin_outputs_or_live ---
+        let cas_bytes = b"committed cas wins over live".to_vec();
+        let cas_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &cas_bytes, Duration::from_secs(60))
+            .unwrap();
+        let shadow_chunk = encode_blob_chunks(&cas_digest, b"wrong live bytes")
+            .unwrap()
+            .pop()
+            .unwrap();
+        let _shadow_entry = coord.state.live_uploads.register(
+            cas_digest.clone(),
+            16,
+            PathBuf::from("/tmp/nonexistent-shadow.tmp"),
+            shadow_chunk,
+        );
+        match prepare_blob_stream_source(&coord.state, &cas_digest).unwrap() {
+            Some(BlobStreamSource::Hot(_)) | Some(BlobStreamSource::Disk { .. }) => {}
+            other => panic!(
+                "committed CAS must win over live entry, got {}",
+                match other {
+                    Some(BlobStreamSource::Live(_)) => "Live",
+                    None => "None",
+                    _ => "Other",
+                }
+            ),
+        }
+        let mut dl_shadow = cas
+            .download_blob(DownloadBlobRequest {
+                digest: cas_digest.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_shadow = Vec::new();
+        while let Some(c) = dl_shadow.message().await.unwrap() {
+            got_shadow.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_shadow, cas_bytes);
+
+        // verify_and_pin_outputs_or_live checks
+        let live_only_bytes = b"live-only output payload".to_vec();
+        let live_only_digest = blake3::hash(&live_only_bytes).to_hex().to_string();
+        let live_only_chunk = encode_blob_chunks(&live_only_digest, &live_only_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let live_only_entry = coord.state.live_uploads.register(
+            live_only_digest.clone(),
+            live_only_bytes.len() as u64,
+            PathBuf::from("/tmp/live-verify.tmp"),
+            live_only_chunk,
+        );
+        let live_out = OutputFile {
+            rel_path: "out.bin".to_string(),
+            digest: live_only_digest.clone(),
+            size_bytes: live_only_bytes.len() as u64,
+            is_executable: false,
+        };
+
+        // allow_live = false -> NotFound
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(&coord.state, std::slice::from_ref(&live_out), false),
+            Err(CasError::NotFound(_))
+        ));
+        // allow_live = true with matching size -> Ok
+        assert!(
+            verify_and_pin_outputs_or_live(&coord.state, std::slice::from_ref(&live_out), true)
+                .is_ok()
+        );
+        // allow_live = true with size mismatch -> NotFound
+        let mut bad_size_out = live_out.clone();
+        bad_size_out.size_bytes += 1;
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(&coord.state, &[bad_size_out], true),
+            Err(CasError::NotFound(_))
+        ));
+
+        // Concurrent commit transition: commit to CAS and mark_committed -> TOCTOU re-check passes.
+        coord
+            .state
+            .cas
+            .put_bytes(
+                Some(&live_only_digest),
+                false,
+                &live_only_bytes,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        live_only_entry.mark_committed(&coord.state.live_uploads);
+        assert!(coord.state.live_uploads.get(&live_only_digest).is_none());
+        let pins = verify_and_pin_outputs_or_live(&coord.state, &[live_out], true).unwrap();
+        assert_eq!(pins.len(), 1);
+
+        // Aborted live entry (never committed to CAS) -> NotFound.
+        let abort_bytes = b"aborted live output".to_vec();
+        let abort_digest = blake3::hash(&abort_bytes).to_hex().to_string();
+        let abort_chunk = encode_blob_chunks(&abort_digest, &abort_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let abort_entry = coord.state.live_uploads.register(
+            abort_digest.clone(),
+            abort_bytes.len() as u64,
+            PathBuf::from("/tmp/live-abort-verify.tmp"),
+            abort_chunk,
+        );
+        abort_entry.mark_aborted(&coord.state.live_uploads, "aborted".to_string());
+        let abort_out = OutputFile {
+            rel_path: "aborted.bin".to_string(),
+            digest: abort_digest,
+            size_bytes: abort_bytes.len() as u64,
+            is_executable: false,
+        };
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(&coord.state, &[abort_out], true),
+            Err(CasError::NotFound(_))
+        ));
     }
 }
