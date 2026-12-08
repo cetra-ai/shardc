@@ -33,12 +33,13 @@ use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
 use crate::client::trace::RemoteTraceStats;
 use crate::config::Config;
+use crate::direct_fetch::{current_unix_secs, validate_direct_cas_url};
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
     ActionResult, BatchDownloadBlobsRequest, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus,
-    CratesIoHint, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
+    CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
     HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind,
     MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
@@ -1156,6 +1157,76 @@ impl CasChannelPool {
     }
 }
 
+const MAX_DIRECT_CAS_CACHED_CHANNELS: usize = 64;
+
+#[derive(Clone)]
+struct DirectCasPool {
+    enabled: bool,
+    connect_timeout: Duration,
+    channels: Arc<Mutex<HashMap<String, CasServiceClient<Channel>>>>,
+}
+
+impl DirectCasPool {
+    fn new(enabled: bool, connect_timeout_ms: u64) -> Self {
+        Self {
+            enabled,
+            connect_timeout: Duration::from_millis(connect_timeout_ms.clamp(10, 5000)),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[cfg(test)]
+    fn disabled() -> Self {
+        Self::new(
+            false,
+            crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
+        )
+    }
+
+    async fn get_or_connect(
+        &self,
+        canonical_url: &str,
+    ) -> anyhow::Result<CasServiceClient<Channel>> {
+        anyhow::ensure!(self.enabled, "direct worker CAS fetch is disabled");
+        {
+            let guard = self.channels.lock().await;
+            if let Some(client) = guard.get(canonical_url) {
+                return Ok(client.clone());
+            }
+        }
+
+        let endpoint = Endpoint::from_shared(canonical_url.to_string())?
+            .connect_timeout(self.connect_timeout)
+            .tcp_nodelay(true)
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES);
+        let channel = tokio::time::timeout(self.connect_timeout, endpoint.connect())
+            .await
+            .with_context(|| format!("direct worker CAS connect timed out for {canonical_url}"))?
+            .with_context(|| {
+                format!("failed to connect to direct worker CAS at {canonical_url}")
+            })?;
+        let client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let mut guard = self.channels.lock().await;
+        if let Some(existing) = guard.get(canonical_url) {
+            return Ok(existing.clone());
+        }
+        if guard.len() >= MAX_DIRECT_CAS_CACHED_CHANNELS {
+            guard.clear();
+        }
+        guard.insert(canonical_url.to_string(), client.clone());
+        Ok(client)
+    }
+
+    async fn evict(&self, canonical_url: &str) {
+        let mut guard = self.channels.lock().await;
+        guard.remove(canonical_url);
+    }
+}
+
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -1288,6 +1359,7 @@ struct DaemonState {
     channels: Mutex<HashMap<String, (u64, Channel)>>,
     cas_channels: Mutex<HashMap<String, Arc<CasChannelPool>>>,
     cas_pool_size: usize,
+    direct_cas_pool: DirectCasPool,
     control_channels: Mutex<HashMap<String, (u64, Channel)>>,
     next_channel_gen: AtomicU64,
     active_conns: AtomicUsize,
@@ -2199,6 +2271,10 @@ pub async fn run_daemon_with_shutdown(
         channels: Mutex::new(HashMap::new()),
         cas_channels: Mutex::new(HashMap::new()),
         cas_pool_size: config.client.cas_pool_size,
+        direct_cas_pool: DirectCasPool::new(
+            config.client.direct_fetch,
+            config.client.direct_fetch_connect_timeout_ms,
+        ),
         control_channels: Mutex::new(HashMap::new()),
         next_channel_gen: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
@@ -3699,6 +3775,7 @@ async fn execute_remote_pipeline(
                             preloaded,
                             req.omit_output_blobs,
                             staging_target,
+                            None,
                         )
                         .await;
                         stats.download_ms = stats
@@ -4153,6 +4230,17 @@ async fn execute_remote_pipeline(
                         for (digest, data) in pipelined_blobs {
                             preloaded.entry(digest).or_insert(data);
                         }
+                        let direct_hints = if state.direct_cas_pool.enabled {
+                            build_validated_direct_hints(&ev.direct_blob_hints)
+                        } else {
+                            HashMap::new()
+                        };
+                        let direct_fetch =
+                            if state.direct_cas_pool.enabled && !direct_hints.is_empty() {
+                                Some((&state.direct_cas_pool, direct_hints))
+                            } else {
+                                None
+                            };
                         let dl_started = Instant::now();
                         let dl_res = download_outputs_for_pipeline(
                             &cas_pool,
@@ -4160,6 +4248,7 @@ async fn execute_remote_pipeline(
                             preloaded,
                             req.omit_output_blobs,
                             staging_target,
+                            direct_fetch,
                         )
                         .await;
                         stats.download_ms = stats
@@ -4641,6 +4730,7 @@ async fn run_execute_shards_uds(
                         },
                         preloaded,
                         false,
+                        None,
                     )
                     .await;
                     stats.download_ms = stats
@@ -5225,11 +5315,86 @@ async fn upload_missing_blobs_from_paths(
     Ok(0)
 }
 
+type DirectBlobHintMap = HashMap<String, (String, String)>;
+
+fn build_validated_direct_hints(hints: &[DirectBlobHint]) -> DirectBlobHintMap {
+    let mut map = HashMap::new();
+    if hints.is_empty() {
+        return map;
+    }
+    let now = current_unix_secs();
+    for hint in hints {
+        if hint.digest.is_empty() || hint.token.is_empty() || hint.expires_at_unix_secs < now {
+            continue;
+        }
+        if CasStore::validate_digest(&hint.digest).is_err() {
+            continue;
+        }
+        match validate_direct_cas_url(&hint.url) {
+            Ok(canonical_url) => {
+                map.entry(hint.digest.clone())
+                    .or_insert((canonical_url, hint.token.clone()));
+            }
+            Err(err) => {
+                tracing::debug!(
+                    digest = %hint.digest,
+                    url = %hint.url,
+                    error = %err,
+                    "ignoring invalid direct blob hint URL"
+                );
+            }
+        }
+    }
+    map
+}
+
+async fn fetch_with_direct_fallback<T, F, Fut, G, GFut>(
+    digest: &str,
+    direct_attempt: Option<(DirectCasPool, (String, String))>,
+    direct_fn: F,
+    coord_fn: G,
+) -> Result<T, OutputDownloadError>
+where
+    F: FnOnce(CasServiceClient<Channel>, String, Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<T, OutputDownloadError>>,
+    G: FnOnce() -> GFut,
+    GFut: std::future::Future<Output = Result<T, OutputDownloadError>>,
+{
+    if let Some((direct_pool, (canonical_url, token))) = direct_attempt {
+        let header_timeout = direct_pool.connect_timeout.max(Duration::from_secs(1));
+        match direct_pool.get_or_connect(&canonical_url).await {
+            Ok(direct_client) => match direct_fn(direct_client, token, header_timeout).await {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    tracing::debug!(
+                        %digest,
+                        url = %canonical_url,
+                        error = ?err,
+                        "direct worker fetch failed; falling back to coordinator CAS"
+                    );
+                    direct_pool.evict(&canonical_url).await;
+                }
+            },
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    url = %canonical_url,
+                    error = ?err,
+                    "direct worker fetch failed; falling back to coordinator CAS"
+                );
+                direct_pool.evict(&canonical_url).await;
+            }
+        }
+    }
+    coord_fn().await
+}
+
 async fn download_action_outputs(
     cas_pool: &CasChannelPool,
     result: &ActionResult,
     mut preloaded: HashMap<String, Vec<u8>>,
     omit_stub_eligible: bool,
+    direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
 ) -> Result<(HashMap<String, Vec<u8>>, u64), OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
@@ -5256,6 +5421,11 @@ async fn download_action_outputs(
         expected_sizes.insert(output.digest.clone(), output.size_bytes);
         unique_outputs.push((output.digest.clone(), output.size_bytes));
     }
+
+    let (direct_pool_opt, mut direct_hints) = match direct_fetch {
+        Some((pool, hints)) if pool.enabled && !hints.is_empty() => (Some(pool.clone()), hints),
+        _ => (None, HashMap::new()),
+    };
 
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::with_capacity(unique_outputs.len());
     let mut join_set: JoinSet<Result<(String, Vec<u8>), OutputDownloadError>> = JoinSet::new();
@@ -5285,8 +5455,29 @@ async fn download_action_outputs(
             output_blobs.insert(d, data);
         }
         let client = cas_pool.next_client();
+        let direct_attempt = direct_pool_opt
+            .as_ref()
+            .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
         join_set.spawn(async move {
-            let data = download_verified_blob(&client, &digest, expected_size).await?;
+            let data = fetch_with_direct_fallback(
+                &digest,
+                direct_attempt,
+                |direct_client, token, header_timeout| {
+                    let digest = &digest;
+                    async move {
+                        download_verified_blob_with_options(
+                            &direct_client,
+                            digest,
+                            expected_size,
+                            Some(&token),
+                            Some(header_timeout),
+                        )
+                        .await
+                    }
+                },
+                || download_verified_blob(&client, &digest, expected_size),
+            )
+            .await?;
             Ok((digest, data))
         });
     }
@@ -5300,29 +5491,63 @@ async fn download_action_outputs(
     Ok((output_blobs, bwob_bytes_avoided))
 }
 
+async fn open_download_blob_stream(
+    cas_client: &CasServiceClient<Channel>,
+    digest: &str,
+    bearer_token: Option<&str>,
+    header_timeout: Option<Duration>,
+) -> Result<tonic::Streaming<BlobChunk>, OutputDownloadError> {
+    CasStore::validate_digest(digest).map_err(|e| OutputDownloadError::Other(e.into()))?;
+
+    let mut req = tonic::Request::new(DownloadBlobRequest {
+        digest: digest.to_string(),
+    });
+    if let Some(tok) = bearer_token {
+        let val = tonic::metadata::MetadataValue::try_from(format!("Bearer {tok}")).map_err(
+            |e| OutputDownloadError::Other(anyhow::anyhow!("invalid direct-fetch bearer token: {e}")),
+        )?;
+        req.metadata_mut().insert("authorization", val);
+    }
+
+    let mut client = cas_client.clone();
+    let rpc_res = match header_timeout {
+        Some(t) => tokio::time::timeout(t, client.download_blob(req))
+            .await
+            .map_err(|_| {
+                OutputDownloadError::Transport(tonic::Status::deadline_exceeded(format!(
+                    "DownloadBlob response headers timed out for {digest}"
+                )))
+            })?,
+        None => client.download_blob(req).await,
+    };
+
+    match rpc_res {
+        Ok(resp) => Ok(resp.into_inner()),
+        Err(status) if status.code() == Code::NotFound => {
+            Err(OutputDownloadError::NotFound(digest.to_string()))
+        }
+        Err(status) if is_transport_status(&status) => Err(OutputDownloadError::Transport(status)),
+        Err(status) => Err(OutputDownloadError::Other(status.into())),
+    }
+}
+
 async fn download_verified_blob(
     cas_client: &CasServiceClient<Channel>,
     digest: &str,
     expected_size: u64,
 ) -> Result<Vec<u8>, OutputDownloadError> {
-    CasStore::validate_digest(digest).map_err(|e| OutputDownloadError::Other(e.into()))?;
+    download_verified_blob_with_options(cas_client, digest, expected_size, None, None).await
+}
 
-    let mut client = cas_client.clone();
-    let mut stream = match client
-        .download_blob(DownloadBlobRequest {
-            digest: digest.to_string(),
-        })
-        .await
-    {
-        Ok(resp) => resp.into_inner(),
-        Err(status) if status.code() == Code::NotFound => {
-            return Err(OutputDownloadError::NotFound(digest.to_string()));
-        }
-        Err(status) if is_transport_status(&status) => {
-            return Err(OutputDownloadError::Transport(status));
-        }
-        Err(status) => return Err(OutputDownloadError::Other(status.into())),
-    };
+async fn download_verified_blob_with_options(
+    cas_client: &CasServiceClient<Channel>,
+    digest: &str,
+    expected_size: u64,
+    bearer_token: Option<&str>,
+    header_timeout: Option<Duration>,
+) -> Result<Vec<u8>, OutputDownloadError> {
+    let mut stream =
+        open_download_blob_stream(cas_client, digest, bearer_token, header_timeout).await?;
 
     let initial_cap = usize::try_from(expected_size)
         .unwrap_or(usize::MAX)
@@ -5552,24 +5777,29 @@ async fn download_verified_blob_to_file(
     staging_dir: &Path,
     tracker: Option<&SharedStagedTracker>,
 ) -> Result<PathBuf, OutputDownloadError> {
-    CasStore::validate_digest(digest).map_err(|e| OutputDownloadError::Other(e.into()))?;
+    download_verified_blob_to_file_with_options(
+        cas_client,
+        digest,
+        expected_size,
+        staging_dir,
+        tracker,
+        None,
+        None,
+    )
+    .await
+}
 
-    let mut client = cas_client.clone();
-    let mut stream = match client
-        .download_blob(DownloadBlobRequest {
-            digest: digest.to_string(),
-        })
-        .await
-    {
-        Ok(resp) => resp.into_inner(),
-        Err(status) if status.code() == Code::NotFound => {
-            return Err(OutputDownloadError::NotFound(digest.to_string()));
-        }
-        Err(status) if is_transport_status(&status) => {
-            return Err(OutputDownloadError::Transport(status));
-        }
-        Err(status) => return Err(OutputDownloadError::Other(status.into())),
-    };
+async fn download_verified_blob_to_file_with_options(
+    cas_client: &CasServiceClient<Channel>,
+    digest: &str,
+    expected_size: u64,
+    staging_dir: &Path,
+    tracker: Option<&SharedStagedTracker>,
+    bearer_token: Option<&str>,
+    header_timeout: Option<Duration>,
+) -> Result<PathBuf, OutputDownloadError> {
+    let mut stream =
+        open_download_blob_stream(cas_client, digest, bearer_token, header_timeout).await?;
 
     let (msg_tx, writer_handle) = spawn_staging_file_writer(
         staging_dir.to_path_buf(),
@@ -5740,6 +5970,7 @@ async fn download_outputs_for_pipeline(
     preloaded: HashMap<String, Vec<u8>>,
     omit_stub_eligible: bool,
     staging_target: Option<(&Path, &SharedStagedTracker)>,
+    direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     if let Some((staging_dir, tracker)) = staging_target {
         download_action_outputs_staged(
@@ -5749,11 +5980,18 @@ async fn download_outputs_for_pipeline(
             omit_stub_eligible,
             staging_dir,
             tracker,
+            direct_fetch,
         )
         .await
     } else {
-        let (output_blobs, bwob_bytes_avoided) =
-            download_action_outputs(cas_pool, result, preloaded, omit_stub_eligible).await?;
+        let (output_blobs, bwob_bytes_avoided) = download_action_outputs(
+            cas_pool,
+            result,
+            preloaded,
+            omit_stub_eligible,
+            direct_fetch,
+        )
+        .await?;
         let bytes_downloaded = output_blobs.values().map(|v| v.len() as u64).sum();
         Ok(DownloadedActionOutputs {
             output_blobs,
@@ -5771,6 +6009,7 @@ async fn download_action_outputs_staged(
     omit_stub_eligible: bool,
     staging_dir: &Path,
     tracker: &SharedStagedTracker,
+    direct_fetch: Option<(&DirectCasPool, DirectBlobHintMap)>,
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
@@ -5797,6 +6036,11 @@ async fn download_action_outputs_staged(
         expected_sizes.insert(output.digest.clone(), output.size_bytes);
         unique_outputs.push((output.digest.clone(), output.size_bytes));
     }
+
+    let (direct_pool_opt, mut direct_hints) = match direct_fetch {
+        Some((pool, hints)) if pool.enabled && !hints.is_empty() => (Some(pool.clone()), hints),
+        _ => (None, HashMap::new()),
+    };
 
     let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
     let mut staged_output_files: HashMap<String, PathBuf> =
@@ -5834,10 +6078,33 @@ async fn download_action_outputs_staged(
         let client = cas_pool.next_client();
         let dir = staging_dir.to_path_buf();
         let tr = tracker.clone();
+        let direct_attempt = direct_pool_opt
+            .as_ref()
+            .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
         join_set.spawn(async move {
-            let path =
-                download_verified_blob_to_file(&client, &digest, expected_size, &dir, Some(&tr))
-                    .await?;
+            let path = fetch_with_direct_fallback(
+                &digest,
+                direct_attempt,
+                |direct_client, token, header_timeout| {
+                    let digest = &digest;
+                    let dir = &dir;
+                    let tr = &tr;
+                    async move {
+                        download_verified_blob_to_file_with_options(
+                            &direct_client,
+                            digest,
+                            expected_size,
+                            dir,
+                            Some(tr),
+                            Some(&token),
+                            Some(header_timeout),
+                        )
+                        .await
+                    }
+                },
+                || download_verified_blob_to_file(&client, &digest, expected_size, &dir, Some(&tr)),
+            )
+            .await?;
             Ok((digest, expected_size, path))
         });
     }
@@ -6393,6 +6660,8 @@ impl DaemonClient {
         let data_dir = config.data_dir.clone();
         let max_local_jobs = config.client.max_local_jobs;
         let cas_pool_size = config.client.cas_pool_size;
+        let direct_fetch = config.client.direct_fetch;
+        let direct_fetch_connect_timeout_ms = config.client.direct_fetch_connect_timeout_ms;
 
         Self::connect_or_spawn_with(socket_path, move |sock| async move {
             let exe = std::env::current_exe().context("failed to locate current executable")?;
@@ -6415,6 +6684,11 @@ impl DaemonClient {
                 cmd.env("MANY_RUSTS_MAX_LOCAL_JOBS", mj.to_string());
             }
             cmd.env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", cas_pool_size.to_string());
+            cmd.env("MANY_RUSTS_CLIENT_DIRECT_FETCH", direct_fetch.to_string());
+            cmd.env(
+                "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS",
+                direct_fetch_connect_timeout_ms.to_string(),
+            );
             // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon into
             // its own session so terminal signals sent to a foreground job do not kill it.
             unsafe {
@@ -7735,7 +8009,7 @@ esac
             linked_glibc: None,
         };
         let (downloaded, bwob_avoided) =
-            download_action_outputs(&cas_pool, &result, HashMap::new(), false)
+            download_action_outputs(&cas_pool, &result, HashMap::new(), false, None)
                 .await
                 .map_err(|e| match e {
                     OutputDownloadError::NotFound(d) => anyhow::anyhow!("not found: {d}"),
@@ -7760,6 +8034,7 @@ esac
             },
             HashMap::new(),
             false,
+            None,
         )
         .await;
         assert!(matches!(bad_size_res, Err(OutputDownloadError::Other(_))));
@@ -7782,6 +8057,7 @@ esac
             },
             HashMap::new(),
             false,
+            None,
         )
         .await;
         assert!(matches!(not_found_res, Err(OutputDownloadError::NotFound(d)) if d == missing_digest));
@@ -7801,6 +8077,7 @@ esac
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+            direct_cas_pool: DirectCasPool::disabled(),
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -7892,6 +8169,7 @@ esac
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+            direct_cas_pool: DirectCasPool::disabled(),
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -8057,6 +8335,7 @@ esac
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+            direct_cas_pool: DirectCasPool::disabled(),
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -8863,6 +9142,7 @@ esac
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+            direct_cas_pool: DirectCasPool::disabled(),
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -16654,5 +16934,561 @@ esac
         assert_no_staging_files(&staging_dir);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_direct_fetch_uses_worker_hint_and_falls_back_on_error_without_evicting_coord_pool()
+    {
+        use crate::direct_fetch::{mint_direct_fetch_token, verify_direct_fetch_token};
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, FindMissingBlobsResponse, GetActionResultResponse,
+            InputFile, OutputFile, ReleaseSessionLeaseResponse, RenewSessionLeaseResponse,
+            UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct CountingMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            downloads: Arc<AtomicUsize>,
+            required_secret: Option<[u8; 32]>,
+            worker_id: String,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for CountingMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream =
+                ReceiverStream<Result<crate::proto::UploadBlobLiveAck, tonic::Status>>;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                self.downloads.fetch_add(1, Ordering::SeqCst);
+                let auth_header = request
+                    .metadata()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let digest = request.into_inner().digest;
+
+                if let Some(secret) = self.required_secret {
+                    let Some(token) = auth_header
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                    else {
+                        return Err(tonic::Status::unauthenticated("missing bearer token"));
+                    };
+                    if !verify_direct_fetch_token(
+                        &secret,
+                        &self.worker_id,
+                        &digest,
+                        token,
+                        current_unix_secs(),
+                    ) {
+                        return Err(tonic::Status::unauthenticated("invalid or expired token"));
+                    }
+                }
+
+                let Some(data) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, data).unwrap();
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        struct ScriptedHintExec {
+            result: ActionResult,
+            hints_queue: Arc<std::sync::Mutex<VecDeque<Vec<DirectBlobHint>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for ScriptedHintExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                let hints = self
+                    .hints_queue
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_default();
+                let res = self.result.clone();
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::AcceptedJobId(
+                                "job-direct-1".to_string(),
+                            )),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 0,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
+                        }))
+                        .await;
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(res)),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 15,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 1.0,
+                            direct_blob_hints: hints,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_bytes = b"fn main() {}".to_vec();
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+        let src_path = dir.path().join("lib.rs");
+        std::fs::write(&src_path, &src_bytes).unwrap();
+
+        let out_bytes: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let out_digest = blake3::hash(&out_bytes).to_hex().to_string();
+
+        let mut blobs = HashMap::new();
+        blobs.insert(out_digest.clone(), out_bytes.clone());
+        let blobs = Arc::new(blobs);
+
+        let coord_downloads = Arc::new(AtomicUsize::new(0));
+        let worker_downloads = Arc::new(AtomicUsize::new(0));
+        let worker_secret = [0x42u8; 32];
+        let worker_id = "worker-lan-1";
+
+        let action_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "out/libdemo.rlib".to_string(),
+                digest: out_digest.clone(),
+                size_bytes: out_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+        };
+
+        let hints_queue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+
+        let coord_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", coord_listener.local_addr().unwrap());
+        let coord_incoming = TcpIncoming::from(coord_listener).with_nodelay(Some(true));
+        let coord_cas = CountingMockCas {
+            blobs: Arc::clone(&blobs),
+            downloads: Arc::clone(&coord_downloads),
+            required_secret: None,
+            worker_id: String::new(),
+        };
+        let coord_exec = ScriptedHintExec {
+            result: action_result,
+            hints_queue: Arc::clone(&hints_queue),
+        };
+        let coord_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(coord_cas))
+                .add_service(ExecutionServiceServer::new(coord_exec))
+                .serve_with_incoming(coord_incoming)
+                .await
+                .unwrap();
+        });
+
+        let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let worker_url = format!("http://{}", worker_listener.local_addr().unwrap());
+        let worker_incoming = TcpIncoming::from(worker_listener).with_nodelay(Some(true));
+        let worker_cas = CountingMockCas {
+            blobs: Arc::clone(&blobs),
+            downloads: Arc::clone(&worker_downloads),
+            required_secret: Some(worker_secret),
+            worker_id: worker_id.to_string(),
+        };
+        let worker_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(worker_cas))
+                .serve_with_incoming(worker_incoming)
+                .await
+                .unwrap();
+        });
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().direct_cas_pool = DirectCasPool::new(true, 150);
+
+        let initial_pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        let initial_pool_gen = initial_pool.channel_gen;
+
+        let mut req = make_client_test_request("1.88.0", false);
+        req.no_cache = true;
+        req.input_manifest = vec![InputFile {
+            canonical_path: "src/lib.rs".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: src_digest.clone(),
+            symlink_target: String::new(),
+        }];
+        let mut input_paths = HashMap::new();
+        input_paths.insert(src_digest, src_path);
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+        let action_key = compute_action_key(&req);
+
+        let now = current_unix_secs();
+        let valid_exp = now + 120;
+        let valid_token = mint_direct_fetch_token(&worker_secret, worker_id, &out_digest, valid_exp);
+
+        // Queue hints for:
+        // 1. Valid hint (buffered)
+        // 2. Valid hint (staged)
+        // 3. Bad token (worker rejects Unauthenticated -> fallback to Coordinator CAS)
+        // 4. Unreachable closed port (fast timeout -> fallback to Coordinator CAS, staged)
+        // 5. SSRF-invalid URL (ignored locally -> 0 worker dials -> Coordinator CAS)
+        // 6. Expired hint timestamp (ignored locally -> 0 worker dials -> Coordinator CAS)
+        {
+            let mut q = hints_queue.lock().unwrap();
+            q.push_back(vec![DirectBlobHint {
+                digest: out_digest.clone(),
+                url: format!("{worker_url}/"),
+                token: valid_token.clone(),
+                expires_at_unix_secs: valid_exp,
+            }]);
+            q.push_back(vec![DirectBlobHint {
+                digest: out_digest.clone(),
+                url: worker_url.clone(),
+                token: valid_token.clone(),
+                expires_at_unix_secs: valid_exp,
+            }]);
+            q.push_back(vec![DirectBlobHint {
+                digest: out_digest.clone(),
+                url: worker_url.clone(),
+                token: format!("{valid_exp}.{}", "0".repeat(64)),
+                expires_at_unix_secs: valid_exp,
+            }]);
+            q.push_back(vec![DirectBlobHint {
+                digest: out_digest.clone(),
+                url: closed_url,
+                token: valid_token.clone(),
+                expires_at_unix_secs: valid_exp,
+            }]);
+            q.push_back(vec![DirectBlobHint {
+                digest: out_digest.clone(),
+                url: "http://user:pass@127.0.0.1:9999".to_string(),
+                token: valid_token.clone(),
+                expires_at_unix_secs: valid_exp,
+            }]);
+            q.push_back(vec![DirectBlobHint {
+                digest: out_digest.clone(),
+                url: worker_url.clone(),
+                token: valid_token,
+                expires_at_unix_secs: now.saturating_sub(1),
+            }]);
+        }
+
+        // (a1) Valid hint in buffered mode -> fetched from worker, 0 Coordinator DownloadBlob calls.
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req.clone(),
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed { output_blobs, .. } => {
+                assert_eq!(output_blobs.get(&out_digest), Some(&out_bytes));
+            }
+            other => panic!("expected Completed on buffered direct fetch, got {other:?}"),
+        }
+        assert_eq!(worker_downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(coord_downloads.load(Ordering::SeqCst), 0);
+        assert!(
+            state
+                .direct_cas_pool
+                .channels
+                .lock()
+                .await
+                .contains_key(&worker_url)
+        );
+
+        // (a2) Valid hint in staged mode -> fetched from worker via cached channel, 0 Coordinator calls.
+        let staging_dir = dir.path().join("staging");
+        let tracker = SharedStagedTracker::new();
+        let _staged_guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req.clone(),
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            Some((&staging_dir, &tracker)),
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed {
+                staged_output_files,
+                ..
+            } => {
+                let staged_path = staged_output_files.get(&out_digest).unwrap();
+                assert_eq!(std::fs::read(staged_path).unwrap(), out_bytes);
+            }
+            other => panic!("expected Completed on staged direct fetch, got {other:?}"),
+        }
+        assert_eq!(worker_downloads.load(Ordering::SeqCst), 2);
+        assert_eq!(coord_downloads.load(Ordering::SeqCst), 0);
+
+        // (b1) Bad token -> worker rejects Unauthenticated, channel evicted, falls back to Coordinator CAS
+        //      without evicting Coordinator's cas_pool.
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req.clone(),
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed { output_blobs, .. } => {
+                assert_eq!(output_blobs.get(&out_digest), Some(&out_bytes));
+            }
+            other => panic!("expected Completed on bad-token fallback, got {other:?}"),
+        }
+        assert_eq!(worker_downloads.load(Ordering::SeqCst), 3);
+        assert_eq!(coord_downloads.load(Ordering::SeqCst), 1);
+        assert!(
+            !state
+                .direct_cas_pool
+                .channels
+                .lock()
+                .await
+                .contains_key(&worker_url),
+            "failing direct worker channel must be evicted"
+        );
+        assert_eq!(
+            state
+                .get_or_connect_cas_pool(&coord_url)
+                .await
+                .unwrap()
+                .channel_gen,
+            initial_pool_gen,
+            "Coordinator CAS pool must NOT be evicted on direct fetch fallback"
+        );
+
+        // (b2) Unreachable port in staged mode -> fast fallback to Coordinator CAS, Coordinator pool intact.
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req.clone(),
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            Some((&staging_dir, &tracker)),
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed {
+                staged_output_files,
+                ..
+            } => {
+                let staged_path = staged_output_files.get(&out_digest).unwrap();
+                assert_eq!(std::fs::read(staged_path).unwrap(), out_bytes);
+            }
+            other => panic!("expected Completed on unreachable-port fallback, got {other:?}"),
+        }
+        assert_eq!(worker_downloads.load(Ordering::SeqCst), 3);
+        assert_eq!(coord_downloads.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            state
+                .get_or_connect_cas_pool(&coord_url)
+                .await
+                .unwrap()
+                .channel_gen,
+            initial_pool_gen
+        );
+
+        // (c1) SSRF-invalid hint URL is ignored locally -> 0 worker requests, Coordinator CAS used.
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req.clone(),
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed { output_blobs, .. } => {
+                assert_eq!(output_blobs.get(&out_digest), Some(&out_bytes));
+            }
+            other => panic!("expected Completed on SSRF-invalid hint fallback, got {other:?}"),
+        }
+        assert_eq!(worker_downloads.load(Ordering::SeqCst), 3);
+        assert_eq!(coord_downloads.load(Ordering::SeqCst), 3);
+
+        // (c2) Expired hint timestamp is ignored locally -> 0 worker requests, Coordinator CAS used.
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req,
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed { output_blobs, .. } => {
+                assert_eq!(output_blobs.get(&out_digest), Some(&out_bytes));
+            }
+            other => panic!("expected Completed on expired hint fallback, got {other:?}"),
+        }
+        assert_eq!(worker_downloads.load(Ordering::SeqCst), 3);
+        assert_eq!(coord_downloads.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            state
+                .get_or_connect_cas_pool(&coord_url)
+                .await
+                .unwrap()
+                .channel_gen,
+            initial_pool_gen
+        );
+
+        coord_task.abort();
+        worker_task.abort();
     }
 }
