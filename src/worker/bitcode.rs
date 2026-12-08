@@ -1,0 +1,1888 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::Context;
+use tempfile::{NamedTempFile, TempDir};
+
+pub const BITCODE_INLINE_MAX_COMPRESSED_BYTES: usize = 512 * 1024;
+pub const BITCODE_INLINE_MAX_RAW_BYTES: usize = 16 * 1024 * 1024;
+pub const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xc0, 0xde]; // "BC\xc0\xde"
+pub const BITCODE_ZSTD_LEVEL: i32 = 1;
+
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const EI_CLASS: usize = 4;
+const EI_DATA: usize = 5;
+const ELFCLASS32: u8 = 1;
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
+const SHT_PROGBITS: u32 = 1;
+const SHF_EXCLUDE: u64 = 0x8000_0000;
+const LLVM_LTO_NAME: &[u8] = b".llvm.lto";
+const LLVM_BC_PADDED: &[u8; 10] = b".llvmbc\0\0\0";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlvmLibProbe {
+    pub llvm_lib_path: PathBuf,
+    pub llvm_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitcodeCodeGenSpec {
+    /// "1", "2", "3", "s", or "z"
+    pub opt_level: String,
+    /// Empty string means target default CPU.
+    pub target_cpu: String,
+    /// Empty string means target default features (comma-separated if multiple `-C target-feature`).
+    pub target_features: String,
+    /// LLVMRelocMode: 0=Default, 1=Static, 2=PIC (Linux ELF default), 3=DynamicNoPic, 4=ROPI, 5=RWPI, 6=ROPI_RWPI
+    pub reloc_model: u32,
+    /// LLVMCodeModel: 0=Default, 2=Tiny, 3=Small, 4=Kernel, 5=Medium, 6=Large
+    pub code_model: u32,
+    /// When true, run `,embed-bitcode<thinlto>` and rewrite `.llvm.lto` -> `.llvmbc`.
+    pub embed_bitcode: bool,
+}
+
+impl Default for BitcodeCodeGenSpec {
+    fn default() -> Self {
+        Self {
+            opt_level: "2".to_string(),
+            target_cpu: String::new(),
+            target_features: String::new(),
+            reloc_model: 2, // PIC
+            code_model: 0,  // Default
+            embed_bitcode: true,
+        }
+    }
+}
+
+/// Returns true iff `bytes` begins with raw LLVM bitcode magic (`42 43 c0 de`).
+pub fn is_llvm_bitcode_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(&LLVM_BITCODE_MAGIC)
+}
+
+/// Compresses a non-empty `.bc` or `.o` payload at `BITCODE_ZSTD_LEVEL` (`1`).
+/// Rejects empty (`0`-byte) payloads with an error so `zstd_inline.is_empty()` unambiguously means "in CAS".
+/// Short-circuits `Ok(None)` when `raw.len() > BITCODE_INLINE_MAX_RAW_BYTES` before running zstd.
+/// Returns `Ok(Some(zstd_bytes))` iff `zstd_bytes.len() <= BITCODE_INLINE_MAX_COMPRESSED_BYTES`;
+/// otherwise `Ok(None)` (caller uses CAS).
+pub fn compress_bitcode_inline(raw: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    anyhow::ensure!(
+        !raw.is_empty(),
+        "cannot compress empty bitcode/object payload for inline transport"
+    );
+    if raw.len() > BITCODE_INLINE_MAX_RAW_BYTES {
+        return Ok(None);
+    }
+    let compressed = zstd::bulk::compress(raw, BITCODE_ZSTD_LEVEL)
+        .context("zstd compress failed for inline bitcode/object payload")?;
+    if compressed.len() <= BITCODE_INLINE_MAX_COMPRESSED_BYTES {
+        Ok(Some(compressed))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Decompresses an inline zstd-compressed `.bc` or `.o` payload (`0 < raw_len <= BITCODE_INLINE_MAX_RAW_BYTES`,
+/// `0 < zstd_data.len() <= BITCODE_INLINE_MAX_COMPRESSED_BYTES`) via `zstd::bulk::decompress`,
+/// verifying exact output length == `raw_len`.
+/// (Does NOT use `crate::cas::decompress_chunk`, which rejects payloads > 1 MiB `CHUNK_SIZE_BYTES`!)
+pub fn decompress_bitcode_inline(zstd_data: &[u8], raw_len: usize) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        raw_len > 0 && raw_len <= BITCODE_INLINE_MAX_RAW_BYTES,
+        "invalid inline bitcode raw_len {raw_len} (must be 1..={BITCODE_INLINE_MAX_RAW_BYTES})"
+    );
+    anyhow::ensure!(
+        !zstd_data.is_empty() && zstd_data.len() <= BITCODE_INLINE_MAX_COMPRESSED_BYTES,
+        "invalid inline bitcode compressed size {} (must be 1..={BITCODE_INLINE_MAX_COMPRESSED_BYTES})",
+        zstd_data.len()
+    );
+    let out = zstd::bulk::decompress(zstd_data, raw_len)
+        .context("zstd decompress failed for inline bitcode/object payload")?;
+    anyhow::ensure!(
+        out.len() == raw_len,
+        "decompressed inline payload length {} != expected {raw_len}",
+        out.len()
+    );
+    Ok(out)
+}
+
+/// Extracts and normalizes the canonical LLVM target arch from a Rust target triple.
+pub fn target_arch_from_triple(triple: &str) -> &str {
+    let arch = triple.split('-').next().unwrap_or(triple);
+    if arch.starts_with("x86_64") {
+        "x86_64"
+    } else if matches!(arch, "i386" | "i586" | "i686" | "x86") {
+        "x86"
+    } else if arch.starts_with("aarch64") {
+        "aarch64"
+    } else if arch.starts_with("arm") || arch.starts_with("thumb") {
+        "arm"
+    } else if arch.starts_with("riscv64") {
+        "riscv64"
+    } else if arch.starts_with("riscv32") {
+        "riscv32"
+    } else if arch.starts_with("wasm32") {
+        "wasm32"
+    } else if arch.starts_with("wasm64") {
+        "wasm64"
+    } else {
+        arch
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ElfEndian {
+    Little,
+    Big,
+}
+
+impl ElfEndian {
+    fn read_u16(self, data: &[u8], off: usize) -> anyhow::Result<u16> {
+        let slice = data
+            .get(off..off + 2)
+            .ok_or_else(|| anyhow::anyhow!("ELF truncated reading u16 at {off}"))?;
+        let arr: [u8; 2] = slice.try_into()?;
+        Ok(match self {
+            Self::Little => u16::from_le_bytes(arr),
+            Self::Big => u16::from_be_bytes(arr),
+        })
+    }
+
+    fn read_u32(self, data: &[u8], off: usize) -> anyhow::Result<u32> {
+        let slice = data
+            .get(off..off + 4)
+            .ok_or_else(|| anyhow::anyhow!("ELF truncated reading u32 at {off}"))?;
+        let arr: [u8; 4] = slice.try_into()?;
+        Ok(match self {
+            Self::Little => u32::from_le_bytes(arr),
+            Self::Big => u32::from_be_bytes(arr),
+        })
+    }
+
+    fn read_u64(self, data: &[u8], off: usize) -> anyhow::Result<u64> {
+        let slice = data
+            .get(off..off + 8)
+            .ok_or_else(|| anyhow::anyhow!("ELF truncated reading u64 at {off}"))?;
+        let arr: [u8; 8] = slice.try_into()?;
+        Ok(match self {
+            Self::Little => u64::from_le_bytes(arr),
+            Self::Big => u64::from_be_bytes(arr),
+        })
+    }
+
+    fn write_u32(self, data: &mut [u8], off: usize, val: u32) -> anyhow::Result<()> {
+        let slice = data
+            .get_mut(off..off + 4)
+            .ok_or_else(|| anyhow::anyhow!("ELF truncated writing u32 at {off}"))?;
+        let bytes = match self {
+            Self::Little => val.to_le_bytes(),
+            Self::Big => val.to_be_bytes(),
+        };
+        slice.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn write_u64(self, data: &mut [u8], off: usize, val: u64) -> anyhow::Result<()> {
+        let slice = data
+            .get_mut(off..off + 8)
+            .ok_or_else(|| anyhow::anyhow!("ELF truncated writing u64 at {off}"))?;
+        let bytes = match self {
+            Self::Little => val.to_le_bytes(),
+            Self::Big => val.to_be_bytes(),
+        };
+        slice.copy_from_slice(&bytes);
+        Ok(())
+    }
+}
+
+fn read_strtab_cstr_end(strtab: &[u8], name_off: usize) -> anyhow::Result<usize> {
+    let tail = strtab
+        .get(name_off..)
+        .ok_or_else(|| anyhow::anyhow!("ELF sh_name offset {name_off} out of .shstrtab bounds"))?;
+    let rel_nul = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| anyhow::anyhow!("unterminated ELF section name at offset {name_off}"))?;
+    Ok(name_off + rel_nul)
+}
+
+/// In-memory ELF64 / ELF32 section rewrite: finds `.llvm.lto` in `.shstrtab`, rewrites it in place
+/// to `.llvmbc`, and sets `sh_type = SHT_PROGBITS (1)`, `sh_flags |= SHF_EXCLUDE (0x8000_0000)`,
+/// `sh_addralign = 1`. Returns `Ok(true)` if rewritten, `Ok(false)` if `.llvm.lto` was absent.
+pub fn rename_llvm_lto_to_llvmbc(obj_bytes: &mut [u8]) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        obj_bytes.len() >= 16 && obj_bytes.starts_with(ELF_MAGIC),
+        "invalid ELF magic or truncated header"
+    );
+    let ei_class = obj_bytes[EI_CLASS];
+    let ei_data = obj_bytes[EI_DATA];
+    let is_64 = match ei_class {
+        ELFCLASS32 => false,
+        ELFCLASS64 => true,
+        _ => anyhow::bail!("unsupported ELF class {ei_class}"),
+    };
+    let endian = match ei_data {
+        ELFDATA2LSB => ElfEndian::Little,
+        ELFDATA2MSB => ElfEndian::Big,
+        _ => anyhow::bail!("unsupported ELF endianness {ei_data}"),
+    };
+
+    let (min_ehdr, min_shdr) = if is_64 { (64usize, 64usize) } else { (52usize, 40usize) };
+    anyhow::ensure!(obj_bytes.len() >= min_ehdr, "truncated ELF header");
+
+    let (e_shoff, e_shentsize, e_shnum, e_shstrndx) = if is_64 {
+        (
+            endian.read_u64(obj_bytes, 40)?,
+            endian.read_u16(obj_bytes, 58)? as usize,
+            endian.read_u16(obj_bytes, 60)?,
+            endian.read_u16(obj_bytes, 62)?,
+        )
+    } else {
+        (
+            u64::from(endian.read_u32(obj_bytes, 32)?),
+            endian.read_u16(obj_bytes, 46)? as usize,
+            endian.read_u16(obj_bytes, 48)?,
+            endian.read_u16(obj_bytes, 50)?,
+        )
+    };
+
+    if e_shoff == 0 {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        e_shentsize >= min_shdr,
+        "ELF e_shentsize {e_shentsize} smaller than minimum {min_shdr}"
+    );
+    let shoff = usize::try_from(e_shoff).context("ELF e_shoff overflows usize")?;
+
+    let (shnum, shstrndx) = if e_shnum == 0 || e_shstrndx == 0xffff {
+        let sh0_end = shoff
+            .checked_add(e_shentsize)
+            .ok_or_else(|| anyhow::anyhow!("ELF section 0 header offset overflow"))?;
+        anyhow::ensure!(
+            sh0_end <= obj_bytes.len(),
+            "ELF section 0 header out of bounds"
+        );
+        let sh0_size = if is_64 {
+            endian.read_u64(obj_bytes, shoff + 32)?
+        } else {
+            u64::from(endian.read_u32(obj_bytes, shoff + 20)?)
+        };
+        let sh0_link = if is_64 {
+            endian.read_u32(obj_bytes, shoff + 40)?
+        } else {
+            endian.read_u32(obj_bytes, shoff + 24)?
+        };
+        let resolved_shnum = if e_shnum == 0 {
+            usize::try_from(sh0_size).context("ELF sh0.sh_size overflows usize")?
+        } else {
+            usize::from(e_shnum)
+        };
+        let resolved_shstrndx = if e_shstrndx == 0xffff {
+            usize::try_from(sh0_link).context("ELF sh0.sh_link overflows usize")?
+        } else {
+            usize::from(e_shstrndx)
+        };
+        (resolved_shnum, resolved_shstrndx)
+    } else {
+        (usize::from(e_shnum), usize::from(e_shstrndx))
+    };
+
+    if shnum == 0 || shstrndx == 0 {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        shstrndx < shnum,
+        "ELF shstrndx {shstrndx} >= shnum {shnum}"
+    );
+
+    let sh_table_bytes = shnum
+        .checked_mul(e_shentsize)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table size overflow"))?;
+    let sh_table_end = shoff
+        .checked_add(sh_table_bytes)
+        .ok_or_else(|| anyhow::anyhow!("ELF section header table end overflow"))?;
+    anyhow::ensure!(
+        sh_table_end <= obj_bytes.len(),
+        "ELF section header table out of bounds"
+    );
+
+    let strtab_hdr_off = shoff + shstrndx * e_shentsize;
+    let (strtab_off_u64, strtab_size_u64) = if is_64 {
+        (
+            endian.read_u64(obj_bytes, strtab_hdr_off + 24)?,
+            endian.read_u64(obj_bytes, strtab_hdr_off + 32)?,
+        )
+    } else {
+        (
+            u64::from(endian.read_u32(obj_bytes, strtab_hdr_off + 16)?),
+            u64::from(endian.read_u32(obj_bytes, strtab_hdr_off + 20)?),
+        )
+    };
+    let strtab_off = usize::try_from(strtab_off_u64).context("ELF .shstrtab offset overflows usize")?;
+    let strtab_size = usize::try_from(strtab_size_u64).context("ELF .shstrtab size overflows usize")?;
+    let strtab_end = strtab_off
+        .checked_add(strtab_size)
+        .ok_or_else(|| anyhow::anyhow!("ELF .shstrtab end overflow"))?;
+    anyhow::ensure!(
+        strtab_end <= obj_bytes.len(),
+        "ELF .shstrtab section out of bounds"
+    );
+
+    let strtab = &obj_bytes[strtab_off..strtab_end];
+    let mut found: Option<(usize, usize)> = None;
+    for idx in 1..shnum {
+        let hdr_off = shoff + idx * e_shentsize;
+        let name_off = endian.read_u32(obj_bytes, hdr_off)? as usize;
+        let nul_pos = read_strtab_cstr_end(strtab, name_off)?;
+        if &strtab[name_off..nul_pos] == LLVM_LTO_NAME {
+            found = Some((idx, name_off));
+            break;
+        }
+    }
+
+    let Some((target_idx, name_off)) = found else {
+        return Ok(false);
+    };
+
+    // Guard against tail-merged strings overlapping the 10-byte ".llvm.lto\0" span.
+    let target_span_end = name_off + LLVM_BC_PADDED.len();
+    for idx in 0..shnum {
+        if idx == target_idx {
+            continue;
+        }
+        let hdr_off = shoff + idx * e_shentsize;
+        let other_off = endian.read_u32(obj_bytes, hdr_off)? as usize;
+        let other_nul = read_strtab_cstr_end(strtab, other_off)?;
+        if other_off < target_span_end && other_nul >= name_off {
+            anyhow::bail!("cannot rename tail-merged .llvm.lto section in place");
+        }
+    }
+
+    let abs_name_start = strtab_off + name_off;
+    obj_bytes[abs_name_start..abs_name_start + LLVM_BC_PADDED.len()]
+        .copy_from_slice(LLVM_BC_PADDED);
+
+    let target_hdr_off = shoff + target_idx * e_shentsize;
+    endian.write_u32(obj_bytes, target_hdr_off + 4, SHT_PROGBITS)?;
+    if is_64 {
+        let flags = endian.read_u64(obj_bytes, target_hdr_off + 8)?;
+        endian.write_u64(obj_bytes, target_hdr_off + 8, flags | SHF_EXCLUDE)?;
+        endian.write_u64(obj_bytes, target_hdr_off + 48, 1)?;
+    } else {
+        let flags = endian.read_u32(obj_bytes, target_hdr_off + 8)?;
+        endian.write_u32(
+            obj_bytes,
+            target_hdr_off + 8,
+            flags | (SHF_EXCLUDE as u32),
+        )?;
+        endian.write_u32(obj_bytes, target_hdr_off + 32, 1)?;
+    }
+
+    Ok(true)
+}
+
+fn validate_rlib_member_name(member_name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !member_name.is_empty()
+            && !member_name.starts_with('-')
+            && !member_name.contains('/')
+            && !member_name.contains('\\')
+            && !member_name.contains('\0')
+            && !member_name.contains("..")
+            && member_name != ".",
+        "invalid rlib member name {member_name:?}"
+    );
+    Ok(())
+}
+
+/// Lists member names of an archive via `ar t <rlib_path>` (asserting exit status 0 with stderr context).
+pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
+    let output = Command::new("ar")
+        .arg("t")
+        .arg(rlib_path)
+        .output()
+        .with_context(|| format!("failed to execute ar t {}", rlib_path.display()))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "ar t {} failed (status={}): {}",
+        rlib_path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let stdout = String::from_utf8(output.stdout)
+        .with_context(|| format!("non-UTF-8 member list from ar t {}", rlib_path.display()))?;
+    Ok(stdout
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Extracts a single named member from `<rlib_path>` via `ar p <rlib_path> <member_name>`.
+pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Result<Vec<u8>> {
+    validate_rlib_member_name(member_name)?;
+    let output = Command::new("ar")
+        .arg("p")
+        .arg(rlib_path)
+        .arg(member_name)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to execute ar p {} {member_name}",
+                rlib_path.display()
+            )
+        })?;
+    anyhow::ensure!(
+        output.status.success(),
+        "ar p {} {member_name} failed (status={}): {}",
+        rlib_path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output.stdout)
+}
+
+/// Replaces `.rcgu.o` members in `rlib_path` deterministically via `ar rcsD` and verifies zero
+/// `*.rcgu.o` members start with `LLVM_BITCODE_MAGIC` (`42 43 c0 de`).
+pub fn repack_rlib_with_objects(
+    rlib_path: &Path,
+    replacements: &HashMap<String, PathBuf>,
+) -> anyhow::Result<()> {
+    let parent = rlib_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let existing_members: HashSet<String> = list_rlib_members(rlib_path)?.into_iter().collect();
+
+    for member_name in replacements.keys() {
+        validate_rlib_member_name(member_name)?;
+        anyhow::ensure!(
+            existing_members.contains(member_name),
+            "rlib {} does not contain member {member_name}",
+            rlib_path.display()
+        );
+    }
+
+    let tmp_rlib_path = NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temp rlib in {}", parent.display()))?
+        .into_temp_path();
+    std::fs::copy(rlib_path, &tmp_rlib_path).with_context(|| {
+        format!(
+            "failed to copy {} to {}",
+            rlib_path.display(),
+            tmp_rlib_path.display()
+        )
+    })?;
+
+    if !replacements.is_empty() {
+        let stage_dir = TempDir::new_in(parent)
+            .with_context(|| format!("failed to create staging dir in {}", parent.display()))?;
+        let mut keys: Vec<&String> = replacements.keys().collect();
+        keys.sort();
+
+        let mut staged_paths = Vec::with_capacity(keys.len());
+        for member_name in keys {
+            let src = &replacements[member_name];
+            let dst = stage_dir.path().join(member_name);
+            if std::fs::hard_link(src, &dst).is_err() {
+                std::fs::copy(src, &dst).with_context(|| {
+                    format!(
+                        "failed to stage object {} -> {}",
+                        src.display(),
+                        dst.display()
+                    )
+                })?;
+            }
+            staged_paths.push(dst);
+        }
+
+        let output = Command::new("ar")
+            .arg("rcsD")
+            .arg(&tmp_rlib_path)
+            .args(&staged_paths)
+            .output()
+            .with_context(|| format!("failed to execute ar rcsD {}", tmp_rlib_path.display()))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "ar rcsD {} failed (status={}): {}",
+            tmp_rlib_path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    // Unconditional bitcode-leak check, even when `replacements` is empty.
+    for member in list_rlib_members(&tmp_rlib_path)? {
+        if member.ends_with(".rcgu.o") {
+            let bytes = extract_rlib_member(&tmp_rlib_path, &member)?;
+            anyhow::ensure!(
+                !is_llvm_bitcode_bytes(&bytes),
+                "unreplaced LLVM bitcode detected in rlib {} member {member}",
+                rlib_path.display()
+            );
+        }
+    }
+
+    if !replacements.is_empty() {
+        tmp_rlib_path.persist(rlib_path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to persist repacked rlib {}: {}",
+                rlib_path.display(),
+                e.error
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux_impl {
+    use super::*;
+    use std::ffi::{CStr, CString, c_void};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, OnceLock};
+
+    type LLVMBool = libc::c_int;
+
+    #[allow(non_snake_case)]
+    struct LlvmRuntime {
+        llvm_targets: Vec<String>,
+        LLVMContextCreate: unsafe extern "C" fn() -> *mut c_void,
+        LLVMContextDispose: unsafe extern "C" fn(ctx: *mut c_void),
+        LLVMCreateMemoryBufferWithMemoryRangeCopy: unsafe extern "C" fn(
+            input_data: *const libc::c_char,
+            input_len: usize,
+            buf_name: *const libc::c_char,
+        ) -> *mut c_void,
+        LLVMDisposeMemoryBuffer: unsafe extern "C" fn(mem_buf: *mut c_void),
+        LLVMParseBitcodeInContext2: unsafe extern "C" fn(
+            ctx: *mut c_void,
+            mem_buf: *mut c_void,
+            out_module: *mut *mut c_void,
+        ) -> LLVMBool,
+        LLVMDisposeModule: unsafe extern "C" fn(m: *mut c_void),
+        LLVMGetTarget: unsafe extern "C" fn(m: *mut c_void) -> *const libc::c_char,
+        LLVMGetTargetFromTriple: unsafe extern "C" fn(
+            triple: *const libc::c_char,
+            out_target: *mut *mut c_void,
+            out_err: *mut *mut libc::c_char,
+        ) -> LLVMBool,
+        LLVMCreateTargetMachineOptions: unsafe extern "C" fn() -> *mut c_void,
+        LLVMDisposeTargetMachineOptions: unsafe extern "C" fn(opts: *mut c_void),
+        LLVMTargetMachineOptionsSetCPU:
+            unsafe extern "C" fn(opts: *mut c_void, cpu: *const libc::c_char),
+        LLVMTargetMachineOptionsSetFeatures:
+            unsafe extern "C" fn(opts: *mut c_void, features: *const libc::c_char),
+        LLVMTargetMachineOptionsSetCodeGenOptLevel:
+            unsafe extern "C" fn(opts: *mut c_void, level: u32),
+        LLVMTargetMachineOptionsSetRelocMode: unsafe extern "C" fn(opts: *mut c_void, reloc: u32),
+        LLVMTargetMachineOptionsSetCodeModel: unsafe extern "C" fn(opts: *mut c_void, model: u32),
+        LLVMCreateTargetMachineWithOptions: unsafe extern "C" fn(
+            target: *mut c_void,
+            triple: *const libc::c_char,
+            opts: *mut c_void,
+        ) -> *mut c_void,
+        LLVMDisposeTargetMachine: unsafe extern "C" fn(tm: *mut c_void),
+        LLVMCreatePassBuilderOptions: unsafe extern "C" fn() -> *mut c_void,
+        LLVMDisposePassBuilderOptions: unsafe extern "C" fn(opts: *mut c_void),
+        LLVMRunPasses: unsafe extern "C" fn(
+            m: *mut c_void,
+            passes: *const libc::c_char,
+            tm: *mut c_void,
+            opts: *mut c_void,
+        ) -> *mut c_void,
+        LLVMTargetMachineEmitToMemoryBuffer: unsafe extern "C" fn(
+            tm: *mut c_void,
+            m: *mut c_void,
+            codegen: u32,
+            error_message: *mut *mut libc::c_char,
+            out_mem_buf: *mut *mut c_void,
+        ) -> LLVMBool,
+        LLVMDisposeMessage: unsafe extern "C" fn(msg: *mut libc::c_char),
+        LLVMGetBufferStart: unsafe extern "C" fn(mem_buf: *mut c_void) -> *const libc::c_char,
+        LLVMGetBufferSize: unsafe extern "C" fn(mem_buf: *mut c_void) -> usize,
+        LLVMGetErrorMessage: unsafe extern "C" fn(err: *mut c_void) -> *mut libc::c_char,
+        LLVMDisposeErrorMessage: unsafe extern "C" fn(err_msg: *mut libc::c_char),
+    }
+
+    static LLVM_RUNTIMES: OnceLock<Mutex<HashMap<PathBuf, Arc<LlvmRuntime>>>> = OnceLock::new();
+
+    struct DisposeGuard {
+        ptr: *mut c_void,
+        dispose: unsafe extern "C" fn(*mut c_void),
+    }
+
+    impl Drop for DisposeGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.dispose)(self.ptr) };
+            }
+        }
+    }
+
+    unsafe fn dlsym_opt<T: Copy>(handle: *mut c_void, name: &CStr) -> Option<T> {
+        let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+        if sym.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&sym) })
+        }
+    }
+
+    unsafe fn dlsym_req<T: Copy>(handle: *mut c_void, name: &CStr) -> anyhow::Result<T> {
+        unsafe { dlsym_opt(handle, name) }.ok_or_else(|| {
+            anyhow::anyhow!("missing required LLVM C API symbol {:?}", name.to_string_lossy())
+        })
+    }
+
+    fn resolve_runtime_symbols(handle: *mut c_void) -> anyhow::Result<LlvmRuntime> {
+        const TARGET_FAMILIES: &[(&str, &[&str])] = &[
+            ("X86", &["x86_64", "x86"]),
+            ("AArch64", &["aarch64"]),
+            ("ARM", &["arm"]),
+            ("RISCV", &["riscv64", "riscv32"]),
+            ("WebAssembly", &["wasm32", "wasm64"]),
+        ];
+
+        let mut rt = unsafe {
+            LlvmRuntime {
+                llvm_targets: Vec::new(),
+                LLVMContextCreate: dlsym_req(handle, c"LLVMContextCreate")?,
+                LLVMContextDispose: dlsym_req(handle, c"LLVMContextDispose")?,
+                LLVMCreateMemoryBufferWithMemoryRangeCopy: dlsym_req(
+                    handle,
+                    c"LLVMCreateMemoryBufferWithMemoryRangeCopy",
+                )?,
+                LLVMDisposeMemoryBuffer: dlsym_req(handle, c"LLVMDisposeMemoryBuffer")?,
+                LLVMParseBitcodeInContext2: dlsym_req(handle, c"LLVMParseBitcodeInContext2")?,
+                LLVMDisposeModule: dlsym_req(handle, c"LLVMDisposeModule")?,
+                LLVMGetTarget: dlsym_req(handle, c"LLVMGetTarget")?,
+                LLVMGetTargetFromTriple: dlsym_req(handle, c"LLVMGetTargetFromTriple")?,
+                LLVMCreateTargetMachineOptions: dlsym_req(
+                    handle,
+                    c"LLVMCreateTargetMachineOptions",
+                )?,
+                LLVMDisposeTargetMachineOptions: dlsym_req(
+                    handle,
+                    c"LLVMDisposeTargetMachineOptions",
+                )?,
+                LLVMTargetMachineOptionsSetCPU: dlsym_req(
+                    handle,
+                    c"LLVMTargetMachineOptionsSetCPU",
+                )?,
+                LLVMTargetMachineOptionsSetFeatures: dlsym_req(
+                    handle,
+                    c"LLVMTargetMachineOptionsSetFeatures",
+                )?,
+                LLVMTargetMachineOptionsSetCodeGenOptLevel: dlsym_req(
+                    handle,
+                    c"LLVMTargetMachineOptionsSetCodeGenOptLevel",
+                )?,
+                LLVMTargetMachineOptionsSetRelocMode: dlsym_req(
+                    handle,
+                    c"LLVMTargetMachineOptionsSetRelocMode",
+                )?,
+                LLVMTargetMachineOptionsSetCodeModel: dlsym_req(
+                    handle,
+                    c"LLVMTargetMachineOptionsSetCodeModel",
+                )?,
+                LLVMCreateTargetMachineWithOptions: dlsym_req(
+                    handle,
+                    c"LLVMCreateTargetMachineWithOptions",
+                )?,
+                LLVMDisposeTargetMachine: dlsym_req(handle, c"LLVMDisposeTargetMachine")?,
+                LLVMCreatePassBuilderOptions: dlsym_req(handle, c"LLVMCreatePassBuilderOptions")?,
+                LLVMDisposePassBuilderOptions: dlsym_req(
+                    handle,
+                    c"LLVMDisposePassBuilderOptions",
+                )?,
+                LLVMRunPasses: dlsym_req(handle, c"LLVMRunPasses")?,
+                LLVMTargetMachineEmitToMemoryBuffer: dlsym_req(
+                    handle,
+                    c"LLVMTargetMachineEmitToMemoryBuffer",
+                )?,
+                LLVMDisposeMessage: dlsym_req(handle, c"LLVMDisposeMessage")?,
+                LLVMGetBufferStart: dlsym_req(handle, c"LLVMGetBufferStart")?,
+                LLVMGetBufferSize: dlsym_req(handle, c"LLVMGetBufferSize")?,
+                LLVMGetErrorMessage: dlsym_req(handle, c"LLVMGetErrorMessage")?,
+                LLVMDisposeErrorMessage: dlsym_req(handle, c"LLVMDisposeErrorMessage")?,
+            }
+        };
+
+        for (family, archs) in TARGET_FAMILIES {
+            let suffixes = ["TargetInfo", "Target", "TargetMC", "AsmPrinter", "AsmParser"];
+            let mut inits: [Option<unsafe extern "C" fn()>; 5] = [None; 5];
+            let mut all_present = true;
+            for (slot, suffix) in inits.iter_mut().zip(suffixes) {
+                let Ok(sym_name) = CString::new(format!("LLVMInitialize{family}{suffix}")) else {
+                    all_present = false;
+                    break;
+                };
+                *slot = unsafe { dlsym_opt(handle, &sym_name) };
+                if slot.is_none() {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                for init in inits.into_iter().flatten() {
+                    unsafe { init() };
+                }
+                for arch in *archs {
+                    rt.llvm_targets.push((*arch).to_string());
+                }
+            }
+        }
+
+        Ok(rt)
+    }
+
+    fn load_or_get_runtime(llvm_lib_path: &Path) -> anyhow::Result<Arc<LlvmRuntime>> {
+        let canonical =
+            std::fs::canonicalize(llvm_lib_path).unwrap_or_else(|_| llvm_lib_path.to_path_buf());
+        let cache = LLVM_RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("LLVM runtimes mutex poisoned"))?;
+        if let Some(rt) = guard.get(&canonical) {
+            return Ok(Arc::clone(rt));
+        }
+
+        let c_path = CString::new(canonical.as_os_str().as_bytes())
+            .context("invalid libLLVM path for dlopen")?;
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            let err_ptr = unsafe { libc::dlerror() };
+            let err_msg = if err_ptr.is_null() {
+                "unknown dlopen error".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            anyhow::bail!("dlopen({}) failed: {err_msg}", canonical.display());
+        }
+
+        let rt = match resolve_runtime_symbols(handle) {
+            Ok(rt) => Arc::new(rt),
+            Err(err) => {
+                unsafe { libc::dlclose(handle) };
+                return Err(err).with_context(|| {
+                    format!("failed to resolve LLVM C API symbols in {}", canonical.display())
+                });
+            }
+        };
+        guard.insert(canonical, Arc::clone(&rt));
+        Ok(rt)
+    }
+
+    pub fn probe_llvm_lib_for_toolchain(sysroot: &Path) -> Option<LlvmLibProbe> {
+        let lib_dir = sysroot.join("lib");
+        let entries = std::fs::read_dir(&lib_dir).ok()?;
+        let mut candidates: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libLLVM.so."))
+                    && p.is_file()
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+        for candidate in candidates {
+            if !matches!(crate::elf::is_elf_file(&candidate), Ok(true)) {
+                continue;
+            }
+            let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            if let Ok(rt) = load_or_get_runtime(&canonical)
+                && !rt.llvm_targets.is_empty()
+            {
+                return Some(LlvmLibProbe {
+                    llvm_lib_path: canonical,
+                    llvm_targets: rt.llvm_targets.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn compile_bc_to_obj(
+        llvm_lib_path: &Path,
+        bc_bytes: &[u8],
+        spec: &BitcodeCodeGenSpec,
+    ) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(!bc_bytes.is_empty(), "LLVM bitcode input is empty");
+        anyhow::ensure!(
+            spec.reloc_model <= 6,
+            "invalid LLVM reloc_model {}",
+            spec.reloc_model
+        );
+        anyhow::ensure!(
+            spec.code_model == 0 || (2..=6).contains(&spec.code_model),
+            "invalid LLVM code_model {}",
+            spec.code_model
+        );
+        let (opt_pass, llvm_opt_level) = match spec.opt_level.as_str() {
+            "1" => ("default<O1>", 1u32),
+            "2" => ("default<O2>", 2u32),
+            "3" => ("default<O3>", 3u32),
+            "s" => ("default<Os>", 2u32),
+            "z" => ("default<Oz>", 2u32),
+            other => anyhow::bail!("unsupported bitcode opt_level {other:?}"),
+        };
+        let pipeline = if spec.embed_bitcode {
+            // LLVM 23 `embed-bitcode<thinlto>` requires `!guid` metadata on every function definition;
+            // running `assign-guid` before it populates missing GUIDs without altering existing ones.
+            format!("{opt_pass},assign-guid,embed-bitcode<thinlto>")
+        } else {
+            opt_pass.to_string()
+        };
+        let c_pipeline = CString::new(pipeline.as_str()).context("invalid pipeline string")?;
+        let c_cpu = CString::new(spec.target_cpu.as_str()).context("invalid target_cpu")?;
+        let c_features =
+            CString::new(spec.target_features.as_str()).context("invalid target_features")?;
+
+        let rt = load_or_get_runtime(llvm_lib_path)?;
+
+        // Declaration order enforces drop order: out_mem_buf -> pb_opts -> tm -> tm_opts -> module -> in_mem_buf -> ctx.
+        let ctx_ptr = unsafe { (rt.LLVMContextCreate)() };
+        anyhow::ensure!(!ctx_ptr.is_null(), "LLVMContextCreate returned null");
+        let ctx = DisposeGuard {
+            ptr: ctx_ptr,
+            dispose: rt.LLVMContextDispose,
+        };
+
+        let in_buf_ptr = unsafe {
+            (rt.LLVMCreateMemoryBufferWithMemoryRangeCopy)(
+                bc_bytes.as_ptr().cast::<libc::c_char>(),
+                bc_bytes.len(),
+                c"cgu.bc".as_ptr(),
+            )
+        };
+        anyhow::ensure!(
+            !in_buf_ptr.is_null(),
+            "LLVMCreateMemoryBufferWithMemoryRangeCopy returned null"
+        );
+        let in_mem_buf = DisposeGuard {
+            ptr: in_buf_ptr,
+            dispose: rt.LLVMDisposeMemoryBuffer,
+        };
+
+        let mut module_ptr: *mut c_void = std::ptr::null_mut();
+        let parse_rc =
+            unsafe { (rt.LLVMParseBitcodeInContext2)(ctx.ptr, in_mem_buf.ptr, &mut module_ptr) };
+        let module = DisposeGuard {
+            ptr: module_ptr,
+            dispose: rt.LLVMDisposeModule,
+        };
+        anyhow::ensure!(
+            parse_rc == 0 && !module.ptr.is_null(),
+            "LLVMParseBitcodeInContext2 failed (rc={parse_rc})"
+        );
+
+        let triple_ptr = unsafe { (rt.LLVMGetTarget)(module.ptr) };
+        anyhow::ensure!(!triple_ptr.is_null(), "LLVMGetTarget returned null");
+        let triple_cstr = unsafe { CStr::from_ptr(triple_ptr) }.to_owned();
+        anyhow::ensure!(
+            !triple_cstr.to_bytes().is_empty(),
+            "LLVMGetTarget returned empty triple"
+        );
+
+        let mut target_ptr: *mut c_void = std::ptr::null_mut();
+        let mut target_err_ptr: *mut libc::c_char = std::ptr::null_mut();
+        let target_rc = unsafe {
+            (rt.LLVMGetTargetFromTriple)(
+                triple_cstr.as_ptr(),
+                &mut target_ptr,
+                &mut target_err_ptr,
+            )
+        };
+        let target_err_msg = if !target_err_ptr.is_null() {
+            let msg = unsafe { CStr::from_ptr(target_err_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { (rt.LLVMDisposeMessage)(target_err_ptr) };
+            Some(msg)
+        } else {
+            None
+        };
+        anyhow::ensure!(
+            target_rc == 0 && !target_ptr.is_null(),
+            "LLVMGetTargetFromTriple({}) failed (rc={target_rc}): {}",
+            triple_cstr.to_string_lossy(),
+            target_err_msg.unwrap_or_default()
+        );
+
+        let tm_opts_ptr = unsafe { (rt.LLVMCreateTargetMachineOptions)() };
+        anyhow::ensure!(
+            !tm_opts_ptr.is_null(),
+            "LLVMCreateTargetMachineOptions returned null"
+        );
+        let tm_opts = DisposeGuard {
+            ptr: tm_opts_ptr,
+            dispose: rt.LLVMDisposeTargetMachineOptions,
+        };
+        unsafe {
+            (rt.LLVMTargetMachineOptionsSetCPU)(tm_opts.ptr, c_cpu.as_ptr());
+            (rt.LLVMTargetMachineOptionsSetFeatures)(tm_opts.ptr, c_features.as_ptr());
+            (rt.LLVMTargetMachineOptionsSetCodeGenOptLevel)(tm_opts.ptr, llvm_opt_level);
+            (rt.LLVMTargetMachineOptionsSetRelocMode)(tm_opts.ptr, spec.reloc_model);
+            (rt.LLVMTargetMachineOptionsSetCodeModel)(tm_opts.ptr, spec.code_model);
+        }
+
+        let tm_ptr = unsafe {
+            (rt.LLVMCreateTargetMachineWithOptions)(
+                target_ptr,
+                triple_cstr.as_ptr(),
+                tm_opts.ptr,
+            )
+        };
+        anyhow::ensure!(
+            !tm_ptr.is_null(),
+            "LLVMCreateTargetMachineWithOptions returned null for triple {:?}",
+            triple_cstr.to_string_lossy()
+        );
+        let tm = DisposeGuard {
+            ptr: tm_ptr,
+            dispose: rt.LLVMDisposeTargetMachine,
+        };
+
+        let pb_opts_ptr = unsafe { (rt.LLVMCreatePassBuilderOptions)() };
+        anyhow::ensure!(
+            !pb_opts_ptr.is_null(),
+            "LLVMCreatePassBuilderOptions returned null"
+        );
+        let pb_opts = DisposeGuard {
+            ptr: pb_opts_ptr,
+            dispose: rt.LLVMDisposePassBuilderOptions,
+        };
+
+        let llvm_err = unsafe {
+            (rt.LLVMRunPasses)(module.ptr, c_pipeline.as_ptr(), tm.ptr, pb_opts.ptr)
+        };
+        if !llvm_err.is_null() {
+            let err_msg_ptr = unsafe { (rt.LLVMGetErrorMessage)(llvm_err) };
+            let msg = if !err_msg_ptr.is_null() {
+                let s = unsafe { CStr::from_ptr(err_msg_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { (rt.LLVMDisposeErrorMessage)(err_msg_ptr) };
+                s
+            } else {
+                "unknown LLVMRunPasses error".to_string()
+            };
+            anyhow::bail!("LLVMRunPasses({pipeline}) failed: {msg}");
+        }
+
+        let mut emit_err_ptr: *mut libc::c_char = std::ptr::null_mut();
+        let mut out_buf_ptr: *mut c_void = std::ptr::null_mut();
+        let emit_rc = unsafe {
+            (rt.LLVMTargetMachineEmitToMemoryBuffer)(
+                tm.ptr,
+                module.ptr,
+                1, // LLVMObjectFile
+                &mut emit_err_ptr,
+                &mut out_buf_ptr,
+            )
+        };
+        let out_mem_buf = DisposeGuard {
+            ptr: out_buf_ptr,
+            dispose: rt.LLVMDisposeMemoryBuffer,
+        };
+        let emit_err_msg = if !emit_err_ptr.is_null() {
+            let s = unsafe { CStr::from_ptr(emit_err_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { (rt.LLVMDisposeMessage)(emit_err_ptr) };
+            Some(s)
+        } else {
+            None
+        };
+        anyhow::ensure!(
+            emit_rc == 0 && !out_mem_buf.ptr.is_null(),
+            "LLVMTargetMachineEmitToMemoryBuffer failed (rc={emit_rc}): {}",
+            emit_err_msg.unwrap_or_default()
+        );
+
+        let start = unsafe { (rt.LLVMGetBufferStart)(out_mem_buf.ptr) };
+        let len = unsafe { (rt.LLVMGetBufferSize)(out_mem_buf.ptr) };
+        if len == 0 || start.is_null() {
+            anyhow::bail!("LLVM emitted empty object buffer");
+        }
+        let mut obj_bytes = unsafe { std::slice::from_raw_parts(start.cast::<u8>(), len) }.to_vec();
+
+        if spec.embed_bitcode {
+            let _ = rename_llvm_lto_to_llvmbc(&mut obj_bytes)?;
+        }
+        Ok(obj_bytes)
+    }
+
+    fn scan_rcgu_bc_entries(
+        dir: &Path,
+        entries: std::fs::ReadDir,
+        seen: &mut HashSet<String>,
+        tx: &tokio::sync::mpsc::UnboundedSender<PathBuf>,
+    ) -> bool {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.ends_with(".rcgu.bc")
+                && seen.insert(name.clone())
+                && tx.send(dir.join(name)).is_err()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn drain_inotify_fd(
+        fd: &OwnedFd,
+        dir: &Path,
+        buf: &mut [u8],
+        seen: &mut HashSet<String>,
+        tx: &tokio::sync::mpsc::UnboundedSender<PathBuf>,
+    ) -> bool {
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
+        loop {
+            let n = unsafe {
+                libc::read(
+                    fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return true;
+                }
+                return false;
+            }
+            if n == 0 {
+                return false;
+            }
+            let n_usize = n as usize;
+            let mut off = 0usize;
+            while off + hdr_size <= n_usize {
+                let ev = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
+                };
+                let ev_len = ev.len as usize;
+                let Some(next_off) = off.checked_add(hdr_size).and_then(|v| v.checked_add(ev_len))
+                else {
+                    break;
+                };
+                if next_off > n_usize {
+                    break;
+                }
+                if ev.mask & libc::IN_Q_OVERFLOW != 0 {
+                    if let Ok(entries) = std::fs::read_dir(dir)
+                        && !scan_rcgu_bc_entries(dir, entries, seen, tx)
+                    {
+                        return false;
+                    }
+                } else if ev.mask & libc::IN_ISDIR == 0 && ev_len > 0 {
+                    let name_bytes = &buf[off + hdr_size..next_off];
+                    if let Some(raw_name) = name_bytes.split(|&b| b == 0).next()
+                        && !raw_name.is_empty()
+                        && let Ok(name) = std::str::from_utf8(raw_name)
+                        && name.ends_with(".rcgu.bc")
+                        && seen.insert(name.to_string())
+                        && tx.send(dir.join(name)).is_err()
+                    {
+                        return false;
+                    }
+                }
+                off = next_off;
+            }
+        }
+    }
+
+    pub fn spawn_rcgu_bc_watcher(
+        dir: PathBuf,
+        stop: Arc<AtomicBool>,
+        tx: tokio::sync::mpsc::UnboundedSender<PathBuf>,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        let c_dir = CString::new(dir.as_os_str().as_bytes())
+            .context("invalid directory path for inotify watcher")?;
+        let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("inotify_init1 failed");
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let wd = unsafe {
+            libc::inotify_add_watch(
+                fd.as_raw_fd(),
+                c_dir.as_ptr(),
+                libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO,
+            )
+        };
+        if wd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("inotify_add_watch failed on {}", dir.display()));
+        }
+
+        let mut seen = HashSet::new();
+        let initial_entries = std::fs::read_dir(&dir)
+            .with_context(|| format!("failed to scan initial directory {}", dir.display()))?;
+        let _ = scan_rcgu_bc_entries(&dir, initial_entries, &mut seen, &tx);
+
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut buf = vec![0u8; 8192];
+            while !stop.load(Ordering::Acquire) && !tx.is_closed() {
+                let mut pfd = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                if prc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if prc > 0
+                    && (pfd.revents & libc::POLLIN != 0)
+                    && !drain_inotify_fd(&fd, &dir, &mut buf, &mut seen, &tx)
+                {
+                    break;
+                }
+            }
+            if !tx.is_closed() {
+                let _ = drain_inotify_fd(&fd, &dir, &mut buf, &mut seen, &tx);
+            }
+        }))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod linux_impl {
+    use super::*;
+
+    pub fn probe_llvm_lib_for_toolchain(_sysroot: &Path) -> Option<LlvmLibProbe> {
+        None
+    }
+
+    pub fn compile_bc_to_obj(
+        _llvm_lib_path: &Path,
+        _bc_bytes: &[u8],
+        _spec: &BitcodeCodeGenSpec,
+    ) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("LLVM bitcode compilation via libLLVM.so is only supported on Linux")
+    }
+
+    pub fn spawn_rcgu_bc_watcher(
+        _dir: PathBuf,
+        _stop: Arc<AtomicBool>,
+        _tx: tokio::sync::mpsc::UnboundedSender<PathBuf>,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        Ok(tokio::spawn(async {}))
+    }
+}
+
+/// Scans `<sysroot>/lib` (sorted deterministically by filename) for a real ELF `libLLVM.so.*`
+/// shared library, loads/caches `Arc<LlvmRuntime>`, and returns `Some(LlvmLibProbe)`.
+/// On non-Linux targets returns `None`.
+pub fn probe_llvm_lib_for_toolchain(sysroot: &Path) -> Option<LlvmLibProbe> {
+    linux_impl::probe_llvm_lib_for_toolchain(sysroot)
+}
+
+/// Compiles raw LLVM bitcode bytes into an ELF relocatable object (`.o`) using the cached
+/// `LlvmRuntime` at `llvm_lib_path` and `spec`. On non-Linux targets returns `Err(...)`.
+pub fn compile_bc_to_obj(
+    llvm_lib_path: &Path,
+    bc_bytes: &[u8],
+    spec: &BitcodeCodeGenSpec,
+) -> anyhow::Result<Vec<u8>> {
+    linux_impl::compile_bc_to_obj(llvm_lib_path, bc_bytes, spec)
+}
+
+/// Synchronously initializes Linux `inotify` on `dir`, performs the initial `read_dir` scan,
+/// and spawns a blocking poll task emitting deduplicated `*.rcgu.bc` `PathBuf`s to `tx`.
+/// On non-Linux targets returns a no-op `JoinHandle`.
+pub fn spawn_rcgu_bc_watcher(
+    dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    tx: tokio::sync::mpsc::UnboundedSender<PathBuf>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    linux_impl::spawn_rcgu_bc_watcher(dir, stop, tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_elf64_section(obj_bytes: &[u8], target_name: &[u8]) -> Option<(u32, u64, u64)> {
+        let shoff = u64::from_le_bytes(obj_bytes[40..48].try_into().ok()?) as usize;
+        let shentsize = u16::from_le_bytes(obj_bytes[58..60].try_into().ok()?) as usize;
+        let raw_shnum = u16::from_le_bytes(obj_bytes[60..62].try_into().ok()?);
+        let raw_shstrndx = u16::from_le_bytes(obj_bytes[62..64].try_into().ok()?);
+        let shnum = if raw_shnum == 0 {
+            u64::from_le_bytes(obj_bytes[shoff + 32..shoff + 40].try_into().ok()?) as usize
+        } else {
+            usize::from(raw_shnum)
+        };
+        let shstrndx = if raw_shstrndx == 0xffff {
+            u32::from_le_bytes(obj_bytes[shoff + 40..shoff + 44].try_into().ok()?) as usize
+        } else {
+            usize::from(raw_shstrndx)
+        };
+        let strtab_hdr = shoff + shstrndx * shentsize;
+        let strtab_off =
+            u64::from_le_bytes(obj_bytes[strtab_hdr + 24..strtab_hdr + 32].try_into().ok()?)
+                as usize;
+        let strtab_size =
+            u64::from_le_bytes(obj_bytes[strtab_hdr + 32..strtab_hdr + 40].try_into().ok()?)
+                as usize;
+        let strtab = &obj_bytes[strtab_off..strtab_off + strtab_size];
+        for idx in 1..shnum {
+            let hdr = shoff + idx * shentsize;
+            let name_off = u32::from_le_bytes(obj_bytes[hdr..hdr + 4].try_into().ok()?) as usize;
+            let nul = strtab[name_off..].iter().position(|&b| b == 0)?;
+            if &strtab[name_off..name_off + nul] == target_name {
+                let sh_type = u32::from_le_bytes(obj_bytes[hdr + 4..hdr + 8].try_into().ok()?);
+                let sh_flags = u64::from_le_bytes(obj_bytes[hdr + 8..hdr + 16].try_into().ok()?);
+                let sh_addralign =
+                    u64::from_le_bytes(obj_bytes[hdr + 48..hdr + 56].try_into().ok()?);
+                return Some((sh_type, sh_flags, sh_addralign));
+            }
+        }
+        None
+    }
+
+    fn build_synthetic_elf(
+        is_64: bool,
+        big_endian: bool,
+        shstrtab: &[u8],
+        section_names: &[u32],
+        use_shn_xindex: bool,
+    ) -> Vec<u8> {
+        let endian = if big_endian {
+            ElfEndian::Big
+        } else {
+            ElfEndian::Little
+        };
+        let ehsize = if is_64 { 64usize } else { 52usize };
+        let shentsize = if is_64 { 64usize } else { 40usize };
+        let shnum = section_names.len() + 1; // +1 for .shstrtab at end
+        let shstrndx = section_names.len();
+        let strtab_off = ehsize;
+        let shoff = strtab_off + shstrtab.len();
+        let total = shoff + shnum * shentsize;
+        let mut buf = vec![0u8; total];
+
+        buf[0..4].copy_from_slice(ELF_MAGIC);
+        buf[EI_CLASS] = if is_64 { ELFCLASS64 } else { ELFCLASS32 };
+        buf[EI_DATA] = if big_endian { ELFDATA2MSB } else { ELFDATA2LSB };
+        buf[6] = 1; // EV_CURRENT
+
+        let write_u16 = |b: &mut [u8], off: usize, v: u16| {
+            let bytes = if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            b[off..off + 2].copy_from_slice(&bytes);
+        };
+
+        if is_64 {
+            endian.write_u64(&mut buf, 40, shoff as u64).unwrap();
+            write_u16(&mut buf, 58, shentsize as u16);
+            write_u16(&mut buf, 60, if use_shn_xindex { 0 } else { shnum as u16 });
+            write_u16(
+                &mut buf,
+                62,
+                if use_shn_xindex {
+                    0xffff
+                } else {
+                    shstrndx as u16
+                },
+            );
+        } else {
+            endian.write_u32(&mut buf, 32, shoff as u32).unwrap();
+            write_u16(&mut buf, 46, shentsize as u16);
+            write_u16(&mut buf, 48, if use_shn_xindex { 0 } else { shnum as u16 });
+            write_u16(
+                &mut buf,
+                50,
+                if use_shn_xindex {
+                    0xffff
+                } else {
+                    shstrndx as u16
+                },
+            );
+        }
+
+        buf[strtab_off..strtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+        for (idx, &name_off) in section_names.iter().enumerate() {
+            let hdr = shoff + idx * shentsize;
+            endian.write_u32(&mut buf, hdr, name_off).unwrap();
+            if idx == 0 && use_shn_xindex {
+                if is_64 {
+                    endian.write_u64(&mut buf, hdr + 32, shnum as u64).unwrap();
+                    endian.write_u32(&mut buf, hdr + 40, shstrndx as u32).unwrap();
+                } else {
+                    endian.write_u32(&mut buf, hdr + 20, shnum as u32).unwrap();
+                    endian.write_u32(&mut buf, hdr + 24, shstrndx as u32).unwrap();
+                }
+            } else if idx > 0 {
+                // Arbitrary initial section type/flags/align for non-null sections.
+                endian.write_u32(&mut buf, hdr + 4, 0x6fff_4c0c).unwrap();
+                if is_64 {
+                    endian.write_u64(&mut buf, hdr + 8, 0).unwrap();
+                    endian.write_u64(&mut buf, hdr + 48, 8).unwrap();
+                } else {
+                    endian.write_u32(&mut buf, hdr + 8, 0).unwrap();
+                    endian.write_u32(&mut buf, hdr + 32, 8).unwrap();
+                }
+            }
+        }
+
+        let strtab_hdr = shoff + shstrndx * shentsize;
+        endian.write_u32(&mut buf, strtab_hdr, 0).unwrap();
+        endian.write_u32(&mut buf, strtab_hdr + 4, 3).unwrap(); // SHT_STRTAB
+        if is_64 {
+            endian
+                .write_u64(&mut buf, strtab_hdr + 24, strtab_off as u64)
+                .unwrap();
+            endian
+                .write_u64(&mut buf, strtab_hdr + 32, shstrtab.len() as u64)
+                .unwrap();
+        } else {
+            endian
+                .write_u32(&mut buf, strtab_hdr + 16, strtab_off as u32)
+                .unwrap();
+            endian
+                .write_u32(&mut buf, strtab_hdr + 20, shstrtab.len() as u32)
+                .unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn bitcode_inline_zstd_handles_over_1mib_raw_and_rejects_empty() {
+        let mut raw = Vec::with_capacity(2 * 1024 * 1024);
+        for i in 0..(2 * 1024 * 1024 / 8) {
+            raw.extend_from_slice(&(i as u64 % 64).to_le_bytes());
+        }
+        let compressed = compress_bitcode_inline(&raw)
+            .expect("compress should succeed")
+            .expect("2 MiB patterned payload should compress below 512 KiB");
+        assert!(compressed.len() <= BITCODE_INLINE_MAX_COMPRESSED_BYTES);
+        let roundtrip =
+            decompress_bitcode_inline(&compressed, raw.len()).expect("decompress should succeed");
+        assert_eq!(roundtrip, raw);
+
+        assert!(compress_bitcode_inline(&[]).is_err());
+
+        let too_large_raw = vec![0u8; BITCODE_INLINE_MAX_RAW_BYTES + 1];
+        assert_eq!(compress_bitcode_inline(&too_large_raw).unwrap(), None);
+
+        assert!(decompress_bitcode_inline(&[], 16).is_err());
+        assert!(decompress_bitcode_inline(&compressed, 0).is_err());
+        assert!(decompress_bitcode_inline(&compressed, BITCODE_INLINE_MAX_RAW_BYTES + 1).is_err());
+        assert!(
+            decompress_bitcode_inline(
+                &vec![0u8; BITCODE_INLINE_MAX_COMPRESSED_BYTES + 1],
+                16
+            )
+            .is_err()
+        );
+        assert!(decompress_bitcode_inline(&compressed, raw.len() + 1).is_err());
+    }
+
+    #[test]
+    fn rename_llvm_lto_to_llvmbc_edge_and_error_cases() {
+        // 1. Tail-merged prefix overlap: "foo.llvm.lto\0" and ".llvm.lto\0" at offset 4.
+        let mut tail_prefix = build_synthetic_elf(true, false, b"\0foo.llvm.lto\0", &[0, 1, 4], false);
+        let err = rename_llvm_lto_to_llvmbc(&mut tail_prefix).unwrap_err();
+        assert!(err.to_string().contains("tail-merged"), "{err:#}");
+
+        // 2. Tail-merged suffix overlap: ".llvm.lto\0" at offset 1 and ".lto\0" at offset 6.
+        let mut tail_suffix = build_synthetic_elf(true, false, b"\0.llvm.lto\0", &[0, 1, 6], false);
+        let err = rename_llvm_lto_to_llvmbc(&mut tail_suffix).unwrap_err();
+        assert!(err.to_string().contains("tail-merged"), "{err:#}");
+
+        // 3. e_shoff == 0 -> Ok(false).
+        let mut no_sh = vec![0u8; 64];
+        no_sh[0..4].copy_from_slice(ELF_MAGIC);
+        no_sh[EI_CLASS] = ELFCLASS64;
+        no_sh[EI_DATA] = ELFDATA2LSB;
+        assert!(!rename_llvm_lto_to_llvmbc(&mut no_sh).unwrap());
+
+        // 4. SHN_XINDEX (e_shnum == 0 && e_shstrndx == 0xffff).
+        let mut xindex =
+            build_synthetic_elf(true, false, b"\0.text\0.llvm.lto\0", &[0, 1, 7], true);
+        assert!(rename_llvm_lto_to_llvmbc(&mut xindex).unwrap());
+        let (ty, flags, align) =
+            find_elf64_section(&xindex, b".llvmbc").expect(".llvmbc section should exist");
+        assert_eq!(ty, SHT_PROGBITS);
+        assert_ne!(flags & SHF_EXCLUDE, 0);
+        assert_eq!(align, 1);
+        assert!(find_elf64_section(&xindex, b".llvm.lto").is_none());
+        assert!(!rename_llvm_lto_to_llvmbc(&mut xindex).unwrap());
+
+        // 5. ELF32 + big-endian rewrite.
+        let mut elf32_be =
+            build_synthetic_elf(false, true, b"\0.text\0.llvm.lto\0", &[0, 1, 7], false);
+        assert!(rename_llvm_lto_to_llvmbc(&mut elf32_be).unwrap());
+        let shoff32 = ElfEndian::Big.read_u32(&elf32_be, 32).unwrap() as usize;
+        let hdr2 = shoff32 + 2 * 40;
+        assert_eq!(ElfEndian::Big.read_u32(&elf32_be, hdr2 + 4).unwrap(), SHT_PROGBITS);
+        assert_ne!(
+            ElfEndian::Big.read_u32(&elf32_be, hdr2 + 8).unwrap() & (SHF_EXCLUDE as u32),
+            0
+        );
+        assert_eq!(ElfEndian::Big.read_u32(&elf32_be, hdr2 + 32).unwrap(), 1);
+        assert_eq!(&elf32_be[52 + 7..52 + 17], b".llvmbc\0\0\0");
+
+        // 6. Truncated / invalid ELF -> Err.
+        assert!(rename_llvm_lto_to_llvmbc(&mut [0u8; 4]).is_err());
+        assert!(rename_llvm_lto_to_llvmbc(&mut [0x7f, b'E', b'L', b'F', 2, 1, 1]).is_err());
+    }
+
+    #[test]
+    fn target_arch_from_triple_normalizes_all_families() {
+        assert_eq!(target_arch_from_triple("x86_64-unknown-linux-gnu"), "x86_64");
+        assert_eq!(target_arch_from_triple("x86_64h-apple-darwin"), "x86_64");
+        assert_eq!(target_arch_from_triple("i386-unknown-linux-gnu"), "x86");
+        assert_eq!(target_arch_from_triple("i586-unknown-linux-gnu"), "x86");
+        assert_eq!(target_arch_from_triple("i686-pc-windows-msvc"), "x86");
+        assert_eq!(target_arch_from_triple("x86-unknown-none"), "x86");
+        assert_eq!(target_arch_from_triple("aarch64-unknown-linux-gnu"), "aarch64");
+        assert_eq!(
+            target_arch_from_triple("aarch64_be-unknown-linux-gnu"),
+            "aarch64"
+        );
+        assert_eq!(
+            target_arch_from_triple("armv7-unknown-linux-gnueabihf"),
+            "arm"
+        );
+        assert_eq!(target_arch_from_triple("thumbv7em-none-eabihf"), "arm");
+        assert_eq!(
+            target_arch_from_triple("riscv64gc-unknown-linux-gnu"),
+            "riscv64"
+        );
+        assert_eq!(
+            target_arch_from_triple("riscv32imac-unknown-none-elf"),
+            "riscv32"
+        );
+        assert_eq!(target_arch_from_triple("wasm32-unknown-unknown"), "wasm32");
+        assert_eq!(target_arch_from_triple("wasm64-unknown-unknown"), "wasm64");
+        assert_eq!(target_arch_from_triple("s390x-unknown-linux-gnu"), "s390x");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_rustc_sysroot() -> PathBuf {
+        let out = Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .output()
+            .expect("rustc --print sysroot should run");
+        assert!(out.status.success(), "rustc --print sysroot failed");
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_host_rustc_llvm_lib_and_compile_bc_with_embed_bitcode_and_repack_rlib() {
+        let sysroot = host_rustc_sysroot();
+        let probe = probe_llvm_lib_for_toolchain(&sysroot)
+            .expect("host rustc sysroot must contain usable libLLVM.so");
+        assert!(
+            probe.llvm_targets.iter().any(|t| t == "x86_64"),
+            "missing x86_64 target in {:?}",
+            probe.llvm_targets
+        );
+        assert!(
+            probe.llvm_targets.iter().any(|t| t == "aarch64"),
+            "missing aarch64 target in {:?}",
+            probe.llvm_targets
+        );
+
+        let dir = TempDir::new().unwrap();
+        let lib_rs = dir.path().join("mylib.rs");
+        std::fs::write(
+            &lib_rs,
+            r#"
+pub mod alpha {
+    #[inline(never)]
+    pub fn compute_alpha(x: i32) -> i32 {
+        x.wrapping_mul(3).wrapping_add(7)
+    }
+}
+
+pub mod beta {
+    #[inline(never)]
+    pub fn compute_beta(x: i32) -> i32 {
+        x.wrapping_mul(5).wrapping_sub(2)
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let rustc_out = Command::new("rustc")
+            .arg("--crate-name")
+            .arg("mylib")
+            .arg("--crate-type")
+            .arg("rlib")
+            .args(["-C", "opt-level=2", "-C", "codegen-units=2"])
+            .arg("--emit=dep-info,metadata,link")
+            .arg("--emit=llvm-bc")
+            .args([
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "-C",
+                "lto=no",
+                "-C",
+                "embed-bitcode=yes",
+            ])
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .arg(&lib_rs)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "rustc rlib emit failed: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+
+        let rlib_path = out_dir.join("libmylib.rlib");
+        assert!(rlib_path.is_file());
+
+        let mut compiled_objs: HashMap<String, PathBuf> = HashMap::new();
+        for entry in std::fs::read_dir(&out_dir).unwrap().flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(bc_stem) = name.strip_suffix(".rcgu.bc") else {
+                continue;
+            };
+            let bc_bytes = std::fs::read(&path).unwrap();
+            assert!(is_llvm_bitcode_bytes(&bc_bytes));
+            let obj = compile_bc_to_obj(&probe.llvm_lib_path, &bc_bytes, &BitcodeCodeGenSpec::default())
+                .expect("compile_bc_to_obj must succeed");
+            assert!(crate::elf::is_elf_bytes(&obj));
+            let (ty, flags, align) =
+                find_elf64_section(&obj, b".llvmbc").expect("compiled .o must have .llvmbc");
+            assert_eq!(ty, SHT_PROGBITS);
+            assert_ne!(flags & SHF_EXCLUDE, 0);
+            assert_eq!(align, 1);
+            assert!(find_elf64_section(&obj, b".llvm.lto").is_none());
+
+            let obj_path = out_dir.join(format!("{bc_stem}.compiled.o"));
+            std::fs::write(&obj_path, &obj).unwrap();
+            compiled_objs.insert(bc_stem.to_string(), obj_path);
+        }
+        assert!(
+            compiled_objs.len() >= 2,
+            "expected at least 2 .rcgu.bc files, found {}",
+            compiled_objs.len()
+        );
+
+        let members = list_rlib_members(&rlib_path).unwrap();
+        let mut replacements = HashMap::new();
+        for member in &members {
+            let Some(member_stem) = member.strip_suffix(".rcgu.o") else {
+                continue;
+            };
+            let matched = compiled_objs
+                .get(member_stem)
+                .or_else(|| {
+                    member_stem
+                        .strip_prefix("lib")
+                        .and_then(|s| compiled_objs.get(s))
+                })
+                .or_else(|| {
+                    member_stem
+                        .split_once('.')
+                        .and_then(|(_, suffix)| compiled_objs.get(suffix))
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no compiled .o matched rlib member {member} (available: {:?})",
+                        compiled_objs.keys().collect::<Vec<_>>()
+                    )
+                });
+            replacements.insert(member.clone(), matched.clone());
+        }
+        assert!(!replacements.is_empty());
+
+        repack_rlib_with_objects(&rlib_path, &replacements).expect("repack_rlib_with_objects");
+
+        let main_rs = dir.path().join("main.rs");
+        std::fs::write(
+            &main_rs,
+            r#"
+fn main() {
+    let a = mylib::alpha::compute_alpha(10);
+    let b = mylib::beta::compute_beta(10);
+    assert_eq!(a + b, 37 + 48);
+}
+"#,
+        )
+        .unwrap();
+
+        for lto_mode in ["no", "thin", "fat"] {
+            let bin_path = dir.path().join(format!("bin_{lto_mode}"));
+            let link_out = Command::new("rustc")
+                .arg("--crate-type")
+                .arg("bin")
+                .args(["-C", "opt-level=2"])
+                .arg("-C")
+                .arg(format!("lto={lto_mode}"))
+                .arg("--extern")
+                .arg(format!("mylib={}", rlib_path.display()))
+                .arg("-o")
+                .arg(&bin_path)
+                .arg(&main_rs)
+                .output()
+                .unwrap();
+            assert!(
+                link_out.status.success(),
+                "downstream -C lto={lto_mode} link failed: {}",
+                String::from_utf8_lossy(&link_out.stderr)
+            );
+            let run_out = Command::new(&bin_path).output().unwrap();
+            assert!(
+                run_out.status.success(),
+                "downstream -C lto={lto_mode} binary failed"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compile_x86_64_bc_on_current_host_emits_valid_x86_64_elf() {
+        use std::ffi::{CString, c_void};
+        use std::os::unix::ffi::OsStrExt;
+
+        let sysroot = host_rustc_sysroot();
+        let probe = probe_llvm_lib_for_toolchain(&sysroot).unwrap();
+
+        let c_path = CString::new(probe.llvm_lib_path.as_os_str().as_bytes()).unwrap();
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!handle.is_null());
+
+        unsafe fn sym<T: Copy>(handle: *mut c_void, name: &std::ffi::CStr) -> T {
+            let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
+            assert!(!p.is_null(), "missing symbol {name:?}");
+            unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) }
+        }
+
+        type LLVMBool = libc::c_int;
+        let bc_bytes = unsafe {
+            let ctx_create: unsafe extern "C" fn() -> *mut c_void = sym(handle, c"LLVMContextCreate");
+            let ctx_dispose: unsafe extern "C" fn(*mut c_void) = sym(handle, c"LLVMContextDispose");
+            let mod_create: unsafe extern "C" fn(*const libc::c_char, *mut c_void) -> *mut c_void =
+                sym(handle, c"LLVMModuleCreateWithNameInContext");
+            let mod_dispose: unsafe extern "C" fn(*mut c_void) = sym(handle, c"LLVMDisposeModule");
+            let set_target: unsafe extern "C" fn(*mut c_void, *const libc::c_char) =
+                sym(handle, c"LLVMSetTarget");
+            let i32_type: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                sym(handle, c"LLVMInt32TypeInContext");
+            let fn_type: unsafe extern "C" fn(
+                *mut c_void,
+                *mut *mut c_void,
+                u32,
+                LLVMBool,
+            ) -> *mut c_void = sym(handle, c"LLVMFunctionType");
+            let add_fn: unsafe extern "C" fn(
+                *mut c_void,
+                *const libc::c_char,
+                *mut c_void,
+            ) -> *mut c_void = sym(handle, c"LLVMAddFunction");
+            let append_bb: unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                *const libc::c_char,
+            ) -> *mut c_void = sym(handle, c"LLVMAppendBasicBlockInContext");
+            let create_builder: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                sym(handle, c"LLVMCreateBuilderInContext");
+            let dispose_builder: unsafe extern "C" fn(*mut c_void) =
+                sym(handle, c"LLVMDisposeBuilder");
+            let pos_builder: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                sym(handle, c"LLVMPositionBuilderAtEnd");
+            let const_int: unsafe extern "C" fn(*mut c_void, u64, LLVMBool) -> *mut c_void =
+                sym(handle, c"LLVMConstInt");
+            let build_ret: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                sym(handle, c"LLVMBuildRet");
+            let write_bc: unsafe extern "C" fn(*mut c_void) -> *mut c_void =
+                sym(handle, c"LLVMWriteBitcodeToMemoryBuffer");
+            let buf_start: unsafe extern "C" fn(*mut c_void) -> *const libc::c_char =
+                sym(handle, c"LLVMGetBufferStart");
+            let buf_size: unsafe extern "C" fn(*mut c_void) -> usize =
+                sym(handle, c"LLVMGetBufferSize");
+            let buf_dispose: unsafe extern "C" fn(*mut c_void) =
+                sym(handle, c"LLVMDisposeMemoryBuffer");
+
+            let ctx = ctx_create();
+            assert!(!ctx.is_null());
+            let m = mod_create(c"x86_test".as_ptr(), ctx);
+            assert!(!m.is_null());
+            set_target(m, c"x86_64-unknown-linux-gnu".as_ptr());
+
+            let i32_ty = i32_type(ctx);
+            let f_ty = fn_type(i32_ty, std::ptr::null_mut(), 0, 0);
+            let f = add_fn(m, c"test_ret42".as_ptr(), f_ty);
+            let bb = append_bb(ctx, f, c"entry".as_ptr());
+            let builder = create_builder(ctx);
+            pos_builder(builder, bb);
+            let c42 = const_int(i32_ty, 42, 0);
+            let _ = build_ret(builder, c42);
+            dispose_builder(builder);
+
+            let mem_buf = write_bc(m);
+            assert!(!mem_buf.is_null());
+            let start = buf_start(mem_buf);
+            let len = buf_size(mem_buf);
+            assert!(!start.is_null() && len > 0);
+            let bytes = std::slice::from_raw_parts(start.cast::<u8>(), len).to_vec();
+            buf_dispose(mem_buf);
+            mod_dispose(m);
+            ctx_dispose(ctx);
+            libc::dlclose(handle);
+            bytes
+        };
+
+        assert!(is_llvm_bitcode_bytes(&bc_bytes));
+        let obj = compile_bc_to_obj(
+            &probe.llvm_lib_path,
+            &bc_bytes,
+            &BitcodeCodeGenSpec {
+                embed_bitcode: true,
+                ..Default::default()
+            },
+        )
+        .expect("cross-arch x86_64 compile_bc_to_obj must succeed");
+        assert!(crate::elf::is_elf_bytes(&obj));
+        let e_machine = u16::from_le_bytes(obj[18..20].try_into().unwrap());
+        assert_eq!(e_machine, 62, "expected EM_X86_64 (62)");
+        let (ty, flags, align) =
+            find_elf64_section(&obj, b".llvmbc").expect("expected .llvmbc section");
+        assert_eq!(ty, SHT_PROGBITS);
+        assert_ne!(flags & SHF_EXCLUDE, 0);
+        assert_eq!(align, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repack_rlib_validation_and_bitcode_leak_guard() {
+        let dir = TempDir::new().unwrap();
+        let rlib_path = dir.path().join("libtest.rlib");
+        let clean_o = dir.path().join("clean.rcgu.o");
+        let leak_o = dir.path().join("leak.rcgu.o");
+        std::fs::write(&clean_o, b"\x7fELFdummy").unwrap();
+        std::fs::write(&leak_o, b"BC\xc0\xde_fake_bitcode").unwrap();
+
+        let ar_out = Command::new("ar")
+            .arg("rcsD")
+            .arg(&rlib_path)
+            .arg(&clean_o)
+            .arg(&leak_o)
+            .output()
+            .unwrap();
+        assert!(ar_out.status.success());
+
+        assert!(extract_rlib_member(&rlib_path, "-x").is_err());
+        assert!(extract_rlib_member(&rlib_path, "../x").is_err());
+        assert!(extract_rlib_member(&rlib_path, "a/b").is_err());
+        assert!(extract_rlib_member(&rlib_path, "").is_err());
+
+        for bad_key in ["-x", "../x", "a/b", "missing.rcgu.o"] {
+            let mut bad_map = HashMap::new();
+            bad_map.insert(bad_key.to_string(), clean_o.clone());
+            assert!(
+                repack_rlib_with_objects(&rlib_path, &bad_map).is_err(),
+                "expected error for key {bad_key:?}"
+            );
+        }
+
+        // Empty replacements must still catch unreplaced bitcode *.rcgu.o members.
+        let err = repack_rlib_with_objects(&rlib_path, &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("leak.rcgu.o"), "{err:#}");
+
+        // Replacing the leaked member with a valid non-bitcode .o succeeds.
+        let mut fix = HashMap::new();
+        fix.insert("leak.rcgu.o".to_string(), clean_o);
+        repack_rlib_with_objects(&rlib_path, &fix).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn inotify_rcgu_bc_watcher_detects_existing_and_newly_closed_files() {
+        let dir = TempDir::new().unwrap();
+        let existing_bc = dir.path().join("crate_a.cgu-0.rcgu.bc");
+        let non_cgu_bc = dir.path().join("crate_a.bc");
+        let rmeta = dir.path().join("libcrate_a.rmeta");
+        let dir_named_bc = dir.path().join("sub.rcgu.bc");
+
+        std::fs::write(&existing_bc, b"BC\xc0\xde0").unwrap();
+        std::fs::write(&non_cgu_bc, b"BC\xc0\xde_all").unwrap();
+        std::fs::write(&rmeta, b"meta").unwrap();
+        std::fs::create_dir(&dir_named_bc).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = spawn_rcgu_bc_watcher(dir.path().to_path_buf(), Arc::clone(&stop), tx)
+            .expect("spawn_rcgu_bc_watcher should succeed");
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timeout waiting for pre-existing .rcgu.bc")
+            .expect("channel closed");
+        assert_eq!(first, existing_bc);
+
+        // Write and close a new .rcgu.bc file and an ignored .o file.
+        let ignored_o = dir.path().join("ignored.o");
+        let new_bc = dir.path().join("crate_a.cgu-1.rcgu.bc");
+        std::fs::write(&ignored_o, b"obj").unwrap();
+        std::fs::write(&new_bc, b"BC\xc0\xde1").unwrap();
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timeout waiting for newly closed .rcgu.bc")
+            .expect("channel closed");
+        assert_eq!(second, new_bc);
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("watcher task did not exit promptly")
+            .expect("watcher task panicked");
+
+        // Ensure no unexpected files (like crate_a.bc, .rmeta, sub.rcgu.bc, ignored.o) were emitted.
+        assert!(rx.try_recv().is_err());
+    }
+}

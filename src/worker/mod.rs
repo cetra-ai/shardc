@@ -1,3 +1,4 @@
+pub mod bitcode;
 pub mod codegen_plugin;
 pub mod executor;
 pub mod lld_driver;
