@@ -345,6 +345,7 @@ impl MockWorkerHandle {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
                 })),
             })
             .await

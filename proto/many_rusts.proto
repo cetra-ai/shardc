@@ -200,6 +200,7 @@ message GetActionResultRequest {
   string session_id = 4;
   optional GlibcVersion max_worker_glibc = 5;
   optional string bitcode_action_key = 6;
+  bool is_linked_binary = 7;
 }
 
 message GetActionResultResponse {
@@ -335,6 +336,7 @@ message WorkerRegister {
   bool supports_tree_bundles = 9;
   bool supports_native_linking = 10;
   string cas_advertise_url = 11;
+  bool supports_conditional_overlapped_upload = 12;
 }
 
 message WorkerHeartbeat {
@@ -519,6 +521,7 @@ message AssignJob {
   bool disable_pipelining = 3;
   optional ShardSpec shard_spec = 4;
   optional BitcodeShardSpec bitcode_shard_spec = 5;
+  optional uint64 max_cached_binary_bytes = 6;
 }
 
 message CancelJob {

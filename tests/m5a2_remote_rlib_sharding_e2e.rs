@@ -637,6 +637,7 @@ impl MockWorkerHandle {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
                 })),
             })
             .await
@@ -988,6 +989,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1005,6 +1007,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1040,6 +1043,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1158,6 +1162,7 @@ async fn e2e_m5a2_opt_level_zero_sharded_rlib_writes_k_normal_directly() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1310,6 +1315,7 @@ async fn e2e_m5a2_shard_worker_failure_falls_back_cleanly_to_unsharded() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1468,6 +1474,7 @@ async fn e2e_m5a2_shard_compile_error_fast_fails_without_unsharded_retry() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()

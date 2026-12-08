@@ -660,6 +660,7 @@ impl MockWorkerHandle {
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
                 })),
             })
             .await
@@ -1482,6 +1483,7 @@ async fn m7e1_e2e_cross_arch_stable_rlib_sharding_and_bitcode_action_cache() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1499,6 +1501,7 @@ async fn m7e1_e2e_cross_arch_stable_rlib_sharding_and_bitcode_action_cache() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: Some(k_bitcode),
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1832,6 +1835,7 @@ async fn m7e1_e2e_shard0_compile_error_fast_fails_without_unsharded_retry() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: k_bitcode,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1986,6 +1990,7 @@ async fn m7e1_e2e_shard0_disconnect_falls_back_to_unsharded_worker() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()

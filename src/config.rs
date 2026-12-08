@@ -14,6 +14,7 @@ pub struct Config {
 
 pub const DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
+pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -41,6 +42,7 @@ pub struct ClientConfig {
     pub cas_pool_size: usize,
     pub direct_fetch: bool,
     pub direct_fetch_connect_timeout_ms: u64,
+    pub cache_linked_binaries: bool,
 }
 
 impl Default for ClientConfig {
@@ -70,6 +72,7 @@ impl Default for ClientConfig {
             direct_fetch: true,
             direct_fetch_connect_timeout_ms:
                 crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
+            cache_linked_binaries: true,
         }
     }
 }
@@ -97,6 +100,7 @@ pub struct CoordinatorConfig {
     pub session_lease_ttl_secs: u64,
     pub session_lease_max_fraction: f64,
     pub enable_bitcode_sharding: bool,
+    pub max_cached_binary_bytes: u64,
 }
 
 impl Default for CoordinatorConfig {
@@ -119,6 +123,7 @@ impl Default for CoordinatorConfig {
             session_lease_ttl_secs: 300,
             session_lease_max_fraction: 0.50,
             enable_bitcode_sharding: true,
+            max_cached_binary_bytes: DEFAULT_MAX_CACHED_BINARY_BYTES,
         }
     }
 }
@@ -281,6 +286,10 @@ impl Config {
             config.coordinator.enable_bitcode_sharding =
                 parse_env_bool("MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES") {
+            config.coordinator.max_cached_binary_bytes =
+                parse_env_int("MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES", &val)?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
         }
@@ -356,6 +365,10 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS") {
             config.client.direct_fetch_connect_timeout_ms =
                 parse_env_int("MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES") {
+            config.client.cache_linked_binaries =
+                parse_env_bool("MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES", &val)?;
         }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -1665,5 +1678,79 @@ cas_listen = "0.0.0.0:9900"
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn config_m8b_binary_action_cache_defaults_toml_and_env() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.client.cache_linked_binaries);
+        assert_eq!(
+            default_cfg.coordinator.max_cached_binary_bytes,
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            default_cfg.coordinator.max_cached_binary_bytes,
+            DEFAULT_MAX_CACHED_BINARY_BYTES
+        );
+
+        // TOML overrides
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            r#"
+[client]
+cache_linked_binaries = false
+
+[coordinator]
+max_cached_binary_bytes = 67108864
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(!toml_cfg.client.cache_linked_binaries);
+        assert_eq!(toml_cfg.coordinator.max_cached_binary_bytes, 67_108_864);
+
+        // Env overrides (0 and large u64 for max_cached_binary_bytes; 0/false/1/true for cache_linked_binaries)
+        let env_zero = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("0".to_string()),
+            "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_zero.client.cache_linked_binaries);
+        assert_eq!(env_zero.coordinator.max_cached_binary_bytes, 0);
+
+        let env_false = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("false".to_string()),
+            "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("536870912".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_false.client.cache_linked_binaries);
+        assert_eq!(env_false.coordinator.max_cached_binary_bytes, 536_870_912);
+
+        let env_override_toml = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("true".to_string()),
+            "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_override_toml.client.cache_linked_binaries);
+        assert_eq!(env_override_toml.coordinator.max_cached_binary_bytes, 0);
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("invalid".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("-1".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

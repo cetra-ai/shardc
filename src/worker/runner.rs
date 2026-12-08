@@ -2009,6 +2009,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 supports_tree_bundles: true,
                 supports_native_linking,
                 cas_advertise_url: cas_advertise_url.clone(),
+                supports_conditional_overlapped_upload: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {

@@ -1892,6 +1892,7 @@ async fn run_execute_shards_task(
                     collect_env_deps: true,
                 }),
                 bitcode_shard_spec: None,
+                max_cached_binary_bytes: None,
             })),
         };
         let send_res = tokio::select! {
@@ -2447,6 +2448,7 @@ async fn run_bitcode_sharded_attempt(
                 codegen_spec: Some(analysis.codegen_spec.to_proto()),
                 explicit_codegen_units: analysis.explicit_codegen_units.unwrap_or(0),
             }),
+            max_cached_binary_bytes: None,
         })),
     };
     let send_res = tokio::select! {
@@ -2869,6 +2871,7 @@ async fn run_sharded_attempt(
                     collect_env_deps: false,
                 }),
                 bitcode_shard_spec: None,
+                max_cached_binary_bytes: None,
             })),
         };
         let send_res = tokio::select! {
@@ -3519,6 +3522,7 @@ async fn run_execute_task(
                 disable_pipelining: false,
                 shard_spec: None,
                 bitcode_shard_spec: None,
+                max_cached_binary_bytes: None,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -4288,6 +4292,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             })),
         })
         .await
@@ -4533,6 +4538,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -5690,6 +5696,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -6051,6 +6058,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -6075,6 +6083,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -6351,6 +6360,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -6377,6 +6387,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -6970,6 +6981,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -6993,6 +7005,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -7018,6 +7031,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -7411,6 +7425,7 @@ mod tests {
                 supports_tree_bundles,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             })),
         })
         .await
@@ -8070,6 +8085,7 @@ mod tests {
                 supports_tree_bundles: true,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             })),
         })
         .await
@@ -8739,6 +8755,7 @@ mod tests {
                     supports_tree_bundles: true,
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
                 })),
             })
             .await
@@ -8984,6 +9001,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: Some(g235),
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -9001,6 +9019,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: Some(g239),
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -9231,6 +9250,7 @@ mod tests {
                     supports_tree_bundles,
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
                 })),
             })
             .await
@@ -10230,6 +10250,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -10246,6 +10267,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: Some(bitcode_key),
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -10591,6 +10613,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: None,
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -10605,6 +10628,7 @@ mod tests {
                 session_id: String::new(),
                 max_worker_glibc: None,
                 bitcode_action_key: Some(bitcode_key),
+                is_linked_binary: false,
             })
             .await
             .unwrap()
@@ -10712,6 +10736,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 cas_advertise_url: "http://192.168.10.20:9900/".to_string(),
+                supports_conditional_overlapped_upload: false,
             })),
         })
         .await
@@ -10861,6 +10886,7 @@ mod tests {
                 supports_tree_bundles,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             })),
         })
         .await

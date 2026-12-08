@@ -5381,6 +5381,7 @@ async fn try_remote_execute(
                         None
                     },
                     bitcode_action_key,
+                    is_linked_binary: false,
                 })
                 .await?
                 .into_inner();

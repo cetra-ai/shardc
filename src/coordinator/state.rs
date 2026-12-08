@@ -2398,6 +2398,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             },
             tx,
             shutdown_tx,
@@ -2797,6 +2798,7 @@ mod tests {
                 supports_tree_bundles,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             },
             tx,
             shutdown_tx,
@@ -3413,6 +3415,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             },
             x86_tx,
             x86_sd_tx,
@@ -3438,6 +3441,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             },
             arm_tx,
             arm_sd_tx,
@@ -3529,6 +3533,7 @@ mod tests {
                 supports_tree_bundles: false,
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
             },
             arm_tx2,
             arm_sd_tx2,
@@ -3590,6 +3595,7 @@ mod tests {
             supports_tree_bundles: false,
             supports_native_linking: false,
             cas_advertise_url: url.to_string(),
+            supports_conditional_overlapped_upload: false,
         };
 
         // 1. Valid advertise URL mints a 32-byte secret and session-scoped verifiable hints.

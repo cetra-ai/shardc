@@ -728,6 +728,7 @@ async fn connect_mock_worker(
             supports_tree_bundles: false,
             supports_native_linking: false,
             cas_advertise_url: String::new(),
+            supports_conditional_overlapped_upload: false,
         })),
     })
     .await
@@ -1361,6 +1362,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1508,6 +1510,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1574,6 +1577,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1668,6 +1672,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
@@ -1731,6 +1736,7 @@ async fn m7c2_e2e_cached_and_bwob_actions_do_not_overlap_before_commit() {
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()

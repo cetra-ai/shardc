@@ -3745,6 +3745,7 @@ async fn execute_remote_pipeline(
                         None
                     },
                     bitcode_action_key,
+                    is_linked_binary: false,
                 })
                 .await
             {
@@ -8456,6 +8457,7 @@ esac
                     supports_tree_bundles: false,
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
                 })),
             })
             .await

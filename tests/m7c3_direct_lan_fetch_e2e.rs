@@ -1031,6 +1031,7 @@ async fn connect_mock_worker_with_advertise(
             supports_tree_bundles: false,
             supports_native_linking: false,
             cas_advertise_url: cas_advertise_url.to_string(),
+            supports_conditional_overlapped_upload: false,
         })),
     })
     .await

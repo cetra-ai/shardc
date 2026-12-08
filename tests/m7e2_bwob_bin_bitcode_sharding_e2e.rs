@@ -550,6 +550,7 @@ impl MockWorkerHandle {
                     supports_tree_bundles,
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
                 })),
             })
             .await
@@ -1813,6 +1814,7 @@ async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zer
             session_id: String::new(),
             max_worker_glibc: None,
             bitcode_action_key: None,
+            is_linked_binary: false,
         })
         .await
         .unwrap()
