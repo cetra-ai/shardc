@@ -23,7 +23,8 @@ use uuid::Uuid;
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
 use crate::cas::{
     ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES, CasError, CasStore, decode_inline_blob,
-    decompress_chunk, encode_blob_chunks, encode_inline_blob, spawn_stream_encode_file_chunks,
+    decompress_chunk, encode_blob_chunks, encode_inline_blob, hash_file_streaming,
+    spawn_stream_encode_file_chunks,
 };
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
@@ -32,20 +33,22 @@ use crate::client::cache::{
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
 use crate::client::trace::RemoteTraceStats;
-use crate::config::Config;
+use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::direct_fetch::{current_unix_secs, validate_direct_cas_url};
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BatchDownloadBlobsRequest, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus,
-    CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
-    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind,
-    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
-    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
-    PrepareActionRequest, ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest,
-    ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
+    ActionResult, BatchDownloadBlobsRequest, BlobChunk, CHUNK_SIZE_BYTES, CObjectResult,
+    ClusterStatus, CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteRequest,
+    ExecuteShardsRequest, FindMissingBlobsRequest, GetActionResultRequest,
+    GetCObjectResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+    PrepareActionRequest, PutCObjectResultRequest, ReleaseSessionLeaseRequest, RemapOverride,
+    RenewSessionLeaseRequest, ShardObjectsEvent, batch_download_blob_event, execute_event,
+    execute_shards_event,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
 use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
@@ -69,6 +72,7 @@ const MAX_BATCH_UPLOAD_BLOBS: usize = 64;
 const MAX_BATCH_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IN_MEMORY_BLOB_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_IN_MEMORY_BLOB_CACHE_ENTRIES: usize = 512;
+const MAX_CLIENT_C_OBJECT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct InMemoryBlobCache {
@@ -236,6 +240,20 @@ pub enum DaemonRequest {
         coordinator_url: String,
         target_triple: String,
     },
+    GetCObject {
+        coordinator_url: String,
+        cache_key: String,
+        staging_dir: PathBuf,
+    },
+    PutCObject {
+        coordinator_url: String,
+        cache_key: String,
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        object_path: PathBuf,
+        rel_path: String,
+    },
     Shutdown,
 }
 
@@ -390,8 +408,31 @@ pub enum DaemonResponse {
         result: Result<Vec<InTargetNativeStubMeta>, String>,
     },
     PrewarmSysrootAck,
+    CObjectHit {
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        staged_path: PathBuf,
+        digest: String,
+        size_bytes: u64,
+    },
+    CObjectMiss,
+    CObjectStored {
+        stored: bool,
+    },
     ShutdownAck,
     Error { message: String },
+}
+
+#[derive(Debug)]
+pub struct CObjectHitOutcome {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub staged_path: PathBuf,
+    pub digest: String,
+    pub size_bytes: u64,
+    pub uds_claim_guard: UdsClaimGuard,
 }
 
 #[derive(Debug, Clone)]
@@ -1394,6 +1435,7 @@ struct DaemonState {
     staging_dir: PathBuf,
     swept_staging_dirs: std::sync::Mutex<HashSet<PathBuf>>,
     prepare_action_unsupported: std::sync::Mutex<HashMap<String, u64>>,
+    c_object_cache_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     coordinator_rtt_ms: std::sync::Mutex<HashMap<String, f64>>,
     sysroot_prewarm_started: std::sync::Mutex<HashSet<(String, String)>>,
     wan_rtt_threshold_ms: u64,
@@ -1639,6 +1681,11 @@ impl DaemonState {
                 guard.remove(coordinator_url);
             }
             if let Ok(mut guard) = self.prepare_action_unsupported.lock()
+                && guard.get(coordinator_url).copied() == Some(expected_gen)
+            {
+                guard.remove(coordinator_url);
+            }
+            if let Ok(mut guard) = self.c_object_cache_unsupported.lock()
                 && guard.get(coordinator_url).copied() == Some(expected_gen)
             {
                 guard.remove(coordinator_url);
@@ -2164,6 +2211,22 @@ impl DaemonState {
             .insert(coordinator_url.to_string(), channel_gen);
     }
 
+    fn is_c_object_cache_unsupported(&self, coordinator_url: &str, channel_gen: u64) -> bool {
+        self.c_object_cache_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(coordinator_url)
+            .copied()
+            == Some(channel_gen)
+    }
+
+    fn mark_c_object_cache_unsupported(&self, coordinator_url: &str, channel_gen: u64) {
+        self.c_object_cache_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(coordinator_url.to_string(), channel_gen);
+    }
+
     fn record_coordinator_rtt(&self, coordinator_url: &str, sample_ms: f64) {
         if !sample_ms.is_finite() || sample_ms < 0.0 || coordinator_url.is_empty() {
             return;
@@ -2550,6 +2613,7 @@ pub async fn run_daemon_with_shutdown(
         staging_dir: staging_dir.clone(),
         swept_staging_dirs: std::sync::Mutex::new(HashSet::from([staging_dir])),
         prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+        c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
         coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
         sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
         wan_rtt_threshold_ms: config.client.wan_rtt_threshold_ms,
@@ -3550,6 +3614,68 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             write_json_frame(&mut write_half, &DaemonResponse::PrewarmSysrootAck).await?;
         }
 
+        DaemonRequest::GetCObject {
+            coordinator_url,
+            cache_key,
+            staging_dir,
+        } => {
+            let effective_staging_dir =
+                if staging_dir.is_absolute() && std::fs::create_dir_all(&staging_dir).is_ok() {
+                    staging_dir
+                } else {
+                    state.staging_dir.clone()
+                };
+            maybe_sweep_staging_dir(&state, &effective_staging_dir);
+            let staged_tracker = SharedStagedTracker::new();
+            let _staged_guard = StagedFilesGuard {
+                tracker: staged_tracker.clone(),
+            };
+
+            let resp = tokio::select! {
+                biased;
+                () = wait_for_uds_eof(&mut read_half) => {
+                    tracing::debug!("UDS disconnected during GetCObject; request cancelled");
+                    return Ok(());
+                }
+                resp = handle_get_c_object(
+                    &state,
+                    &coordinator_url,
+                    &cache_key,
+                    &effective_staging_dir,
+                    &staged_tracker,
+                ) => resp,
+            };
+
+            let is_hit = matches!(resp, DaemonResponse::CObjectHit { .. });
+            write_json_frame(&mut write_half, &resp).await?;
+            if is_hit {
+                wait_for_uds_eof(&mut read_half).await;
+            }
+        }
+
+        DaemonRequest::PutCObject {
+            coordinator_url,
+            cache_key,
+            exit_code,
+            stdout,
+            stderr,
+            object_path,
+            rel_path,
+        } => {
+            let resp = handle_put_c_object(
+                &state,
+                &coordinator_url,
+                cache_key,
+                exit_code,
+                stdout,
+                stderr,
+                object_path,
+                rel_path,
+            )
+            .await;
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
         DaemonRequest::Shutdown => {
             let ct = Arc::clone(&state.crate_times);
             let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
@@ -3559,6 +3685,399 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
     }
 
     Ok(())
+}
+
+async fn handle_get_c_object(
+    state: &DaemonState,
+    coordinator_url: &str,
+    cache_key: &str,
+    effective_staging_dir: &Path,
+    staged_tracker: &SharedStagedTracker,
+) -> DaemonResponse {
+    let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(%coordinator_url, error = %err, "GetCObject channel connect failed");
+            return DaemonResponse::CObjectMiss;
+        }
+    };
+    if state.is_c_object_cache_unsupported(coordinator_url, channel_gen) {
+        return DaemonResponse::CObjectMiss;
+    }
+
+    let lease_cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let mut exec_client = ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let session_id = state
+        .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
+        .await;
+
+    let resp = match exec_client
+        .get_c_object_result(GetCObjectResultRequest {
+            cache_key: cache_key.to_string(),
+            session_id,
+        })
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(status) if status.code() == Code::Unimplemented => {
+            state.mark_c_object_cache_unsupported(coordinator_url, channel_gen);
+            return DaemonResponse::CObjectMiss;
+        }
+        Err(status) => {
+            tracing::debug!(%coordinator_url, %status, "GetCObjectResult RPC failed");
+            if is_transport_status(&status) {
+                state.evict_channel(coordinator_url, channel_gen).await;
+            }
+            return DaemonResponse::CObjectMiss;
+        }
+    };
+
+    if !resp.hit {
+        return DaemonResponse::CObjectMiss;
+    }
+    let Some(result) = resp.result else {
+        return DaemonResponse::CObjectMiss;
+    };
+    if result.exit_code != 0 {
+        return DaemonResponse::CObjectMiss;
+    }
+    let Some(obj) = result.object_file else {
+        return DaemonResponse::CObjectMiss;
+    };
+    if CasStore::validate_digest(&obj.digest).is_err() || obj.is_executable {
+        return DaemonResponse::CObjectMiss;
+    }
+
+    let staged_path = if let Some(inline) = resp.inline_object {
+        if inline.digest != obj.digest {
+            return DaemonResponse::CObjectMiss;
+        }
+        let staging_dir_clone = effective_staging_dir.to_path_buf();
+        let expected_size = obj.size_bytes;
+        let tracker_clone = staged_tracker.clone();
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            struct UnlinkOnDrop {
+                path: Option<PathBuf>,
+            }
+            impl Drop for UnlinkOnDrop {
+                fn drop(&mut self) {
+                    if let Some(p) = self.path.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+
+            let (_digest, bytes) = decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES)?;
+            if bytes.len() as u64 != expected_size {
+                anyhow::bail!(
+                    "inline C object size mismatch: expected {expected_size}, got {}",
+                    bytes.len()
+                );
+            }
+            std::fs::create_dir_all(&staging_dir_clone).with_context(|| {
+                format!(
+                    "failed to create client staging directory {}",
+                    staging_dir_clone.display()
+                )
+            })?;
+            let staged_path = staging_dir_clone.join(format!(
+                "{STAGING_FILE_PREFIX}{}-{}",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged_path)
+                .with_context(|| {
+                    format!("failed to create staging file {}", staged_path.display())
+                })?;
+            let mut unlink_guard = UnlinkOnDrop {
+                path: Some(staged_path.clone()),
+            };
+            file.write_all(&bytes)?;
+            file.flush()?;
+            drop(file);
+            #[cfg(unix)]
+            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o644))?;
+            if !tracker_clone.record(staged_path.clone()) {
+                anyhow::bail!("staging guard already closed");
+            }
+            unlink_guard.path = None;
+            Ok(staged_path)
+        })
+        .await
+        {
+            Ok(Ok(path)) => path,
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "GetCObject inline staging failed");
+                return DaemonResponse::CObjectMiss;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "GetCObject inline staging task panicked");
+                return DaemonResponse::CObjectMiss;
+            }
+        }
+    } else {
+        let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+            Ok(pool) => pool,
+            Err(err) => {
+                tracing::debug!(%coordinator_url, error = %err, "GetCObject CAS pool connect failed");
+                return DaemonResponse::CObjectMiss;
+            }
+        };
+        match download_verified_blob_to_file(
+            &cas_pool.next_client(),
+            &obj.digest,
+            obj.size_bytes,
+            effective_staging_dir,
+            Some(staged_tracker),
+            state.preferred_download_zstd_level(coordinator_url),
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(OutputDownloadError::Transport(status)) => {
+                tracing::debug!(%coordinator_url, %status, "GetCObject CAS download transport error");
+                state
+                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                    .await;
+                return DaemonResponse::CObjectMiss;
+            }
+            Err(OutputDownloadError::NotFound(_)) | Err(OutputDownloadError::Other(_)) => {
+                return DaemonResponse::CObjectMiss;
+            }
+        }
+    };
+
+    DaemonResponse::CObjectHit {
+        exit_code: result.exit_code,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        staged_path,
+        digest: obj.digest,
+        size_bytes: obj.size_bytes,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_put_c_object(
+    state: &DaemonState,
+    coordinator_url: &str,
+    cache_key: String,
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    object_path: PathBuf,
+    rel_path: String,
+) -> DaemonResponse {
+    if exit_code != 0
+        || stdout.len() > MAX_C_OBJECT_STDIO_BYTES
+        || stderr.len() > MAX_C_OBJECT_STDIO_BYTES
+    {
+        return DaemonResponse::CObjectStored { stored: false };
+    }
+
+    let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::debug!(%coordinator_url, error = %err, "PutCObject channel connect failed");
+            return DaemonResponse::CObjectStored { stored: false };
+        }
+    };
+    if state.is_c_object_cache_unsupported(coordinator_url, channel_gen) {
+        return DaemonResponse::CObjectStored { stored: false };
+    }
+
+    let hash_path = object_path.clone();
+    let (digest, size_bytes) = match tokio::task::spawn_blocking(move || {
+        hash_file_streaming(&hash_path)
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "PutCObject hash_file_streaming failed");
+            return DaemonResponse::CObjectStored { stored: false };
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "PutCObject hash task panicked");
+            return DaemonResponse::CObjectStored { stored: false };
+        }
+    };
+    if size_bytes > MAX_CLIENT_C_OBJECT_UPLOAD_BYTES {
+        return DaemonResponse::CObjectStored { stored: false };
+    }
+
+    let mut lease_cas_client = CasServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let mut exec_client = ExecutionServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let session_id = state
+        .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
+        .await;
+
+    let inline_object = if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+        let read_path = object_path.clone();
+        let expected_digest = digest.clone();
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<InlineBlob> {
+            let bytes = std::fs::read(&read_path)?;
+            if bytes.len() as u64 != size_bytes {
+                anyhow::bail!(
+                    "C object size changed during inline read: expected {size_bytes}, got {}",
+                    bytes.len()
+                );
+            }
+            let actual_digest = blake3::hash(&bytes).to_hex().to_string();
+            if actual_digest != expected_digest {
+                anyhow::bail!(
+                    "C object digest changed during inline read: expected {expected_digest}, got {actual_digest}"
+                );
+            }
+            Ok(encode_inline_blob(expected_digest, bytes))
+        })
+        .await
+        {
+            Ok(Ok(blob)) => Some(blob),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "PutCObject inline read failed");
+                return DaemonResponse::CObjectStored { stored: false };
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "PutCObject inline read task panicked");
+                return DaemonResponse::CObjectStored { stored: false };
+            }
+        }
+    } else {
+        let missing = match lease_cas_client
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![digest.clone()],
+                crates_io_hints: Vec::new(),
+                session_id: session_id.clone(),
+            })
+            .await
+        {
+            Ok(resp) => resp.into_inner().missing_digests,
+            Err(status) => {
+                tracing::debug!(%coordinator_url, %status, "PutCObject FindMissingBlobs failed");
+                if is_transport_status(&status) {
+                    state.evict_channel(coordinator_url, channel_gen).await;
+                }
+                return DaemonResponse::CObjectStored { stored: false };
+            }
+        };
+
+        if !missing.is_empty() {
+            let Ok(_permit) = state.upload_sem.acquire().await else {
+                return DaemonResponse::CObjectStored { stored: false };
+            };
+            let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+                Ok(pool) => pool,
+                Err(err) => {
+                    tracing::debug!(%coordinator_url, error = %err, "PutCObject CAS pool connect failed");
+                    return DaemonResponse::CObjectStored { stored: false };
+                }
+            };
+
+            let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+            let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
+            let enc_err: Arc<std::sync::Mutex<Option<String>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
+                digest.clone(),
+                object_path.clone(),
+                size_bytes,
+                session_id.clone(),
+                None,
+                res_tx,
+            ));
+            let enc_err_c = Arc::clone(&enc_err);
+            let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
+                while let Some(res) = res_rx.recv().await {
+                    match res {
+                        Ok(chunk) => {
+                            if chunk_tx.send(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                drop(chunk_tx);
+            }));
+
+            let rpc_res = cas_pool
+                .next_client()
+                .upload_blob(ReceiverStream::new(chunk_rx))
+                .await;
+            if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                tracing::debug!(%digest, error = %err, "PutCObject stream encode failed");
+                return DaemonResponse::CObjectStored { stored: false };
+            }
+            if let Err(status) = rpc_res {
+                tracing::debug!(%coordinator_url, %digest, %status, "PutCObject UploadBlob failed");
+                if is_transport_status(&status) {
+                    state
+                        .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                        .await;
+                }
+                return DaemonResponse::CObjectStored { stored: false };
+            }
+            let _ = (&mut bridge_guard.0).await;
+            let _ = (&mut enc_guard.0).await;
+            if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                tracing::debug!(%digest, error = %err, "PutCObject stream encode failed after UploadBlob");
+                return DaemonResponse::CObjectStored { stored: false };
+            }
+        }
+        None
+    };
+
+    let put_req = PutCObjectResultRequest {
+        cache_key,
+        result: Some(CObjectResult {
+            exit_code,
+            stdout,
+            stderr,
+            object_file: Some(OutputFile {
+                rel_path,
+                digest,
+                size_bytes,
+                is_executable: false,
+            }),
+        }),
+        inline_object,
+        session_id,
+    };
+
+    match exec_client.put_c_object_result(put_req).await {
+        Ok(resp) => DaemonResponse::CObjectStored {
+            stored: resp.into_inner().stored,
+        },
+        Err(status) if status.code() == Code::Unimplemented => {
+            state.mark_c_object_cache_unsupported(coordinator_url, channel_gen);
+            DaemonResponse::CObjectStored { stored: false }
+        }
+        Err(status) => {
+            tracing::debug!(%coordinator_url, %status, "PutCObjectResult RPC failed");
+            if is_transport_status(&status) {
+                state.evict_channel(coordinator_url, channel_gen).await;
+            }
+            DaemonResponse::CObjectStored { stored: false }
+        }
+    }
 }
 
 enum ClusterStatusProbeOutcome {
@@ -7132,6 +7651,7 @@ impl DaemonClient {
 
         Self::connect_or_spawn_with(socket_path, move |sock| async move {
             let exe = std::env::current_exe().context("failed to locate current executable")?;
+            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
             let mut cmd = tokio::process::Command::new(exe);
             cmd.arg("daemon")
                 .arg("--socket")
@@ -7994,6 +8514,91 @@ impl DaemonClient {
         }
     }
 
+    pub async fn get_c_object(
+        &self,
+        coordinator_url: &str,
+        cache_key: &str,
+        staging_dir: &Path,
+    ) -> anyhow::Result<Option<CObjectHitOutcome>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::GetCObject {
+                coordinator_url: coordinator_url.to_string(),
+                cache_key: cache_key.to_string(),
+                staging_dir: staging_dir.to_path_buf(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::CObjectHit {
+                exit_code,
+                stdout,
+                stderr,
+                staged_path,
+                digest,
+                size_bytes,
+            } => Ok(Some(CObjectHitOutcome {
+                exit_code,
+                stdout,
+                stderr,
+                staged_path,
+                digest,
+                size_bytes,
+                uds_claim_guard: UdsClaimGuard { _stream: stream },
+            })),
+            DaemonResponse::CObjectMiss => Ok(None),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_c_object(
+        &self,
+        coordinator_url: &str,
+        cache_key: &str,
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        object_path: &Path,
+        rel_path: &str,
+    ) -> anyhow::Result<bool> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::PutCObject {
+                coordinator_url: coordinator_url.to_string(),
+                cache_key: cache_key.to_string(),
+                exit_code,
+                stdout,
+                stderr,
+                object_path: object_path.to_path_buf(),
+                rel_path: rel_path.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::CObjectStored { stored } => Ok(stored),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn shutdown(&self) -> anyhow::Result<()> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -8614,6 +9219,7 @@ esac
             staging_dir: dir.path().join("staging"),
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+            c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -8711,6 +9317,7 @@ esac
             staging_dir: dir.path().join("staging"),
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+            c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -8882,6 +9489,7 @@ esac
             staging_dir: dir.path().join("staging"),
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+            c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -9727,6 +10335,7 @@ esac
             staging_dir: dir.join("staging"),
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
+            c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -19453,5 +20062,475 @@ esac
         assert!(state.sysroot_prewarm_started.lock().unwrap().is_empty());
 
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_c_object_inline_and_large_streaming_roundtrip_and_unimplemented_fallback() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, GetCObjectResultResponse, PutCObjectResultResponse,
+            ReleaseSessionLeaseResponse, RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        type MockCEntriesMap =
+            Arc<std::sync::Mutex<HashMap<String, (CObjectResult, Option<InlineBlob>)>>>;
+
+        #[derive(Clone, Default)]
+        struct MockCCacheCoord {
+            cas_blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+            c_entries: MockCEntriesMap,
+            find_missing_calls: Arc<AtomicUsize>,
+            upload_calls: Arc<AtomicUsize>,
+            download_calls: Arc<AtomicUsize>,
+            get_c_calls: Arc<AtomicUsize>,
+            put_c_calls: Arc<AtomicUsize>,
+            unimplemented_mode: bool,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for MockCCacheCoord {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                self.find_missing_calls.fetch_add(1, Ordering::SeqCst);
+                let blobs = self.cas_blobs.lock().unwrap();
+                let missing_digests = request
+                    .into_inner()
+                    .digests
+                    .into_iter()
+                    .filter(|d| !blobs.contains_key(d))
+                    .collect();
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut expected_total = 0u64;
+                let mut raw = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                        expected_total = chunk.total_size;
+                    }
+                    let part = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    raw.extend_from_slice(&part);
+                }
+                assert_eq!(raw.len() as u64, expected_total);
+                let actual = blake3::hash(&raw).to_hex().to_string();
+                assert_eq!(actual, digest);
+                self.cas_blobs
+                    .lock()
+                    .unwrap()
+                    .insert(digest.clone(), raw);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: expected_total,
+                }))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                self.download_calls.fetch_add(1, Ordering::SeqCst);
+                let d = request.into_inner().digest;
+                let bytes = self
+                    .cas_blobs
+                    .lock()
+                    .unwrap()
+                    .get(&d)
+                    .cloned()
+                    .ok_or_else(|| tonic::Status::not_found(d.clone()))?;
+                let chunks = encode_blob_chunks(&d, &bytes).unwrap();
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        let _ = tx.send(Ok(chunk)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Ok(tonic::Response::new(RenewSessionLeaseResponse {
+                    ttl_secs: 60,
+                }))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Ok(tonic::Response::new(ReleaseSessionLeaseResponse {}))
+            }
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for MockCCacheCoord {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<GetCObjectResultResponse>, tonic::Status> {
+                self.get_c_calls.fetch_add(1, Ordering::SeqCst);
+                if self.unimplemented_mode {
+                    return Err(tonic::Status::unimplemented(
+                        "GetCObjectResult not implemented",
+                    ));
+                }
+                let key = request.into_inner().cache_key;
+                if let Some((result, inline_object)) =
+                    self.c_entries.lock().unwrap().get(&key).cloned()
+                {
+                    Ok(tonic::Response::new(GetCObjectResultResponse {
+                        hit: true,
+                        result: Some(result),
+                        inline_object,
+                    }))
+                } else {
+                    Ok(tonic::Response::new(GetCObjectResultResponse {
+                        hit: false,
+                        result: None,
+                        inline_object: None,
+                    }))
+                }
+            }
+
+            async fn put_c_object_result(
+                &self,
+                request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<PutCObjectResultResponse>, tonic::Status> {
+                self.put_c_calls.fetch_add(1, Ordering::SeqCst);
+                if self.unimplemented_mode {
+                    return Err(tonic::Status::unimplemented(
+                        "PutCObjectResult not implemented",
+                    ));
+                }
+                let req = request.into_inner();
+                let result = req.result.expect("result");
+                self.c_entries
+                    .lock()
+                    .unwrap()
+                    .insert(req.cache_key, (result, req.inline_object));
+                Ok(tonic::Response::new(PutCObjectResultResponse {
+                    stored: true,
+                }))
+            }
+        }
+
+        let coord = MockCCacheCoord::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let coord_server = tonic::transport::Server::builder()
+            .add_service(CasServiceServer::new(coord.clone()))
+            .add_service(ExecutionServiceServer::new(coord.clone()))
+            .serve_with_incoming(incoming);
+        let coord_task = tokio::spawn(coord_server);
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let initial_free_slots = state.jobserver.free_slots_estimate();
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(sock_path);
+        let staging_dir = dir.path().join("staging_out");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        // 1. Inline round-trip (<= 256 KiB): skip CAS upload/download.
+        let small_key = blake3::hash(b"c-key-small").to_hex().to_string();
+        let small_obj_path = dir.path().join("small.o");
+        let small_bytes = vec![0x42u8; 4096];
+        std::fs::write(&small_obj_path, &small_bytes).unwrap();
+        let small_digest = blake3::hash(&small_bytes).to_hex().to_string();
+
+        assert!(
+            client
+                .get_c_object(&coord_url, &small_key, &staging_dir)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            client
+                .put_c_object(
+                    &coord_url,
+                    &small_key,
+                    0,
+                    b"out".to_vec(),
+                    b"warn".to_vec(),
+                    &small_obj_path,
+                    "small.o",
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(coord.find_missing_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(coord.upload_calls.load(Ordering::SeqCst), 0);
+
+        let hit = client
+            .get_c_object(&coord_url, &small_key, &staging_dir)
+            .await
+            .unwrap()
+            .expect("small C object should hit");
+        assert_eq!(hit.exit_code, 0);
+        assert_eq!(hit.stdout, b"out");
+        assert_eq!(hit.stderr, b"warn");
+        assert_eq!(hit.digest, small_digest);
+        assert_eq!(hit.size_bytes, small_bytes.len() as u64);
+        assert_eq!(hit.staged_path.parent(), Some(staging_dir.as_path()));
+        assert_eq!(std::fs::read(&hit.staged_path).unwrap(), small_bytes);
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&hit.staged_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(coord.download_calls.load(Ordering::SeqCst), 0);
+
+        let claimed_dest = dir.path().join("claimed_small.o");
+        std::fs::rename(&hit.staged_path, &claimed_dest).unwrap();
+        drop(hit.uds_claim_guard);
+        assert_eq!(std::fs::read(&claimed_dest).unwrap(), small_bytes);
+
+        // 2. Large (> 256 KiB) CAS-streamed round-trip + UdsClaimGuard orphan cleanup.
+        let large_key = blake3::hash(b"c-key-large").to_hex().to_string();
+        let large_obj_path = dir.path().join("large.o");
+        let large_bytes: Vec<u8> = (0..(320 * 1024)).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        std::fs::write(&large_obj_path, &large_bytes).unwrap();
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+
+        assert!(
+            client
+                .put_c_object(
+                    &coord_url,
+                    &large_key,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    &large_obj_path,
+                    "large.o",
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(coord.find_missing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coord.upload_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            coord
+                .c_entries
+                .lock()
+                .unwrap()
+                .get(&large_key)
+                .unwrap()
+                .1
+                .is_none(),
+            "large object must not attach inline_object"
+        );
+
+        let large_hit = client
+            .get_c_object(&coord_url, &large_key, &staging_dir)
+            .await
+            .unwrap()
+            .expect("large C object should hit");
+        assert_eq!(coord.download_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(large_hit.digest, large_digest);
+        assert_eq!(large_hit.size_bytes, large_bytes.len() as u64);
+        assert_eq!(large_hit.staged_path.parent(), Some(staging_dir.as_path()));
+        assert_eq!(std::fs::read(&large_hit.staged_path).unwrap(), large_bytes);
+
+        // Drop UdsClaimGuard without renaming/claiming -> staged file is unlinked!
+        let unclaimed_path = large_hit.staged_path.clone();
+        assert!(unclaimed_path.exists());
+        drop(large_hit.uds_claim_guard);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while unclaimed_path.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "unclaimed C object staged file was not unlinked after UdsClaimGuard drop"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // 3. Generation-keyed UNIMPLEMENTED fallback.
+        let unimpl_coord = MockCCacheCoord {
+            unimplemented_mode: true,
+            ..Default::default()
+        };
+        let unimpl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unimpl_url = format!("http://{}", unimpl_listener.local_addr().unwrap());
+        let unimpl_incoming = TcpIncoming::from(unimpl_listener).with_nodelay(Some(true));
+        let unimpl_task = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(unimpl_coord.clone()))
+                .add_service(ExecutionServiceServer::new(unimpl_coord.clone()))
+                .serve_with_incoming(unimpl_incoming),
+        );
+
+        // First call probes GetCObjectResult -> UNIMPLEMENTED -> cached per channel_gen.
+        assert!(
+            client
+                .get_c_object(&unimpl_url, &small_key, &staging_dir)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unimpl_coord.get_c_calls.load(Ordering::SeqCst), 1);
+
+        // Second get + put on same channel_gen short-circuit locally without RPCs.
+        assert!(
+            client
+                .get_c_object(&unimpl_url, &small_key, &staging_dir)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !client
+                .put_c_object(
+                    &unimpl_url,
+                    &small_key,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    &small_obj_path,
+                    "small.o",
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(unimpl_coord.get_c_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(unimpl_coord.put_c_calls.load(Ordering::SeqCst), 0);
+
+        // Evicting channel clears c_object_cache_unsupported for that generation.
+        let (unimpl_gen, _) = state.get_or_connect_channel(&unimpl_url).await.unwrap();
+        state.evict_channel(&unimpl_url, unimpl_gen).await;
+        assert!(
+            !client
+                .put_c_object(
+                    &unimpl_url,
+                    &small_key,
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    &small_obj_path,
+                    "small.o",
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(unimpl_coord.put_c_calls.load(Ordering::SeqCst), 1);
+
+        // Neither GetCObject nor PutCObject ever touched local jobserver permits.
+        assert_eq!(state.jobserver.free_slots_estimate(), initial_free_slots);
+
+        unimpl_task.abort();
+        accept_task.abort();
+        coord_task.abort();
     }
 }
