@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,8 +14,8 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::action_key::{analyze_cgu_sharding, compute_sharded_action_key};
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, decode_inline_blob,
-    decompress_chunk, encode_blob_chunks, encode_inline_blob, hot_chunks_from_inline_blob,
-    inline_blob_from_hot_chunks,
+    decompress_chunk, encode_inline_blob, hot_chunks_from_inline_blob,
+    inline_blob_from_hot_chunks, spawn_stream_encode_file_chunks,
 };
 use crate::config::Config;
 use crate::coordinator::state::{
@@ -476,16 +477,16 @@ impl CasService for CasServiceImpl {
         let digest = request.into_inner().digest;
         CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
 
-        let chunks = load_blob_chunks_cached(&self.state, &digest)
-            .await?
-            .ok_or_else(|| cas_err_to_status(CasError::NotFound(digest)))?;
+        let source = prepare_blob_stream_source(&self.state, &digest)?
+            .ok_or_else(|| cas_err_to_status(CasError::NotFound(digest.clone())))?;
 
+        let state = Arc::clone(&self.state);
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
-            for chunk in chunks.iter() {
-                if tx.send(Ok(chunk.clone())).await.is_err() {
-                    break;
-                }
+            if let Err(status) =
+                stream_blob_source(&state, digest, source, BlobChunkSink::Single(&tx)).await
+            {
+                let _ = tx.send(Err(status)).await;
             }
         });
 
@@ -555,13 +556,20 @@ impl CasService for CasServiceImpl {
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             for digest in digests {
-                match load_blob_chunks_cached(&state, &digest).await {
-                    Ok(Some(chunks)) => {
-                        for chunk in chunks.iter() {
-                            let ev = BatchDownloadBlobEvent {
-                                event: Some(batch_download_blob_event::Event::Chunk(chunk.clone())),
-                            };
-                            if tx.send(Ok(ev)).await.is_err() {
+                match prepare_blob_stream_source(&state, &digest) {
+                    Ok(Some(source)) => {
+                        match stream_blob_source(
+                            &state,
+                            digest,
+                            source,
+                            BlobChunkSink::Batch(&tx),
+                        )
+                        .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => return,
+                            Err(status) => {
+                                let _ = tx.send(Err(status)).await;
                                 return;
                             }
                         }
@@ -609,44 +617,131 @@ impl CasService for CasServiceImpl {
     }
 }
 
-async fn load_blob_chunks_cached(
+enum BlobStreamSource {
+    Hot(Arc<Vec<BlobChunk>>),
+    Disk {
+        path: PathBuf,
+        total_size: u64,
+        pin: PinGuard,
+    },
+}
+
+enum BlobChunkSink<'a> {
+    Single(&'a mpsc::Sender<Result<BlobChunk, Status>>),
+    Batch(&'a mpsc::Sender<Result<BatchDownloadBlobEvent, Status>>),
+}
+
+impl BlobChunkSink<'_> {
+    async fn send_chunk(&self, chunk: BlobChunk) -> bool {
+        match self {
+            Self::Single(tx) => tx.send(Ok(chunk)).await.is_ok(),
+            Self::Batch(tx) => tx
+                .send(Ok(BatchDownloadBlobEvent {
+                    event: Some(batch_download_blob_event::Event::Chunk(chunk)),
+                }))
+                .await
+                .is_ok(),
+        }
+    }
+}
+
+fn prepare_blob_stream_source(
     state: &CoordinatorState,
     digest: &str,
-) -> Result<Option<Arc<Vec<BlobChunk>>>, Status> {
-    if state
-        .cas
-        .touch_if_present(&CasBlobKey::new(digest.to_string(), false))
-    {
-        if let Some(chunks) = state.hot_cache.get(digest) {
-            return Ok(Some(chunks));
-        }
-    } else {
-        state.hot_cache.remove(digest);
-        return Ok(None);
-    }
-
-    let cas = Arc::clone(&state.cas);
-    let digest_c = digest.to_string();
-    let encoded = tokio::task::spawn_blocking(move || {
-        let data = cas.read_bytes(&CasBlobKey::new(digest_c.clone(), false))?;
-        encode_blob_chunks(&digest_c, &data)
-    })
-    .await
-    .map_err(|e| Status::internal(format!("download_blob task failed: {e}")))?;
-
-    match encoded {
-        Ok(chunks) => {
-            let arc_chunks = Arc::new(chunks);
-            state
-                .hot_cache
-                .insert(digest.to_string(), Arc::clone(&arc_chunks));
-            Ok(Some(arc_chunks))
-        }
+) -> Result<Option<BlobStreamSource>, Status> {
+    let key = CasBlobKey::new(digest.to_string(), false);
+    match state.cas.pin_with_size(&key, Duration::ZERO) {
         Err(CasError::NotFound(_)) => {
             state.hot_cache.remove(digest);
             Ok(None)
         }
         Err(err) => Err(cas_err_to_status(err)),
+        Ok((pin, total_size)) => {
+            if let Some(chunks) = state.hot_cache.get(digest) {
+                drop(pin);
+                return Ok(Some(BlobStreamSource::Hot(chunks)));
+            }
+            let path = state.cas.blob_path(&key).map_err(cas_err_to_status)?;
+            Ok(Some(BlobStreamSource::Disk {
+                path,
+                total_size,
+                pin,
+            }))
+        }
+    }
+}
+
+async fn stream_blob_source(
+    state: &CoordinatorState,
+    digest: String,
+    source: BlobStreamSource,
+    sink: BlobChunkSink<'_>,
+) -> Result<bool, Status> {
+    match source {
+        BlobStreamSource::Hot(chunks) => {
+            for chunk in chunks.iter() {
+                if !sink.send_chunk(chunk.clone()).await {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        BlobStreamSource::Disk {
+            path,
+            total_size,
+            pin,
+        } => {
+            let (chunk_tx, mut chunk_rx) = mpsc::channel(8);
+            let enc_handle = spawn_stream_encode_file_chunks(
+                digest.clone(),
+                path,
+                total_size,
+                String::new(),
+                Some(pin),
+                chunk_tx,
+            );
+
+            let max_hot_entry = state.hot_cache.max_bytes() / 4;
+            let mut hot_accum: Option<Vec<BlobChunk>> = (max_hot_entry > 0).then(Vec::new);
+            let mut hot_bytes: u64 = 0;
+
+            while let Some(res) = chunk_rx.recv().await {
+                match res {
+                    Err(err) => {
+                        drop(chunk_rx);
+                        let _ = enc_handle.await;
+                        return Err(cas_err_to_status(err));
+                    }
+                    Ok(chunk) => {
+                        if let Some(ref mut acc) = hot_accum {
+                            hot_bytes = hot_bytes.saturating_add(chunk.zstd_data.len() as u64);
+                            if hot_bytes <= max_hot_entry {
+                                acc.push(chunk.clone());
+                            } else {
+                                hot_accum = None;
+                            }
+                        }
+                        if !sink.send_chunk(chunk).await {
+                            drop(chunk_rx);
+                            let _ = enc_handle.await;
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+
+            drop(chunk_rx);
+            enc_handle
+                .await
+                .map_err(|e| Status::internal(format!("download_blob encoder task failed: {e}")))?;
+
+            if let Some(acc) = hot_accum
+                && !acc.is_empty()
+            {
+                state.hot_cache.insert(digest, Arc::new(acc));
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -2924,6 +3019,7 @@ pub async fn serve_coordinator_on_listener(
 mod tests {
     use super::*;
     use crate::action_key::compute_action_key;
+    use crate::cas::{ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES, encode_blob_chunks};
     use crate::proto::cas_service_client::CasServiceClient;
     use crate::proto::execution_service_client::ExecutionServiceClient;
     use crate::proto::worker_service_client::WorkerServiceClient;
@@ -8303,5 +8399,116 @@ mod tests {
         let hit_event = hit_event.expect("missing Completed event on AC hit");
         assert_eq!(hit_event.remote_duration_ms, 0);
         assert_eq!(hit_event.executed_speed_score, 0.0);
+    }
+
+    #[tokio::test]
+    async fn coordinator_streaming_download_bypasses_hot_cache_for_oversized_blob_and_caches_small_blob() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.hot_cache_max_bytes = 2 * 1024 * 1024;
+        })
+        .await;
+        let mut cas = cas_client(coord.channel.clone());
+
+        let small_blob = vec![0x5Au8; 64 * 1024];
+        let small_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &small_blob, Duration::ZERO)
+            .unwrap();
+
+        let large_len = 9 * 1024 * 1024;
+        assert!(large_len as u64 > ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES);
+        let mut large_blob = vec![0u8; large_len];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in large_blob.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&bytes[..n]);
+        }
+        let large_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &large_blob, Duration::ZERO)
+            .unwrap();
+
+        // 1st download of small blob: misses hot_cache, streams from disk, populates hot_cache.
+        let mut dl1 = cas
+            .download_blob(DownloadBlobRequest {
+                digest: small_digest.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got1 = Vec::new();
+        while let Some(c) = dl1.message().await.unwrap() {
+            got1.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got1, small_blob);
+        assert_eq!(blake3::hash(&got1).to_hex().as_str(), small_digest);
+        let stats1 = coord.state.hot_cache.stats();
+        assert_eq!(stats1.misses, 1);
+        assert_eq!(stats1.hits, 0);
+        assert_eq!(stats1.entries, 1);
+
+        // 2nd download of small blob: hits hot_cache.
+        let mut dl2 = cas
+            .download_blob(DownloadBlobRequest {
+                digest: small_digest.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got2 = Vec::new();
+        while let Some(c) = dl2.message().await.unwrap() {
+            got2.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got2, small_blob);
+        assert_eq!(blake3::hash(&got2).to_hex().as_str(), small_digest);
+        let stats2 = coord.state.hot_cache.stats();
+        assert_eq!(stats2.misses, 1);
+        assert_eq!(stats2.hits, 1);
+
+        // Download 9 MiB incompressible blob via DownloadBlob: bypasses hot_cache (exceeds 512 KiB).
+        let mut dl_large = cas
+            .download_blob(DownloadBlobRequest {
+                digest: large_digest.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_large = Vec::with_capacity(large_len);
+        while let Some(c) = dl_large.message().await.unwrap() {
+            got_large.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_large, large_blob);
+        assert_eq!(blake3::hash(&got_large).to_hex().as_str(), large_digest);
+        let stats3 = coord.state.hot_cache.stats();
+        assert_eq!(stats3.hits, 1);
+        assert_eq!(stats3.entries, 1);
+
+        // Download 9 MiB blob via BatchDownloadBlobs: also bypasses hot_cache.
+        let mut batch_stream = cas
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![large_digest.clone()],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let batch_events = collect_batch_download_events(&mut batch_stream).await;
+        assert_eq!(batch_events.len(), 1);
+        assert_eq!(batch_events[0].0.as_deref(), Some(large_digest.as_str()));
+        assert_eq!(batch_events[0].1, large_blob);
+        assert_eq!(
+            blake3::hash(&batch_events[0].1).to_hex().as_str(),
+            large_digest
+        );
+        let stats4 = coord.state.hot_cache.stats();
+        assert_eq!(stats4.hits, 1);
+        assert_eq!(stats4.entries, 1);
     }
 }
