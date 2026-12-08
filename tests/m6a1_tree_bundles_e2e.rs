@@ -1316,6 +1316,7 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: Vec::new(),
+            ..Default::default()
         },
         Some("src/lib.rs"),
         Config::default().client.max_source_bytes,

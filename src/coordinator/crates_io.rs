@@ -842,6 +842,7 @@ mod tests {
                 skip_standard_dirs: true,
                 skip_cargo_markers: true,
                 excluded_abs_dirs: Vec::new(),
+                ..Default::default()
             },
             None,
             1024 * 1024,

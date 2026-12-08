@@ -137,6 +137,7 @@ fn compute_crate_bundle_digest(crate_dir: &Path, max_file_bytes: u64) -> String 
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: Vec::new(),
+            ..Default::default()
         },
         Some("src/lib.rs"),
         max_file_bytes,

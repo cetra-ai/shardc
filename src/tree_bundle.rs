@@ -20,7 +20,8 @@ const KIND_REGULAR_EXEC: u8 = 1;
 const KIND_SYMLINK: u8 = 2;
 const STAT_FINGERPRINT_DOMAIN: &str = "many-rusts-tree-stat-v1";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TreePackExclusions {
     /// Skip `.git`, `node_modules`, `.venv` at any depth, plus depth-1 `target`.
     pub skip_standard_dirs: bool,
@@ -28,6 +29,15 @@ pub struct TreePackExclusions {
     pub skip_cargo_markers: bool,
     /// Sorted, deduplicated lexically normalized absolute directory paths to prune.
     pub excluded_abs_dirs: Vec<PathBuf>,
+    /// Skip C/C++ build intermediates (`CMakeFiles/` dirs, `*.o`, `*.obj`, `*.d`, `*.dep`, `*.pdb`)
+    /// unless explicitly listed in `keep_rel_paths`.
+    pub out_dir_hygiene: bool,
+    /// Sorted, deduplicated `/`-separated relative directory paths within the root (`""` for root)
+    /// whose *direct-child* `*.a` and `*.lib` entries are skipped unless in `keep_rel_paths`.
+    pub dedup_archive_rel_dirs: Vec<String>,
+    /// Sorted, deduplicated `/`-separated relative file paths within the root that must never
+    /// be excluded by `out_dir_hygiene` or `dedup_archive_rel_dirs`.
+    pub keep_rel_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -518,23 +528,75 @@ fn resolve_bundle_symlink_target(
     Ok(Some(target_str))
 }
 
-fn dir_filter_allows(e: &DirEntry, exclusions: &TreePackExclusions) -> bool {
+pub(crate) fn tree_dir_allowed(
+    root_norm: &Path,
+    e: &DirEntry,
+    exclusions: &TreePackExclusions,
+) -> bool {
     if e.depth() > 0 && e.file_type().is_dir() {
-        if exclusions.skip_standard_dirs {
-            let name = e.file_name();
-            if name == ".git"
+        let name = e.file_name();
+        if exclusions.skip_standard_dirs
+            && (name == ".git"
                 || name == "node_modules"
                 || name == ".venv"
-                || (e.depth() == 1 && name == "target")
-            {
-                return false;
-            }
+                || (e.depth() == 1 && name == "target"))
+        {
+            return false;
         }
         if !exclusions.excluded_abs_dirs.is_empty() {
             let dir_norm = lexical_normalize(e.path());
             if exclusions.excluded_abs_dirs.contains(&dir_norm) {
                 return false;
             }
+        }
+        if exclusions.out_dir_hygiene
+            && name == "CMakeFiles"
+            && let Ok(rel_path) = e.path().strip_prefix(root_norm)
+            && let Some(rel_dir) = all_normal_components(rel_path)
+        {
+            let prefix = format!("{rel_dir}/");
+            let has_keep_descendant = exclusions
+                .keep_rel_paths
+                .iter()
+                .any(|k| k == &rel_dir || k.starts_with(&prefix));
+            if !has_keep_descendant {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn tree_entry_allowed(
+    rel_str: &str,
+    depth: usize,
+    is_file: bool,
+    exclusions: &TreePackExclusions,
+) -> bool {
+    if exclusions.skip_cargo_markers && depth == 1 && is_file {
+        let file_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
+        if matches!(file_name, ".cargo-checksum.json" | ".cargo-ok") {
+            return false;
+        }
+    }
+    if !exclusions.out_dir_hygiene && exclusions.dedup_archive_rel_dirs.is_empty() {
+        return true;
+    }
+    if exclusions.keep_rel_paths.iter().any(|k| k == rel_str) {
+        return true;
+    }
+    let ext = Path::new(rel_str).extension().and_then(|e| e.to_str());
+    if exclusions.out_dir_hygiene && matches!(ext, Some("o" | "obj" | "d" | "dep" | "pdb")) {
+        return false;
+    }
+    if !exclusions.dedup_archive_rel_dirs.is_empty() && matches!(ext, Some("a" | "lib")) {
+        let parent_dir = rel_str.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        if exclusions
+            .dedup_archive_rel_dirs
+            .iter()
+            .any(|d| d == parent_dir)
+        {
+            return false;
         }
     }
     true
@@ -567,23 +629,13 @@ where
     let walker = WalkDir::new(&root_norm)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| dir_filter_allows(e, exclusions));
+        .filter_entry(|e| tree_dir_allowed(&root_norm, e, exclusions));
 
     for entry_res in walker {
         let entry = entry_res
             .with_context(|| format!("failed walking directory {}", root_norm.display()))?;
         let ft = entry.file_type();
         if ft.is_dir() || (!ft.is_file() && !ft.is_symlink()) {
-            continue;
-        }
-        if exclusions.skip_cargo_markers
-            && entry.depth() == 1
-            && ft.is_file()
-            && matches!(
-                entry.file_name().to_str(),
-                Some(".cargo-checksum.json" | ".cargo-ok")
-            )
-        {
             continue;
         }
 
@@ -594,6 +646,9 @@ where
         let Some(rel_str) = all_normal_components(rel_path) else {
             continue;
         };
+        if !tree_entry_allowed(&rel_str, entry.depth(), ft.is_file(), exclusions) {
+            continue;
+        }
 
         if ft.is_file() {
             let meta = entry
@@ -1237,6 +1292,7 @@ mod tests {
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: vec![lexical_normalize(&root.join("excluded_member"))],
+            ..Default::default()
         };
 
         let packed = pack_directory(root, &exclusions, Some("src/lib.rs"), 10 * 1024 * 1024)
@@ -1281,6 +1337,7 @@ mod tests {
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: Vec::new(),
+            ..Default::default()
         };
 
         // Total is 10 bytes: budget 9 returns Ok(None)
@@ -1321,6 +1378,7 @@ mod tests {
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: Vec::new(),
+            ..Default::default()
         };
 
         // Freshly written file has racy mtime (< 1s old)
@@ -1493,6 +1551,141 @@ mod tests {
         // NUL byte -> None
         assert!(
             normalize_relative_symlink_target(Path::new("sub/link"), Path::new("a\0b")).is_none()
+        );
+    }
+
+    #[test]
+    fn pack_and_fingerprint_out_dir_hygiene_filters_intermediates_and_honors_keep_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("CMakeFiles")).unwrap();
+        fs::create_dir_all(root.join("sub/CMakeFiles")).unwrap();
+
+        fs::write(root.join("gen.rs"), b"pub const X: u32 = 1;\n").unwrap();
+        fs::write(root.join("foo.o"), b"obj").unwrap();
+        fs::write(root.join("bar.obj"), b"obj").unwrap();
+        fs::write(root.join("baz.d"), b"dep").unwrap();
+        fs::write(root.join("qux.dep"), b"dep").unwrap();
+        fs::write(root.join("dbg.pdb"), b"pdb").unwrap();
+        symlink(root.join("gen.rs"), root.join("link_to_obj.o")).unwrap();
+        fs::write(root.join("CMakeFiles/a.o"), b"cmake_obj").unwrap();
+        fs::write(root.join("CMakeFiles/meta.txt"), b"cmake_meta").unwrap();
+        fs::write(root.join("sub/CMakeFiles/keep.o"), b"keep_cmake").unwrap();
+        fs::write(root.join("sub/CMakeFiles/drop.o"), b"drop_cmake").unwrap();
+        fs::write(root.join("sub/CMakeFiles/drop.txt"), b"keep_sibling").unwrap();
+        fs::write(root.join("keep_root.o"), b"keep_root").unwrap();
+
+        let exclusions_on = TreePackExclusions {
+            out_dir_hygiene: true,
+            keep_rel_paths: vec![
+                "keep_root.o".to_string(),
+                "sub/CMakeFiles/keep.o".to_string(),
+            ],
+            ..Default::default()
+        };
+
+        let packed_on = pack_directory(root, &exclusions_on, None, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        let decoded_on = decode_tree_bundle(&packed_on.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
+        let rels_on: Vec<&str> = decoded_on.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            rels_on,
+            vec![
+                "gen.rs",
+                "keep_root.o",
+                "sub/CMakeFiles/drop.txt",
+                "sub/CMakeFiles/keep.o",
+            ]
+        );
+        let fp_on = fingerprint_directory(root, &exclusions_on, None, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fp_on.entry_count, 4);
+        assert_eq!(fp_on.total_file_bytes, packed_on.total_file_bytes);
+
+        // Oversized excluded file (> max_file_bytes) must NOT fail pack_directory or fingerprint_directory.
+        let tight_budget = packed_on.total_file_bytes;
+        fs::write(root.join("huge.o"), vec![0xAAu8; (tight_budget as usize) + 128]).unwrap();
+        let packed_huge = pack_directory(root, &exclusions_on, None, tight_budget)
+            .unwrap()
+            .expect("excluded huge.o must not count toward max_file_bytes");
+        assert_eq!(packed_huge.digest, packed_on.digest);
+        let fp_huge = fingerprint_directory(root, &exclusions_on, None, tight_budget)
+            .unwrap()
+            .expect("excluded huge.o must not count toward fingerprint max_file_bytes");
+        assert_eq!(fp_huge.entry_count, 4);
+
+        // With out_dir_hygiene = false, all intermediates and CMakeFiles/ are included.
+        fs::remove_file(root.join("huge.o")).unwrap();
+        let exclusions_off = TreePackExclusions {
+            out_dir_hygiene: false,
+            keep_rel_paths: vec![
+                "keep_root.o".to_string(),
+                "sub/CMakeFiles/keep.o".to_string(),
+            ],
+            ..Default::default()
+        };
+        let packed_off = pack_directory(root, &exclusions_off, None, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        let decoded_off = decode_tree_bundle(&packed_off.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
+        let rels_off: Vec<&str> = decoded_off.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            rels_off,
+            vec![
+                "CMakeFiles/a.o",
+                "CMakeFiles/meta.txt",
+                "bar.obj",
+                "baz.d",
+                "dbg.pdb",
+                "foo.o",
+                "gen.rs",
+                "keep_root.o",
+                "link_to_obj.o",
+                "qux.dep",
+                "sub/CMakeFiles/drop.o",
+                "sub/CMakeFiles/drop.txt",
+                "sub/CMakeFiles/keep.o",
+            ]
+        );
+    }
+
+    #[test]
+    fn pack_directory_dedup_archive_rel_dirs_is_direct_child_only_and_honors_keep_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("build/nested")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+
+        fs::write(root.join("gen.rs"), b"pub fn g() {}\n").unwrap();
+        fs::write(root.join("libroot.a"), b"arch_root").unwrap();
+        fs::write(root.join("root.lib"), b"lib_root").unwrap();
+        symlink(root.join("gen.rs"), root.join("symlink_root.a")).unwrap();
+        fs::write(root.join("keep.a"), b"arch_keep").unwrap();
+        fs::write(root.join("build/libsub.a"), b"arch_sub").unwrap();
+        fs::write(root.join("build/nested/libdeep.a"), b"arch_deep").unwrap();
+        fs::write(root.join("other/libother.a"), b"arch_other").unwrap();
+
+        let exclusions = TreePackExclusions {
+            dedup_archive_rel_dirs: vec![String::new(), "build".to_string()],
+            keep_rel_paths: vec!["keep.a".to_string()],
+            ..Default::default()
+        };
+
+        let packed = pack_directory(root, &exclusions, None, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        let decoded = decode_tree_bundle(&packed.bytes, MAX_TREE_BUNDLE_EXTRACT_BYTES).unwrap();
+        let rels: Vec<&str> = decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "build/nested/libdeep.a",
+                "gen.rs",
+                "keep.a",
+                "other/libother.a",
+            ]
         );
     }
 }
