@@ -818,6 +818,7 @@ fn match_rlib_member_to_cgu<'a>(
 enum CguBgOutcome {
     EmitSent,
     EmitFailed(String),
+    Vanished(String),
     LocalCompiled { cgu_id: String, obj_path: PathBuf },
     LocalFailed { cgu_id: String, err: String },
     RemoteSaved { cgu_id: String, obj_path: PathBuf },
@@ -867,9 +868,15 @@ fn spawn_local_compile(
 ) {
     bg_tasks.spawn(async move {
         let cgu_id_c = cgu_id.clone();
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
-            let bc_bytes = std::fs::read(&bc_path)
-                .with_context(|| format!("failed reading {}", bc_path.display()))?;
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<PathBuf>> {
+            let bc_bytes = match std::fs::read(&bc_path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("failed reading {}", bc_path.display())));
+                }
+            };
             let obj_bytes = crate::worker::bitcode::compile_bc_to_obj(
                 &llvm_lib_path,
                 &bc_bytes,
@@ -877,11 +884,12 @@ fn spawn_local_compile(
             )?;
             let obj_path = bc_obj_dir.join(format!("{cgu_id_c}.o"));
             atomic_write_file(&bc_obj_dir, &obj_path, &obj_bytes)?;
-            Ok(obj_path)
+            Ok(Some(obj_path))
         })
         .await;
         match res {
-            Ok(Ok(obj_path)) => CguBgOutcome::LocalCompiled { cgu_id, obj_path },
+            Ok(Ok(Some(obj_path))) => CguBgOutcome::LocalCompiled { cgu_id, obj_path },
+            Ok(Ok(None)) => CguBgOutcome::Vanished(cgu_id),
             Ok(Err(e)) => CguBgOutcome::LocalFailed {
                 cgu_id,
                 err: format!("{e:#}"),
@@ -904,9 +912,15 @@ fn spawn_emit_cgu(
 ) {
     bg_tasks.spawn(async move {
         let bc_path_c = bc_path.clone();
-        let prep_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let raw = std::fs::read(&bc_path_c)
-                .with_context(|| format!("failed reading {}", bc_path_c.display()))?;
+        let prep_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<_>> {
+            let raw = match std::fs::read(&bc_path_c) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("failed reading {}", bc_path_c.display())));
+                }
+            };
             anyhow::ensure!(
                 crate::worker::bitcode::is_llvm_bitcode_bytes(&raw),
                 "emitted file {} is not valid LLVM bitcode",
@@ -919,12 +933,13 @@ fn spawn_emit_cgu(
                 Some(zstd) => (zstd, None),
                 None => (Vec::new(), Some(raw)),
             };
-            Ok((bc_digest, bc_raw_size, bc_zstd_inline, upload_raw))
+            Ok(Some((bc_digest, bc_raw_size, bc_zstd_inline, upload_raw)))
         })
         .await;
 
         let (bc_digest, bc_raw_size, bc_zstd_inline, upload_raw) = match prep_res {
-            Ok(Ok(v)) => v,
+            Ok(Ok(Some(v))) => v,
+            Ok(Ok(None)) => return CguBgOutcome::Vanished(cgu_id),
             Ok(Err(err)) => {
                 tracing::debug!(%cgu_id, error = %err, "failed preparing bitcode CGU emit");
                 return CguBgOutcome::EmitFailed(cgu_id);
@@ -1135,6 +1150,12 @@ fn handle_cgu_bg_outcome(
 ) -> Result<(), ExecutionOutcome> {
     match outcome {
         CguBgOutcome::EmitSent => Ok(()),
+        CguBgOutcome::Vanished(cgu_id) => {
+            drv.pending_remote.remove(&cgu_id);
+            drv.bc_paths_by_cgu.remove(&cgu_id);
+            tracing::debug!(%cgu_id, "transient .rcgu.bc vanished before read; skipping");
+            Ok(())
+        }
         CguBgOutcome::EmitFailed(cgu_id) => {
             if drv.pending_remote.remove(&cgu_id)
                 && let Some(bc_path) = drv.bc_paths_by_cgu.get(&cgu_id).cloned()
@@ -1415,7 +1436,7 @@ impl Executor for LocalProcessExecutor {
                     fallback_path,
                 );
         }
-        let (bc_lld_sock_path, bc_lld_err_path, _bc_lld_sock_guard, bc_lld_listener) =
+        let (bc_lld_sock_path, bc_lld_err_path, _bc_lld_sock_guard, mut bc_lld_listener) =
             if is_bitcode_shard && ctx.link_mode == LinkMode::ClientVirtualSysroot {
                 let sock_path = std::env::temp_dir().join(format!(
                     "mr-bc-lld-{}.sock",
@@ -1779,6 +1800,7 @@ impl Executor for LocalProcessExecutor {
                     }
                     accept_res = async { bc_lld_listener.as_ref().expect("checked").accept().await }, if bc_lld_listener.is_some() && !lld_swap_handled => {
                         lld_swap_handled = true;
+                        let _ = bc_lld_listener.take();
                         match accept_res {
                             Err(e) => {
                                 bc_lld_swap_err = Some(format!("bitcode lld IPC accept failed: {e}"));
@@ -1809,7 +1831,12 @@ impl Executor for LocalProcessExecutor {
                                         res = child.wait() => {
                                             pg_guard.disarm_process();
                                             match res {
-                                                Ok(status) => break 'rustc_wait status,
+                                                Ok(status) => {
+                                                    bc_lld_swap_err.get_or_insert_with(|| {
+                                                        "rustc exited prematurely during bitcode lld swap".to_string()
+                                                    });
+                                                    break 'rustc_wait status;
+                                                }
                                                 Err(e) => {
                                                     drv.watcher_stop.store(true, Ordering::Release);
                                                     drv.bg_tasks.abort_all();
@@ -1867,7 +1894,12 @@ impl Executor for LocalProcessExecutor {
                                             res = child.wait() => {
                                                 pg_guard.disarm_process();
                                                 match res {
-                                                    Ok(status) => break 'rustc_wait status,
+                                                    Ok(status) => {
+                                                        bc_lld_swap_err.get_or_insert_with(|| {
+                                                            "rustc exited prematurely during bitcode lld swap".to_string()
+                                                        });
+                                                        break 'rustc_wait status;
+                                                    }
                                                     Err(e) => {
                                                         drv.watcher_stop.store(true, Ordering::Release);
                                                         drv.bg_tasks.abort_all();
@@ -1903,7 +1935,12 @@ impl Executor for LocalProcessExecutor {
                                         res = child.wait() => {
                                             pg_guard.disarm_process();
                                             match res {
-                                                Ok(status) => break 'rustc_wait status,
+                                                Ok(status) => {
+                                                    bc_lld_swap_err.get_or_insert_with(|| {
+                                                        "rustc exited prematurely during bitcode lld swap".to_string()
+                                                    });
+                                                    break 'rustc_wait status;
+                                                }
                                                 Err(e) => {
                                                     drv.bg_tasks.abort_all();
                                                     return ExecutionOutcome::ExecutionError(format!(
@@ -1946,7 +1983,12 @@ impl Executor for LocalProcessExecutor {
                                         res = child.wait() => {
                                             pg_guard.disarm_process();
                                             match res {
-                                                Ok(status) => break 'rustc_wait status,
+                                                Ok(status) => {
+                                                    bc_lld_swap_err.get_or_insert_with(|| {
+                                                        "rustc exited prematurely during bitcode lld swap".to_string()
+                                                    });
+                                                    break 'rustc_wait status;
+                                                }
                                                 Err(e) => {
                                                     drv.bg_tasks.abort_all();
                                                     return ExecutionOutcome::ExecutionError(format!(
@@ -2006,7 +2048,12 @@ impl Executor for LocalProcessExecutor {
                                     res = child.wait() => {
                                         pg_guard.disarm_process();
                                         match res {
-                                            Ok(status) => break 'rustc_wait status,
+                                            Ok(status) => {
+                                                bc_lld_swap_err.get_or_insert_with(|| {
+                                                    "rustc exited prematurely during bitcode lld swap".to_string()
+                                                });
+                                                break 'rustc_wait status;
+                                            }
                                             Err(e) => {
                                                 return ExecutionOutcome::ExecutionError(format!(
                                                     "failed waiting on child process: {e}"
@@ -2069,7 +2116,12 @@ impl Executor for LocalProcessExecutor {
                                     res = child.wait() => {
                                         pg_guard.disarm_process();
                                         match res {
-                                            Ok(status) => break 'rustc_wait status,
+                                            Ok(status) => {
+                                                bc_lld_swap_err.get_or_insert_with(|| {
+                                                    "rustc exited prematurely during bitcode lld swap".to_string()
+                                                });
+                                                break 'rustc_wait status;
+                                            }
                                             Err(e) => {
                                                 return ExecutionOutcome::ExecutionError(format!(
                                                     "failed waiting on child process: {e}"
@@ -6006,5 +6058,92 @@ rust-lld: error: unable to find library -l\"quoted\n\
             }
             other => panic!("expected ExecutionError, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn vanished_transient_rcgu_bc_is_ignored_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let missing_bc = dir.path().join("bin.allocator_shim.rcgu.bc");
+        let (emit_tx, _emit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_result_tx, result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_bc_path_tx, bc_path_rx) = tokio::sync::mpsc::unbounded_channel();
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let mut drv = BitcodeDriverState {
+            bc_cfg: BitcodeShardExecutionConfig {
+                parent_job_id: "job_vanished".to_string(),
+                llvm_lib_path: dir.path().join("libLLVM.so"),
+                codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
+                    embed_bitcode: false,
+                    ..Default::default()
+                },
+                explicit_codegen_units: 4,
+                emit_tx,
+                result_rx,
+            },
+            bc_obj_dir: dir.path().join("objs"),
+            watcher_stop: Arc::clone(&watcher_stop),
+            _watcher_stop_guard: WatcherStopGuard(watcher_stop),
+            watcher_handle: None,
+            bc_path_rx,
+            pending_remote: HashSet::new(),
+            bc_paths_by_cgu: HashMap::new(),
+            compiled_objs: HashMap::new(),
+            bg_tasks: tokio::task::JoinSet::new(),
+            bc_rx_closed: false,
+            result_rx_closed: false,
+        };
+
+        let cgu_emit = "bin.allocator_shim.rcgu".to_string();
+        drv.pending_remote.insert(cgu_emit.clone());
+        drv.bc_paths_by_cgu
+            .insert(cgu_emit.clone(), missing_bc.clone());
+        let uploader: Arc<dyn OutputUploader> = Arc::new(MockUploader::default());
+        spawn_emit_cgu(
+            &mut drv.bg_tasks,
+            drv.bc_cfg.parent_job_id.clone(),
+            cgu_emit.clone(),
+            missing_bc.clone(),
+            drv.bc_cfg.emit_tx.clone(),
+            Arc::clone(&uploader),
+        );
+        let outcome = drv
+            .bg_tasks
+            .join_next()
+            .await
+            .expect("emit task")
+            .expect("join ok");
+        assert!(
+            matches!(&outcome, CguBgOutcome::Vanished(id) if id == &cgu_emit),
+            "expected Vanished from spawn_emit_cgu"
+        );
+        handle_cgu_bg_outcome(&mut drv, outcome).expect("Vanished should return Ok");
+        assert!(!drv.pending_remote.contains(&cgu_emit));
+        assert!(!drv.bc_paths_by_cgu.contains_key(&cgu_emit));
+
+        let cgu_local = "bin.allocator_shim_local.rcgu".to_string();
+        drv.pending_remote.insert(cgu_local.clone());
+        drv.bc_paths_by_cgu
+            .insert(cgu_local.clone(), missing_bc.clone());
+        spawn_local_compile(
+            &mut drv.bg_tasks,
+            cgu_local.clone(),
+            missing_bc,
+            drv.bc_cfg.llvm_lib_path.clone(),
+            drv.bc_cfg.codegen_spec.clone(),
+            drv.bc_obj_dir.clone(),
+        );
+        let outcome = drv
+            .bg_tasks
+            .join_next()
+            .await
+            .expect("local task")
+            .expect("join ok");
+        assert!(
+            matches!(&outcome, CguBgOutcome::Vanished(id) if id == &cgu_local),
+            "expected Vanished from spawn_local_compile"
+        );
+        handle_cgu_bg_outcome(&mut drv, outcome).expect("Vanished should return Ok");
+        assert!(!drv.pending_remote.contains(&cgu_local));
+        assert!(!drv.bc_paths_by_cgu.contains_key(&cgu_local));
     }
 }
