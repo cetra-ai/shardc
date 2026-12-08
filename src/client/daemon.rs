@@ -3654,6 +3654,7 @@ async fn execute_remote_pipeline(
         // Step 2: Action cache lookup when `!req.no_cache`.
         if !req.no_cache {
             let secondary_action_key = crate::action_key::compute_sharded_action_key(&req);
+            let bitcode_action_key = crate::action_key::compute_bitcode_sharded_action_key(&req);
             match exec_client
                 .get_action_result(GetActionResultRequest {
                     action_key: action_key.to_string(),
@@ -3667,6 +3668,7 @@ async fn execute_remote_pipeline(
                     } else {
                         None
                     },
+                    bitcode_action_key,
                 })
                 .await
             {
@@ -8160,6 +8162,8 @@ esac
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -8431,6 +8435,8 @@ esac
                     ],
                     cgu_sharding_supported: false,
                     supports_sysroot_lld_linking: false,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -8514,6 +8520,8 @@ esac
             ],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -8524,6 +8532,8 @@ esac
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: true,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
 
         let status = ClusterStatus {
@@ -13019,6 +13029,8 @@ esac
                 target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                 cgu_sharding_supported: true,
                 supports_sysroot_lld_linking,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
             }
         }
 
@@ -14515,6 +14527,8 @@ esac
                             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                             cgu_sharding_supported: false,
                             supports_sysroot_lld_linking: true,
+                            bitcode_sharding_supported: false,
+                            llvm_targets: Vec::new(),
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,

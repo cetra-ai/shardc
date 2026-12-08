@@ -580,10 +580,17 @@ fn aggregate_toolchain_infos(
             aggregated[idx].cgu_sharding_supported |= tc.info.cgu_sharding_supported;
             aggregated[idx].supports_sysroot_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
+            aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
                     existing.push(triple.clone());
+                }
+            }
+            let existing_llvm = &mut aggregated[idx].llvm_targets;
+            for target in &tc.info.llvm_targets {
+                if !existing_llvm.contains(target) {
+                    existing_llvm.push(target.clone());
                 }
             }
         } else {
@@ -597,6 +604,13 @@ fn aggregate_toolchain_infos(
                 }
             }
             info.target_triples = dedup_targets;
+            let mut dedup_llvm_targets = Vec::with_capacity(info.llvm_targets.len());
+            for target in info.llvm_targets {
+                if !dedup_llvm_targets.contains(&target) {
+                    dedup_llvm_targets.push(target);
+                }
+            }
+            info.llvm_targets = dedup_llvm_targets;
             index.insert(key, aggregated.len());
             aggregated.push(info);
         }
@@ -848,6 +862,12 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     }
     if enable_cgu_sharding {
         hydrate_cached_cgu_plugins(&mut discovered, &plugins_dir);
+    } else {
+        for tc in &mut discovered {
+            tc.info.bitcode_sharding_supported = false;
+            tc.info.llvm_targets.clear();
+            tc.llvm_lib_path = None;
+        }
     }
     if !allow_sysroot_lld {
         for tc in &mut discovered {
@@ -1425,6 +1445,11 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                                 tc.info.supports_sysroot_lld_linking = false;
                                                 tc.lld_bin = None;
                                             }
+                                            if !enable_cgu_sharding {
+                                                tc.info.bitcode_sharding_supported = false;
+                                                tc.info.llvm_targets.clear();
+                                                tc.llvm_lib_path = None;
+                                            }
                                             let infos = {
                                                 let mut guard = toolchains_c
                                                     .write()
@@ -1486,6 +1511,21 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 if let Some(tx) = maybe_tx {
                                     let _ = tx.send(msg);
                                 }
+                            }
+                            Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => {
+                                tracing::debug!(
+                                    task_id = %task.task_id,
+                                    parent_job_id = %task.parent_job_id,
+                                    cgu_id = %task.cgu_id,
+                                    "received BitcodeCguTask (handled in M7e-1b)"
+                                );
+                            }
+                            Some(coordinator_to_worker::Msg::BitcodeCguResult(res)) => {
+                                tracing::debug!(
+                                    parent_job_id = %res.parent_job_id,
+                                    cgu_id = %res.cgu_id,
+                                    "received BitcodeCguResult (handled in M7e-1b)"
+                                );
                             }
                             Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
@@ -4026,6 +4066,8 @@ mod tests {
             target_triples: targets.into_iter().map(ToString::to_string).collect(),
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         let toolchains = vec![
             DiscoveredToolchain {
@@ -4033,6 +4075,7 @@ mod tests {
                 rustc_bin: PathBuf::from("/opt/sysroot-host/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
             DiscoveredToolchain {
@@ -4043,6 +4086,7 @@ mod tests {
                 rustc_bin: PathBuf::from("/opt/sysroot-cross/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         ];
@@ -4119,10 +4163,13 @@ mod tests {
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
                 cgu_sharding_supported: false,
                 supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
 
@@ -4390,10 +4437,17 @@ mod tests {
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
                 cgu_sharding_supported: supported,
                 supports_sysroot_lld_linking: supported,
+                bitcode_sharding_supported: supported,
+                llvm_targets: if supported {
+                    vec!["x86_64".to_string(), "aarch64".to_string()]
+                } else {
+                    vec!["x86_64".to_string(), "x86_64".to_string()]
+                },
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libmany_rusts_codegen.so")),
             lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
+            llvm_lib_path: supported.then(|| PathBuf::from("/tmp/libLLVM.so.22")),
             rustup_toolchain_name: None,
         };
 
@@ -4411,12 +4465,17 @@ mod tests {
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cgu_sharding_supported);
         assert!(aggregated[0].supports_sysroot_lld_linking);
+        assert!(aggregated[0].bitcode_sharding_supported);
         assert_eq!(
             aggregated[0].target_triples,
             vec![
                 "x86_64-unknown-linux-gnu".to_string(),
                 "aarch64-unknown-linux-gnu".to_string(),
             ]
+        );
+        assert_eq!(
+            aggregated[0].llvm_targets,
+            vec!["x86_64".to_string(), "aarch64".to_string()]
         );
 
         let aggregated_disallowed = aggregate_toolchain_infos(
@@ -4428,6 +4487,7 @@ mod tests {
         );
         assert_eq!(aggregated_disallowed.len(), 1);
         assert!(!aggregated_disallowed[0].supports_sysroot_lld_linking);
+        assert!(aggregated_disallowed[0].bitcode_sharding_supported);
 
         let aggregated_false = aggregate_toolchain_infos(
             &[
@@ -4439,6 +4499,8 @@ mod tests {
         assert_eq!(aggregated_false.len(), 1);
         assert!(!aggregated_false[0].cgu_sharding_supported);
         assert!(!aggregated_false[0].supports_sysroot_lld_linking);
+        assert!(!aggregated_false[0].bitcode_sharding_supported);
+        assert_eq!(aggregated_false[0].llvm_targets, vec!["x86_64".to_string()]);
     }
 
     #[test]
@@ -4471,10 +4533,13 @@ mod tests {
                     target_triples: vec![host.to_string()],
                     cgu_sharding_supported: false,
                     supports_sysroot_lld_linking: false,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
             DiscoveredToolchain {
@@ -4487,10 +4552,13 @@ mod tests {
                     target_triples: vec![host.to_string()],
                     cgu_sharding_supported: false,
                     supports_sysroot_lld_linking: false,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
             DiscoveredToolchain {
@@ -4503,10 +4571,13 @@ mod tests {
                     target_triples: vec![host.to_string()],
                     cgu_sharding_supported: false,
                     supports_sysroot_lld_linking: false,
+                    bitcode_sharding_supported: false,
+                    llvm_targets: Vec::new(),
                 },
                 rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         ];
@@ -4540,10 +4611,13 @@ mod tests {
                 target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                 cgu_sharding_supported: plugin.is_some(),
                 supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: plugin,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
 
@@ -5371,10 +5445,13 @@ mod tests {
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
                 cgu_sharding_supported: false,
                 supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
 
@@ -5450,6 +5527,7 @@ mod tests {
             rustc_bin: toolchains[0].rustc_bin.clone(),
             cgu_plugin_path: None,
             lld_bin: Some(real_lld.clone()),
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
         assert_eq!(
@@ -5526,10 +5604,13 @@ mod tests {
                 target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                 cgu_sharding_supported: false,
                 supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
         let toolchains = Arc::new(RwLock::new(vec![tc]));

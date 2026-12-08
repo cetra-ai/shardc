@@ -12,6 +12,7 @@ pub struct DiscoveredToolchain {
     pub rustc_bin: PathBuf,
     pub cgu_plugin_path: Option<PathBuf>,
     pub lld_bin: Option<PathBuf>,
+    pub llvm_lib_path: Option<PathBuf>,
     pub rustup_toolchain_name: Option<String>,
 }
 
@@ -134,6 +135,12 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
     }
     let lld_bin = probe_lld_for_toolchain(&sysroot_path, &host_triple);
     let supports_sysroot_lld_linking = lld_bin.is_some();
+    let llvm_probe = crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path);
+    let bitcode_sharding_supported = llvm_probe.is_some();
+    let (llvm_lib_path, llvm_targets) = match llvm_probe {
+        Some(probe) => (Some(probe.llvm_lib_path), probe.llvm_targets),
+        None => (None, Vec::new()),
+    };
 
     Ok(Some(DiscoveredToolchain {
         info: ToolchainInfo {
@@ -145,10 +152,13 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
             target_triples: vec![host_triple],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking,
+            bitcode_sharding_supported,
+            llvm_targets,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
         lld_bin,
+        llvm_lib_path,
         rustup_toolchain_name: None,
     }))
 }
@@ -161,13 +171,22 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
             existing.info.target_triples.push(triple);
         }
     }
+    for target in tc.info.llvm_targets {
+        if !existing.info.llvm_targets.contains(&target) {
+            existing.info.llvm_targets.push(target);
+        }
+    }
     existing.info.cgu_sharding_supported |= tc.info.cgu_sharding_supported;
     existing.info.supports_sysroot_lld_linking |= tc.info.supports_sysroot_lld_linking;
+    existing.info.bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
     if existing.cgu_plugin_path.is_none() && tc.cgu_plugin_path.is_some() {
         existing.cgu_plugin_path = tc.cgu_plugin_path;
     }
     if existing.lld_bin.is_none() {
         existing.lld_bin = tc.lld_bin;
+    }
+    if existing.llvm_lib_path.is_none() {
+        existing.llvm_lib_path = tc.llvm_lib_path;
     }
     if existing.rustup_toolchain_name.is_none() && tc.rustup_toolchain_name.is_some() {
         existing.rustup_toolchain_name = tc.rustup_toolchain_name;
@@ -712,7 +731,24 @@ release: 1.88.0
             );
             assert_ne!(tc.info.commit_hash, "unknown");
             assert!(!tc.info.target_triples.is_empty());
+            if tc.info.bitcode_sharding_supported {
+                assert!(!tc.info.llvm_targets.is_empty());
+                assert!(tc.llvm_lib_path.as_ref().is_some_and(|p| p.is_file()));
+            } else {
+                assert!(tc.info.llvm_targets.is_empty());
+                assert!(tc.llvm_lib_path.is_none());
+            }
         }
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            toolchains.iter().any(|tc| {
+                tc.info.bitcode_sharding_supported
+                    && !tc.info.llvm_targets.is_empty()
+                    && tc.llvm_lib_path.is_some()
+            }),
+            "expected at least one Linux toolchain with bitcode_sharding_supported"
+        );
 
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         {
@@ -818,12 +854,15 @@ release: 1.88.0
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/usr/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
 
@@ -839,6 +878,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/usr/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         );
@@ -865,10 +905,13 @@ release: 1.88.0
                 target_triples: targets.into_iter().map(ToString::to_string).collect(),
                 cgu_sharding_supported: false,
                 supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
             },
             rustc_bin: PathBuf::from(rustc_bin),
             cgu_plugin_path: None,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         };
 
@@ -979,12 +1022,15 @@ release: 1.88.0
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
 
@@ -997,6 +1043,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: Some(PathBuf::from("/cache/libmany_rusts_codegen.so")),
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: Some("nightly-2026-11-03".to_string()),
             },
         );
@@ -1024,6 +1071,7 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         );
@@ -1088,12 +1136,15 @@ release: 1.88.0
             target_triples: vec![host.to_string()],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
             rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
             cgu_plugin_path: None,
             lld_bin: None,
+            llvm_lib_path: None,
             rustup_toolchain_name: None,
         }];
         let mut with_lld = base_info;
@@ -1105,11 +1156,93 @@ release: 1.88.0
                 rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
                 cgu_plugin_path: None,
                 lld_bin: Some(rust_lld.clone()),
+                llvm_lib_path: None,
                 rustup_toolchain_name: None,
             },
         );
         assert_eq!(list.len(), 1);
         assert!(list[0].info.supports_sysroot_lld_linking);
         assert_eq!(list[0].lld_bin, Some(rust_lld));
+    }
+
+    #[test]
+    fn toolchain_merge_into_preserves_bitcode_sharding_and_dedups_llvm_targets() {
+        let base_info = ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "abc123".to_string(),
+            commit_date: "2026-01-01".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: vec!["x86_64".to_string()],
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        }];
+
+        let mut second_info = base_info;
+        second_info.bitcode_sharding_supported = true;
+        second_info.llvm_targets = vec!["x86_64".to_string(), "aarch64".to_string()];
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: second_info,
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: Some(PathBuf::from("/opt/tc/lib/libLLVM.so.21")),
+                rustup_toolchain_name: None,
+            },
+        );
+
+        assert_eq!(list.len(), 1);
+        assert!(list[0].info.bitcode_sharding_supported);
+        assert_eq!(
+            list[0].info.llvm_targets,
+            vec!["x86_64".to_string(), "aarch64".to_string()]
+        );
+        assert_eq!(
+            list[0].llvm_lib_path.as_deref(),
+            Some(Path::new("/opt/tc/lib/libLLVM.so.21"))
+        );
+
+        // Merging an entry without bitcode support/path must not clobber existing values.
+        let third_info = ToolchainInfo {
+            bitcode_sharding_supported: false,
+            llvm_targets: vec!["aarch64".to_string(), "riscv64".to_string()],
+            ..list[0].info.clone()
+        };
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: third_info,
+                rustc_bin: PathBuf::from("/opt/tc/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.bitcode_sharding_supported);
+        assert_eq!(
+            list[0].info.llvm_targets,
+            vec![
+                "x86_64".to_string(),
+                "aarch64".to_string(),
+                "riscv64".to_string(),
+            ]
+        );
+        assert_eq!(
+            list[0].llvm_lib_path.as_deref(),
+            Some(Path::new("/opt/tc/lib/libLLVM.so.21"))
+        );
     }
 }

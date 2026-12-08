@@ -361,6 +361,271 @@ pub fn compute_sharded_action_key(req: &ExecuteRequest) -> Option<String> {
     Some(hasher.finalize().to_hex().to_string())
 }
 
+pub const BITCODE_SHARDED_DOMAIN: &str = "many-rusts-action-key-v2-bitcode-sharded";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitcodeShardingAnalysis {
+    pub eligible: bool,
+    pub codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
+    pub explicit_codegen_units: Option<u32>,
+}
+
+pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis {
+    let ineligible = || BitcodeShardingAnalysis {
+        eligible: false,
+        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec::default(),
+        explicit_codegen_units: None,
+    };
+
+    if !req.allow_cgu_sharding
+        || req.link_mode != crate::proto::LinkMode::None as i32
+        || !req.target_triple.contains("-linux-")
+        || req.rustc_commit_hash.is_empty()
+        || req.rustc_commit_hash == "unknown"
+        || req.llvm_version.is_empty()
+        || req.llvm_version == "unknown"
+    {
+        return ineligible();
+    }
+
+    let mut opt_level = "0".to_string();
+    let mut explicit_lto: Option<String> = None;
+    let mut linker_plugin_lto = false;
+    let mut has_save_temps = false;
+    let mut instrument_coverage = false;
+    let mut has_sticky_reject = false;
+    let mut split_debuginfo: Option<String> = None;
+    let mut target_cpu: Result<String, ()> = Ok(String::new());
+    let mut target_feature_parts: Vec<String> = Vec::new();
+    let mut embed_bitcode = true;
+    let mut reloc_model: Result<u32, ()> = Ok(2);
+    let mut code_model: Result<u32, ()> = Ok(0);
+    let mut is_test = false;
+    let mut explicit_codegen_units: Option<u32> = None;
+    let mut crate_types: Vec<String> = Vec::new();
+    let mut emit_kinds: Vec<String> = Vec::new();
+
+    let mut apply_codegen = |val: &str| {
+        let (raw_key, opt_val) = match val.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (val, None),
+        };
+        let key = raw_key.replace('_', "-");
+        match key.as_str() {
+            "opt-level" => {
+                if let Some(v) = opt_val {
+                    opt_level = v.to_string();
+                }
+            }
+            "lto" => {
+                explicit_lto = Some(
+                    opt_val
+                        .map(|v| v.to_ascii_lowercase())
+                        .unwrap_or_else(|| "yes".to_string()),
+                );
+            }
+            "linker-plugin-lto" => {
+                linker_plugin_lto = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "save-temps" => {
+                has_save_temps = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "instrument-coverage" => {
+                instrument_coverage = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "llvm-args" | "profile-generate" | "profile-use" => {
+                has_sticky_reject = true;
+            }
+            "split-debuginfo" => {
+                split_debuginfo = opt_val.map(|v| v.to_ascii_lowercase());
+            }
+            "target-cpu" => {
+                target_cpu = match opt_val {
+                    Some(v) if !v.eq_ignore_ascii_case("native") => Ok(v.to_string()),
+                    _ => Err(()),
+                };
+            }
+            "target-feature" => {
+                if let Some(v) = opt_val
+                    && !v.is_empty()
+                {
+                    target_feature_parts.push(v.to_string());
+                }
+            }
+            "embed-bitcode" => {
+                embed_bitcode = opt_val.is_none_or(|v| !is_off_value(v));
+            }
+            "relocation-model" => {
+                reloc_model = match opt_val.map(|v| v.to_ascii_lowercase()).as_deref() {
+                    Some("default") => Ok(0),
+                    Some("static") => Ok(1),
+                    Some("pic" | "pie") => Ok(2),
+                    Some("dynamic-no-pic") => Ok(3),
+                    Some("ropi") => Ok(4),
+                    Some("rwpi") => Ok(5),
+                    Some("ropi-rwpi") => Ok(6),
+                    _ => Err(()),
+                };
+            }
+            "code-model" => {
+                code_model = match opt_val.map(|v| v.to_ascii_lowercase()).as_deref() {
+                    Some("tiny") => Ok(2),
+                    Some("small") => Ok(3),
+                    Some("kernel") => Ok(4),
+                    Some("medium") => Ok(5),
+                    Some("large") => Ok(6),
+                    _ => Err(()),
+                };
+            }
+            "codegen-units" => {
+                explicit_codegen_units =
+                    opt_val.and_then(|v| v.parse::<u32>().ok()).or(Some(1));
+            }
+            _ => {}
+        }
+    };
+
+    let args = &req.normalized_args;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-O" {
+            apply_codegen("opt-level=2");
+            i += 1;
+            continue;
+        }
+        if arg == "--test" {
+            is_test = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                apply_codegen(val);
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            apply_codegen(val);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            apply_codegen(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                for item in val.split(',').filter(|s| !s.is_empty()) {
+                    crate_types.push(item.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            for item in val.split(',').filter(|s| !s.is_empty()) {
+                crate_types.push(item.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--emit" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                for item in val.split(',').filter(|s| !s.is_empty()) {
+                    emit_kinds.push(item.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            for item in val.split(',').filter(|s| !s.is_empty()) {
+                emit_kinds.push(item.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    let opt_level_ok = matches!(opt_level.as_str(), "1" | "2" | "3" | "s" | "z");
+    let crate_type_ok = !crate_types.is_empty()
+        && crate_types.iter().all(|ct| ct == "lib" || ct == "rlib");
+    let emit_ok = emit_kinds.is_empty()
+        || (emit_kinds.iter().any(|e| e == "link")
+            && !emit_kinds.iter().any(|e| {
+                matches!(e.as_str(), "asm" | "llvm-ir" | "llvm-bc" | "obj") || e.contains('=')
+            }));
+    let codegen_units_ok = !matches!(explicit_codegen_units, Some(0 | 1));
+    let lto_ok = explicit_lto.as_deref().is_none_or(is_off_value);
+    let split_debuginfo_ok = split_debuginfo.as_deref() != Some("unpacked");
+
+    let (Ok(target_cpu), Ok(reloc_model), Ok(code_model)) = (target_cpu, reloc_model, code_model)
+    else {
+        return ineligible();
+    };
+
+    if is_test
+        || !opt_level_ok
+        || !crate_type_ok
+        || !emit_ok
+        || has_save_temps
+        || linker_plugin_lto
+        || instrument_coverage
+        || has_sticky_reject
+        || !split_debuginfo_ok
+        || !codegen_units_ok
+        || !lto_ok
+    {
+        return ineligible();
+    }
+
+    BitcodeShardingAnalysis {
+        eligible: true,
+        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
+            opt_level,
+            target_cpu,
+            target_features: target_feature_parts.join(","),
+            reloc_model,
+            code_model,
+            embed_bitcode,
+        },
+        explicit_codegen_units,
+    }
+}
+
+pub fn compute_bitcode_sharded_action_key(req: &ExecuteRequest) -> Option<String> {
+    let analysis = analyze_bitcode_sharding(req);
+    if !analysis.eligible {
+        return None;
+    }
+    let normal_key = compute_action_key(req);
+    let mut hasher = blake3::Hasher::new();
+    write_str(&mut hasher, BITCODE_SHARDED_DOMAIN);
+    write_str(&mut hasher, &normal_key);
+    Some(hasher.finalize().to_hex().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,5 +1304,131 @@ mod tests {
             "--",
             "proc-macro"
         ])));
+    }
+
+    #[test]
+    fn bitcode_sharding_analysis_stable_nightly_opt_flags_and_exclusions() {
+        let mut base = sample_request();
+        base.allow_cgu_sharding = true;
+        base.rustc_release = "1.99.1".to_string();
+        base.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+
+        // Stable and nightly Linux ELF rlib with opt levels 1/2/3/s/z are eligible.
+        for opt in ["1", "2", "3", "s", "z"] {
+            for rel in ["1.99.1", "1.102.0-nightly"] {
+                let mut req = base.clone();
+                req.rustc_release = rel.to_string();
+                req.normalized_args[3] = format!("opt-level={opt}");
+                let analysis = analyze_bitcode_sharding(&req);
+                assert!(analysis.eligible, "expected eligible for {rel} opt={opt}");
+                assert_eq!(analysis.codegen_spec.opt_level, opt);
+                assert!(analysis.codegen_spec.embed_bitcode);
+                assert_eq!(analysis.codegen_spec.reloc_model, 2);
+                assert_eq!(analysis.codegen_spec.code_model, 0);
+            }
+        }
+
+        // Underscore spellings, -O, target-feature accumulation, embed-bitcode=no.
+        let mut custom = base.clone();
+        custom.normalized_args = vec![
+            "--crate-type=lib".to_string(),
+            "-O".to_string(),
+            "-C".to_string(),
+            "opt_level=3".to_string(),
+            "-Cembed_bitcode=no".to_string(),
+            "--codegen=target_feature=+avx2".to_string(),
+            "-C".to_string(),
+            "target-feature=".to_string(),
+            "-C".to_string(),
+            "target-feature".to_string(),
+            "-C".to_string(),
+            "target-feature=+fma".to_string(),
+            "-C".to_string(),
+            "target-cpu=znver3".to_string(),
+            "-C".to_string(),
+            "relocation-model=static".to_string(),
+            "-C".to_string(),
+            "code-model=small".to_string(),
+            "-C".to_string(),
+            "codegen-units=8".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        let custom_analysis = analyze_bitcode_sharding(&custom);
+        assert!(custom_analysis.eligible);
+        assert_eq!(custom_analysis.explicit_codegen_units, Some(8));
+        assert_eq!(custom_analysis.codegen_spec.opt_level, "3");
+        assert!(!custom_analysis.codegen_spec.embed_bitcode);
+        assert_eq!(custom_analysis.codegen_spec.target_features, "+avx2,+fma");
+        assert_eq!(custom_analysis.codegen_spec.target_cpu, "znver3");
+        assert_eq!(custom_analysis.codegen_spec.reloc_model, 1);
+        assert_eq!(custom_analysis.codegen_spec.code_model, 3);
+
+        // Exclusions: -O0, non-Linux targets, unknown commit/llvm, --test, unsupported codegen flags, cgu=1, link_mode.
+        let mut opt0 = base.clone();
+        opt0.normalized_args[3] = "opt-level=0".to_string();
+        assert!(!analyze_bitcode_sharding(&opt0).eligible);
+
+        for non_linux in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let mut req = base.clone();
+            req.target_triple = non_linux.to_string();
+            assert!(!analyze_bitcode_sharding(&req).eligible);
+        }
+
+        let mut bad_commit = base.clone();
+        bad_commit.rustc_commit_hash = "unknown".to_string();
+        assert!(!analyze_bitcode_sharding(&bad_commit).eligible);
+
+        let mut bad_llvm = base.clone();
+        bad_llvm.llvm_version = "unknown".to_string();
+        assert!(!analyze_bitcode_sharding(&bad_llvm).eligible);
+
+        for bad_flag in [
+            "--test",
+            "-C linker-plugin-lto",
+            "-C save-temps",
+            "-C lto=thin",
+            "-C target-cpu=native",
+            "-C llvm-args=-foo",
+            "-C instrument-coverage",
+            "-C profile-generate",
+            "-C split-debuginfo=unpacked",
+            "-C codegen-units=1",
+        ] {
+            let mut req = base.clone();
+            for part in bad_flag.split_whitespace() {
+                req.normalized_args.push(part.to_string());
+            }
+            assert!(
+                !analyze_bitcode_sharding(&req).eligible,
+                "expected {bad_flag} to be rejected"
+            );
+        }
+
+        // Allowed negative/safe forms of coverage and split-debuginfo.
+        let mut allowed_variants = base.clone();
+        allowed_variants
+            .normalized_args
+            .extend(["-C", "instrument-coverage=off", "-C", "split-debuginfo=off"].map(String::from));
+        assert!(analyze_bitcode_sharding(&allowed_variants).eligible);
+
+        let mut bad_link_mode = base.clone();
+        bad_link_mode.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+        assert!(!analyze_bitcode_sharding(&bad_link_mode).eligible);
+
+        // Bitcode sharded action key is distinct from primary and M5a-2 sharded keys.
+        let mut nightly = base.clone();
+        nightly.rustc_release = "1.102.0-nightly".to_string();
+        let primary_key = compute_action_key(&nightly);
+        let m5a2_key = compute_sharded_action_key(&nightly).expect("m5a2 key");
+        let bc_key = compute_bitcode_sharded_action_key(&nightly).expect("bc key");
+        assert_ne!(bc_key, primary_key);
+        assert_ne!(bc_key, m5a2_key);
+        assert_eq!(compute_bitcode_sharded_action_key(&opt0), None);
     }
 }

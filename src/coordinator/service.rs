@@ -1338,6 +1338,7 @@ async fn run_execute_shards_task(
                     remap_overrides: req.remap_overrides.clone(),
                     collect_env_deps: true,
                 }),
+                bitcode_shard_spec: None,
             })),
         };
         let send_res = tokio::select! {
@@ -1833,6 +1834,7 @@ async fn run_sharded_attempt(
                     remap_overrides: Vec::new(),
                     collect_env_deps: false,
                 }),
+                bitcode_shard_spec: None,
             })),
         };
         let send_res = tokio::select! {
@@ -2431,6 +2433,7 @@ async fn run_execute_task(
                 request: Some(req.clone()),
                 disable_pipelining: false,
                 shard_spec: None,
+                bitcode_shard_spec: None,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -2932,6 +2935,24 @@ impl WorkerService for WorkerServiceImpl {
                                         },
                                     );
                                 }
+                                Some(worker_to_coordinator::Msg::BitcodeCguEmit(emit)) => {
+                                    tracing::debug!(
+                                        %worker_id,
+                                        parent_job_id = %emit.parent_job_id,
+                                        cgu_id = %emit.cgu_id,
+                                        "received BitcodeCguEmit (handled in M7e-1b)"
+                                    );
+                                }
+                                Some(worker_to_coordinator::Msg::BitcodeCguDone(done)) => {
+                                    tracing::debug!(
+                                        %worker_id,
+                                        task_id = %done.task_id,
+                                        parent_job_id = %done.parent_job_id,
+                                        cgu_id = %done.cgu_id,
+                                        ok = done.ok,
+                                        "received BitcodeCguDone (handled in M7e-1b)"
+                                    );
+                                }
                                 None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -3109,6 +3130,8 @@ mod tests {
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         }
     }
 
@@ -3418,6 +3441,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -4574,6 +4598,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -4934,6 +4959,7 @@ mod tests {
                 omit_output_blobs: true,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -4957,6 +4983,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -5232,6 +5259,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -5257,6 +5285,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -5599,6 +5628,8 @@ mod tests {
             ],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -5675,6 +5706,8 @@ mod tests {
             target_triples: vec!["aarch64-apple-darwin".to_string()],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -5727,6 +5760,8 @@ mod tests {
             target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
             cgu_sharding_supported: false,
             supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -5843,6 +5878,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -5865,6 +5901,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -5889,6 +5926,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: None,
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -7851,6 +7889,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: Some(g235),
+                bitcode_action_key: None,
             })
             .await
             .unwrap()
@@ -7867,6 +7906,7 @@ mod tests {
                 omit_output_blobs: false,
                 session_id: String::new(),
                 max_worker_glibc: Some(g239),
+                bitcode_action_key: None,
             })
             .await
             .unwrap()

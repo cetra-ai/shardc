@@ -17,6 +17,8 @@ message ToolchainInfo {
   repeated string target_triples = 6;
   bool cgu_sharding_supported = 7;
   bool supports_sysroot_lld_linking = 8;
+  bool bitcode_sharding_supported = 9;
+  repeated string llvm_targets = 10;
 }
 
 enum InputKind {
@@ -184,6 +186,7 @@ message GetActionResultRequest {
   // Optional client CAS session lease ID; pins returned output digests while active (Milestone 6b-2).
   string session_id = 4;
   optional GlibcVersion max_worker_glibc = 5;
+  optional string bitcode_action_key = 6;
 }
 
 message GetActionResultResponse {
@@ -409,6 +412,63 @@ message JobLinkFallback {
   repeated string missing_native_libs = 3;
 }
 
+message BitcodeCodeGenSpecProto {
+  string opt_level = 1;
+  string target_cpu = 2;
+  string target_features = 3;
+  uint32 reloc_model = 4;
+  uint32 code_model = 5;
+  bool embed_bitcode = 6;
+}
+
+message BitcodeShardSpec {
+  string parent_job_id = 1; // always equals AssignJob.job_id
+  BitcodeCodeGenSpecProto codegen_spec = 2;
+  uint32 explicit_codegen_units = 3; // 0 means unset (Shard 0 injects -C codegen-units=16)
+}
+
+message BitcodeCguEmit {
+  string parent_job_id = 1;
+  string cgu_id = 2;             // .rcgu.bc filename stem (reconciled to verbatim .rlib member name on Shard 0)
+  string bc_digest = 3;          // BLAKE3 of raw .bc
+  uint64 bc_raw_size = 4;
+  bytes bc_zstd_inline = 5;      // non-empty iff inline; empty means stored in CAS
+}
+
+message BitcodeCguTask {
+  string task_id = 1;
+  string parent_job_id = 2;
+  string cgu_id = 3;
+  string rustc_commit_hash = 4;
+  string llvm_version = 5;
+  string target_triple = 6;
+  BitcodeCodeGenSpecProto codegen_spec = 7;
+  string bc_digest = 8;
+  uint64 bc_raw_size = 9;
+  bytes bc_zstd_inline = 10;
+}
+
+message BitcodeCguDone {
+  string task_id = 1;
+  string parent_job_id = 2;
+  string cgu_id = 3;
+  bool ok = 4;
+  string error = 5;
+  string obj_digest = 6;         // BLAKE3 of raw .o
+  uint64 obj_raw_size = 7;
+  bytes obj_zstd_inline = 8;     // non-empty iff inline; empty means stored in CAS
+  uint64 duration_ms = 9;
+}
+
+message BitcodeCguResult {
+  string parent_job_id = 1;
+  string cgu_id = 2;
+  bool compile_locally = 3;      // true if no remote worker succeeded; Shard 0 runs compile_bc_to_obj locally
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  bytes obj_zstd_inline = 6;
+}
+
 message WorkerToCoordinator {
   oneof msg {
     WorkerRegister register = 1;
@@ -420,6 +480,8 @@ message WorkerToCoordinator {
     ShardCompleted shard_completed = 7;
     ShardCompileError shard_compile_error = 8;
     JobLinkFallback job_link_fallback = 9;
+    BitcodeCguEmit bitcode_cgu_emit = 10;
+    BitcodeCguDone bitcode_cgu_done = 11;
   }
 }
 
@@ -433,6 +495,7 @@ message AssignJob {
   ExecuteRequest request = 2;
   bool disable_pipelining = 3;
   optional ShardSpec shard_spec = 4;
+  optional BitcodeShardSpec bitcode_shard_spec = 5;
 }
 
 message CancelJob {
@@ -452,6 +515,8 @@ message CoordinatorToWorker {
     InstallToolchain install_toolchain = 4;
     HeartbeatAck heartbeat_ack = 5;
     DeliverShardObjects deliver_shard_objects = 6;
+    BitcodeCguTask bitcode_cgu_task = 7;
+    BitcodeCguResult bitcode_cgu_result = 8;
   }
 }
 

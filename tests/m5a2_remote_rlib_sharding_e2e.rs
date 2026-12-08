@@ -691,6 +691,8 @@ impl MockWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::CancelJob(_))
                                 | Some(coordinator_to_worker::Msg::HeartbeatAck(_))
                                 | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
+                                | Some(coordinator_to_worker::Msg::BitcodeCguTask(_))
+                                | Some(coordinator_to_worker::Msg::BitcodeCguResult(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
@@ -858,6 +860,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
     let mut coord = TestCoordinator::start_with_config(|cfg| {
         cfg.coordinator.cgu_shard_min_duration_ms = 0;
         cfg.coordinator.cgu_max_shards = 4;
+        cfg.coordinator.enable_bitcode_sharding = false;
     })
     .await;
 
@@ -983,6 +986,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
             omit_output_blobs: false,
             session_id: String::new(),
             max_worker_glibc: None,
+            bitcode_action_key: None,
         })
         .await
         .unwrap()
@@ -999,6 +1003,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
             omit_output_blobs: false,
             session_id: String::new(),
             max_worker_glibc: None,
+            bitcode_action_key: None,
         })
         .await
         .unwrap()
@@ -1033,6 +1038,7 @@ async fn e2e_m5a2_three_worker_sharded_rlib_and_two_key_action_cache() {
             omit_output_blobs: false,
             session_id: String::new(),
             max_worker_glibc: None,
+            bitcode_action_key: None,
         })
         .await
         .unwrap()
@@ -1064,6 +1070,7 @@ async fn e2e_m5a2_opt_level_zero_sharded_rlib_writes_k_normal_directly() {
     let mut coord = TestCoordinator::start_with_config(|cfg| {
         cfg.coordinator.cgu_shard_min_duration_ms = 0;
         cfg.coordinator.cgu_max_shards = 4;
+        cfg.coordinator.enable_bitcode_sharding = false;
     })
     .await;
 
@@ -1149,6 +1156,7 @@ async fn e2e_m5a2_opt_level_zero_sharded_rlib_writes_k_normal_directly() {
             omit_output_blobs: false,
             session_id: String::new(),
             max_worker_glibc: None,
+            bitcode_action_key: None,
         })
         .await
         .unwrap()
@@ -1179,6 +1187,7 @@ async fn e2e_m5a2_shard_worker_failure_falls_back_cleanly_to_unsharded() {
     let mut coord = TestCoordinator::start_with_config(|cfg| {
         cfg.coordinator.cgu_shard_min_duration_ms = 0;
         cfg.coordinator.cgu_max_shards = 4;
+        cfg.coordinator.enable_bitcode_sharding = false;
     })
     .await;
 
@@ -1299,6 +1308,7 @@ async fn e2e_m5a2_shard_worker_failure_falls_back_cleanly_to_unsharded() {
             omit_output_blobs: false,
             session_id: String::new(),
             max_worker_glibc: None,
+            bitcode_action_key: None,
         })
         .await
         .unwrap()
@@ -1329,6 +1339,7 @@ async fn e2e_m5a2_shard_compile_error_fast_fails_without_unsharded_retry() {
     let mut coord = TestCoordinator::start_with_config(|cfg| {
         cfg.coordinator.cgu_shard_min_duration_ms = 0;
         cfg.coordinator.cgu_max_shards = 4;
+        cfg.coordinator.enable_bitcode_sharding = false;
     })
     .await;
 
@@ -1455,6 +1466,7 @@ async fn e2e_m5a2_shard_compile_error_fast_fails_without_unsharded_retry() {
             omit_output_blobs: false,
             session_id: String::new(),
             max_worker_glibc: None,
+            bitcode_action_key: None,
         })
         .await
         .unwrap()
@@ -1487,6 +1499,7 @@ async fn e2e_m5a2_cargo_nightly_release_workspace_sharded_build_and_crate_times(
         cfg.coordinator.cgu_shard_min_duration_ms = 2000;
         cfg.coordinator.cgu_max_shards = 4;
         cfg.coordinator.queue_wait_ms = 10_000;
+        cfg.coordinator.enable_bitcode_sharding = false;
     })
     .await;
 

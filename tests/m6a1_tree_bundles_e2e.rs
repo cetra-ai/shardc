@@ -664,6 +664,8 @@ impl LegacyWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::CancelJob(_))
                                 | Some(coordinator_to_worker::Msg::HeartbeatAck(_))
                                 | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
+                                | Some(coordinator_to_worker::Msg::BitcodeCguTask(_))
+                                | Some(coordinator_to_worker::Msg::BitcodeCguResult(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,

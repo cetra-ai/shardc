@@ -59,6 +59,45 @@ impl Default for BitcodeCodeGenSpec {
     }
 }
 
+impl BitcodeCodeGenSpec {
+    pub fn to_proto(&self) -> crate::proto::BitcodeCodeGenSpecProto {
+        crate::proto::BitcodeCodeGenSpecProto {
+            opt_level: self.opt_level.clone(),
+            target_cpu: self.target_cpu.clone(),
+            target_features: self.target_features.clone(),
+            reloc_model: self.reloc_model,
+            code_model: self.code_model,
+            embed_bitcode: self.embed_bitcode,
+        }
+    }
+
+    pub fn try_from_proto(proto: &crate::proto::BitcodeCodeGenSpecProto) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            matches!(proto.opt_level.as_str(), "1" | "2" | "3" | "s" | "z"),
+            "invalid bitcode codegen opt_level {:?}",
+            proto.opt_level
+        );
+        anyhow::ensure!(
+            proto.reloc_model <= 6,
+            "invalid bitcode reloc_model {} (must be 0..=6)",
+            proto.reloc_model
+        );
+        anyhow::ensure!(
+            proto.code_model == 0 || (2..=6).contains(&proto.code_model),
+            "invalid bitcode code_model {} (must be 0 or 2..=6)",
+            proto.code_model
+        );
+        Ok(Self {
+            opt_level: proto.opt_level.clone(),
+            target_cpu: proto.target_cpu.clone(),
+            target_features: proto.target_features.clone(),
+            reloc_model: proto.reloc_model,
+            code_model: proto.code_model,
+            embed_bitcode: proto.embed_bitcode,
+        })
+    }
+}
+
 /// Returns true iff `bytes` begins with raw LLVM bitcode magic (`42 43 c0 de`).
 pub fn is_llvm_bitcode_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(&LLVM_BITCODE_MAGIC)
@@ -1884,5 +1923,55 @@ fn main() {
 
         // Ensure no unexpected files (like crate_a.bc, .rmeta, sub.rcgu.bc, ignored.o) were emitted.
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bitcode_codegen_spec_proto_roundtrip_and_validation() {
+        let spec = BitcodeCodeGenSpec {
+            opt_level: "s".to_string(),
+            target_cpu: "znver3".to_string(),
+            target_features: "+avx2,+fma".to_string(),
+            reloc_model: 2,
+            code_model: 3,
+            embed_bitcode: false,
+        };
+        let proto = spec.to_proto();
+        let decoded = BitcodeCodeGenSpec::try_from_proto(&proto).unwrap();
+        assert_eq!(decoded, spec);
+
+        for opt in ["1", "2", "3", "s", "z"] {
+            let p = crate::proto::BitcodeCodeGenSpecProto {
+                opt_level: opt.to_string(),
+                reloc_model: 0,
+                code_model: 0,
+                ..Default::default()
+            };
+            assert!(BitcodeCodeGenSpec::try_from_proto(&p).is_ok());
+        }
+        for bad_opt in ["0", "4", "", "O2"] {
+            let p = crate::proto::BitcodeCodeGenSpecProto {
+                opt_level: bad_opt.to_string(),
+                reloc_model: 2,
+                code_model: 0,
+                ..Default::default()
+            };
+            assert!(
+                BitcodeCodeGenSpec::try_from_proto(&p).is_err(),
+                "expected error for opt_level={bad_opt:?}"
+            );
+        }
+
+        let mut bad_reloc = spec.to_proto();
+        bad_reloc.reloc_model = 7;
+        assert!(BitcodeCodeGenSpec::try_from_proto(&bad_reloc).is_err());
+
+        for bad_cm in [1, 7] {
+            let mut bad = spec.to_proto();
+            bad.code_model = bad_cm;
+            assert!(
+                BitcodeCodeGenSpec::try_from_proto(&bad).is_err(),
+                "expected error for code_model={bad_cm}"
+            );
+        }
     }
 }

@@ -91,6 +91,7 @@ pub struct CoordinatorConfig {
     pub bwob_queue_wait_ms: u64,
     pub session_lease_ttl_secs: u64,
     pub session_lease_max_fraction: f64,
+    pub enable_bitcode_sharding: bool,
 }
 
 impl Default for CoordinatorConfig {
@@ -112,6 +113,7 @@ impl Default for CoordinatorConfig {
             bwob_queue_wait_ms: 300_000,
             session_lease_ttl_secs: 300,
             session_lease_max_fraction: 0.50,
+            enable_bitcode_sharding: true,
         }
     }
 }
@@ -265,6 +267,10 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES") {
             config.coordinator.max_source_bytes =
                 parse_env_int("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING") {
+            config.coordinator.enable_bitcode_sharding =
+                parse_env_bool("MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING", &val)?;
         }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
@@ -1491,5 +1497,40 @@ deterministic_build_scripts = false
         let staging = cfg.client_staging_dir();
         assert_eq!(staging, PathBuf::from("/tmp/mr-test-data/client/staging"));
         assert!(staging.ends_with("client/staging"));
+    }
+
+    #[test]
+    fn config_coordinator_enable_bitcode_sharding_defaults_toml_and_env() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.coordinator.enable_bitcode_sharding);
+
+        let mut tmp_false = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp_false, "[coordinator]\nenable_bitcode_sharding = false\n").unwrap();
+        let toml_false = Config::load_with_env(Some(tmp_false.path()), &|_| None).unwrap();
+        assert!(!toml_false.coordinator.enable_bitcode_sharding);
+
+        let mut tmp_true = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp_true, "[coordinator]\nenable_bitcode_sharding = true\n").unwrap();
+        let env_zero = Config::load_with_env(Some(tmp_true.path()), &|k| match k {
+            "MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_zero.coordinator.enable_bitcode_sharding);
+
+        let env_one = Config::load_with_env(Some(tmp_false.path()), &|k| match k {
+            "MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_one.coordinator.enable_bitcode_sharding);
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("maybe".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

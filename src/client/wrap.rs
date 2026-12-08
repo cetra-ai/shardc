@@ -365,14 +365,8 @@ pub async fn run_wrap_captured(
     run_wrap_with_env(config, rustc_path, args, cwd, &client_env).await
 }
 
-fn should_allow_cgu_sharding(
-    client_cgu_sharding: bool,
-    is_metadata_only: bool,
-    rustc_release: &str,
-) -> bool {
-    client_cgu_sharding
-        && !is_metadata_only
-        && crate::worker::codegen_plugin::is_nightly_release(rustc_release)
+fn should_allow_cgu_sharding(client_cgu_sharding: bool, is_metadata_only: bool) -> bool {
+    client_cgu_sharding && !is_metadata_only
 }
 
 /// Returns whether remote execution should wait in the extended BwoB remote queue rather than
@@ -1640,11 +1634,7 @@ async fn run_wrap_traced(
     });
 
     let allow_cgu_sharding = !is_remote_link
-        && should_allow_cgu_sharding(
-            config.client.cgu_sharding,
-            classified.is_metadata_only,
-            &toolchain.release,
-        );
+        && should_allow_cgu_sharding(config.client.cgu_sharding, classified.is_metadata_only);
 
     let rustup_toolchain_hint = client_env
         .get("RUSTUP_TOOLCHAIN")
@@ -2589,20 +2579,22 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
                             .filter(|t| t.as_str() != tc.host_triple)
                             .map(String::as_str)
                             .collect();
-                        let cgu_badge = if tc.cgu_sharding_supported {
-                            ", cgu-shard"
-                        } else {
-                            ""
-                        };
+                        let mut badges = String::new();
+                        if tc.cgu_sharding_supported {
+                            badges.push_str(", cgu-shard");
+                        }
+                        if tc.bitcode_sharding_supported {
+                            badges.push_str(", bc-shard");
+                        }
                         if extras.is_empty() {
-                            format!("{} ({}{})", tc.rustc_release, tc.host_triple, cgu_badge)
+                            format!("{} ({}{})", tc.rustc_release, tc.host_triple, badges)
                         } else {
                             format!(
                                 "{} ({} [+{}]{})",
                                 tc.rustc_release,
                                 tc.host_triple,
                                 extras.join(","),
-                                cgu_badge
+                                badges
                             )
                         }
                     })
@@ -5370,6 +5362,7 @@ async fn try_remote_execute(
         let action_key = compute_action_key(&req);
         if !req.no_cache {
             let secondary_action_key = crate::action_key::compute_sharded_action_key(&req);
+            let bitcode_action_key = crate::action_key::compute_bitcode_sharded_action_key(&req);
             let resp = exec_client
                 .get_action_result(GetActionResultRequest {
                     action_key,
@@ -5381,6 +5374,7 @@ async fn try_remote_execute(
                     } else {
                         None
                     },
+                    bitcode_action_key,
                 })
                 .await?
                 .into_inner();
@@ -6942,6 +6936,8 @@ mod tests {
                         target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                         cgu_sharding_supported: false,
                         supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: false,
+                        llvm_targets: Vec::new(),
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -7325,6 +7321,8 @@ mod tests {
                         ],
                         cgu_sharding_supported: false,
                         supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: false,
+                        llvm_targets: Vec::new(),
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -7348,6 +7346,8 @@ mod tests {
                         target_triples: vec!["aarch64-apple-darwin".to_string()],
                         cgu_sharding_supported: false,
                         supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: false,
+                        llvm_targets: Vec::new(),
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -7393,6 +7393,8 @@ mod tests {
                         target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                         cgu_sharding_supported: true,
                         supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: false,
+                        llvm_targets: Vec::new(),
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -7419,6 +7421,8 @@ mod tests {
                         ],
                         cgu_sharding_supported: true,
                         supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: true,
+                        llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -7442,6 +7446,33 @@ mod tests {
                         target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
                         cgu_sharding_supported: false,
                         supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: false,
+                        llvm_targets: Vec::new(),
+                    }],
+                    glibc_version: None,
+                    speed_score: 1.0,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 50,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                },
+                WorkerSummary {
+                    worker_id: "w-stable-bc".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    active_jobs: 0,
+                    toolchains: vec![ToolchainInfo {
+                        rustc_release: "1.99.1".to_string(),
+                        commit_hash: "abcdef12".to_string(),
+                        commit_date: "2026-08-01".to_string(),
+                        host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        llvm_version: "22.1.0".to_string(),
+                        target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                        cgu_sharding_supported: false,
+                        supports_sysroot_lld_linking: false,
+                        bitcode_sharding_supported: true,
+                        llvm_targets: vec!["x86_64".to_string(), "aarch64".to_string()],
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -7452,7 +7483,7 @@ mod tests {
                     supports_native_linking: false,
                 },
             ],
-            cluster_cores: 28,
+            cluster_cores: 32,
             total_active_jobs: 0,
             cas_blob_count: 0,
             cas_total_bytes: 0,
@@ -7464,43 +7495,25 @@ mod tests {
 
         let rendered = format_cluster_status("http://127.0.0.1:9876", &status);
         assert!(rendered.contains("1.101.0-nightly (x86_64-unknown-linux-gnu, cgu-shard)"));
-        assert!(rendered.contains("1.101.0-nightly (x86_64-unknown-linux-gnu [+aarch64-apple-darwin], cgu-shard)"));
+        assert!(rendered.contains(
+            "1.101.0-nightly (x86_64-unknown-linux-gnu [+aarch64-apple-darwin], cgu-shard, bc-shard)"
+        ));
         assert!(rendered.contains("1.88.0 (x86_64-unknown-linux-gnu)"));
         assert!(!rendered.contains("1.88.0 (x86_64-unknown-linux-gnu, cgu-shard)"));
+        assert!(!rendered.contains("1.88.0 (x86_64-unknown-linux-gnu, bc-shard)"));
+        assert!(rendered.contains("1.99.1 (x86_64-unknown-linux-gnu, bc-shard)"));
     }
 
     #[test]
-    fn wrap_allow_cgu_sharding_gates_on_config_nightly_and_compiled() {
+    fn wrap_allow_cgu_sharding_gates_on_config_and_compiled() {
         let mut cfg = Config::default();
         assert!(cfg.client.cgu_sharding);
 
-        assert!(should_allow_cgu_sharding(
-            cfg.client.cgu_sharding,
-            false,
-            "1.101.0-nightly",
-        ));
-        assert!(!should_allow_cgu_sharding(
-            cfg.client.cgu_sharding,
-            true,
-            "1.101.0-nightly",
-        ));
-        assert!(!should_allow_cgu_sharding(
-            cfg.client.cgu_sharding,
-            false,
-            "1.88.0",
-        ));
-        assert!(!should_allow_cgu_sharding(
-            cfg.client.cgu_sharding,
-            false,
-            "1.89.0-beta.1",
-        ));
+        assert!(should_allow_cgu_sharding(cfg.client.cgu_sharding, false));
+        assert!(!should_allow_cgu_sharding(cfg.client.cgu_sharding, true));
 
         cfg.client.cgu_sharding = false;
-        assert!(!should_allow_cgu_sharding(
-            cfg.client.cgu_sharding,
-            false,
-            "1.101.0-nightly",
-        ));
+        assert!(!should_allow_cgu_sharding(cfg.client.cgu_sharding, false));
     }
 
     #[tokio::test]
