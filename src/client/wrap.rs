@@ -7161,6 +7161,7 @@ mod tests {
                             remote_duration_ms: 10,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });

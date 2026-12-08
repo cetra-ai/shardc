@@ -190,6 +190,7 @@ async fn send_execute_event_with_blobs(
         remote_duration_ms: 0,
         is_sharded: false,
         was_sharded: false,
+        executed_speed_score: 0.0,
     }))
     .await
     .is_ok()
@@ -201,6 +202,7 @@ async fn send_completed_event(
     inline_blobs: Vec<InlineBlob>,
     remote_duration_ms: u64,
     was_sharded: bool,
+    executed_speed_score: f64,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -209,6 +211,7 @@ async fn send_completed_event(
         remote_duration_ms,
         is_sharded: false,
         was_sharded,
+        executed_speed_score,
     }))
     .await
     .is_ok()
@@ -227,6 +230,7 @@ async fn send_accepted_event(
         remote_duration_ms: 0,
         is_sharded,
         was_sharded: false,
+        executed_speed_score: 0.0,
     }))
     .await
     .is_ok()
@@ -1588,7 +1592,8 @@ async fn handle_w0_terminal_event(
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
             if result.exit_code != 0 {
-                let _ = send_completed_event(tx, result, Vec::new(), duration_ms, true).await;
+                let _ =
+                    send_completed_event(tx, result, Vec::new(), duration_ms, true, 0.0).await;
                 return ShardedAttemptOutcome::Done;
             }
 
@@ -1665,7 +1670,8 @@ async fn handle_w0_terminal_event(
             .await
             .unwrap_or_default();
 
-            let _ = send_completed_event(tx, result, out_inlines, duration_ms, true).await;
+            let _ =
+                send_completed_event(tx, result, out_inlines, duration_ms, true, 0.0).await;
             ShardedAttemptOutcome::Done
         }
         Some(JobEvent::Failed(reason)) => {
@@ -1997,6 +2003,7 @@ async fn run_sharded_attempt(
                                     Vec::new(),
                                     0,
                                     true,
+                                    0.0,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -2086,7 +2093,7 @@ async fn run_execute_task(
                     &req.session_id,
                     cached.outputs.iter().map(|o| o.digest.as_str()),
                 );
-                let _ = send_completed_event(&tx, cached, inline_blobs, 0, false).await;
+                let _ = send_completed_event(&tx, cached, inline_blobs, 0, false, 0.0).await;
                 return;
             }
             Ok(None) => {}
@@ -2318,6 +2325,7 @@ async fn run_execute_task(
         let AssignedJob {
             job_id,
             worker_id,
+            speed_score: assigned_speed_score,
             worker_tx,
             mut event_rx,
         } = assigned;
@@ -2573,12 +2581,16 @@ async fn run_execute_task(
                                 })
                                 .await
                                 .unwrap_or_default();
+                                let exec_speed = state
+                                    .worker_speed_score(&worker_id)
+                                    .unwrap_or(assigned_speed_score);
                                 let _ = send_completed_event(
                                     &tx,
                                     result,
                                     out_inline_blobs,
                                     duration_ms,
                                     false,
+                                    exec_speed,
                                 )
                                 .await;
                                 return;
@@ -2602,8 +2614,18 @@ async fn run_execute_task(
                             }
                         }
                     } else {
-                        let _ =
-                            send_completed_event(&tx, result, Vec::new(), duration_ms, false).await;
+                        let exec_speed = state
+                            .worker_speed_score(&worker_id)
+                            .unwrap_or(assigned_speed_score);
+                        let _ = send_completed_event(
+                            &tx,
+                            result,
+                            Vec::new(),
+                            duration_ms,
+                            false,
+                            exec_speed,
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -8218,5 +8240,68 @@ mod tests {
                 .is_err(),
             "w-no-lld must not receive InstallToolchain for ClientVirtualSysroot"
         );
+    }
+
+    #[tokio::test]
+    async fn coordinator_execute_event_reports_executed_speed_score_on_miss_and_zero_on_ac_hit() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-speed",
+            2,
+            7.5,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let req = make_rs_request(&coord, b"pub fn speed_score_test() {}", false);
+
+        let mut s_miss = exec.execute(req.clone()).await.unwrap().into_inner();
+        let job_id = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on cache miss, got {other:?}"),
+        };
+        send_success_completion_with_duration(&coord, &w_tx, job_id, 123).await;
+
+        let mut miss_event = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), s_miss.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                miss_event = Some(ev);
+                break;
+            }
+        }
+        let miss_event = miss_event.expect("missing Completed event on cache miss");
+        assert!(miss_event.remote_duration_ms > 0);
+        assert!((miss_event.executed_speed_score - 7.5).abs() < 1e-9);
+
+        let mut s_hit = exec.execute(req).await.unwrap().into_inner();
+        let mut hit_event = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), s_hit.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                hit_event = Some(ev);
+                break;
+            }
+        }
+        let hit_event = hit_event.expect("missing Completed event on AC hit");
+        assert_eq!(hit_event.remote_duration_ms, 0);
+        assert_eq!(hit_event.executed_speed_score, 0.0);
     }
 }

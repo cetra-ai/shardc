@@ -251,6 +251,7 @@ message ExecuteEvent {
   uint64 remote_duration_ms = 9; // worker compile duration on non-cached Completed (0 on cache hit)
   bool is_sharded = 10;
   bool was_sharded = 11;
+  double executed_speed_score = 13; // executing worker speed_score on non-cached Completed (0.0 if unknown/cache hit)
 }
 
 message RemapOverride {

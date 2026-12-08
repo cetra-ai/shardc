@@ -7273,6 +7273,7 @@ esac
                         remote_duration_ms: 0,
                         is_sharded,
                         was_sharded: false,
+                        executed_speed_score: 0.0,
                     }))
                     .await;
                 if let Some(gate) = complete_gate
@@ -7294,6 +7295,7 @@ esac
                         remote_duration_ms,
                         is_sharded,
                         was_sharded,
+                        executed_speed_score: 0.0,
                     }))
                     .await;
             });
@@ -8942,6 +8944,7 @@ esac
                             remote_duration_ms: 1,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });
@@ -9340,6 +9343,7 @@ esac
                             remote_duration_ms: 1,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });
@@ -9680,6 +9684,7 @@ esac
                             remote_duration_ms: 0,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                     let _ = tx
@@ -9699,6 +9704,7 @@ esac
                             remote_duration_ms: 10,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });
@@ -10485,6 +10491,7 @@ esac
                             remote_duration_ms: 1,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });
@@ -10810,6 +10817,7 @@ esac
                             remote_duration_ms: 1,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });
@@ -11008,6 +11016,7 @@ esac
                             remote_duration_ms: 1,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });
@@ -11248,6 +11257,7 @@ esac
                             remote_duration_ms: 1,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });
@@ -12692,6 +12702,7 @@ esac
                             remote_duration_ms: 0,
                             is_sharded: false,
                             was_sharded: false,
+                            executed_speed_score: 0.0,
                         }))
                         .await;
                 });

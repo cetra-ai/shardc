@@ -66,6 +66,7 @@ pub enum JobEvent {
 pub struct AssignedJob {
     pub job_id: String,
     pub worker_id: String,
+    pub speed_score: f64,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
 }
@@ -618,6 +619,12 @@ impl CoordinatorState {
             let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
+            let speed_score = if worker.last_speed_score.is_finite() && worker.last_speed_score > 0.0
+            {
+                worker.last_speed_score
+            } else {
+                1.0
+            };
             let session_id = worker.session_id;
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
@@ -633,6 +640,7 @@ impl CoordinatorState {
             return AssignDecision::Assigned(AssignedJob {
                 job_id,
                 worker_id,
+                speed_score,
                 worker_tx,
                 event_rx,
             });
@@ -1269,6 +1277,17 @@ impl CoordinatorState {
             }
         }
         drop(unused_guards);
+    }
+
+    pub fn worker_speed_score(&self, worker_id: &str) -> Option<f64> {
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        inner.workers.get(worker_id).map(|w| {
+            if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
+                w.last_speed_score
+            } else {
+                1.0
+            }
+        })
     }
 
     pub fn session_lease_pinned_bytes(&self) -> u64 {
