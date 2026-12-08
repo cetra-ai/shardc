@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -680,13 +680,28 @@ impl CasStore {
     }
 }
 
-const ZSTD_LEVEL: i32 = 3;
+pub const ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+pub const ZSTD_LEVEL_DEFAULT: i32 = 3;
+pub const ZSTD_LEVEL_FAST: i32 = 1;
+pub const STREAM_ENCODE_MAX_PARALLEL: usize = 4;
 
-pub fn compress_chunk(raw: &[u8]) -> Result<Vec<u8>, CasError> {
+pub fn adaptive_zstd_level(total_size: u64) -> i32 {
+    if total_size <= ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES {
+        ZSTD_LEVEL_DEFAULT
+    } else {
+        ZSTD_LEVEL_FAST
+    }
+}
+
+pub fn compress_chunk_level(raw: &[u8], level: i32) -> Result<Vec<u8>, CasError> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    zstd::bulk::compress(raw, ZSTD_LEVEL).map_err(|e| CasError::Codec(e.to_string()))
+    zstd::bulk::compress(raw, level).map_err(|e| CasError::Codec(e.to_string()))
+}
+
+pub fn compress_chunk(raw: &[u8]) -> Result<Vec<u8>, CasError> {
+    compress_chunk_level(raw, ZSTD_LEVEL_DEFAULT)
 }
 
 pub fn decompress_chunk(zstd_data: &[u8], raw_len: usize) -> Result<Vec<u8>, CasError> {
@@ -728,10 +743,11 @@ pub fn encode_blob_chunks(digest: &str, data: &[u8]) -> Result<Vec<BlobChunk>, C
     }
 
     let total_size = data.len() as u64;
+    let level = adaptive_zstd_level(total_size);
     let mut chunks = Vec::with_capacity(data.len().div_ceil(CHUNK_SIZE_BYTES));
     let mut offset = 0u64;
     for (idx, slice) in data.chunks(CHUNK_SIZE_BYTES).enumerate() {
-        let compressed = compress_chunk(slice)?;
+        let compressed = compress_chunk_level(slice, level)?;
         chunks.push(BlobChunk {
             digest: if idx == 0 {
                 digest.to_string()
@@ -753,7 +769,7 @@ pub const INLINE_ZSTD_THRESHOLD_BYTES: usize = 1024;
 
 pub fn encode_inline_blob(digest: String, raw: Vec<u8>) -> InlineBlob {
     if raw.len() >= INLINE_ZSTD_THRESHOLD_BYTES
-        && let Ok(compressed) = zstd::bulk::compress(&raw, ZSTD_LEVEL)
+        && let Ok(compressed) = zstd::bulk::compress(&raw, ZSTD_LEVEL_DEFAULT)
         && compressed.len() < raw.len()
     {
         return InlineBlob {
@@ -769,6 +785,198 @@ pub fn encode_inline_blob(digest: String, raw: Vec<u8>) -> InlineBlob {
         is_zstd: false,
         raw_len: 0,
     }
+}
+
+/// Streams a file in 64 KiB chunks (retrying `std::io::ErrorKind::Interrupted`) into a BLAKE3
+/// hasher, returning `(hex_digest, size_bytes)`.
+pub fn hash_file_streaming(path: &Path) -> Result<(String, u64), CasError> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total_bytes = total_bytes.saturating_add(n as u64);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CasError::Io(e)),
+        }
+    }
+    Ok((hasher.finalize().to_hex().to_string(), total_bytes))
+}
+
+/// Spawns a bounded-parallel streaming file-chunk encoder (`<= STREAM_ENCODE_MAX_PARALLEL`
+/// concurrent `pread` + adaptive-zstd blocking tasks) sending ordered `BlobChunk`s to `tx`.
+///
+/// If `keep_alive` is provided (e.g. a coordinator `CasStore` `PinGuard`), it is explicitly
+/// dropped BEFORE sending any terminal `Err` and BEFORE dropping `tx` on every exit path so
+/// callers observing `Err` or stream EOF never race pin release.
+pub fn spawn_stream_encode_file_chunks(
+    digest: String,
+    path: PathBuf,
+    expected_size: u64,
+    session_id: String,
+    keep_alive: Option<PinGuard>,
+    tx: tokio::sync::mpsc::Sender<Result<BlobChunk, CasError>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let open_path = path.clone();
+        let open_res = tokio::task::spawn_blocking(move || -> Result<(fs::File, u64), CasError> {
+            let file = fs::File::open(&open_path)?;
+            let meta = file.metadata()?;
+            Ok((file, meta.len()))
+        })
+        .await;
+
+        let file = match open_res {
+            Ok(Ok((file, actual_size))) => {
+                if actual_size != expected_size {
+                    let err = CasError::Codec(format!(
+                        "file size mismatch for {}: expected {expected_size}, got {actual_size}",
+                        path.display()
+                    ));
+                    drop(file);
+                    drop(keep_alive);
+                    let _ = tx.send(Err(err)).await;
+                    drop(tx);
+                    return;
+                }
+                file
+            }
+            Ok(Err(err)) => {
+                drop(keep_alive);
+                let _ = tx.send(Err(err)).await;
+                drop(tx);
+                return;
+            }
+            Err(e) => {
+                let err = CasError::Codec(format!("file open task failed: {e}"));
+                drop(keep_alive);
+                let _ = tx.send(Err(err)).await;
+                drop(tx);
+                return;
+            }
+        };
+
+        if expected_size == 0 {
+            let _ = tx
+                .send(Ok(BlobChunk {
+                    digest,
+                    total_size: 0,
+                    offset: 0,
+                    zstd_data: Vec::new(),
+                    raw_len: 0,
+                    session_id,
+                }))
+                .await;
+            drop(file);
+            drop(keep_alive);
+            drop(tx);
+            return;
+        }
+
+        let file = Arc::new(file);
+        let level = adaptive_zstd_level(expected_size);
+        let parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, STREAM_ENCODE_MAX_PARALLEL);
+
+        let mut in_flight: VecDeque<tokio::task::JoinHandle<Result<BlobChunk, CasError>>> =
+            VecDeque::with_capacity(parallelism);
+        let mut next_offset: u64 = 0;
+        let mut next_chunk_idx: usize = 0;
+        let mut first_digest = Some(digest);
+        let mut first_session_id = Some(session_id);
+
+        loop {
+            while in_flight.len() < parallelism && next_offset < expected_size {
+                let offset = next_offset;
+                let chunk_idx = next_chunk_idx;
+                let chunk_len = (expected_size - offset).min(CHUNK_SIZE_BYTES as u64) as usize;
+                next_offset += chunk_len as u64;
+                next_chunk_idx += 1;
+
+                let file_c = Arc::clone(&file);
+                let chunk_digest = if chunk_idx == 0 {
+                    first_digest.take().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let chunk_total_size = if chunk_idx == 0 { expected_size } else { 0 };
+                let chunk_session_id = if chunk_idx == 0 {
+                    first_session_id.take().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+
+                let handle = tokio::task::spawn_blocking(move || -> Result<BlobChunk, CasError> {
+                    let mut raw = vec![0u8; chunk_len];
+                    file_c.read_exact_at(&mut raw, offset)?;
+                    let zstd_data = compress_chunk_level(&raw, level)?;
+                    drop(raw);
+                    Ok(BlobChunk {
+                        digest: chunk_digest,
+                        total_size: chunk_total_size,
+                        offset,
+                        zstd_data,
+                        raw_len: chunk_len as u32,
+                        session_id: chunk_session_id,
+                    })
+                });
+                in_flight.push_back(handle);
+            }
+
+            let Some(handle) = in_flight.pop_front() else {
+                break;
+            };
+
+            match handle.await {
+                Ok(Ok(chunk)) => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        for h in &in_flight {
+                            h.abort();
+                        }
+                        break;
+                    }
+                }
+                Ok(Err(err)) => {
+                    for h in &in_flight {
+                        h.abort();
+                    }
+                    drop(in_flight);
+                    drop(file);
+                    drop(keep_alive);
+                    let _ = tx.send(Err(err)).await;
+                    drop(tx);
+                    return;
+                }
+                Err(join_err) => {
+                    for h in &in_flight {
+                        h.abort();
+                    }
+                    drop(in_flight);
+                    drop(file);
+                    drop(keep_alive);
+                    let _ = tx
+                        .send(Err(CasError::Codec(format!(
+                            "chunk encode task failed: {join_err}"
+                        ))))
+                        .await;
+                    drop(tx);
+                    return;
+                }
+            }
+        }
+
+        drop(in_flight);
+        drop(file);
+        drop(keep_alive);
+        drop(tx);
+    })
 }
 
 pub fn inline_blob_from_hot_chunks(
@@ -1632,5 +1840,166 @@ mod tests {
         assert_eq!(store.evict_to_bytes_at(0, future), 1);
         assert!(!store.contains_and_touch(&key));
         assert_eq!(store.stats().total_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn adaptive_zstd_level_and_stream_encode_file_chunks_roundtrip() {
+        assert_eq!(adaptive_zstd_level(8 * 1024 * 1024), ZSTD_LEVEL_DEFAULT);
+        assert_eq!(adaptive_zstd_level(8 * 1024 * 1024 + 1), ZSTD_LEVEL_FAST);
+        assert_eq!(ZSTD_LEVEL_DEFAULT, 3);
+        assert_eq!(ZSTD_LEVEL_FAST, 1);
+
+        let dir = TempDir::new().unwrap();
+        let store =
+            CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 32 * 1024 * 1024)
+                .unwrap();
+
+        // 1. Roundtrip 0 B, 100 KiB, and 9 MiB files via CAS + PinGuard on normal EOF.
+        let payload_9m: Vec<u8> = (0usize..(9 * 1024 * 1024))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let payloads: Vec<(&str, Vec<u8>)> = vec![
+            ("sess-0", Vec::new()),
+            ("sess-100k", vec![0xA5u8; 100 * 1024]),
+            ("sess-9m", payload_9m),
+        ];
+
+        for (sess, bytes) in &payloads {
+            let file_path = dir.path().join(format!("{sess}.bin"));
+            fs::write(&file_path, bytes).unwrap();
+            let (stream_digest, stream_size) = hash_file_streaming(&file_path).unwrap();
+            assert_eq!(stream_size, bytes.len() as u64);
+
+            let cas_digest = store
+                .put_bytes(None, false, bytes, Duration::ZERO)
+                .unwrap();
+            assert_eq!(cas_digest, stream_digest);
+
+            let key = CasBlobKey::new(cas_digest.clone(), false);
+            let blob_path = store.blob_path(&key).unwrap();
+            let (pin, pinned_size) = store.pin_with_size(&key, Duration::ZERO).unwrap();
+            assert_eq!(pinned_size, bytes.len() as u64);
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let handle = spawn_stream_encode_file_chunks(
+                cas_digest.clone(),
+                blob_path,
+                pinned_size,
+                (*sess).to_string(),
+                Some(pin),
+                tx,
+            );
+
+            let mut reassembled = Vec::with_capacity(bytes.len());
+            let mut expected_offset = 0u64;
+            let mut chunk_idx = 0usize;
+            while let Some(res) = rx.recv().await {
+                let chunk = res.expect("chunk encode should succeed");
+                if chunk_idx == 0 {
+                    assert_eq!(chunk.digest, cas_digest);
+                    assert_eq!(chunk.total_size, bytes.len() as u64);
+                    assert_eq!(chunk.session_id, *sess);
+                } else {
+                    assert!(chunk.digest.is_empty());
+                    assert_eq!(chunk.total_size, 0);
+                    assert!(chunk.session_id.is_empty());
+                }
+                assert_eq!(chunk.offset, expected_offset);
+                let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                assert_eq!(raw.len(), chunk.raw_len as usize);
+                expected_offset += raw.len() as u64;
+                reassembled.extend_from_slice(&raw);
+                chunk_idx += 1;
+            }
+            assert!(chunk_idx >= 1);
+            assert_eq!(expected_offset, bytes.len() as u64);
+            assert_eq!(reassembled, *bytes);
+            assert_eq!(blake3::hash(&reassembled).to_hex().to_string(), stream_digest);
+
+            // PinGuard MUST already be released when channel closes (before handle.await).
+            {
+                let inner = store.inner.lock().unwrap();
+                assert_eq!(inner.entries.get(&key).unwrap().pin_count, 0);
+            }
+            if !bytes.is_empty() {
+                assert!(store.evict_to_bytes(0) >= 1);
+                assert!(!store.contains_and_touch(&key));
+            }
+            handle.await.unwrap();
+        }
+
+        // 2. Missing file returns CasError::Io and releases PinGuard BEFORE sending Err.
+        let dummy_digest = store
+            .put_bytes(None, false, b"pin-guard-io-err", Duration::ZERO)
+            .unwrap();
+        let dummy_key = CasBlobKey::new(dummy_digest.clone(), false);
+        let (pin_io, _) = store.pin_with_size(&dummy_key, Duration::ZERO).unwrap();
+        let (tx_io, mut rx_io) = tokio::sync::mpsc::channel(2);
+        let h_io = spawn_stream_encode_file_chunks(
+            dummy_digest,
+            dir.path().join("does-not-exist.bin"),
+            16,
+            String::new(),
+            Some(pin_io),
+            tx_io,
+        );
+        let err_io = rx_io
+            .recv()
+            .await
+            .expect("should yield Err")
+            .expect_err("missing file should fail");
+        assert!(matches!(err_io, CasError::Io(_)));
+        assert_eq!(store.evict_to_bytes(0), 1);
+        assert!(rx_io.recv().await.is_none());
+        h_io.await.unwrap();
+
+        // 3. Wrong expected_size returns CasError::Codec and releases PinGuard BEFORE sending Err.
+        let wrong_digest = store
+            .put_bytes(None, false, b"pin-guard-size-err", Duration::ZERO)
+            .unwrap();
+        let wrong_key = CasBlobKey::new(wrong_digest.clone(), false);
+        let wrong_path = store.blob_path(&wrong_key).unwrap();
+        let (pin_sz, _) = store.pin_with_size(&wrong_key, Duration::ZERO).unwrap();
+        let (tx_sz, mut rx_sz) = tokio::sync::mpsc::channel(2);
+        let h_sz = spawn_stream_encode_file_chunks(
+            wrong_digest,
+            wrong_path,
+            999,
+            String::new(),
+            Some(pin_sz),
+            tx_sz,
+        );
+        let err_sz = rx_sz
+            .recv()
+            .await
+            .expect("should yield Err")
+            .expect_err("size mismatch should fail");
+        assert!(matches!(err_sz, CasError::Codec(_)));
+        assert_eq!(store.evict_to_bytes(0), 1);
+        assert!(rx_sz.recv().await.is_none());
+        h_sz.await.unwrap();
+
+        // 4. Early receiver drop aborts remaining work cleanly and releases PinGuard.
+        let large_bytes = vec![0x42u8; 9 * 1024 * 1024];
+        let large_digest = store
+            .put_bytes(None, false, &large_bytes, Duration::ZERO)
+            .unwrap();
+        let large_key = CasBlobKey::new(large_digest.clone(), false);
+        let large_path = store.blob_path(&large_key).unwrap();
+        let (pin_drop, large_size) = store.pin_with_size(&large_key, Duration::ZERO).unwrap();
+        let (tx_drop, mut rx_drop) = tokio::sync::mpsc::channel(1);
+        let h_drop = spawn_stream_encode_file_chunks(
+            large_digest,
+            large_path,
+            large_size,
+            String::new(),
+            Some(pin_drop),
+            tx_drop,
+        );
+        let first_chunk = rx_drop.recv().await.expect("first chunk").unwrap();
+        assert_eq!(first_chunk.offset, 0);
+        drop(rx_drop);
+        h_drop.await.unwrap();
+        assert_eq!(store.evict_to_bytes(0), 1);
     }
 }

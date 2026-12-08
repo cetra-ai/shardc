@@ -1,3 +1,7 @@
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ElfError {
     #[error("invalid ELF magic or truncated header")]
@@ -8,7 +12,11 @@ pub enum ElfError {
     OutOfBounds(&'static str),
     #[error("malformed ELF dynamic string table")]
     MalformedStrtab,
+    #[error("io error reading ELF file: {0}")]
+    Io(#[from] std::io::Error),
 }
+
+const MAX_ELF_TABLE_READ_BYTES: usize = 16 * 1024 * 1024;
 
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const EI_CLASS: usize = 4;
@@ -97,15 +105,38 @@ pub fn is_elf_bytes(data: &[u8]) -> bool {
     data.starts_with(ELF_MAGIC)
 }
 
-/// Parses all `DT_NEEDED` library names from an ELF32 or ELF64 (little- or big-endian)
-/// binary or shared object without external crates.
-pub fn parse_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
-    if data.len() < 16 || !is_elf_bytes(data) {
+/// Returns `true` when the file at `path` begins with the 4-byte ELF magic `\x7fELF`.
+/// Files shorter than 4 bytes cleanly return `Ok(false)` without `UnexpectedEof`.
+pub fn is_elf_file(path: &Path) -> Result<bool, ElfError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 4];
+    let mut read_total = 0usize;
+    while read_total < 4 {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ElfError::Io(e)),
+        }
+    }
+    Ok(read_total == 4 && &buf == ELF_MAGIC)
+}
+
+struct ElfHeaderInfo {
+    is_64: bool,
+    endian: Endian,
+    e_phoff: u64,
+    e_phentsize: usize,
+    e_phnum: usize,
+}
+
+fn parse_elf_header(hdr: &[u8]) -> Result<ElfHeaderInfo, ElfError> {
+    if hdr.len() < 16 || !is_elf_bytes(hdr) {
         return Err(ElfError::InvalidHeader);
     }
 
-    let ei_class = data[EI_CLASS];
-    let ei_data = data[EI_DATA];
+    let ei_class = hdr[EI_CLASS];
+    let ei_data = hdr[EI_DATA];
 
     let is_64 = match ei_class {
         ELFCLASS32 => false,
@@ -120,61 +151,67 @@ pub fn parse_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
     };
 
     let (min_ehdr, min_phdr) = if is_64 { (64usize, 56usize) } else { (52usize, 32usize) };
-    if data.len() < min_ehdr {
+    if hdr.len() < min_ehdr {
         return Err(ElfError::InvalidHeader);
     }
 
     let (e_phoff, e_phentsize, e_phnum) = if is_64 {
         (
-            endian.read_u64(data, 32)?,
-            endian.read_u16(data, 54)? as usize,
-            endian.read_u16(data, 56)? as usize,
+            endian.read_u64(hdr, 32)?,
+            endian.read_u16(hdr, 54)? as usize,
+            endian.read_u16(hdr, 56)? as usize,
         )
     } else {
         (
-            u64::from(endian.read_u32(data, 28)?),
-            endian.read_u16(data, 42)? as usize,
-            endian.read_u16(data, 44)? as usize,
+            u64::from(endian.read_u32(hdr, 28)?),
+            endian.read_u16(hdr, 42)? as usize,
+            endian.read_u16(hdr, 44)? as usize,
         )
     };
 
-    // Relocatable objects (.o/.dwo) have e_phnum == 0 and e_phentsize == 0.
-    if e_phnum == 0 {
-        return Ok(Vec::new());
-    }
-    if e_phentsize < min_phdr {
+    if e_phnum > 0 && e_phentsize < min_phdr {
         return Err(ElfError::OutOfBounds("e_phentsize smaller than Phdr"));
     }
 
-    let ph_off = usize::try_from(e_phoff).map_err(|_| ElfError::OutOfBounds("e_phoff"))?;
-    let ph_table_bytes = e_phnum
-        .checked_mul(e_phentsize)
-        .ok_or(ElfError::OutOfBounds("program header table size"))?;
-    let ph_table_end = ph_off
-        .checked_add(ph_table_bytes)
-        .ok_or(ElfError::OutOfBounds("program header table end"))?;
-    if ph_table_end > data.len() {
-        return Err(ElfError::OutOfBounds("program header table"));
-    }
+    Ok(ElfHeaderInfo {
+        is_64,
+        endian,
+        e_phoff,
+        e_phentsize,
+        e_phnum,
+    })
+}
 
+struct ProgramHeaders {
+    loads: Vec<PtLoad>,
+    dynamic_seg: Option<(u64, u64)>,
+}
+
+fn parse_program_headers(
+    ph_table: &[u8],
+    is_64: bool,
+    endian: Endian,
+    e_phentsize: usize,
+    e_phnum: usize,
+) -> Result<ProgramHeaders, ElfError> {
     let mut loads = Vec::new();
     let mut dynamic_seg: Option<(u64, u64)> = None;
 
     for idx in 0..e_phnum {
-        let entry_off = ph_off + idx * e_phentsize;
-        let p_type = endian.read_u32(data, entry_off)?;
+        let entry_off = idx * e_phentsize;
+        let p_type = endian.read_u32(ph_table, entry_off)?;
         // ELF64 Phdr has p_flags at offset 4 before p_offset (8); ELF32 has p_offset at 4 and p_flags at 24.
         let (p_offset, p_vaddr, p_filesz) = if is_64 {
             (
-                endian.read_u64(data, entry_off + 8)?,
-                endian.read_u64(data, entry_off + 16)?,
-                endian.read_u64(data, entry_off + 32)?,
+                endian.read_u64(ph_table, entry_off + 8)?,
+                endian.read_u64(ph_table, entry_off + 16)?,
+                endian.read_u64(ph_table, entry_off + 32)?,
             )
         } else {
             (
-                u64::from(endian.read_u32(data, entry_off + 4)?),
-                u64::from(endian.read_u32(data, entry_off + 8)?),
-                u64::from(endian.read_u32(data, entry_off + 16)?),
+                u64::from(endian.read_u32(ph_table, entry_off + 4)?),
+                u64::from(endian.read_u32(ph_table, entry_off + 8)?),
+                u64::from(endian.read_u32(ph_table, entry_off + 16)?),
             )
         };
 
@@ -189,32 +226,36 @@ pub fn parse_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
         }
     }
 
-    let Some((dyn_off_u64, dyn_sz_u64)) = dynamic_seg else {
-        return Ok(Vec::new());
-    };
+    Ok(ProgramHeaders { loads, dynamic_seg })
+}
 
-    let dyn_off = usize::try_from(dyn_off_u64).map_err(|_| ElfError::OutOfBounds("PT_DYNAMIC offset"))?;
-    let dyn_sz = usize::try_from(dyn_sz_u64).map_err(|_| ElfError::OutOfBounds("PT_DYNAMIC size"))?;
-    let dyn_end = dyn_off
-        .checked_add(dyn_sz)
-        .ok_or(ElfError::OutOfBounds("PT_DYNAMIC end"))?;
-    if dyn_end > data.len() {
-        return Err(ElfError::OutOfBounds("PT_DYNAMIC segment"));
-    }
+struct DynamicSegmentInfo {
+    needed_offsets: Vec<u64>,
+    dt_strtab: Option<u64>,
+    dt_strsz: Option<u64>,
+}
 
+fn parse_dynamic_segment(
+    dyn_slice: &[u8],
+    is_64: bool,
+    endian: Endian,
+) -> Result<DynamicSegmentInfo, ElfError> {
     let dyn_ent_size = if is_64 { 16usize } else { 8usize };
     let mut needed_offsets = Vec::new();
     let mut dt_strtab: Option<u64> = None;
     let mut dt_strsz: Option<u64> = None;
 
-    let mut pos = dyn_off;
-    while pos + dyn_ent_size <= dyn_end {
+    let mut pos = 0usize;
+    while pos + dyn_ent_size <= dyn_slice.len() {
         let (d_tag, d_val) = if is_64 {
-            (endian.read_i64(data, pos)?, endian.read_u64(data, pos + 8)?)
+            (
+                endian.read_i64(dyn_slice, pos)?,
+                endian.read_u64(dyn_slice, pos + 8)?,
+            )
         } else {
             (
-                i64::from(endian.read_i32(data, pos)?),
-                u64::from(endian.read_u32(data, pos + 4)?),
+                i64::from(endian.read_i32(dyn_slice, pos)?),
+                u64::from(endian.read_u32(dyn_slice, pos + 4)?),
             )
         };
         if d_tag == DT_NULL {
@@ -229,14 +270,89 @@ pub fn parse_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
         pos += dyn_ent_size;
     }
 
-    if needed_offsets.is_empty() {
+    Ok(DynamicSegmentInfo {
+        needed_offsets,
+        dt_strtab,
+        dt_strsz,
+    })
+}
+
+fn extract_dt_needed_names(
+    strtab: &[u8],
+    needed_offsets: &[u64],
+) -> Result<Vec<String>, ElfError> {
+    let mut needed = Vec::with_capacity(needed_offsets.len());
+    for &name_off in needed_offsets {
+        let start = usize::try_from(name_off).map_err(|_| ElfError::MalformedStrtab)?;
+        if start >= strtab.len() {
+            return Err(ElfError::MalformedStrtab);
+        }
+        let tail = &strtab[start..];
+        let nul_pos = tail
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(ElfError::MalformedStrtab)?;
+        let name = std::str::from_utf8(&tail[..nul_pos]).map_err(|_| ElfError::MalformedStrtab)?;
+        needed.push(name.to_string());
+    }
+    Ok(needed)
+}
+
+/// Parses all `DT_NEEDED` library names from an ELF32 or ELF64 (little- or big-endian)
+/// binary or shared object without external crates.
+pub fn parse_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
+    let info = parse_elf_header(data)?;
+
+    // Relocatable objects (.o/.dwo) have e_phnum == 0 and e_phentsize == 0.
+    if info.e_phnum == 0 {
         return Ok(Vec::new());
     }
 
-    let strtab_vaddr = dt_strtab.ok_or(ElfError::MalformedStrtab)?;
-    let strtab_off = map_vaddr_to_offset(&loads, strtab_vaddr, data.len())?;
+    let ph_off = usize::try_from(info.e_phoff).map_err(|_| ElfError::OutOfBounds("e_phoff"))?;
+    let ph_table_bytes = info
+        .e_phnum
+        .checked_mul(info.e_phentsize)
+        .ok_or(ElfError::OutOfBounds("program header table size"))?;
+    let ph_table_end = ph_off
+        .checked_add(ph_table_bytes)
+        .ok_or(ElfError::OutOfBounds("program header table end"))?;
+    if ph_table_end > data.len() {
+        return Err(ElfError::OutOfBounds("program header table"));
+    }
 
-    let strtab_end = match dt_strsz {
+    let ph = parse_program_headers(
+        &data[ph_off..ph_table_end],
+        info.is_64,
+        info.endian,
+        info.e_phentsize,
+        info.e_phnum,
+    )?;
+
+    let Some((dyn_off_u64, dyn_sz_u64)) = ph.dynamic_seg else {
+        return Ok(Vec::new());
+    };
+
+    let dyn_off = usize::try_from(dyn_off_u64).map_err(|_| ElfError::OutOfBounds("PT_DYNAMIC offset"))?;
+    let dyn_sz = usize::try_from(dyn_sz_u64).map_err(|_| ElfError::OutOfBounds("PT_DYNAMIC size"))?;
+    let dyn_end = dyn_off
+        .checked_add(dyn_sz)
+        .ok_or(ElfError::OutOfBounds("PT_DYNAMIC end"))?;
+    if dyn_end > data.len() {
+        return Err(ElfError::OutOfBounds("PT_DYNAMIC segment"));
+    }
+
+    let dyn_info = parse_dynamic_segment(&data[dyn_off..dyn_end], info.is_64, info.endian)?;
+
+    if dyn_info.needed_offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let strtab_vaddr = dyn_info.dt_strtab.ok_or(ElfError::MalformedStrtab)?;
+    let strtab_off_u64 = map_vaddr_to_offset(&ph.loads, strtab_vaddr, data.len() as u64)?;
+    let strtab_off = usize::try_from(strtab_off_u64)
+        .map_err(|_| ElfError::OutOfBounds("DT_STRTAB file offset"))?;
+
+    let strtab_end = match dyn_info.dt_strsz {
         Some(sz) => usize::try_from(sz)
             .ok()
             .and_then(|s| strtab_off.checked_add(s))
@@ -245,28 +361,100 @@ pub fn parse_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
         None => data.len(),
     };
 
-    let mut needed = Vec::with_capacity(needed_offsets.len());
-    for name_off in needed_offsets {
-        let rel = usize::try_from(name_off).map_err(|_| ElfError::MalformedStrtab)?;
-        let start = strtab_off
-            .checked_add(rel)
-            .ok_or(ElfError::MalformedStrtab)?;
-        if start >= strtab_end {
-            return Err(ElfError::MalformedStrtab);
-        }
-        let tail = &data[start..strtab_end];
-        let nul_pos = tail
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or(ElfError::MalformedStrtab)?;
-        let name = std::str::from_utf8(&tail[..nul_pos]).map_err(|_| ElfError::MalformedStrtab)?;
-        needed.push(name.to_string());
-    }
-
-    Ok(needed)
+    extract_dt_needed_names(&data[strtab_off..strtab_end], &dyn_info.needed_offsets)
 }
 
-fn map_vaddr_to_offset(loads: &[PtLoad], vaddr: u64, data_len: usize) -> Result<usize, ElfError> {
+/// Parses all `DT_NEEDED` library names directly from an ELF file on disk using bounded
+/// positional reads (`read_exact_at`), avoiding full-file buffering.
+pub fn parse_dt_needed_file(path: &Path) -> Result<Vec<String>, ElfError> {
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+
+    let hdr_len = usize::try_from(file_len.min(64)).unwrap_or(64);
+    let mut hdr = [0u8; 64];
+    file.read_exact_at(&mut hdr[..hdr_len], 0)?;
+
+    let info = parse_elf_header(&hdr[..hdr_len])?;
+
+    // Relocatable objects (.o/.dwo) have e_phnum == 0 and e_phentsize == 0.
+    if info.e_phnum == 0 {
+        return Ok(Vec::new());
+    }
+
+    let ph_table_bytes = info
+        .e_phnum
+        .checked_mul(info.e_phentsize)
+        .ok_or(ElfError::OutOfBounds("program header table size"))?;
+    if ph_table_bytes > MAX_ELF_TABLE_READ_BYTES {
+        return Err(ElfError::OutOfBounds("program header table"));
+    }
+    let ph_table_end = info
+        .e_phoff
+        .checked_add(ph_table_bytes as u64)
+        .ok_or(ElfError::OutOfBounds("program header table end"))?;
+    if ph_table_end > file_len {
+        return Err(ElfError::OutOfBounds("program header table"));
+    }
+
+    let mut ph_table = vec![0u8; ph_table_bytes];
+    file.read_exact_at(&mut ph_table, info.e_phoff)?;
+
+    let ph = parse_program_headers(
+        &ph_table,
+        info.is_64,
+        info.endian,
+        info.e_phentsize,
+        info.e_phnum,
+    )?;
+
+    let Some((dyn_off_u64, dyn_sz_u64)) = ph.dynamic_seg else {
+        return Ok(Vec::new());
+    };
+
+    let dyn_sz = usize::try_from(dyn_sz_u64)
+        .ok()
+        .filter(|&sz| sz <= MAX_ELF_TABLE_READ_BYTES)
+        .ok_or(ElfError::OutOfBounds("PT_DYNAMIC size"))?;
+    let dyn_end = dyn_off_u64
+        .checked_add(dyn_sz_u64)
+        .ok_or(ElfError::OutOfBounds("PT_DYNAMIC end"))?;
+    if dyn_end > file_len {
+        return Err(ElfError::OutOfBounds("PT_DYNAMIC segment"));
+    }
+
+    let mut dyn_buf = vec![0u8; dyn_sz];
+    file.read_exact_at(&mut dyn_buf, dyn_off_u64)?;
+
+    let dyn_info = parse_dynamic_segment(&dyn_buf, info.is_64, info.endian)?;
+
+    if dyn_info.needed_offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let strtab_vaddr = dyn_info.dt_strtab.ok_or(ElfError::MalformedStrtab)?;
+    let strtab_off = map_vaddr_to_offset(&ph.loads, strtab_vaddr, file_len)?;
+
+    let strtab_len = match dyn_info.dt_strsz {
+        Some(sz) => {
+            if sz > MAX_ELF_TABLE_READ_BYTES as u64
+                || !strtab_off
+                    .checked_add(sz)
+                    .is_some_and(|end| end <= file_len)
+            {
+                return Err(ElfError::OutOfBounds("DT_STRTAB"));
+            }
+            sz as usize
+        }
+        None => (file_len - strtab_off).min(MAX_ELF_TABLE_READ_BYTES as u64) as usize,
+    };
+
+    let mut strtab_buf = vec![0u8; strtab_len];
+    file.read_exact_at(&mut strtab_buf, strtab_off)?;
+
+    extract_dt_needed_names(&strtab_buf, &dyn_info.needed_offsets)
+}
+
+fn map_vaddr_to_offset(loads: &[PtLoad], vaddr: u64, file_len: u64) -> Result<u64, ElfError> {
     for load in loads {
         if let Some(delta) = vaddr.checked_sub(load.p_vaddr)
             && delta < load.p_filesz
@@ -275,19 +463,16 @@ fn map_vaddr_to_offset(loads: &[PtLoad], vaddr: u64, data_len: usize) -> Result<
                 .p_offset
                 .checked_add(delta)
                 .ok_or(ElfError::OutOfBounds("DT_STRTAB file offset overflow"))?;
-            let file_off = usize::try_from(file_off_u64)
-                .map_err(|_| ElfError::OutOfBounds("DT_STRTAB file offset"))?;
-            if file_off >= data_len {
+            if file_off_u64 >= file_len {
                 return Err(ElfError::OutOfBounds("DT_STRTAB past end of file"));
             }
-            return Ok(file_off);
+            return Ok(file_off_u64);
         }
     }
 
     // Fallback: treat DT_STRTAB as a direct file offset only when no PT_LOAD contains it.
-    let direct_off = usize::try_from(vaddr).map_err(|_| ElfError::MalformedStrtab)?;
-    if direct_off < data_len {
-        Ok(direct_off)
+    if vaddr < file_len {
+        Ok(vaddr)
     } else {
         Err(ElfError::MalformedStrtab)
     }
@@ -318,6 +503,17 @@ pub fn is_allowed_native_dt_needed(name: &str) -> bool {
 /// An empty `Ok(vec![])` means the ELF passed the strict native runtime allowlist.
 pub fn check_native_elf_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
     let needed = parse_dt_needed(data)?;
+    Ok(needed
+        .into_iter()
+        .filter(|name| !is_allowed_native_dt_needed(name))
+        .collect())
+}
+
+/// Parses `DT_NEEDED` from the ELF file at `path` and returns any entries NOT in
+/// `is_allowed_native_dt_needed`.
+/// An empty `Ok(vec![])` means the ELF passed the strict native runtime allowlist.
+pub fn check_native_elf_dt_needed_file(path: &Path) -> Result<Vec<String>, ElfError> {
+    let needed = parse_dt_needed_file(path)?;
     Ok(needed
         .into_iter()
         .filter(|name| !is_allowed_native_dt_needed(name))
@@ -601,5 +797,86 @@ mod tests {
             needed.iter().any(|lib| lib == "libc.so.6"),
             "expected libc.so.6 in {needed:?}"
         );
+    }
+
+    #[test]
+    fn parse_dt_needed_file_matches_in_memory_parser() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // 1. < 4 B non-ELF file: is_elf_file == Ok(false), parse_dt_needed_file == Err(InvalidHeader).
+        let tiny_path = dir.path().join("tiny.bin");
+        std::fs::write(&tiny_path, b"\x7fE").unwrap();
+        assert!(!is_elf_file(&tiny_path).unwrap());
+        assert!(matches!(
+            parse_dt_needed_file(&tiny_path),
+            Err(ElfError::InvalidHeader)
+        ));
+
+        // 2. Real Linux binary (std::env::current_exe()).
+        #[cfg(target_os = "linux")]
+        {
+            let exe = std::env::current_exe().expect("current_exe");
+            let bytes = std::fs::read(&exe).expect("read current_exe");
+            assert!(is_elf_file(&exe).unwrap());
+            assert_eq!(
+                parse_dt_needed_file(&exe).unwrap(),
+                parse_dt_needed(&bytes).unwrap()
+            );
+            assert_eq!(
+                check_native_elf_dt_needed_file(&exe).unwrap(),
+                check_native_elf_dt_needed(&bytes).unwrap()
+            );
+        }
+
+        // 3. Synthetic ELF32 (52 B header) and ELF64 (LE & BE) + static ELF fixtures.
+        let libs = [
+            "libc.so.6",
+            "libmvec.so.1",
+            "ld-linux-x86-64.so.2",
+            "libssl.so.3",
+        ];
+        let fixtures = [
+            ("elf64_le", build_synthetic_elf64(Endian::Little, &libs, true)),
+            ("elf64_be", build_synthetic_elf64(Endian::Big, &libs, true)),
+            ("elf32_le", build_synthetic_elf32(Endian::Little, &libs)),
+            ("elf32_be", build_synthetic_elf32(Endian::Big, &libs)),
+            ("elf64_static", build_synthetic_elf64(Endian::Little, &[], false)),
+        ];
+        for (name, data) in fixtures {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &data).unwrap();
+            assert!(is_elf_file(&path).unwrap());
+            assert_eq!(
+                parse_dt_needed_file(&path).unwrap(),
+                parse_dt_needed(&data).unwrap(),
+                "parse_dt_needed parity mismatch for {name}"
+            );
+            assert_eq!(
+                check_native_elf_dt_needed_file(&path).unwrap(),
+                check_native_elf_dt_needed(&data).unwrap(),
+                "check_native_elf_dt_needed parity mismatch for {name}"
+            );
+        }
+
+        // 4. Truncated DT_STRSZ fixture returns ElfError::OutOfBounds.
+        let mut trunc_strsz = build_synthetic_elf64(Endian::Little, &["libc.so.6"], true);
+        let (_, offsets) = build_strtab(&["libc.so.6"]);
+        let dyn_size = (offsets.len() + 3) * 16;
+        let dyn_off = trunc_strsz.len() - dyn_size;
+        // Second dynamic entry (dyn_off + 16) is DT_STRSZ; overwrite d_val at +8 to exceed file_len.
+        let trunc_val = trunc_strsz.len() as u64 + 100;
+        put_u64(
+            &mut trunc_strsz,
+            dyn_off + 16 + 8,
+            trunc_val,
+            Endian::Little,
+        );
+        let trunc_path = dir.path().join("trunc_strsz.elf");
+        std::fs::write(&trunc_path, &trunc_strsz).unwrap();
+        assert!(is_elf_file(&trunc_path).unwrap());
+        assert!(matches!(
+            parse_dt_needed_file(&trunc_path),
+            Err(ElfError::OutOfBounds(_))
+        ));
     }
 }
