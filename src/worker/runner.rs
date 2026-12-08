@@ -1500,6 +1500,7 @@ fn aggregate_toolchain_infos(
             aggregated[idx].supports_sysroot_lld_linking |=
                 allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
             aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
+            aggregated[idx].parallel_frontend_supported |= tc.info.parallel_frontend_supported;
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
@@ -2243,6 +2244,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let shard_spec = assign.shard_spec;
                                 let bitcode_shard_spec = assign.bitcode_shard_spec;
                                 let max_cached_binary_bytes = assign.max_cached_binary_bytes;
+                                let requested_parallel_frontend_threads =
+                                    assign.parallel_frontend_threads;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx.send(WorkerToCoordinator {
                                         msg: Some(worker_to_coordinator::Msg::JobError(
@@ -2341,6 +2344,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         Some(bg_uploads_c),
                                         local_cas_c,
                                         max_cached_binary_bytes,
+                                        requested_parallel_frontend_threads,
                                     )
                                     .await;
                                 });
@@ -3552,6 +3556,7 @@ async fn run_assigned_job(
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
     max_cached_binary_bytes: Option<u64>,
+    requested_parallel_frontend_threads: u32,
 ) {
     if shard_spec.is_some() && bitcode_shard_spec.is_some() {
         remove_cancel(&active_cancels, &job_id);
@@ -3641,6 +3646,7 @@ async fn run_assigned_job(
         cgu_plugin_path,
         lld_bin: matched_lld_bin,
         llvm_lib_path: matched_llvm_lib_path,
+        parallel_frontend_supported: matched_parallel_frontend_supported,
     } = matched;
     let plugin_path = if require_cgu_plugin {
         match cgu_plugin_path {
@@ -3769,6 +3775,18 @@ async fn run_assigned_job(
             return;
         }
         Some(Ok(lease)) => lease,
+    };
+
+    let effective_parallel_frontend_threads = if matched_parallel_frontend_supported
+        && validated_shard.is_none()
+        && requested_parallel_frontend_threads >= 2
+    {
+        let clamped = requested_parallel_frontend_threads
+            .min(crate::config::MAX_PARALLEL_FRONTEND_THREADS)
+            .min(u32::try_from(jobserver.budget()).unwrap_or(u32::MAX));
+        if clamped >= 2 { clamped } else { 0 }
+    } else {
+        0
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader {
@@ -4016,6 +4034,7 @@ async fn run_assigned_job(
                     None
                 },
                 bitcode_shard,
+                parallel_frontend_threads: effective_parallel_frontend_threads,
             },
             exec_cancel_rx,
             uploader,
@@ -4201,6 +4220,7 @@ struct MatchedToolchain {
     cgu_plugin_path: Option<PathBuf>,
     lld_bin: Option<PathBuf>,
     llvm_lib_path: Option<PathBuf>,
+    parallel_frontend_supported: bool,
 }
 
 fn find_matching_toolchain(
@@ -4292,6 +4312,7 @@ fn find_matching_toolchain_inner(
             cgu_plugin_path: tc.cgu_plugin_path.clone(),
             lld_bin: tc.lld_bin.clone(),
             llvm_lib_path: tc.llvm_lib_path.clone(),
+            parallel_frontend_supported: tc.info.parallel_frontend_supported,
         })
 }
 
@@ -5735,6 +5756,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
 
@@ -5750,6 +5772,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
 
@@ -5826,6 +5849,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
 
@@ -5870,6 +5894,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
 
@@ -6143,6 +6168,50 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_toolchain_infos_ors_parallel_frontend_supported() {
+        let make_tc = |bin: &str, parallel_frontend_supported: bool| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.101.0-nightly".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-11-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported,
+            },
+            rustc_bin: PathBuf::from(bin),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let aggregated = aggregate_toolchain_infos(
+            &[
+                make_tc("/opt/a/bin/rustc", false),
+                make_tc("/opt/b/bin/rustc", true),
+            ],
+            false,
+        );
+        assert_eq!(aggregated.len(), 1);
+        assert!(aggregated[0].parallel_frontend_supported);
+
+        let aggregated_false = aggregate_toolchain_infos(
+            &[
+                make_tc("/opt/a/bin/rustc", false),
+                make_tc("/opt/b/bin/rustc", false),
+            ],
+            false,
+        );
+        assert_eq!(aggregated_false.len(), 1);
+        assert!(!aggregated_false[0].parallel_frontend_supported);
+    }
+
+    #[test]
     fn worker_hydrate_cached_cgu_plugins_sets_flag_only_for_cached_nightly() {
         let dir = tempfile::tempdir().expect("tempdir");
         let plugins_dir = dir.path();
@@ -6288,6 +6357,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
 
@@ -6300,6 +6370,7 @@ mod tests {
                 cgu_plugin_path: Some(ready_plugin),
                 lld_bin: None,
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
 
@@ -7177,6 +7248,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: None,
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
 
@@ -7224,6 +7296,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: Some(real_lld),
                 llvm_lib_path: None,
+                parallel_frontend_supported: false,
             })
         );
         vsys_toolchains[0].lld_bin = Some(lld_dir.path().join("missing-lld"));
@@ -7358,6 +7431,7 @@ mod tests {
             None,
             None,
             None,
+            0,
         )
         .await;
 
@@ -8975,6 +9049,7 @@ mod tests {
                 cgu_plugin_path: None,
                 lld_bin: Some(lld_path),
                 llvm_lib_path: Some(llvm_path),
+                parallel_frontend_supported: false,
             })
         );
     }

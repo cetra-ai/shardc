@@ -605,6 +605,7 @@ impl LegacyWorkerHandle {
                                                     worker_glibc: None,
                                                     sysroot_lld: None,
                                                     bitcode_shard: None,
+                                                    parallel_frontend_threads: 0,
                                                 },
                                                 cancel_rx,
                                                 uploader,

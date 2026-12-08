@@ -169,6 +169,7 @@ pub struct ExecutionContext {
     pub worker_glibc: Option<GlibcVersion>,
     pub sysroot_lld: Option<SysrootLldConfig>,
     pub bitcode_shard: Option<BitcodeShardExecutionConfig>,
+    pub parallel_frontend_threads: u32,
 }
 
 pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
@@ -1346,7 +1347,10 @@ impl Executor for LocalProcessExecutor {
             .shard_execution
             .as_ref()
             .map_or(0, |s| s.remap_overrides.len() * 2);
-        let mut final_args = Vec::with_capacity(expanded_args.len() + 8 + override_args);
+        let parallel_frontend_args =
+            usize::from(ctx.parallel_frontend_threads >= 2 && ctx.shard_execution.is_none()) * 2;
+        let mut final_args =
+            Vec::with_capacity(expanded_args.len() + 8 + override_args + parallel_frontend_args);
         final_args.push("--remap-path-prefix".to_string());
         final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
         if let Some(ref shard_cfg) = ctx.shard_execution {
@@ -1361,6 +1365,10 @@ impl Executor for LocalProcessExecutor {
                 final_args.push("-C".to_string());
                 final_args.push("lto=off".to_string());
             }
+        }
+        if ctx.parallel_frontend_threads >= 2 && ctx.shard_execution.is_none() {
+            final_args.push("-Z".to_string());
+            final_args.push(format!("threads={}", ctx.parallel_frontend_threads));
         }
         final_args.extend(expanded_args);
         if let Some((ref driver_bin, _, _, _, _)) = sysroot_lld_env {
@@ -3028,6 +3036,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3125,6 +3134,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -3194,6 +3204,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader,
@@ -3264,6 +3275,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader,
@@ -3411,6 +3423,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3490,6 +3503,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -3548,6 +3562,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -3679,6 +3694,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader,
@@ -3786,6 +3802,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3905,6 +3922,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx1,
                 Arc::new(BatchTrackingUploader::default()),
@@ -3954,6 +3972,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4004,6 +4023,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4064,6 +4084,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx4,
                 uploader_4.clone(),
@@ -4223,6 +4244,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx,
                 uploader,
@@ -4311,6 +4333,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4465,6 +4488,7 @@ mod tests {
                     worker_glibc: Some(worker_glibc),
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx1,
                 real_uploader,
@@ -4535,6 +4559,7 @@ mod tests {
                     worker_glibc: Some(worker_glibc),
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx2,
                 bad_uploader.clone(),
@@ -4580,6 +4605,7 @@ mod tests {
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx3,
                 no_glibc_uploader.clone(),
@@ -4753,6 +4779,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         driver_bin: driver_sh.clone(),
                     }),
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -4864,6 +4891,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         driver_bin: sentinel_driver,
                     }),
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx2,
                 fb_uploader.clone(),
@@ -4940,6 +4968,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         driver_bin: driver_sh,
                     }),
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4972,6 +5001,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         driver_bin: PathBuf::from("/usr/bin/false"),
                     }),
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx4,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5153,6 +5183,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         driver_bin: PathBuf::from("/usr/bin/false"),
                     }),
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx1,
                 uploader1.clone(),
@@ -5214,6 +5245,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         driver_bin: PathBuf::from("/usr/bin/false"),
                     }),
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5326,6 +5358,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                                 driver_bin: PathBuf::from("/usr/bin/true"),
                             }),
                             bitcode_shard: None,
+                            parallel_frontend_threads: 0,
                         },
                         rx,
                         uploader.clone(),
@@ -5486,6 +5519,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -5599,6 +5633,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         driver_bin: PathBuf::from("/usr/bin/true"),
                     }),
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx1,
                 uploader_vsys.clone(),
@@ -5661,6 +5696,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     }),
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx2,
                 uploader_native.clone(),
@@ -5773,6 +5809,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx1,
                 up_live.clone(),
@@ -5823,6 +5860,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     worker_glibc: None,
                     sysroot_lld: None,
                     bitcode_shard: None,
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx2,
                 up_sync.clone(),
@@ -6053,6 +6091,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         emit_tx,
                         result_rx,
                     }),
+                    parallel_frontend_threads: 0,
                 },
                 cancel_rx,
                 uploader,
@@ -6155,5 +6194,233 @@ rust-lld: error: unable to find library -l\"quoted\n\
         handle_cgu_bg_outcome(&mut drv, outcome).expect("Vanished should return Ok");
         assert!(!drv.pending_remote.contains(&cgu_local));
         assert!(!drv.bc_paths_by_cgu.contains_key(&cgu_local));
+    }
+
+    #[tokio::test]
+    async fn execute_injects_z_threads_when_enabled_and_skips_when_zero_or_cgu_sharded() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            8 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("print_argv.sh");
+        std::fs::write(
+            &script_path,
+            concat!(
+                "#!/bin/sh\n",
+                "for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\" >&2; done\n",
+                "if [ -n \"${MANY_RUSTS_CGU_MODE:-}\" ]; then exit 1; fi\n",
+                "exit 0\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let extract_argv = |stderr: &[u8]| -> Vec<String> {
+            String::from_utf8_lossy(stderr)
+                .lines()
+                .filter_map(|line| line.strip_prefix("ARG:").map(ToString::to_string))
+                .collect()
+        };
+        let has_z_threads = |argv: &[String], threads: u32| -> bool {
+            let expected = format!("threads={threads}");
+            argv.windows(2)
+                .any(|pair| pair[0] == "-Z" && pair[1] == expected)
+        };
+
+        let original_args = vec![
+            "--crate-name".to_string(),
+            "demo".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--".to_string(),
+            format!("{CANONICAL_PREFIX}/src/lib.rs"),
+        ];
+
+        // 1. Normal execution with parallel_frontend_threads == 4 injects `-Z threads=4` before expanded_args.
+        let sb_normal = mgr.materialize("job_z_threads_normal", &[]).unwrap();
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let out_normal = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_z_threads_normal".to_string(),
+                    rustc_bin: script_path.clone(),
+                    sandbox: sb_normal,
+                    normalized_args: original_args.clone(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 4,
+                },
+                rx1,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        let argv_normal = match out_normal {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                extract_argv(&result.stderr)
+            }
+            other => panic!("expected Completed for normal job, got {other:?}"),
+        };
+        assert!(
+            has_z_threads(&argv_normal, 4),
+            "expected `-Z threads=4` in normal argv: {argv_normal:?}"
+        );
+        let z_pos = argv_normal
+            .windows(2)
+            .position(|pair| pair[0] == "-Z" && pair[1] == "threads=4")
+            .unwrap();
+        let crate_pos = argv_normal
+            .iter()
+            .position(|arg| arg == "--crate-name")
+            .unwrap();
+        assert!(z_pos < crate_pos);
+
+        // 2. Bitcode Shard 0 with parallel_frontend_threads == 4 also injects `-Z threads=4`.
+        let sb_bc = mgr.materialize("job_z_threads_bitcode", &[]).unwrap();
+        let (emit_tx, _emit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_res_tx, result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        let out_bc = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_z_threads_bitcode".to_string(),
+                    rustc_bin: script_path.clone(),
+                    sandbox: sb_bc,
+                    normalized_args: original_args.clone(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: Some(BitcodeShardExecutionConfig {
+                        parent_job_id: "job_z_threads_bitcode".to_string(),
+                        llvm_lib_path: dir.path().join("libLLVM.so"),
+                        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
+                            embed_bitcode: false,
+                            ..Default::default()
+                        },
+                        explicit_codegen_units: 4,
+                        emit_tx,
+                        result_rx,
+                    }),
+                    parallel_frontend_threads: 4,
+                },
+                rx2,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        let argv_bc = match out_bc {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                extract_argv(&result.stderr)
+            }
+            other => panic!("expected Completed for bitcode Shard 0 job, got {other:?}"),
+        };
+        assert!(
+            has_z_threads(&argv_bc, 4),
+            "expected `-Z threads=4` in bitcode Shard 0 argv: {argv_bc:?}"
+        );
+
+        // 3. parallel_frontend_threads == 0 omits `-Z threads`.
+        let sb_zero = mgr.materialize("job_z_threads_zero", &[]).unwrap();
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let out_zero = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_z_threads_zero".to_string(),
+                    rustc_bin: script_path.clone(),
+                    sandbox: sb_zero,
+                    normalized_args: original_args.clone(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                },
+                rx3,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        let argv_zero = match out_zero {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 0);
+                extract_argv(&result.stderr)
+            }
+            other => panic!("expected Completed for zero threads job, got {other:?}"),
+        };
+        assert!(
+            !argv_zero.iter().any(|arg| arg.contains("threads=")),
+            "did not expect `-Z threads` when parallel_frontend_threads == 0: {argv_zero:?}"
+        );
+
+        // 4. shard_execution.is_some() omits `-Z threads` even when parallel_frontend_threads == 4.
+        let sb_shard = mgr.materialize("job_z_threads_cgu_shard", &[]).unwrap();
+        let shard_dir = TempDir::new_in(&mgr.work_dir).unwrap();
+        let sentinel = sb_shard.job_dir.join("cgu_plugin.sentinel");
+        let (_tx4, rx4) = tokio::sync::oneshot::channel();
+        let out_shard = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_z_threads_cgu_shard".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb_shard,
+                    normalized_args: original_args,
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: Some(ShardExecutionConfig {
+                        plugin_path: dir.path().join("libmany_rusts_codegen.so"),
+                        shard_index: 0,
+                        shard_total: 2,
+                        inject_lto_off: true,
+                        sentinel_path: sentinel,
+                        remap_overrides: Vec::new(),
+                        collect_env_deps: false,
+                        role: ShardExecutionRole::Shard {
+                            shard_dir: shard_dir.path().to_path_buf(),
+                        },
+                    }),
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 4,
+                },
+                rx4,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+        let argv_shard = match out_shard {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 1);
+                extract_argv(&result.stderr)
+            }
+            other => panic!("expected Completed for CGU shard job, got {other:?}"),
+        };
+        assert!(
+            !argv_shard.iter().any(|arg| arg.contains("threads=")),
+            "did not expect `-Z threads` when shard_execution is Some: {argv_shard:?}"
+        );
     }
 }

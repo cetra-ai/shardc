@@ -101,6 +101,27 @@ fn llvm_version_supports_bitcode_sharding(llvm_version: &str) -> bool {
         .is_some_and(|major| major >= 18)
 }
 
+/// Returns true when `rustc -Z help` stdout advertises `-Z threads`.
+pub(crate) fn parse_z_help_supports_threads(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("-Z threads=")
+            || trimmed.starts_with("-Z threads ")
+            || trimmed.starts_with("threads=")
+            || trimmed.starts_with("threads ")
+    })
+}
+
+fn probe_parallel_frontend_support(rustc_bin: &Path, rustc_release: &str) -> bool {
+    if !rustc_release.contains("-nightly") {
+        return false;
+    }
+    let Ok(out) = Command::new(rustc_bin).args(["-Z", "help"]).output() else {
+        return false;
+    };
+    out.status.success() && parse_z_help_supports_threads(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Probes a `rustc` binary with `-vV` and `--print sysroot` to resolve its direct
 /// `<sysroot>/bin/rustc` binary, setting `target_triples = vec![host_triple]`.
 pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredToolchain>> {
@@ -154,6 +175,7 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
         Some(probe) => (Some(probe.llvm_lib_path), probe.llvm_targets),
         None => (None, Vec::new()),
     };
+    let parallel_frontend_supported = probe_parallel_frontend_support(&direct_bin, &rustc_release);
 
     Ok(Some(DiscoveredToolchain {
         info: ToolchainInfo {
@@ -167,7 +189,7 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
             supports_sysroot_lld_linking,
             bitcode_sharding_supported,
             llvm_targets,
-            parallel_frontend_supported: false,
+            parallel_frontend_supported,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
@@ -193,6 +215,7 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     existing.info.cgu_sharding_supported |= tc.info.cgu_sharding_supported;
     existing.info.supports_sysroot_lld_linking |= tc.info.supports_sysroot_lld_linking;
     existing.info.bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
+    existing.info.parallel_frontend_supported |= tc.info.parallel_frontend_supported;
     if existing.cgu_plugin_path.is_none() && tc.cgu_plugin_path.is_some() {
         existing.cgu_plugin_path = tc.cgu_plugin_path;
     }
@@ -1275,5 +1298,87 @@ release: 1.88.0
         assert!(!llvm_version_supports_bitcode_sharding(""));
         assert!(!llvm_version_supports_bitcode_sharding("17.0.6"));
         assert!(!llvm_version_supports_bitcode_sharding("unknown"));
+    }
+
+    #[test]
+    fn parse_z_help_supports_threads_matches_nightly_format_and_rejects_unrelated() {
+        let nightly_help = "\
+Available unstable options:
+
+    -Z thinlto                -- enable ThinLTO if possible
+    -Z threads=val            -- use a thread pool with N threads
+";
+        assert!(parse_z_help_supports_threads(nightly_help));
+        assert!(parse_z_help_supports_threads("    -Z threads val -- docs\n"));
+        assert!(parse_z_help_supports_threads("  threads=val -- use a thread pool\n"));
+        assert!(parse_z_help_supports_threads("  threads val -- use a thread pool\n"));
+
+        assert!(!parse_z_help_supports_threads("    -Z thinlto -- enable ThinLTO\n"));
+        assert!(!parse_z_help_supports_threads("    -Z thread-pool=4\n"));
+        assert!(!parse_z_help_supports_threads(""));
+
+        // Non-nightly release must return false immediately without spawning rustc.
+        assert!(!probe_parallel_frontend_support(
+            Path::new("/nonexistent/many_rusts_rustc"),
+            "1.86.0"
+        ));
+    }
+
+    #[test]
+    fn merge_into_existing_ors_parallel_frontend_supported() {
+        let base_info = ToolchainInfo {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: "abc123".to_string(),
+            commit_date: "2026-11-02".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        }];
+
+        let mut second_info = base_info;
+        second_info.parallel_frontend_supported = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: second_info,
+                rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert_eq!(list.len(), 1);
+        assert!(list[0].info.parallel_frontend_supported);
+
+        let third_info = ToolchainInfo {
+            parallel_frontend_supported: false,
+            ..list[0].info.clone()
+        };
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: third_info,
+                rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.parallel_frontend_supported);
     }
 }
