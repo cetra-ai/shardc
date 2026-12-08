@@ -190,10 +190,15 @@ Each milestone is sized to one cohesive 3–6 phase plan, ordered by value deliv
 - **Depends on:** M7c-1a.
 - **Leaves out:** Coordinator cut-through relay (`M7c-2`), direct LAN worker fetch (`M7c-3`).
 
-### Milestone 7c-2 — Coordinator Cut-Through Live Upload Relay
-- **Delivers:** Additive bidirectional `UploadBlobLive` RPC for chunk-0 registration acks (with legacy `UploadBlob` fallback), bounded worker background-upload staging post-`JobCompleted`, and coordinator in-flight upload registry teeing live compressed chunks to awaiting downloaders (committed CAS checked first, Action Cache written only on verified commit, overlapped completion restricted to uncached outputs, and lagging slow-WiFi readers failing over safely to disk/committed CAS without blocking fast uploaders).
+### Milestone 7c-2a — Coordinator Cut-Through Live Upload Relay (Proto, Coordinator & Worker)
+- **Delivers:** Additive bidirectional `UploadBlobLive` RPC for chunk-0 registration acks (with legacy `UploadBlob` fallback), bounded worker background-upload staging post-`JobCompleted`, and coordinator in-flight upload registry teeing live compressed chunks to awaiting downloaders (committed CAS checked first, Action Cache written only on verified commit, overlapped completion restricted to uncached non-BwoB outputs, and lagging slow-WiFi readers failing over safely to disk/committed CAS without blocking fast uploaders).
 - **Depends on:** M7c-1b.
-- **Leaves out:** Direct worker-to-client LAN fetch.
+- **Leaves out:** Multi-process E2E live-relay integration suite (`M7c-2b`), direct worker-to-client LAN fetch (`M7c-3`).
+
+### Milestone 7c-2b — Coordinator Cut-Through Live Upload Relay E2E Suite
+- **Delivers:** Multi-process end-to-end integration test suite (`tests/m7c2_live_upload_relay_e2e.rs`) covering overlapped cut-through streaming before commit, slow-reader incompressible ring overflow + disk failover, mid-stream abort returning sanitized `Status::data_loss` while preserving the client's CAS pool, cached/BwoB overlap exclusion, and legacy `Code::Unimplemented` fallback.
+- **Depends on:** M7c-2a.
+- **Leaves out:** Direct worker-to-client LAN fetch (`M7c-3`).
 
 ### Milestone 7c-3 — Opt-In Direct LAN Worker-to-Client Fetch
 - **Delivers:** Opt-in worker read-only gRPC CAS listener (`--cas-listen` / `--cas-advertise`), `WorkerRegister`/`WorkerRegistered` URL + per-session HMAC secret negotiation, short-TTL worker output CAS persistence/pinning (supporting both executable and non-executable CAS keys) with overlapped background coordinator upload for uncached binaries, strict SSRF URL validation, non-cached `DirectBlobHint` on `ExecuteEvent`, and fast-timeout client direct fetch with transparent coordinator fallback.
