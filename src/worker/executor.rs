@@ -35,6 +35,7 @@ pub enum OutputUploadPayload {
 #[derive(Debug)]
 pub struct OutputUploadEntry {
     pub digest: String,
+    pub is_executable: bool,
     pub payload: OutputUploadPayload,
 }
 
@@ -517,6 +518,7 @@ async fn collect_shard_blob(
             } else {
                 to_upload.push(OutputUploadEntry {
                     digest: digest.clone(),
+                    is_executable: false,
                     payload: OutputUploadPayload::Bytes(data),
                 });
             }
@@ -542,6 +544,7 @@ async fn collect_shard_blob(
         if seen_digests.insert(digest.clone()) {
             to_upload.push(OutputUploadEntry {
                 digest: digest.clone(),
+                is_executable: false,
                 payload: OutputUploadPayload::File {
                     path: full_path,
                     size_bytes: actual_size,
@@ -1482,6 +1485,7 @@ impl Executor for LocalProcessExecutor {
                                 if let Err(e) = uploader_c
                                     .upload_blob_entries(vec![OutputUploadEntry {
                                         digest: digest.clone(),
+                                        is_executable: false,
                                         payload: OutputUploadPayload::Bytes(data),
                                     }])
                                     .await
@@ -1527,6 +1531,7 @@ impl Executor for LocalProcessExecutor {
                             if let Err(e) = uploader_c
                                 .upload_blob_entries(vec![OutputUploadEntry {
                                     digest: digest.clone(),
+                                    is_executable: false,
                                     payload: OutputUploadPayload::File {
                                         path: artifact_path_buf,
                                         size_bytes: actual_size,
@@ -2263,6 +2268,7 @@ impl Executor for LocalProcessExecutor {
                     } else if !already_uploaded.contains(&digest) {
                         to_upload.push(OutputUploadEntry {
                             digest: digest.clone(),
+                            is_executable,
                             payload: OutputUploadPayload::Bytes(data),
                         });
                     }
@@ -2376,6 +2382,7 @@ impl Executor for LocalProcessExecutor {
                 if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
                     to_upload.push(OutputUploadEntry {
                         digest: digest.clone(),
+                        is_executable,
                         payload: OutputUploadPayload::File {
                             path: full_path,
                             size_bytes: actual_size,

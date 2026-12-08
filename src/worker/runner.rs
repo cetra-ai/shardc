@@ -16,6 +16,10 @@ use crate::cas::{
     encode_blob_chunks, spawn_stream_encode_file_chunks,
 };
 use crate::config::Config;
+use crate::direct_fetch::{
+    DIRECT_FETCH_SECRET_LEN, DIRECT_FETCH_WORKER_CAS_GRACE_SECS, DirectFetchSecret,
+    current_unix_secs, validate_worker_direct_cas_config, verify_direct_fetch_token,
+};
 use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
@@ -343,11 +347,14 @@ fn spawn_file_chunk_stream(
     (chunk_rx, enc_err, enc_guard, bridge_guard)
 }
 
-fn staged_to_upload_entries(staged: &[(String, u64, Arc<StagedUploadFile>)]) -> Vec<OutputUploadEntry> {
+fn staged_to_upload_entries(
+    staged: &[(String, bool, u64, Arc<StagedUploadFile>)],
+) -> Vec<OutputUploadEntry> {
     staged
         .iter()
-        .map(|(digest, size_bytes, sf)| OutputUploadEntry {
+        .map(|(digest, is_executable, size_bytes, sf)| OutputUploadEntry {
             digest: digest.clone(),
+            is_executable: *is_executable,
             payload: OutputUploadPayload::File {
                 path: sf.path.clone(),
                 size_bytes: *size_bytes,
@@ -371,11 +378,218 @@ enum LiveRegisterOutcome {
     Failed(anyhow::Error),
 }
 
+struct DirectCasAuthState {
+    worker_id: String,
+    secret: Mutex<Option<DirectFetchSecret>>,
+}
+
+struct SessionSecretGuard {
+    auth: Arc<DirectCasAuthState>,
+}
+
+impl Drop for SessionSecretGuard {
+    fn drop(&mut self) {
+        *self.auth.secret.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+struct DirectCasListenerGuard {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for DirectCasListenerGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.handle.abort();
+    }
+}
+
+fn cas_err_to_status(err: CasError) -> tonic::Status {
+    match err {
+        CasError::InvalidDigest(msg) | CasError::Codec(msg) => tonic::Status::invalid_argument(msg),
+        CasError::ChunkTooLarge { actual, max } => {
+            tonic::Status::invalid_argument(format!("chunk size {actual} exceeds limit {max}"))
+        }
+        CasError::DigestMismatch { expected, actual } => {
+            tonic::Status::invalid_argument(format!(
+                "digest mismatch: expected {expected}, got {actual}"
+            ))
+        }
+        CasError::NotFound(msg) => tonic::Status::not_found(msg),
+        CasError::Io(e) => tonic::Status::internal(format!("cas io error: {e}")),
+    }
+}
+
+struct DirectCasServiceImpl {
+    cas: Arc<CasStore>,
+    auth: Arc<DirectCasAuthState>,
+}
+
+#[tonic::async_trait]
+impl crate::proto::cas_service_server::CasService for DirectCasServiceImpl {
+    async fn find_missing_blobs(
+        &self,
+        _request: tonic::Request<crate::proto::FindMissingBlobsRequest>,
+    ) -> Result<tonic::Response<crate::proto::FindMissingBlobsResponse>, tonic::Status> {
+        Err(tonic::Status::permission_denied(
+            "worker CAS is read-only DownloadBlob",
+        ))
+    }
+
+    async fn upload_blob(
+        &self,
+        _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+    ) -> Result<tonic::Response<crate::proto::UploadBlobResponse>, tonic::Status> {
+        Err(tonic::Status::permission_denied(
+            "worker CAS is read-only DownloadBlob",
+        ))
+    }
+
+    type UploadBlobLiveStream = ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+
+    async fn upload_blob_live(
+        &self,
+        _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+    ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+        Err(tonic::Status::permission_denied(
+            "worker CAS is read-only DownloadBlob",
+        ))
+    }
+
+    type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+    async fn download_blob(
+        &self,
+        request: tonic::Request<DownloadBlobRequest>,
+    ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| tonic::Status::unauthenticated("missing bearer token"))?
+            .to_string();
+
+        let secret = self
+            .auth
+            .secret
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| tonic::Status::unauthenticated("direct fetch inactive"))?;
+
+        let digest = request.into_inner().digest;
+        CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
+
+        if !verify_direct_fetch_token(
+            secret.as_bytes(),
+            &self.auth.worker_id,
+            &digest,
+            &token,
+            current_unix_secs(),
+        ) {
+            return Err(tonic::Status::unauthenticated("invalid or expired token"));
+        }
+
+        let mut found: Option<(CasBlobKey, PinGuard, u64)> = None;
+        for is_exec in [false, true] {
+            let key = CasBlobKey::new(digest.clone(), is_exec);
+            match self.cas.pin_with_size(&key, Duration::ZERO) {
+                Ok((pin, size_bytes)) => {
+                    found = Some((key, pin, size_bytes));
+                    break;
+                }
+                Err(CasError::NotFound(_)) => continue,
+                Err(err) => return Err(cas_err_to_status(err)),
+            }
+        }
+        let Some((key, pin, size_bytes)) = found else {
+            return Err(tonic::Status::not_found(format!("blob {digest} not found")));
+        };
+        let blob_path = self.cas.blob_path(&key).map_err(cas_err_to_status)?;
+
+        let (enc_tx, mut enc_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+        let enc_handle = spawn_stream_encode_file_chunks(
+            digest,
+            blob_path,
+            size_bytes,
+            String::new(),
+            Some(pin),
+            enc_tx,
+        );
+        let (out_tx, out_rx) = mpsc::channel::<Result<BlobChunk, tonic::Status>>(16);
+        tokio::spawn(async move {
+            while let Some(res) = enc_rx.recv().await {
+                match res {
+                    Ok(chunk) => {
+                        if out_tx.send(Ok(chunk)).await.is_err() {
+                            drop(enc_rx);
+                            let _ = enc_handle.await;
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(Err(cas_err_to_status(err))).await;
+                        break;
+                    }
+                }
+            }
+            drop(enc_rx);
+            let _ = enc_handle.await;
+        });
+
+        Ok(tonic::Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn batch_upload_blobs(
+        &self,
+        _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+    ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status> {
+        Err(tonic::Status::permission_denied(
+            "worker CAS is read-only DownloadBlob",
+        ))
+    }
+
+    type BatchDownloadBlobsStream = ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+    async fn batch_download_blobs(
+        &self,
+        _request: tonic::Request<BatchDownloadBlobsRequest>,
+    ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+        Err(tonic::Status::permission_denied(
+            "worker CAS is read-only DownloadBlob",
+        ))
+    }
+
+    async fn renew_session_lease(
+        &self,
+        _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+    ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status> {
+        Err(tonic::Status::permission_denied(
+            "worker CAS is read-only DownloadBlob",
+        ))
+    }
+
+    async fn release_session_lease(
+        &self,
+        _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status> {
+        Err(tonic::Status::permission_denied(
+            "worker CAS is read-only DownloadBlob",
+        ))
+    }
+}
+
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
     cas: Arc<CasStore>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
     allow_overlapped_upload: bool,
+    local_cas_for_direct_fetch: Option<Arc<CasStore>>,
 }
 
 #[async_trait::async_trait]
@@ -415,6 +629,7 @@ impl OutputUploader for GrpcOutputUploader {
             .into_iter()
             .map(|(digest, data)| OutputUploadEntry {
                 digest,
+                is_executable: false,
                 payload: OutputUploadPayload::Bytes(data),
             })
             .collect();
@@ -425,14 +640,16 @@ impl OutputUploader for GrpcOutputUploader {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut entry_map: HashMap<String, OutputUploadPayload> =
+        let mut entry_map: HashMap<String, (bool, OutputUploadPayload)> =
             HashMap::with_capacity(entries.len());
         for entry in entries {
-            entry_map.entry(entry.digest).or_insert(entry.payload);
+            entry_map
+                .entry(entry.digest)
+                .or_insert((entry.is_executable, entry.payload));
         }
 
         let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
-        for (digest, payload) in entry_map {
+        for (digest, (is_executable, payload)) in entry_map {
             while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                 join_set
                     .join_next()
@@ -441,18 +658,30 @@ impl OutputUploader for GrpcOutputUploader {
                     .map_err(|e| anyhow::anyhow!("output upload task failed: {e}"))??;
             }
             let mut task_client = self.cas_pool.next_client();
+            let local_cas = self.local_cas_for_direct_fetch.clone();
             join_set.spawn(async move {
                 match payload {
                     OutputUploadPayload::Bytes(data) => {
                         let d = digest.clone();
-                        let chunks =
-                            tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
-                                .await
-                                .map_err(|e| {
-                                    anyhow::anyhow!(
-                                        "encode_blob_chunks task failed for {digest}: {e}"
-                                    )
-                                })??;
+                        let chunks = tokio::task::spawn_blocking(move || {
+                            if let Some(cas) = local_cas {
+                                let grace =
+                                    Duration::from_secs(DIRECT_FETCH_WORKER_CAS_GRACE_SECS);
+                                if let Err(err) = cas.put_bytes(Some(&d), is_executable, &data, grace)
+                                {
+                                    tracing::warn!(
+                                        digest = %d,
+                                        error = %err,
+                                        "best-effort local CAS put_bytes for direct fetch failed"
+                                    );
+                                }
+                            }
+                            encode_blob_chunks(&d, &data)
+                        })
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}")
+                        })??;
                         task_client
                             .upload_blob(tokio_stream::iter(chunks))
                             .await
@@ -462,6 +691,34 @@ impl OutputUploader for GrpcOutputUploader {
                         Ok(())
                     }
                     OutputUploadPayload::File { path, size_bytes } => {
+                        if let Some(cas) = local_cas {
+                            let d = digest.clone();
+                            let p = path.clone();
+                            let grace = Duration::from_secs(DIRECT_FETCH_WORKER_CAS_GRACE_SECS);
+                            match tokio::task::spawn_blocking(move || {
+                                cas.put_verified_file(&d, is_executable, &p, grace)
+                            })
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => {
+                                    tracing::warn!(
+                                        %digest,
+                                        path = %path.display(),
+                                        error = %err,
+                                        "best-effort local CAS put_verified_file for direct fetch failed"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %digest,
+                                        path = %path.display(),
+                                        error = %err,
+                                        "best-effort local CAS put_verified_file task panicked"
+                                    );
+                                }
+                            }
+                        }
                         let (chunk_rx, enc_err, mut enc_guard, mut bridge_guard) =
                             spawn_file_chunk_stream(digest.clone(), path, size_bytes);
 
@@ -511,7 +768,7 @@ impl OutputUploader for GrpcOutputUploader {
         }
 
         let mut seen_digests = HashSet::with_capacity(entries.len());
-        let mut live_files: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut live_files: Vec<(String, bool, PathBuf, u64)> = Vec::new();
         let mut sync_entries: Vec<OutputUploadEntry> = Vec::new();
         for entry in entries {
             if !seen_digests.insert(entry.digest.clone()) {
@@ -521,11 +778,12 @@ impl OutputUploader for GrpcOutputUploader {
                 OutputUploadPayload::File { path, size_bytes }
                     if size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 =>
                 {
-                    live_files.push((entry.digest, path, size_bytes));
+                    live_files.push((entry.digest, entry.is_executable, path, size_bytes));
                 }
                 payload => {
                     sync_entries.push(OutputUploadEntry {
                         digest: entry.digest,
+                        is_executable: entry.is_executable,
                         payload,
                     });
                 }
@@ -542,27 +800,56 @@ impl OutputUploader for GrpcOutputUploader {
 
         let total_staged_bytes = live_files
             .iter()
-            .try_fold(0u64, |acc, (_, _, size_bytes)| acc.checked_add(*size_bytes));
+            .try_fold(0u64, |acc, (_, _, _, size_bytes)| acc.checked_add(*size_bytes));
         let Some(reservation) = total_staged_bytes.and_then(|bytes| supervisor.try_reserve(bytes))
         else {
             let fallback: Vec<OutputUploadEntry> = live_files
                 .into_iter()
-                .map(|(digest, path, size_bytes)| OutputUploadEntry {
+                .map(|(digest, is_executable, path, size_bytes)| OutputUploadEntry {
                     digest,
+                    is_executable,
                     payload: OutputUploadPayload::File { path, size_bytes },
                 })
                 .collect();
             return self.upload_blob_entries(fallback).await;
         };
 
-        let mut staged: Vec<(String, u64, Arc<StagedUploadFile>)> =
+        if let Some(local_cas) = self.local_cas_for_direct_fetch.as_ref() {
+            let cas_c = Arc::clone(local_cas);
+            let to_persist: Vec<(String, bool, PathBuf)> = live_files
+                .iter()
+                .map(|(digest, is_exec, path, _)| (digest.clone(), *is_exec, path.clone()))
+                .collect();
+            let grace = Duration::from_secs(DIRECT_FETCH_WORKER_CAS_GRACE_SECS);
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                for (digest, is_exec, path) in to_persist {
+                    if let Err(e) = cas_c.put_verified_file(&digest, is_exec, &path, grace) {
+                        tracing::warn!(
+                            %digest,
+                            path = %path.display(),
+                            error = %e,
+                            "best-effort local CAS put_verified_file before live staging failed"
+                        );
+                    }
+                }
+            })
+            .await
+            {
+                tracing::warn!(
+                    error = %err,
+                    "best-effort local CAS live-staging task panicked"
+                );
+            }
+        }
+
+        let mut staged: Vec<(String, bool, u64, Arc<StagedUploadFile>)> =
             Vec::with_capacity(live_files.len());
         let mut staging_failed = false;
         let mut fallback_entries: Vec<OutputUploadEntry> = Vec::new();
         let mut live_iter = live_files.into_iter();
-        while let Some((digest, src_path, size_bytes)) = live_iter.next() {
+        while let Some((digest, is_executable, src_path, size_bytes)) = live_iter.next() {
             match supervisor.stage_file(&src_path, &digest) {
-                Ok(staged_file) => staged.push((digest, size_bytes, staged_file)),
+                Ok(staged_file) => staged.push((digest, is_executable, size_bytes, staged_file)),
                 Err(err) => {
                     tracing::warn!(
                         %digest,
@@ -574,14 +861,16 @@ impl OutputUploader for GrpcOutputUploader {
                     fallback_entries.extend(staged_to_upload_entries(&staged));
                     fallback_entries.push(OutputUploadEntry {
                         digest,
+                        is_executable,
                         payload: OutputUploadPayload::File {
                             path: src_path,
                             size_bytes,
                         },
                     });
-                    for (d, src, sz) in live_iter {
+                    for (d, is_exec, src, sz) in live_iter {
                         fallback_entries.push(OutputUploadEntry {
                             digest: d,
+                            is_executable: is_exec,
                             payload: OutputUploadPayload::File {
                                 path: src,
                                 size_bytes: sz,
@@ -602,7 +891,7 @@ impl OutputUploader for GrpcOutputUploader {
         let mut join_set: JoinSet<LiveRegisterOutcome> = JoinSet::new();
         let mut registered: Vec<RegisteredLiveUpload> = Vec::with_capacity(staged.len());
 
-        for (digest, size_bytes, staged_file) in &staged {
+        for (digest, _, size_bytes, staged_file) in &staged {
             while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                 match join_set.join_next().await.expect("join_set non-empty") {
                     Ok(LiveRegisterOutcome::Registered(reg)) => registered.push(*reg),
@@ -1432,7 +1721,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     mut shutdown: oneshot::Receiver<()>,
     driver_target_exe: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    crate::direct_fetch::validate_worker_direct_cas_config(
+    let direct_cas_config = validate_worker_direct_cas_config(
         &config.worker.cas_listen,
         &config.worker.cas_advertise,
     )?;
@@ -1540,6 +1829,55 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     };
     let in_flight_installs: Arc<Mutex<HashSet<(String, String)>>> =
         Arc::new(Mutex::new(HashSet::new()));
+
+    let (direct_cas_auth, cas_advertise_url, _direct_cas_listener_guard) =
+        if let Some((listen_addr, canonical_advertise_url)) = direct_cas_config {
+            let auth = Arc::new(DirectCasAuthState {
+                worker_id: worker_id.clone(),
+                secret: Mutex::new(None),
+            });
+            let listener = tokio::net::TcpListener::bind(listen_addr).await?;
+            let local_addr = listener.local_addr()?;
+            let incoming = tonic::transport::server::TcpIncoming::from(listener)
+                .with_nodelay(Some(true));
+            let (listener_shutdown_tx, listener_shutdown_rx) = oneshot::channel::<()>();
+            let service = DirectCasServiceImpl {
+                cas: Arc::clone(&sandbox_mgr.cas),
+                auth: Arc::clone(&auth),
+            };
+            let handle = tokio::spawn(async move {
+                let res = tonic::transport::Server::builder()
+                    .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+                    .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+                    .add_service(
+                        crate::proto::cas_service_server::CasServiceServer::new(service)
+                            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+                    )
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        let _ = listener_shutdown_rx.await;
+                    })
+                    .await;
+                if let Err(err) = res {
+                    tracing::warn!(error = %err, "worker direct CAS gRPC server exited with error");
+                }
+            });
+            tracing::info!(
+                listen_addr = %local_addr,
+                advertise_url = %canonical_advertise_url,
+                "worker read-only direct CAS gRPC listener started"
+            );
+            (
+                Some(auth),
+                canonical_advertise_url,
+                Some(DirectCasListenerGuard {
+                    shutdown_tx: Some(listener_shutdown_tx),
+                    handle,
+                }),
+            )
+        } else {
+            (None, String::new(), None)
+        };
 
     let endpoint = Endpoint::from_shared(config.worker.coordinator_url.clone())?
         .connect_timeout(Duration::from_secs(5))
@@ -1670,7 +2008,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 rtt_ms: 0.0,
                 supports_tree_bundles: true,
                 supports_native_linking,
-                cas_advertise_url: String::new(),
+                cas_advertise_url: cas_advertise_url.clone(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -1738,6 +2076,33 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         };
         let mut measured_rtt_ms = (reg_started.elapsed().as_secs_f64() * 1000.0).max(0.0);
 
+        let _session_secret_guard = if let Some(auth) = direct_cas_auth.as_ref() {
+            if let Ok(secret_bytes) = <[u8; DIRECT_FETCH_SECRET_LEN]>::try_from(
+                registered.direct_fetch_hmac_secret.as_slice(),
+            ) {
+                *auth.secret.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(DirectFetchSecret::new(secret_bytes));
+                Some(SessionSecretGuard {
+                    auth: Arc::clone(auth),
+                })
+            } else {
+                if !registered.direct_fetch_hmac_secret.is_empty() {
+                    tracing::warn!(
+                        len = registered.direct_fetch_hmac_secret.len(),
+                        "coordinator returned invalid direct_fetch_hmac_secret length; direct fetch disabled for session"
+                    );
+                } else {
+                    tracing::debug!(
+                        "coordinator did not issue direct_fetch_hmac_secret; direct fetch inactive for session"
+                    );
+                }
+                *auth.secret.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                None
+            }
+        } else {
+            None
+        };
+
         backoff = Duration::from_millis(500);
         *active_out_tx.lock().expect("active_out_tx mutex poisoned") = Some(out_tx.clone());
         if out_tx
@@ -1753,6 +2118,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             .is_err()
         {
             *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+            drop(_session_secret_guard);
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
                 _ = &mut shutdown => return Ok(()),
@@ -1772,6 +2138,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 .is_err()
             {
                 *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+                drop(_session_secret_guard);
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => {}
                     _ = &mut shutdown => return Ok(()),
@@ -1924,6 +2291,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let speed_score_c = Arc::clone(&speed_score);
                                 let driver_bin_c = driver_bin.clone();
                                 let bg_uploads_c = Arc::clone(&bg_uploads);
+                                let local_cas_c =
+                                    direct_cas_auth.as_ref().map(|_| Arc::clone(&sandbox_mgr.cas));
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -1950,6 +2319,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         glibc_version,
                                         driver_bin_c,
                                         Some(bg_uploads_c),
+                                        local_cas_c,
                                     )
                                     .await;
                                 });
@@ -2214,6 +2584,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         }
 
         *active_out_tx.lock().expect("active_out_tx mutex poisoned") = None;
+        drop(_session_secret_guard);
 
         // Drain and fire all active cancellations immediately so no orphaned rustc processes survive.
         let pending_cancels: Vec<_> = {
@@ -3092,6 +3463,7 @@ async fn run_bitcode_cgu_task(
             cas,
             bg_uploads: None,
             allow_overlapped_upload: false,
+            local_cas_for_direct_fetch: None,
         };
         let upload_res = tokio::select! {
             biased;
@@ -3156,6 +3528,7 @@ async fn run_assigned_job(
     glibc_version: Option<GlibcVersion>,
     driver_bin: Option<PathBuf>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
+    local_cas_for_direct_fetch: Option<Arc<CasStore>>,
 ) {
     if shard_spec.is_some() && bitcode_shard_spec.is_some() {
         remove_cancel(&active_cancels, &job_id);
@@ -3372,6 +3745,7 @@ async fn run_assigned_job(
         cas: Arc::clone(&sandbox_mgr.cas),
         bg_uploads,
         allow_overlapped_upload,
+        local_cas_for_direct_fetch,
     });
     let is_sharded = validated_shard.is_some() || validated_bitcode.is_some();
     let shard_role_index = validated_shard.as_ref().and_then(|s| match s.role {
@@ -5628,6 +6002,7 @@ mod tests {
             cas: Arc::clone(&worker_cas),
             bg_uploads: None,
             allow_overlapped_upload: false,
+            local_cas_for_direct_fetch: None,
         };
         let mut out_blobs = Vec::new();
         let mut expected_outputs = Vec::new();
@@ -6939,6 +7314,7 @@ mod tests {
             }),
             None,
             None,
+            None,
         )
         .await;
 
@@ -7107,11 +7483,13 @@ mod tests {
             .unwrap(),
             bg_uploads: None,
             allow_overlapped_upload: false,
+            local_cas_for_direct_fetch: None,
         };
 
         uploader
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest.clone(),
+                is_executable: false,
                 payload: OutputUploadPayload::File {
                     path: file_path.clone(),
                     size_bytes: expected_size,
@@ -7150,6 +7528,7 @@ mod tests {
         let missing_err = uploader
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest.clone(),
+                is_executable: false,
                 payload: OutputUploadPayload::File {
                     path: dir.path().join("does-not-exist.rlib"),
                     size_bytes: 128,
@@ -7167,6 +7546,7 @@ mod tests {
         let size_err = uploader
             .upload_blob_entries(vec![OutputUploadEntry {
                 digest: expected_digest,
+                is_executable: false,
                 payload: OutputUploadPayload::File {
                     path: file_path,
                     size_bytes: expected_size + 1,
@@ -7469,16 +7849,19 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&supervisor)),
             allow_overlapped_upload: true,
+            local_cas_for_direct_fetch: None,
         };
 
         uploader
             .upload_blob_entries_live(vec![
                 OutputUploadEntry {
                     digest: small_digest.clone(),
+                    is_executable: false,
                     payload: OutputUploadPayload::Bytes(small_bytes.clone()),
                 },
                 OutputUploadEntry {
                     digest: digest.clone(),
+                    is_executable: false,
                     payload: OutputUploadPayload::File {
                         path: sandbox_file.clone(),
                         size_bytes: total_size as u64,
@@ -7557,10 +7940,12 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_1)),
             allow_overlapped_upload: true,
+            local_cas_for_direct_fetch: None,
         };
 
         up_1.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_1.clone(),
+            is_executable: false,
             payload: OutputUploadPayload::File {
                 path: file_1.clone(),
                 size_bytes: payload_1.len() as u64,
@@ -7611,10 +7996,12 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_2)),
             allow_overlapped_upload: true,
+            local_cas_for_direct_fetch: None,
         };
 
         up_2.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_2.clone(),
+            is_executable: false,
             payload: OutputUploadPayload::File {
                 path: file_2.clone(),
                 size_bytes: payload_2.len() as u64,
@@ -7667,10 +8054,12 @@ mod tests {
             .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_3)),
             allow_overlapped_upload: true,
+            local_cas_for_direct_fetch: None,
         };
 
         up_3.upload_blob_entries_live(vec![OutputUploadEntry {
             digest: digest_3.clone(),
+            is_executable: false,
             payload: OutputUploadPayload::File {
                 path: file_3,
                 size_bytes: payload_3.len() as u64,
@@ -7981,5 +8370,452 @@ mod tests {
         .await;
         assert!(active_cancels.lock().unwrap().is_empty());
         assert!(out_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_cas_service_enforces_hmac_probes_exec_and_non_exec_and_rejects_writes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use crate::direct_fetch::{DIRECT_FETCH_TOKEN_TTL_SECS, mint_direct_fetch_token};
+        use crate::proto::cas_service_server::CasServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::metadata::MetadataValue;
+        use tonic::transport::server::TcpIncoming;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let non_exec_payload: Vec<u8> = (0..(300 * 1024usize))
+            .map(|i| ((i.wrapping_mul(13) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        let exec_payload: Vec<u8> = (0..(320 * 1024usize))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        let non_exec_digest = blake3::hash(&non_exec_payload).to_hex().to_string();
+        let exec_digest = blake3::hash(&exec_payload).to_hex().to_string();
+
+        let non_exec_src = dir.path().join("libfoo.rlib");
+        let exec_src = dir.path().join("foo_bin");
+        std::fs::write(&non_exec_src, &non_exec_payload).unwrap();
+        std::fs::write(&exec_src, &exec_payload).unwrap();
+
+        cas.put_verified_file(
+            &non_exec_digest,
+            false,
+            &non_exec_src,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        cas.put_verified_file(&exec_digest, true, &exec_src, Duration::from_secs(60))
+            .unwrap();
+
+        let non_exec_mode = std::fs::metadata(
+            cas.blob_path(&CasBlobKey::new(non_exec_digest.clone(), false))
+                .unwrap(),
+        )
+        .unwrap()
+        .permissions()
+        .mode()
+            & 0o777;
+        let exec_mode = std::fs::metadata(
+            cas.blob_path(&CasBlobKey::new(exec_digest.clone(), true))
+                .unwrap(),
+        )
+        .unwrap()
+        .permissions()
+        .mode()
+            & 0o777;
+        assert_eq!(non_exec_mode, 0o444);
+        assert_eq!(exec_mode, 0o555);
+
+        let worker_id = "worker-direct-test".to_string();
+        let auth = Arc::new(DirectCasAuthState {
+            worker_id: worker_id.clone(),
+            secret: Mutex::new(None),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let service = DirectCasServiceImpl {
+            cas: Arc::clone(&cas),
+            auth: Arc::clone(&auth),
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(
+                    CasServiceServer::new(service)
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+                )
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = CasServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let secret_bytes = [0x42u8; DIRECT_FETCH_SECRET_LEN];
+        let now = current_unix_secs();
+        let future_exp = now + DIRECT_FETCH_TOKEN_TTL_SECS;
+
+        // 1. When auth.secret is None, DownloadBlob fails with Code::Unauthenticated.
+        {
+            let tok = mint_direct_fetch_token(&secret_bytes, &worker_id, &non_exec_digest, future_exp);
+            let mut req = tonic::Request::new(DownloadBlobRequest {
+                digest: non_exec_digest.clone(),
+            });
+            req.metadata_mut().insert(
+                "authorization",
+                MetadataValue::try_from(format!("Bearer {tok}")).unwrap(),
+            );
+            let status = client.download_blob(req).await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        }
+
+        // 2. Install session secret via SessionSecretGuard.
+        *auth.secret.lock().unwrap() = Some(DirectFetchSecret::new(secret_bytes));
+        let secret_guard = SessionSecretGuard {
+            auth: Arc::clone(&auth),
+        };
+
+        // 3. Valid HMAC token streams both non-exec (0o444) and exec (0o555) blobs with BLAKE3 parity.
+        for (digest, expected) in [
+            (&non_exec_digest, &non_exec_payload),
+            (&exec_digest, &exec_payload),
+        ] {
+            let tok = mint_direct_fetch_token(&secret_bytes, &worker_id, digest, future_exp);
+            let mut req = tonic::Request::new(DownloadBlobRequest {
+                digest: digest.clone(),
+            });
+            req.metadata_mut().insert(
+                "authorization",
+                MetadataValue::try_from(format!("Bearer {tok}")).unwrap(),
+            );
+            let mut stream = client.download_blob(req).await.unwrap().into_inner();
+            let mut assembled = Vec::new();
+            while let Some(chunk) = stream.message().await.unwrap() {
+                let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                assembled.extend_from_slice(&raw);
+            }
+            assert_eq!(&assembled, expected);
+            assert_eq!(blake3::hash(&assembled).to_hex().to_string(), *digest);
+        }
+
+        // 4. Missing, malformed, expired, wrong-digest, and wrong-worker tokens fail with Code::Unauthenticated.
+        let missing_req = tonic::Request::new(DownloadBlobRequest {
+            digest: non_exec_digest.clone(),
+        });
+        assert_eq!(
+            client.download_blob(missing_req).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+
+        let mut bad_scheme_req = tonic::Request::new(DownloadBlobRequest {
+            digest: non_exec_digest.clone(),
+        });
+        bad_scheme_req
+            .metadata_mut()
+            .insert("authorization", MetadataValue::from_static("Basic abc"));
+        assert_eq!(
+            client.download_blob(bad_scheme_req).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+
+        let expired_tok =
+            mint_direct_fetch_token(&secret_bytes, &worker_id, &non_exec_digest, now.saturating_sub(10));
+        let mut expired_req = tonic::Request::new(DownloadBlobRequest {
+            digest: non_exec_digest.clone(),
+        });
+        expired_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {expired_tok}")).unwrap(),
+        );
+        assert_eq!(
+            client.download_blob(expired_req).await.unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+
+        let wrong_digest_tok =
+            mint_direct_fetch_token(&secret_bytes, &worker_id, &exec_digest, future_exp);
+        let mut wrong_digest_req = tonic::Request::new(DownloadBlobRequest {
+            digest: non_exec_digest.clone(),
+        });
+        wrong_digest_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {wrong_digest_tok}")).unwrap(),
+        );
+        assert_eq!(
+            client
+                .download_blob(wrong_digest_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        let wrong_worker_tok =
+            mint_direct_fetch_token(&secret_bytes, "other-worker", &non_exec_digest, future_exp);
+        let mut wrong_worker_req = tonic::Request::new(DownloadBlobRequest {
+            digest: non_exec_digest.clone(),
+        });
+        wrong_worker_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {wrong_worker_tok}")).unwrap(),
+        );
+        assert_eq!(
+            client
+                .download_blob(wrong_worker_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        // Malformed digest -> Code::InvalidArgument; absent digest with valid token -> Code::NotFound.
+        let bad_digest_tok =
+            mint_direct_fetch_token(&secret_bytes, &worker_id, "not-a-digest", future_exp);
+        let mut bad_digest_req = tonic::Request::new(DownloadBlobRequest {
+            digest: "not-a-digest".to_string(),
+        });
+        bad_digest_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {bad_digest_tok}")).unwrap(),
+        );
+        assert_eq!(
+            client
+                .download_blob(bad_digest_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let missing_digest = "f".repeat(64);
+        let not_found_tok =
+            mint_direct_fetch_token(&secret_bytes, &worker_id, &missing_digest, future_exp);
+        let mut not_found_req = tonic::Request::new(DownloadBlobRequest {
+            digest: missing_digest,
+        });
+        not_found_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {not_found_tok}")).unwrap(),
+        );
+        assert_eq!(
+            client
+                .download_blob(not_found_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+
+        // 5. All non-DownloadBlob RPCs fail with Code::PermissionDenied.
+        assert_eq!(
+            client
+                .upload_blob(tokio_stream::iter(Vec::<BlobChunk>::new()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .find_missing_blobs(crate::proto::FindMissingBlobsRequest {
+                    digests: vec![non_exec_digest.clone()],
+                    crates_io_hints: Vec::new(),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .upload_blob_live(tokio_stream::iter(Vec::<BlobChunk>::new()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .batch_upload_blobs(tokio_stream::iter(Vec::<BlobChunk>::new()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .batch_download_blobs(BatchDownloadBlobsRequest {
+                    digests: vec![non_exec_digest.clone()],
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .renew_session_lease(crate::proto::RenewSessionLeaseRequest {
+                    session_id: "s".to_string(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .release_session_lease(crate::proto::ReleaseSessionLeaseRequest {
+                    session_id: "s".to_string(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // 6. Dropping SessionSecretGuard clears auth.secret and rejects subsequent fetches.
+        drop(secret_guard);
+        assert!(auth.secret.lock().unwrap().is_none());
+        let valid_tok =
+            mint_direct_fetch_token(&secret_bytes, &worker_id, &non_exec_digest, future_exp);
+        let mut post_drop_req = tonic::Request::new(DownloadBlobRequest {
+            digest: non_exec_digest,
+        });
+        post_drop_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from(format!("Bearer {valid_tok}")).unwrap(),
+        );
+        assert_eq!(
+            client
+                .download_blob(post_drop_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_output_uploader_persists_to_local_cas_for_direct_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join(UPLOAD_STAGING_DIR_NAME);
+        let local_cas = CasStore::open(
+            dir.path().join("local-cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas.clone()).await;
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+        let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir));
+        supervisor.set_force_rename(true);
+
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas: Arc::clone(&local_cas),
+            bg_uploads: Some(Arc::clone(&supervisor)),
+            allow_overlapped_upload: true,
+            local_cas_for_direct_fetch: Some(Arc::clone(&local_cas)),
+        };
+
+        // 1. Live upload with force_rename persists exec file BEFORE stage_file moves src away,
+        //    and sync Bytes entry is also persisted.
+        let bytes_payload = b"dep-or-overflow-bytes".to_vec();
+        let bytes_digest = blake3::hash(&bytes_payload).to_hex().to_string();
+
+        let live_size = MAX_INLINE_OUTPUT_FILE_BYTES + 16 * 1024;
+        let live_payload: Vec<u8> = (0..live_size)
+            .map(|i| ((i.wrapping_mul(19) ^ (i >> 4)) & 0xFF) as u8)
+            .collect();
+        let live_digest = blake3::hash(&live_payload).to_hex().to_string();
+        let live_src = dir.path().join("my_exec_bin");
+        std::fs::write(&live_src, &live_payload).unwrap();
+
+        uploader
+            .upload_blob_entries_live(vec![
+                OutputUploadEntry {
+                    digest: bytes_digest.clone(),
+                    is_executable: false,
+                    payload: OutputUploadPayload::Bytes(bytes_payload.clone()),
+                },
+                OutputUploadEntry {
+                    digest: live_digest.clone(),
+                    is_executable: true,
+                    payload: OutputUploadPayload::File {
+                        path: live_src.clone(),
+                        size_bytes: live_size as u64,
+                    },
+                },
+            ])
+            .await
+            .unwrap();
+
+        assert!(
+            !live_src.exists(),
+            "force_rename should move live_src away into staging"
+        );
+        assert_eq!(
+            local_cas
+                .read_bytes(&CasBlobKey::new(bytes_digest, false))
+                .unwrap(),
+            bytes_payload
+        );
+        assert_eq!(
+            local_cas
+                .read_bytes(&CasBlobKey::new(live_digest, true))
+                .unwrap(),
+            live_payload
+        );
+
+        // 2. Synchronous upload_blob_entries persists File entry with is_executable = false.
+        let sync_size = MAX_INLINE_OUTPUT_FILE_BYTES + 8192;
+        let sync_payload = vec![0x7Au8; sync_size];
+        let sync_digest = blake3::hash(&sync_payload).to_hex().to_string();
+        let sync_src = dir.path().join("sync_out.rlib");
+        std::fs::write(&sync_src, &sync_payload).unwrap();
+
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: sync_digest.clone(),
+                is_executable: false,
+                payload: OutputUploadPayload::File {
+                    path: sync_src,
+                    size_bytes: sync_size as u64,
+                },
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            local_cas
+                .read_bytes(&CasBlobKey::new(sync_digest, false))
+                .unwrap(),
+            sync_payload
+        );
+
+        drop(gate_tx);
+        supervisor.shutdown().await;
+        server_task.abort();
     }
 }
