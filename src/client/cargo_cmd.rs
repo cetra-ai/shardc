@@ -349,6 +349,42 @@ fn should_inject_zero_ar_date(
     deterministic_build_scripts && existing_zero_ar_date.is_none()
 }
 
+fn resolve_effective_target(
+    cargo_args: &[String],
+    client_env: &HashMap<String, String>,
+    host_triple: Option<&str>,
+) -> Option<String> {
+    extract_cargo_target(cargo_args)
+        .or_else(|| {
+            client_env
+                .get("CARGO_BUILD_TARGET")
+                .filter(|s| !s.is_empty())
+                .cloned()
+        })
+        .or_else(|| host_triple.map(str::to_string))
+}
+
+fn prewarm_target_for_cargo(
+    bwob_enabled: bool,
+    cargo_args: &[String],
+    client_env: &HashMap<String, String>,
+    host_triple: Option<&str>,
+) -> Option<String> {
+    if !cfg!(target_os = "linux")
+        || !bwob_enabled
+        || is_non_project_cargo_invocation(cargo_args)
+    {
+        return None;
+    }
+    let host = host_triple?;
+    let effective = resolve_effective_target(cargo_args, client_env, Some(host))?;
+    if effective == host && effective.contains("-linux-gnu") {
+        Some(effective)
+    } else {
+        None
+    }
+}
+
 fn resolve_trace_file_for_cargo(trace_file: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     let p = trace_file?;
     if p.as_os_str().is_empty() {
@@ -481,7 +517,7 @@ pub async fn run_cargo(
         !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none();
 
     if let Ok(dc) = DaemonClient::connect_or_spawn(config).await {
-        if should_amplify_jobs {
+        let host_triple = if should_amplify_jobs {
             let (probe_res, status_res) = tokio::join!(
                 dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
                 dc.get_cluster_status(
@@ -490,17 +526,15 @@ pub async fn run_cargo(
                     CLUSTER_STATUS_TIMEOUT,
                 ),
             );
-            if let Ok((Some(tc), _)) = probe_res
+            let host_triple = match probe_res {
+                Ok((Some(tc), _)) => Some(tc.host_triple),
+                _ => None,
+            };
+            if let Some(ref ht) = host_triple
                 && let Ok(Some(status)) = status_res
+                && let Some(effective_target) =
+                    resolve_effective_target(cargo_args, &client_env, Some(ht.as_str()))
             {
-                let effective_target = extract_cargo_target(cargo_args)
-                    .or_else(|| {
-                        client_env
-                            .get("CARGO_BUILD_TARGET")
-                            .filter(|s| !s.is_empty())
-                            .cloned()
-                    })
-                    .unwrap_or_else(|| tc.host_triple.clone());
                 let cluster_cores = matching_cluster_cores(&status, &effective_target);
                 let local_cores = u32::try_from(
                     std::thread::available_parallelism()
@@ -520,10 +554,28 @@ pub async fn run_cargo(
                     cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
                 }
             }
+            host_triple
         } else {
-            let _ = tokio::time::timeout(
+            match tokio::time::timeout(
                 CLUSTER_STATUS_TIMEOUT,
                 dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
+            )
+            .await
+            {
+                Ok(Ok((Some(tc), _))) => Some(tc.host_triple),
+                _ => None,
+            }
+        };
+
+        if let Some(target_triple) = prewarm_target_for_cargo(
+            bwob_enabled,
+            cargo_args,
+            &client_env,
+            host_triple.as_deref(),
+        ) {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                dc.prewarm_sysroot(&config.client.coordinator_url, &target_triple),
             )
             .await;
         }
@@ -941,6 +993,65 @@ mod tests {
         assert_eq!(
             resolve_trace_file_for_cargo(Some(Path::new("/tmp/abs-trace.jsonl")), cwd),
             Some(PathBuf::from("/tmp/abs-trace.jsonl"))
+        );
+    }
+
+    #[test]
+    fn prewarm_target_for_cargo_gates_native_linux_gnu_bwob() {
+        let empty_env = HashMap::new();
+        let host = "x86_64-unknown-linux-gnu";
+        let expected_native = if cfg!(target_os = "linux") {
+            Some(host.to_string())
+        } else {
+            None
+        };
+        assert_eq!(
+            prewarm_target_for_cargo(true, &vec_args(&["check"]), &empty_env, Some(host)),
+            expected_native
+        );
+        assert_eq!(
+            prewarm_target_for_cargo(
+                true,
+                &vec_args(&["build", "--target", host]),
+                &empty_env,
+                Some(host)
+            ),
+            expected_native
+        );
+        assert_eq!(
+            prewarm_target_for_cargo(false, &vec_args(&["build"]), &empty_env, Some(host)),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo(true, &vec_args(&["--version"]), &empty_env, Some(host)),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo(
+                true,
+                &vec_args(&["build", "--target", "aarch64-unknown-linux-gnu"]),
+                &empty_env,
+                Some(host)
+            ),
+            None
+        );
+        let mut cross_env = HashMap::new();
+        cross_env.insert(
+            "CARGO_BUILD_TARGET".to_string(),
+            "x86_64-unknown-linux-musl".to_string(),
+        );
+        assert_eq!(
+            prewarm_target_for_cargo(true, &vec_args(&["build"]), &cross_env, Some(host)),
+            None
+        );
+        assert_eq!(
+            prewarm_target_for_cargo(
+                true,
+                &vec_args(&["build"]),
+                &empty_env,
+                Some("aarch64-apple-darwin")
+            ),
+            None
         );
     }
 }
