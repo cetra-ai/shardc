@@ -181,19 +181,24 @@ Each milestone is sized to one cohesive 3–6 phase plan, ordered by value deliv
 - **Depends on:** Current `main`.
 - **Leaves out:** Local-vs-remote speed routing, CAS streaming refactors, CGU sharding.
 
-### Milestone 7c-1 — End-to-End Streaming CAS Pipeline & Constant-Memory IPC
-- **Delivers:** File-backed streaming worker output hashing/ELF-inspection/upload with parallel adaptive zstd compression, coordinator streaming disk-read downloads on hot-cache miss, client multi-channel CAS connection pool with off-executor streaming decompression, and target-side file-path handoff over client UDS with `EXDEV` fallback and orphan staging-file cleanup (eliminating `452 MiB` full-blob RAM buffers end-to-end).
+### Milestone 7c-1a — Worker & Coordinator Streaming CAS Pipeline
+- **Delivers:** Adaptive zstd chunk compression (`level 3` for `<= 8 MiB`, `level 1` for `> 8 MiB`), lock-free `pread` bounded-parallel streaming file-to-`BlobChunk` encoding, streaming file BLAKE3 hashing, file-backed ELF `DT_NEEDED` validation (`src/elf.rs`), file-backed streaming worker output upload (`GrpcOutputUploader` + `LocalProcessExecutor` across main outputs, large pipelined `.rmeta`, and shard artifacts), and coordinator streaming disk-read CAS downloads on hot-cache miss across `DownloadBlob` and `BatchDownloadBlobs`.
 - **Depends on:** Current `main` (independent of M7a/M7b).
-- **Leaves out:** Coordinator cut-through relay, direct LAN worker fetch.
+- **Leaves out:** Client daemon CAS channel pool, off-executor client decompression, target-side file-backed UDS staging/rename, streaming BwoB stub hydration (`M7c-1b`), coordinator cut-through relay (`M7c-2`), direct LAN worker fetch (`M7c-3`).
+
+### Milestone 7c-1b — Client Daemon CAS Pool, Off-Executor Streaming Decompression & File-Backed UDS Handoff
+- **Delivers:** Dedicated round-robin client CAS gRPC connection pool (`cas_pool_size`, default `4`, env `MANY_RUSTS_CLIENT_CAS_POOL_SIZE`), streaming client input uploads, off-executor `spawn_blocking` streaming CAS decompression + incremental BLAKE3 directly into target-side staging files, file-path handoff over client UDS with `EXDEV` fallback and duplicate-digest safe copying, immediate per-connection orphan cleanup + startup dead-PID sweep, file-backed streaming BwoB stub hydration, and end-to-end streaming CAS E2E tests (completing the `452 MiB` full-blob RAM elimination end-to-end).
+- **Depends on:** M7c-1a.
+- **Leaves out:** Coordinator cut-through relay (`M7c-2`), direct LAN worker fetch (`M7c-3`).
 
 ### Milestone 7c-2 — Coordinator Cut-Through Live Upload Relay
 - **Delivers:** Additive bidirectional `UploadBlobLive` RPC for chunk-0 registration acks (with legacy `UploadBlob` fallback), bounded worker background-upload staging post-`JobCompleted`, and coordinator in-flight upload registry teeing live compressed chunks to awaiting downloaders (committed CAS checked first, Action Cache written only on verified commit, overlapped completion restricted to uncached outputs, and lagging slow-WiFi readers failing over safely to disk/committed CAS without blocking fast uploaders).
-- **Depends on:** M7c-1.
+- **Depends on:** M7c-1b.
 - **Leaves out:** Direct worker-to-client LAN fetch.
 
 ### Milestone 7c-3 — Opt-In Direct LAN Worker-to-Client Fetch
 - **Delivers:** Opt-in worker read-only gRPC CAS listener (`--cas-listen` / `--cas-advertise`), `WorkerRegister`/`WorkerRegistered` URL + per-session HMAC secret negotiation, short-TTL worker output CAS persistence/pinning (supporting both executable and non-executable CAS keys) with overlapped background coordinator upload for uncached binaries, strict SSRF URL validation, non-cached `DirectBlobHint` on `ExecuteEvent`, and fast-timeout client direct fetch with transparent coordinator fallback.
-- **Depends on:** M7c-1, M7c-2.
+- **Depends on:** M7c-1b, M7c-2.
 - **Leaves out:** TLS / mTLS transport encryption.
 
 ### Milestone 7e-0 — Cross-Arch LLVM Bitcode Sharding Feasibility Spike
@@ -203,7 +208,7 @@ Each milestone is sized to one cohesive 3–6 phase plan, ordered by value deliv
 
 ### Milestone 7e-1 — Cross-Arch LLVM Bitcode CGU Sharding (`rlib`)
 - **Delivers:** Coordinator + worker bitcode shard dispatch keyed by `(rustc_commit_hash, llvm_version)` without host-ABI or proc-macro `.so` constraints, Shard 0 single-frontend `.bc` export + concurrent local CGU compilation, remote cross-arch `.bc → .o` execution (including embedded `.llvmbc` preservation for `-C embed-bitcode=yes` and secondary sharded Action Cache keying, keeping `-C linker-plugin-lto` excluded), and clean fallback on shard errors.
-- **Depends on:** M7e-0, M7b, M7c-1.
+- **Depends on:** M7e-0, M7b, M7c-1b.
 - **Leaves out:** Remote-linked `bin`/`test` targets and cross-module ThinLTO.
 
 ### Milestone 7e-2 — BwoB `ClientVirtualSysroot` Bitcode Sharding (non-LTO `bin`/`test`)
