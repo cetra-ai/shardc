@@ -3687,7 +3687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coordinator_slot_pool_scheduler_balances_by_free_slot_ratio() {
+    async fn coordinator_scheduler_prioritizes_faster_worker_and_spreads_load() {
         let coord = spawn_test_coordinator().await;
         let mut exec = exec_client(coord.channel.clone());
 
@@ -3723,18 +3723,18 @@ mod tests {
         assert_eq!(status.workers[1].worker_id, "w-b");
         assert!((status.workers[1].speed_score - 4.0).abs() < f64::EPSILON);
 
-        // Job 1 lands on w-a (both 2/2 free, ratio 1.0, tie-break "w-a" < "w-b").
+        // Job 1 lands on w-b (8x faster: 1000ms predicted vs w-a's 8000ms).
         let mut s1 = exec
             .execute(make_rs_request(&coord, b"pub fn j1() {}", true))
             .await
             .unwrap()
             .into_inner();
-        let j1 = match wa_rx.message().await.unwrap().unwrap().msg {
+        let j1 = match wb_rx.message().await.unwrap().unwrap().msg {
             Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
-            other => panic!("expected AssignJob on w-a, got {other:?}"),
+            other => panic!("expected AssignJob on w-b, got {other:?}"),
         };
 
-        // Job 2 lands on w-b (2/2 free ratio 1.0 > w-a's 1/2 ratio 0.5).
+        // Job 2 lands on w-b (1250ms predicted at 1/2 load < w-a's 8000ms).
         let mut s2 = exec
             .execute(make_rs_request(&coord, b"pub fn j2() {}", true))
             .await
@@ -3745,7 +3745,7 @@ mod tests {
             other => panic!("expected 2nd AssignJob on w-b, got {other:?}"),
         };
 
-        // Job 3 lands on w-a (both 1/2 free, tie-break "w-a" < "w-b").
+        // Job 3 overflows to w-a once w-b is full (2/2 active).
         let mut s3 = exec
             .execute(make_rs_request(&coord, b"pub fn j3() {}", true))
             .await
@@ -3756,7 +3756,7 @@ mod tests {
             other => panic!("expected 3rd AssignJob on w-a, got {other:?}"),
         };
 
-        send_success_completion(&coord, &wa_tx, j1).await;
+        send_success_completion(&coord, &wb_tx, j1).await;
         send_success_completion(&coord, &wb_tx, j2).await;
         send_success_completion(&coord, &wa_tx, j3).await;
 

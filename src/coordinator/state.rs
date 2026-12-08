@@ -560,8 +560,8 @@ impl CoordinatorState {
             })
             .collect();
 
-        if !inner.wait_queue.is_empty() && !free_candidates.is_empty() {
-            let mut free_workers = sorted_free_workers(&inner);
+        let remaining_free = if !inner.wait_queue.is_empty() && !free_candidates.is_empty() {
+            let mut free_counts = free_worker_slot_counts(&inner.workers);
             let req_rev_est = std::cmp::Reverse(req.estimated_duration_ms);
             for (k, w) in &inner.wait_queue {
                 let is_higher = match waiter_guard {
@@ -571,25 +571,11 @@ impl CoordinatorState {
                 if !is_higher {
                     break;
                 }
-                if let Some((_, free)) = free_workers.iter_mut().find(|(id, free)| {
-                    *free > 0
-                        && inner
-                            .workers
-                            .get(id)
-                            .is_some_and(|worker| waiter_matches_worker(w, worker))
-                }) {
-                    *free -= 1;
-                }
+                let _ = reserve_waiter_slot(&inner.workers, &mut free_counts, k.rev_est_ms.0, w);
             }
-            let avail: HashSet<&str> = free_workers
-                .iter()
-                .filter(|(_, free)| *free > 0)
-                .map(|(id, _)| id.as_str())
-                .collect();
-            free_candidates.retain(|w| avail.contains(w.worker_id.as_str()));
+            free_candidates.retain(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
 
             if free_candidates.is_empty() {
-                drop(free_workers);
                 if let Some(g) = waiter_guard
                     && let Some(w) = inner.wait_queue.get_mut(&g.key)
                 {
@@ -598,18 +584,26 @@ impl CoordinatorState {
                 wake_eligible_waiters_locked(&mut inner);
                 return AssignDecision::Busy;
             }
-        }
+            Some(free_counts)
+        } else {
+            None
+        };
 
         if !free_candidates.is_empty() {
+            let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &free_candidates);
             let chosen_id = free_candidates
                 .iter()
                 .copied()
-                .max_by(|a, b| {
-                    let (ra, fa) = worker_slot_rank(a);
-                    let (rb, fb) = worker_slot_rank(b);
-                    ra.total_cmp(&rb)
-                        .then_with(|| fa.cmp(&fb))
-                        .then_with(|| b.worker_id.cmp(&a.worker_id))
+                .min_by(|a, b| {
+                    let free_for = |w: &WorkerSessionEntry| {
+                        remaining_free
+                            .as_ref()
+                            .and_then(|fc| fc.get(&w.worker_id).copied())
+                            .unwrap_or_else(|| {
+                                (w.max_concurrent_jobs as usize).saturating_sub(w.active_jobs.len())
+                            })
+                    };
+                    cmp_single_job_worker(a, free_for(a), b, free_for(b), unit_work_ms)
                 })
                 .map(|w| w.worker_id.clone())
                 .expect("free_candidates non-empty");
@@ -619,12 +613,7 @@ impl CoordinatorState {
             let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
-            let speed_score = if worker.last_speed_score.is_finite() && worker.last_speed_score > 0.0
-            {
-                worker.last_speed_score
-            } else {
-                1.0
-            };
+            let speed_score = effective_worker_speed(worker.last_speed_score);
             let session_id = worker.session_id;
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
@@ -773,14 +762,8 @@ impl CoordinatorState {
             })
             .collect();
 
-        candidates.sort_by(|a, b| {
-            let (ra, fa) = worker_shard_slot_rank(a);
-            let (rb, fb) = worker_shard_slot_rank(b);
-            rb.total_cmp(&ra)
-                .then_with(|| fb.cmp(&fa))
-                .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
-                .then_with(|| a.worker_id.cmp(&b.worker_id))
-        });
+        let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &candidates);
+        candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms));
 
         let mut best_k = candidates
             .len()
@@ -877,14 +860,8 @@ impl CoordinatorState {
             })
             .collect();
 
-        candidates.sort_by(|a, b| {
-            let (ra, fa) = worker_shard_slot_rank(a);
-            let (rb, fb) = worker_shard_slot_rank(b);
-            rb.total_cmp(&ra)
-                .then_with(|| fb.cmp(&fa))
-                .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
-                .then_with(|| a.worker_id.cmp(&b.worker_id))
-        });
+        let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &candidates);
+        candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms));
 
         let cgu_cap = self.config.cgu_max_shards.clamp(2, 8).saturating_sub(1) as usize;
         let mut best_m = candidates
@@ -1281,13 +1258,10 @@ impl CoordinatorState {
 
     pub fn worker_speed_score(&self, worker_id: &str) -> Option<f64> {
         let inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        inner.workers.get(worker_id).map(|w| {
-            if w.last_speed_score.is_finite() && w.last_speed_score > 0.0 {
-                w.last_speed_score
-            } else {
-                1.0
-            }
-        })
+        inner
+            .workers
+            .get(worker_id)
+            .map(|w| effective_worker_speed(w.last_speed_score))
     }
 
     pub fn session_lease_pinned_bytes(&self) -> u64 {
@@ -1331,18 +1305,140 @@ fn glibc_at_most(worker: Option<&GlibcVersion>, max_glibc: Option<&GlibcVersion>
     }
 }
 
-fn worker_slot_rank(w: &WorkerSessionEntry) -> (f64, usize) {
-    let max_jobs = w.max_concurrent_jobs.max(1) as usize;
-    let free = max_jobs.saturating_sub(w.active_jobs.len());
-    let ratio = (free as f64) / (max_jobs as f64);
-    (ratio, free)
+const WORKER_RANK_DEFAULT_WALL_MS: f64 = 1000.0;
+const WORKER_RANK_LOAD_PENALTY: f64 = 0.5;
+
+fn effective_worker_speed(speed_score: f64) -> f64 {
+    if speed_score.is_finite() && speed_score > 0.0 {
+        speed_score
+    } else {
+        1.0
+    }
 }
 
-fn worker_shard_slot_rank(w: &WorkerSessionEntry) -> (f64, usize) {
-    let cap = w.max_concurrent_jobs.min(w.cpu_cores).max(1) as usize;
-    let free = cap.saturating_sub(w.active_jobs.len());
-    let ratio = (free as f64) / (cap as f64);
-    (ratio, free)
+fn effective_worker_rtt_ms(rtt_ms: f64) -> f64 {
+    if rtt_ms.is_finite() && rtt_ms > 0.0 {
+        rtt_ms
+    } else {
+        0.0
+    }
+}
+
+/// Converts a request's wall-clock `estimated_duration_ms` (measured at the best eligible
+/// worker's speed) into unit-speed work milliseconds across `candidates`.
+/// When `estimated_duration_ms == 0` (unknown crate), uses `WORKER_RANK_DEFAULT_WALL_MS`.
+fn request_unit_work_ms(estimated_duration_ms: u64, candidates: &[&WorkerSessionEntry]) -> f64 {
+    let max_speed = candidates
+        .iter()
+        .map(|w| effective_worker_speed(w.last_speed_score))
+        .reduce(f64::max)
+        .unwrap_or(1.0);
+    let wall_ms = if estimated_duration_ms > 0 {
+        estimated_duration_ms as f64
+    } else {
+        WORKER_RANK_DEFAULT_WALL_MS
+    };
+    wall_ms * max_speed
+}
+
+/// Predicted completion time in milliseconds (lower is better).
+fn predicted_worker_completion_ms(
+    w: &WorkerSessionEntry,
+    unit_work_ms: f64,
+    active_jobs: usize,
+    slot_cap: usize,
+) -> f64 {
+    let cap = slot_cap.max(1) as f64;
+    let utilization = ((active_jobs as f64) / cap).clamp(0.0, 1.0);
+    let load_factor = 1.0 + WORKER_RANK_LOAD_PENALTY * utilization;
+    let speed = effective_worker_speed(w.last_speed_score);
+    let rtt = effective_worker_rtt_ms(w.last_rtt_ms);
+    rtt + (unit_work_ms / speed) * load_factor
+}
+
+/// Orders `a` before `b` when `a` is a better candidate (lower predicted completion time,
+/// then higher free slots, then `worker_id` asc).
+fn cmp_single_job_worker(
+    a: &WorkerSessionEntry,
+    a_free: usize,
+    b: &WorkerSessionEntry,
+    b_free: usize,
+    unit_work_ms: f64,
+) -> std::cmp::Ordering {
+    let a_cap = a.max_concurrent_jobs.max(1) as usize;
+    let b_cap = b.max_concurrent_jobs.max(1) as usize;
+    let a_active = a_cap.saturating_sub(a_free);
+    let b_active = b_cap.saturating_sub(b_free);
+    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_active, a_cap);
+    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_active, b_cap);
+    pa.total_cmp(&pb)
+        .then_with(|| b_free.cmp(&a_free))
+        .then_with(|| a.worker_id.cmp(&b.worker_id))
+}
+
+fn cmp_shard_worker(
+    a: &WorkerSessionEntry,
+    b: &WorkerSessionEntry,
+    unit_work_ms: f64,
+) -> std::cmp::Ordering {
+    let a_cap = a.max_concurrent_jobs.min(a.cpu_cores).max(1) as usize;
+    let b_cap = b.max_concurrent_jobs.min(b.cpu_cores).max(1) as usize;
+    let a_free = a_cap.saturating_sub(a.active_jobs.len());
+    let b_free = b_cap.saturating_sub(b.active_jobs.len());
+    let pa = predicted_worker_completion_ms(a, unit_work_ms, a.active_jobs.len(), a_cap);
+    let pb = predicted_worker_completion_ms(b, unit_work_ms, b.active_jobs.len(), b_cap);
+    pa.total_cmp(&pb)
+        .then_with(|| b_free.cmp(&a_free))
+        .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
+        .then_with(|| a.worker_id.cmp(&b.worker_id))
+}
+
+fn free_worker_slot_counts(
+    workers: &HashMap<String, WorkerSessionEntry>,
+) -> HashMap<String, usize> {
+    workers
+        .iter()
+        .filter_map(|(id, w)| {
+            let free = (w.max_concurrent_jobs as usize).saturating_sub(w.active_jobs.len());
+            (free > 0).then(|| (id.clone(), free))
+        })
+        .collect()
+}
+
+fn reserve_waiter_slot(
+    workers: &HashMap<String, WorkerSessionEntry>,
+    free_counts: &mut HashMap<String, usize>,
+    est_ms: u64,
+    waiter: &QueuedWaiter,
+) -> Option<String> {
+    let matching: Vec<&WorkerSessionEntry> = workers
+        .values()
+        .filter(|w| {
+            free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0
+                && waiter_matches_worker(waiter, w)
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    let unit_work_ms = request_unit_work_ms(est_ms, &matching);
+    let chosen_id = matching
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            cmp_single_job_worker(
+                a,
+                free_counts[&a.worker_id],
+                b,
+                free_counts[&b.worker_id],
+                unit_work_ms,
+            )
+        })
+        .map(|w| w.worker_id.clone())?;
+    if let Some(free) = free_counts.get_mut(&chosen_id) {
+        *free -= 1;
+    }
+    Some(chosen_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1458,39 +1554,17 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
         )
 }
 
-fn sorted_free_workers(inner: &RegistryInner) -> Vec<(String, usize)> {
-    let mut entries: Vec<(&WorkerSessionEntry, usize)> = inner
-        .workers
-        .values()
-        .filter_map(|w| {
-            let free = (w.max_concurrent_jobs as usize).saturating_sub(w.active_jobs.len());
-            (free > 0).then_some((w, free))
-        })
-        .collect();
-    entries.sort_by(|(a, _), (b, _)| {
-        let (ra, fa) = worker_slot_rank(a);
-        let (rb, fb) = worker_slot_rank(b);
-        rb.total_cmp(&ra)
-            .then_with(|| fb.cmp(&fa))
-            .then_with(|| a.worker_id.cmp(&b.worker_id))
-    });
-    entries
-        .into_iter()
-        .map(|(w, free)| (w.worker_id.clone(), free))
-        .collect()
-}
-
 fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
     if inner.wait_queue.is_empty() {
         return;
     }
-    let mut free_workers = sorted_free_workers(inner);
+    let mut free_counts = free_worker_slot_counts(&inner.workers);
     let RegistryInner {
         workers,
         wait_queue,
         ..
     } = inner;
-    for waiter in wait_queue.values_mut() {
+    for (k, waiter) in wait_queue.iter_mut() {
         let any_matching_worker = workers.values().any(|w| waiter_matches_worker(waiter, w));
         if !any_matching_worker {
             if !waiter.woken {
@@ -1499,17 +1573,11 @@ fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
             }
             continue;
         }
-        if let Some((_, free)) = free_workers.iter_mut().find(|(id, free)| {
-            *free > 0
-                && workers
-                    .get(id)
-                    .is_some_and(|worker| waiter_matches_worker(waiter, worker))
-        }) {
-            *free -= 1;
-            if !waiter.woken {
-                waiter.woken = true;
-                waiter.notify.notify_one();
-            }
+        if reserve_waiter_slot(workers, &mut free_counts, k.rev_est_ms.0, waiter).is_some()
+            && !waiter.woken
+        {
+            waiter.woken = true;
+            waiter.notify.notify_one();
         }
     }
 }
@@ -1687,9 +1755,13 @@ mod tests {
             .expect("4 workers with cgu=2 should assign K=2");
         assert_eq!(capped.shard_total, 2);
         assert_eq!(capped.shards[0].worker_id, "w0");
-        assert_eq!(capped.shards[1].worker_id, "w1");
+        assert_eq!(capped.shards[1].worker_id, "w3");
         for shard in &capped.shards {
-            let sid = if shard.worker_id == "w0" { s0 } else { s1 };
+            let sid = match shard.worker_id.as_str() {
+                "w0" => s0,
+                "w3" => s3,
+                other => panic!("unexpected shard worker {other}"),
+            };
             state.finish_job(sid, &shard.job_id, JobEvent::Failed("cleanup".to_string()));
         }
 
@@ -1919,7 +1991,7 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_slot_pool_assigns_by_free_ratio_regardless_of_rtt_or_speed() {
+    fn coordinator_slot_pool_ranks_by_speed_and_rtt_without_local_override() {
         let dir = TempDir::new().unwrap();
         let cfg = Config {
             data_dir: Some(dir.path().to_path_buf()),
@@ -1927,7 +1999,7 @@ mod tests {
         };
         let state = CoordinatorState::open(&cfg).unwrap();
 
-        // High-RTT / low-speed worker is never rejected by PreferLocal while idle.
+        // High-RTT / low-speed worker is never rejected by TryLocal while idle.
         let (s_wan, _rx_wan) = register_test_worker(&state, "w-wan", 4, 4, 1.0, true);
         state.update_heartbeat(
             "w-wan",
@@ -1951,28 +2023,37 @@ mod tests {
             other => panic!("expected Assigned on w-wan, got {other:?}"),
         };
 
-        // Second worker with 2/2 free (ratio 1.0) is picked ahead of w-wan (3/4 free, ratio 0.75).
+        // Add w-b (2 slots, speed=0.5, rtt=0.0ms): w-b wins jobs 2 and 3 over w-wan because
+        // w-wan's 2500ms RTT yields 2556.25ms vs w-b's 100ms / 125ms.
         let (s_b, _rx_b) = register_test_worker(&state, "w-b", 2, 2, 0.5, true);
         let j2 = match state.try_assign_job(&req, None) {
             AssignDecision::Assigned(a) => {
                 assert_eq!(a.worker_id, "w-b");
                 a.job_id
             }
-            other => panic!("expected Assigned on w-b (higher free ratio), got {other:?}"),
+            other => panic!("expected Assigned on w-b (lower predicted completion), got {other:?}"),
+        };
+        let j3 = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-b");
+                a.job_id
+            }
+            other => panic!("expected Assigned on w-b (125ms < 2556.25ms), got {other:?}"),
         };
 
-        // Now w-wan is 3/4 free (0.75) vs w-b 1/2 free (0.50) -> next job goes to w-wan.
-        let j3 = match state.try_assign_job(&req, None) {
+        // Once w-b is full (2/2), job 4 overflows back to w-wan.
+        let j4 = match state.try_assign_job(&req, None) {
             AssignDecision::Assigned(a) => {
                 assert_eq!(a.worker_id, "w-wan");
                 a.job_id
             }
-            other => panic!("expected Assigned on w-wan (0.75 > 0.50), got {other:?}"),
+            other => panic!("expected overflow Assigned on w-wan, got {other:?}"),
         };
 
         state.finish_job(s_wan, &j1, JobEvent::Failed("cleanup".to_string()));
         state.finish_job(s_b, &j2, JobEvent::Failed("cleanup".to_string()));
-        state.finish_job(s_wan, &j3, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_b, &j3, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_wan, &j4, JobEvent::Failed("cleanup".to_string()));
     }
 
     fn register_test_worker_caps(
@@ -2241,5 +2322,141 @@ mod tests {
                 .unwrap()
                 .supports_crates_io_fetch
         );
+    }
+
+    #[test]
+    fn coordinator_speed_rtt_ranking_prefers_fast_worker_for_heavy_and_low_rtt_for_tiny() {
+        let (_dir, state) = test_state();
+        let (s_x86, _rx_x86) = register_test_worker(&state, "w-x86", 10, 10, 5.94, true);
+        state.update_heartbeat(
+            "w-x86",
+            s_x86,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 5.94,
+                rtt_ms: 0.4,
+                ping_seq: 0,
+            },
+        );
+        let (s_arm, _rx_arm) = register_test_worker(&state, "w-arm", 10, 10, 9.37, true);
+        state.update_heartbeat(
+            "w-arm",
+            s_arm,
+            WorkerHeartbeat {
+                active_jobs: 0,
+                speed_score: 9.37,
+                rtt_ms: 93.0,
+                ping_seq: 0,
+            },
+        );
+
+        let mut tiny_req = sharding_request();
+        tiny_req.estimated_duration_ms = 50;
+        let j_tiny = match state.try_assign_job(&tiny_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-x86");
+                a.job_id
+            }
+            other => panic!("expected tiny crate assigned to w-x86, got {other:?}"),
+        };
+
+        let mut heavy_req = sharding_request();
+        heavy_req.estimated_duration_ms = 5000;
+        let j_heavy = match state.try_assign_job(&heavy_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-arm");
+                a.job_id
+            }
+            other => panic!("expected heavy crate assigned to w-arm, got {other:?}"),
+        };
+
+        state.finish_job(s_x86, &j_tiny, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_arm, &j_heavy, JobEvent::Failed("cleanup".to_string()));
+    }
+
+    #[test]
+    fn coordinator_speed_ranking_spreads_parallel_wave_across_similar_speed_workers() {
+        let (_dir, state) = test_state();
+        let (s_a, _rx_a) = register_test_worker(&state, "w-a", 2, 2, 5.5, true);
+        let (s_b, _rx_b) = register_test_worker(&state, "w-b", 2, 2, 6.0, true);
+
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 1000;
+
+        let j1 = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-b");
+                a.job_id
+            }
+            other => panic!("expected job 1 on w-b, got {other:?}"),
+        };
+        let j2 = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-a");
+                a.job_id
+            }
+            other => panic!("expected job 2 spread to w-a, got {other:?}"),
+        };
+
+        state.finish_job(s_b, &j1, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_a, &j2, JobEvent::Failed("cleanup".to_string()));
+    }
+
+    #[test]
+    fn coordinator_wait_queue_reservation_uses_speed_ranking_for_higher_priority_waiter() {
+        let (_dir, state) = test_state();
+        let (s_slow, _rx_slow) = register_test_worker(&state, "w-a-slow", 1, 1, 2.0, true);
+        let (s_fast, _rx_fast) = register_test_worker(&state, "w-z-fast", 1, 1, 10.0, true);
+
+        let mut req_hi = sharding_request();
+        req_hi.estimated_duration_ms = 5000;
+        let mut req_low = sharding_request();
+        req_low.estimated_duration_ms = 100;
+
+        // Fill both workers so a higher-priority waiter enters wait_queue.
+        let j_init_fast = match state.try_assign_job(&req_low, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-z-fast");
+                a.job_id
+            }
+            other => panic!("expected initial job on w-z-fast, got {other:?}"),
+        };
+        let j_init_slow = match state.try_assign_job(&req_low, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-a-slow");
+                a.job_id
+            }
+            other => panic!("expected initial job on w-a-slow, got {other:?}"),
+        };
+
+        let waiter_hi = state.register_queue_waiter(&req_hi, None);
+
+        // Free w-z-fast only: waiter_hi reserves it, so lower-priority req_low gets Busy.
+        state.finish_job(s_fast, &j_init_fast, JobEvent::Failed("cleanup".to_string()));
+        assert!(matches!(
+            state.try_assign_job(&req_low, None),
+            AssignDecision::Busy
+        ));
+
+        // Free w-a-slow too: waiter_hi reserves w-z-fast (10.0), leaving w-a-slow (2.0) for req_low.
+        state.finish_job(s_slow, &j_init_slow, JobEvent::Failed("cleanup".to_string()));
+        let j_low = match state.try_assign_job(&req_low, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-a-slow");
+                a.job_id
+            }
+            other => panic!("expected req_low assigned to w-a-slow, got {other:?}"),
+        };
+        let j_hi = match state.try_assign_job_for_waiter(&req_hi, None, Some(&waiter_hi)) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-z-fast");
+                a.job_id
+            }
+            other => panic!("expected waiter_hi assigned to w-z-fast, got {other:?}"),
+        };
+
+        drop(waiter_hi);
+        state.finish_job(s_slow, &j_low, JobEvent::Failed("cleanup".to_string()));
+        state.finish_job(s_fast, &j_hi, JobEvent::Failed("cleanup".to_string()));
     }
 }

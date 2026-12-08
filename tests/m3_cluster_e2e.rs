@@ -718,7 +718,7 @@ async fn e2e_multi_worker_parallel_workspace_build() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_slot_pool_scheduler_balances_by_free_slot_ratio() {
+async fn e2e_slot_pool_scheduler_prioritizes_faster_worker() {
     let mut coord = TestCoordinator::start().await;
     let mut exec = coord.exec_client.clone();
 
@@ -748,18 +748,18 @@ async fn e2e_slot_pool_scheduler_balances_by_free_slot_ratio() {
     .await;
     coord.wait_for_worker_count(2).await;
 
-    // Job 1 lands on w-a (both 2/2 free, ratio 1.0, tie-break w-a < w-b).
+    // Job 1 lands on w-b (15x faster: 1000ms predicted vs w-a's 15000ms).
     let mut s1 = exec
         .execute(make_rs_request(&coord, b"pub fn j1() {}", true, 0, None))
         .await
         .unwrap()
         .into_inner();
-    let j1 = tokio::time::timeout(Duration::from_secs(2), w_a.assign_rx.recv())
+    let j1 = tokio::time::timeout(Duration::from_secs(2), w_b.assign_rx.recv())
         .await
-        .expect("timed out waiting for job 1 on w-a")
-        .expect("w-a assign_rx closed");
+        .expect("timed out waiting for job 1 on w-b")
+        .expect("w-b assign_rx closed");
 
-    // Job 2 lands on w-b (2/2 free ratio 1.0 > w-a's 1/2 ratio 0.5).
+    // Job 2 lands on w-b (1250ms predicted at 1/2 load < w-a's 15000ms).
     let mut s2 = exec
         .execute(make_rs_request(&coord, b"pub fn j2() {}", true, 0, None))
         .await
@@ -770,7 +770,7 @@ async fn e2e_slot_pool_scheduler_balances_by_free_slot_ratio() {
         .expect("timed out waiting for job 2 on w-b")
         .expect("w-b assign_rx closed");
 
-    // Job 3 lands on w-a (both 1/2 free, tie-break w-a < w-b).
+    // Job 3 overflows to w-a once w-b is full (2/2 active).
     let mut s3 = exec
         .execute(make_rs_request(&coord, b"pub fn j3() {}", true, 0, None))
         .await
@@ -781,7 +781,7 @@ async fn e2e_slot_pool_scheduler_balances_by_free_slot_ratio() {
         .expect("timed out waiting for job 3 on w-a")
         .expect("w-a assign_rx closed");
 
-    send_success_completion(&coord, &w_a.out_tx, j1.job_id).await;
+    send_success_completion(&coord, &w_b.out_tx, j1.job_id).await;
     send_success_completion(&coord, &w_b.out_tx, j2.job_id).await;
     send_success_completion(&coord, &w_a.out_tx, j3.job_id).await;
 
