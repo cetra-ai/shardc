@@ -92,6 +92,15 @@ pub fn parse_rustc_vv(output: &str) -> Option<(String, String, String, String, S
     ))
 }
 
+/// Returns true when the LLVM major version supports bitcode sharding (LLVM 18+).
+fn llvm_version_supports_bitcode_sharding(llvm_version: &str) -> bool {
+    llvm_version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|major| major >= 18)
+}
+
 /// Probes a `rustc` binary with `-vV` and `--print sysroot` to resolve its direct
 /// `<sysroot>/bin/rustc` binary, setting `target_triples = vec![host_triple]`.
 pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredToolchain>> {
@@ -135,7 +144,11 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
     }
     let lld_bin = probe_lld_for_toolchain(&sysroot_path, &host_triple);
     let supports_sysroot_lld_linking = lld_bin.is_some();
-    let llvm_probe = crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path);
+    let llvm_probe = if llvm_version_supports_bitcode_sharding(&llvm_version) {
+        crate::worker::bitcode::probe_llvm_lib_for_toolchain(&sysroot_path)
+    } else {
+        None
+    };
     let bitcode_sharding_supported = llvm_probe.is_some();
     let (llvm_lib_path, llvm_targets) = match llvm_probe {
         Some(probe) => (Some(probe.llvm_lib_path), probe.llvm_targets),
@@ -1244,5 +1257,17 @@ release: 1.88.0
             list[0].llvm_lib_path.as_deref(),
             Some(Path::new("/opt/tc/lib/libLLVM.so.21"))
         );
+    }
+
+    #[test]
+    fn llvm_version_supports_bitcode_sharding_checks_major_ge_18() {
+        assert!(llvm_version_supports_bitcode_sharding("18.1.8"));
+        assert!(llvm_version_supports_bitcode_sharding("22.1.0"));
+        assert!(llvm_version_supports_bitcode_sharding(
+            "23.1.0-rust-1.99.1-stable"
+        ));
+        assert!(!llvm_version_supports_bitcode_sharding(""));
+        assert!(!llvm_version_supports_bitcode_sharding("17.0.6"));
+        assert!(!llvm_version_supports_bitcode_sharding("unknown"));
     }
 }

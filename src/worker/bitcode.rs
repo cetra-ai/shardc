@@ -42,7 +42,8 @@ pub struct BitcodeCodeGenSpec {
     pub reloc_model: u32,
     /// LLVMCodeModel: 0=Default, 2=Tiny, 3=Small, 4=Kernel, 5=Medium, 6=Large
     pub code_model: u32,
-    /// When true, run `,embed-bitcode<thinlto>` and rewrite `.llvm.lto` -> `.llvmbc`.
+    /// When true, run `assign-guid,embed-bitcode<thinlto>` on LLVM 23+ (falling back to
+    /// `embed-bitcode<thinlto>` on LLVM 18–22 where `assign-guid` is absent) and rewrite `.llvm.lto` -> `.llvmbc`.
     pub embed_bitcode: bool,
 }
 
@@ -856,6 +857,32 @@ mod linux_impl {
         None
     }
 
+    fn run_llvm_passes_once(
+        rt: &LlvmRuntime,
+        module_ptr: *mut c_void,
+        tm_ptr: *mut c_void,
+        pb_opts_ptr: *mut c_void,
+        pipeline: &str,
+    ) -> anyhow::Result<Result<(), String>> {
+        let c_pipeline = CString::new(pipeline).context("invalid pipeline string")?;
+        let llvm_err =
+            unsafe { (rt.LLVMRunPasses)(module_ptr, c_pipeline.as_ptr(), tm_ptr, pb_opts_ptr) };
+        if llvm_err.is_null() {
+            return Ok(Ok(()));
+        }
+        let err_msg_ptr = unsafe { (rt.LLVMGetErrorMessage)(llvm_err) };
+        let msg = if !err_msg_ptr.is_null() {
+            let s = unsafe { CStr::from_ptr(err_msg_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { (rt.LLVMDisposeErrorMessage)(err_msg_ptr) };
+            s
+        } else {
+            "unknown LLVMRunPasses error".to_string()
+        };
+        Ok(Err(msg))
+    }
+
     pub fn compile_bc_to_obj(
         llvm_lib_path: &Path,
         bc_bytes: &[u8],
@@ -880,14 +907,6 @@ mod linux_impl {
             "z" => ("default<Oz>", 2u32),
             other => anyhow::bail!("unsupported bitcode opt_level {other:?}"),
         };
-        let pipeline = if spec.embed_bitcode {
-            // LLVM 23 `embed-bitcode<thinlto>` requires `!guid` metadata on every function definition;
-            // running `assign-guid` before it populates missing GUIDs without altering existing ones.
-            format!("{opt_pass},assign-guid,embed-bitcode<thinlto>")
-        } else {
-            opt_pass.to_string()
-        };
-        let c_pipeline = CString::new(pipeline.as_str()).context("invalid pipeline string")?;
         let c_cpu = CString::new(spec.target_cpu.as_str()).context("invalid target_cpu")?;
         let c_features =
             CString::new(spec.target_features.as_str()).context("invalid target_features")?;
@@ -1007,21 +1026,30 @@ mod linux_impl {
             dispose: rt.LLVMDisposePassBuilderOptions,
         };
 
-        let llvm_err = unsafe {
-            (rt.LLVMRunPasses)(module.ptr, c_pipeline.as_ptr(), tm.ptr, pb_opts.ptr)
-        };
-        if !llvm_err.is_null() {
-            let err_msg_ptr = unsafe { (rt.LLVMGetErrorMessage)(llvm_err) };
-            let msg = if !err_msg_ptr.is_null() {
-                let s = unsafe { CStr::from_ptr(err_msg_ptr) }
-                    .to_string_lossy()
-                    .into_owned();
-                unsafe { (rt.LLVMDisposeErrorMessage)(err_msg_ptr) };
-                s
-            } else {
-                "unknown LLVMRunPasses error".to_string()
-            };
-            anyhow::bail!("LLVMRunPasses({pipeline}) failed: {msg}");
+        if spec.embed_bitcode {
+            // LLVM 23 `embed-bitcode<thinlto>` requires `!guid` metadata on every function definition;
+            // running `assign-guid` before it populates missing GUIDs without altering existing ones.
+            // LLVM 18-22 lacks `assign-guid` and rejects it during pipeline parsing before mutating
+            // `module`, so fall back once to `embed-bitcode<thinlto>` if `assign-guid` is rejected.
+            let pipeline_v23 = format!("{opt_pass},assign-guid,embed-bitcode<thinlto>");
+            if let Err(msg) =
+                run_llvm_passes_once(&rt, module.ptr, tm.ptr, pb_opts.ptr, &pipeline_v23)?
+            {
+                if msg.contains("assign-guid") {
+                    let fallback = format!("{opt_pass},embed-bitcode<thinlto>");
+                    if let Err(fallback_msg) =
+                        run_llvm_passes_once(&rt, module.ptr, tm.ptr, pb_opts.ptr, &fallback)?
+                    {
+                        anyhow::bail!("LLVMRunPasses({fallback}) failed: {fallback_msg}");
+                    }
+                } else {
+                    anyhow::bail!("LLVMRunPasses({pipeline_v23}) failed: {msg}");
+                }
+            }
+        } else if let Err(msg) =
+            run_llvm_passes_once(&rt, module.ptr, tm.ptr, pb_opts.ptr, opt_pass)?
+        {
+            anyhow::bail!("LLVMRunPasses({opt_pass}) failed: {msg}");
         }
 
         let mut emit_err_ptr: *mut libc::c_char = std::ptr::null_mut();
@@ -1204,9 +1232,14 @@ mod linux_impl {
                     }
                     break;
                 }
-                if prc > 0
-                    && (pfd.revents & libc::POLLIN != 0)
-                    && !drain_inotify_fd(&fd, &dir, &mut buf, &mut seen, &tx)
+                if prc > 0 && (pfd.revents & libc::POLLIN != 0) {
+                    if !drain_inotify_fd(&fd, &dir, &mut buf, &mut seen, &tx)
+                        || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+                    {
+                        break;
+                    }
+                } else if prc > 0
+                    && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
                 {
                     break;
                 }
