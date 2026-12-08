@@ -13,8 +13,9 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::action_key::{
-    analyze_cgu_sharding, compute_sharded_action_key, should_allow_overlapped_upload,
-    should_skip_action_cache,
+    BitcodeShardingAnalysis, analyze_bitcode_sharding, analyze_cgu_sharding,
+    compute_bitcode_sharded_action_key, compute_sharded_action_key,
+    should_allow_overlapped_upload, should_skip_action_cache,
 };
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, adaptive_zstd_level,
@@ -32,21 +33,22 @@ use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceS
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
-    BatchUploadBlobsResponse, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker,
-    DeliverShardObjects, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
-    ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
-    GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
-    InputKind, InstallToolchain, LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, PipelinedMetadataEvent, ReleaseSessionLeaseRequest,
-    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
-    ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted, UploadBlobLiveAck,
-    UploadBlobLiveStage, UploadBlobResponse, WorkerRegistered, WorkerToCoordinator,
-    batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
-    worker_to_coordinator,
+    BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
+    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
+    GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
+    LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
+    PipelinedMetadataEvent, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ShardCguArtifact, ShardObjectsEvent,
+    ShardRole, ShardSpec, ShardsAccepted, UploadBlobLiveAck, UploadBlobLiveStage,
+    UploadBlobResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
+    coordinator_to_worker, execute_event, execute_shards_event, worker_to_coordinator,
 };
 use crate::worker::codegen_plugin::is_safe_filename;
+
+const BITCODE_CGU_TASK_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct TaskAbortGuard(tokio::task::JoinHandle<()>);
 
@@ -318,6 +320,7 @@ async fn lookup_action_cache_entry(
     state: &CoordinatorState,
     primary_key: &str,
     secondary_key: Option<&str>,
+    bitcode_key: Option<&str>,
     omit_output_blobs: bool,
     max_worker_glibc: Option<&GlibcVersion>,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
@@ -332,6 +335,16 @@ async fn lookup_action_cache_entry(
         && sec != primary_key
         && let Some(hit) =
             try_lookup_single_key(state, sec, omit_output_blobs, max_worker_glibc).await?
+    {
+        state.record_cache_hit();
+        return Ok(Some(hit));
+    }
+    if let Some(bc) = bitcode_key
+        && !bc.is_empty()
+        && bc != primary_key
+        && Some(bc) != secondary_key
+        && let Some(hit) =
+            try_lookup_single_key(state, bc, omit_output_blobs, max_worker_glibc).await?
     {
         state.record_cache_hit();
         return Ok(Some(hit));
@@ -1656,6 +1669,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &self.state,
             &req.action_key,
             req.secondary_action_key.as_deref(),
+            req.bitcode_action_key.as_deref(),
             req.omit_output_blobs,
             req.max_worker_glibc.as_ref(),
         )
@@ -2332,6 +2346,427 @@ async fn handle_w0_terminal_event(
     }
 }
 
+struct BitcodeParentCleanupGuard {
+    state: Arc<CoordinatorState>,
+    parent_job_id: String,
+    reason: &'static str,
+}
+
+impl Drop for BitcodeParentCleanupGuard {
+    fn drop(&mut self) {
+        self.state
+            .cleanup_bitcode_parent_and_tasks(&self.parent_job_id, self.reason);
+    }
+}
+
+async fn send_local_bitcode_result(
+    shard0_tx: &mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    parent_job_id: &str,
+    cgu_id: &str,
+) {
+    let msg = CoordinatorToWorker {
+        msg: Some(coordinator_to_worker::Msg::BitcodeCguResult(BitcodeCguResult {
+            parent_job_id: parent_job_id.to_string(),
+            cgu_id: cgu_id.to_string(),
+            compile_locally: true,
+            obj_digest: String::new(),
+            obj_raw_size: 0,
+            obj_zstd_inline: Vec::new(),
+        })),
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), shard0_tx.send(Ok(msg))).await;
+}
+
+async fn run_bitcode_sharded_attempt(
+    state: &Arc<CoordinatorState>,
+    tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
+    req: &ExecuteRequest,
+    bitcode_key: Option<&str>,
+    analysis: &BitcodeShardingAnalysis,
+    shard0: AssignedJob,
+) -> ShardedAttemptOutcome {
+    let AssignedJob {
+        job_id: parent_job_id,
+        worker_id: shard0_worker_id,
+        speed_score: _,
+        worker_tx: shard0_tx,
+        event_rx: mut shard0_event_rx,
+    } = shard0;
+
+    if !send_accepted_event(tx, parent_job_id.clone(), false, true).await {
+        state.cancel_job(&parent_job_id, "client disconnected").await;
+        return ShardedAttemptOutcome::ClientDisconnected;
+    }
+
+    let mut emit_rx = state.register_bitcode_parent(parent_job_id.clone());
+    let mut cleanup_guard = BitcodeParentCleanupGuard {
+        state: Arc::clone(state),
+        parent_job_id: parent_job_id.clone(),
+        reason: "bitcode parent job ended",
+    };
+
+    let assign_msg = CoordinatorToWorker {
+        msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
+            job_id: parent_job_id.clone(),
+            request: Some(req.clone()),
+            disable_pipelining: true,
+            shard_spec: None,
+            bitcode_shard_spec: Some(BitcodeShardSpec {
+                parent_job_id: parent_job_id.clone(),
+                codegen_spec: Some(analysis.codegen_spec.to_proto()),
+                explicit_codegen_units: analysis.explicit_codegen_units.unwrap_or(0),
+            }),
+        })),
+    };
+    let send_res = tokio::select! {
+        () = tx.closed() => {
+            cleanup_guard.reason = "client disconnected";
+            state.cancel_job(&parent_job_id, "client disconnected").await;
+            return ShardedAttemptOutcome::ClientDisconnected;
+        }
+        res = tokio::time::timeout(Duration::from_secs(5), shard0_tx.send(Ok(assign_msg))) => res,
+    };
+    match send_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let reason = format!(
+                "worker {shard0_worker_id} channel closed during bitcode shard0 dispatch: {err}"
+            );
+            cleanup_guard.reason = "failed to dispatch bitcode shard0";
+            state
+                .cancel_job(&parent_job_id, "failed to dispatch bitcode shard0")
+                .await;
+            return ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id: Some(shard0_worker_id),
+            };
+        }
+        Err(_) => {
+            let reason =
+                format!("timed out dispatching bitcode shard0 to worker {shard0_worker_id}");
+            cleanup_guard.reason = "failed to dispatch bitcode shard0";
+            state
+                .cancel_job(&parent_job_id, "failed to dispatch bitcode shard0")
+                .await;
+            return ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id: Some(shard0_worker_id),
+            };
+        }
+    }
+
+    let target_arch =
+        crate::worker::bitcode::target_arch_from_triple(&req.target_triple).to_string();
+    let codegen_spec_proto = analysis.codegen_spec.to_proto();
+    let mut broker_tasks: JoinSet<Option<PinGuard>> = JoinSet::new();
+    let mut cgu_obj_pins: Vec<PinGuard> = Vec::new();
+    let mut emit_closed = false;
+
+    loop {
+        tokio::select! {
+            () = tx.closed() => {
+                cleanup_guard.reason = "client disconnected";
+                state.cancel_job(&parent_job_id, "client disconnected").await;
+                broker_tasks.abort_all();
+                return ShardedAttemptOutcome::ClientDisconnected;
+            }
+            Some(res) = broker_tasks.join_next(), if !broker_tasks.is_empty() => {
+                if let Ok(Some(pin)) = res {
+                    cgu_obj_pins.push(pin);
+                }
+            }
+            maybe_emit = emit_rx.recv(), if !emit_closed => {
+                let Some(emit) = maybe_emit else {
+                    emit_closed = true;
+                    continue;
+                };
+                let task_state = Arc::clone(state);
+                let task_parent_job_id = parent_job_id.clone();
+                let task_shard0_worker_id = shard0_worker_id.clone();
+                let task_shard0_tx = shard0_tx.clone();
+                let commit_hash = req.rustc_commit_hash.clone();
+                let llvm_version = req.llvm_version.clone();
+                let target_triple = req.target_triple.clone();
+                let task_target_arch = target_arch.clone();
+                let task_codegen_spec = codegen_spec_proto.clone();
+
+                broker_tasks.spawn(async move {
+                    let _bc_pin = if emit.bc_zstd_inline.is_empty() {
+                        if CasStore::validate_digest(&emit.bc_digest).is_err() {
+                            send_local_bitcode_result(
+                                &task_shard0_tx,
+                                &task_parent_job_id,
+                                &emit.cgu_id,
+                            )
+                            .await;
+                            return None;
+                        }
+                        match task_state.cas.pin(
+                            &CasBlobKey::new(emit.bc_digest.clone(), false),
+                            CAS_PIN_GRACE,
+                        ) {
+                            Ok(pin) => Some(pin),
+                            Err(_) => {
+                                send_local_bitcode_result(
+                                    &task_shard0_tx,
+                                    &task_parent_job_id,
+                                    &emit.cgu_id,
+                                )
+                                .await;
+                                return None;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    let mut exclude: Option<String> = None;
+                    for _attempt in 0..2 {
+                        let Some(assigned) = task_state.try_assign_bitcode_cgu_task(
+                            &task_parent_job_id,
+                            &emit.cgu_id,
+                            &task_shard0_worker_id,
+                            exclude.as_deref(),
+                            &commit_hash,
+                            &llvm_version,
+                            &task_target_arch,
+                        ) else {
+                            break;
+                        };
+                        let task_id = assigned.task_id;
+                        let remote_worker_id = assigned.worker_id;
+                        let task_msg = CoordinatorToWorker {
+                            msg: Some(coordinator_to_worker::Msg::BitcodeCguTask(
+                                BitcodeCguTask {
+                                    task_id: task_id.clone(),
+                                    parent_job_id: task_parent_job_id.clone(),
+                                    cgu_id: emit.cgu_id.clone(),
+                                    rustc_commit_hash: commit_hash.clone(),
+                                    llvm_version: llvm_version.clone(),
+                                    target_triple: target_triple.clone(),
+                                    codegen_spec: Some(task_codegen_spec.clone()),
+                                    bc_digest: emit.bc_digest.clone(),
+                                    bc_raw_size: emit.bc_raw_size,
+                                    bc_zstd_inline: emit.bc_zstd_inline.clone(),
+                                },
+                            )),
+                        };
+                        let send_ok = matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                assigned.worker_tx.send(Ok(task_msg)),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        );
+                        if !send_ok {
+                            task_state.cancel_bitcode_cgu_task(&task_id, "send failed");
+                            exclude = Some(remote_worker_id);
+                            continue;
+                        }
+                        match tokio::time::timeout(BITCODE_CGU_TASK_TIMEOUT, assigned.done_rx)
+                            .await
+                        {
+                            Ok(Ok(done)) if done.ok => {
+                                if CasStore::validate_digest(&done.obj_digest).is_err()
+                                    || done.obj_raw_size == 0
+                                {
+                                    exclude = Some(remote_worker_id);
+                                    continue;
+                                }
+                                let obj_pin = if done.obj_zstd_inline.is_empty() {
+                                    match task_state.cas.pin_with_size(
+                                        &CasBlobKey::new(done.obj_digest.clone(), false),
+                                        CAS_PIN_GRACE,
+                                    ) {
+                                        Ok((pin, cas_size)) if cas_size == done.obj_raw_size => {
+                                            Some(pin)
+                                        }
+                                        _ => {
+                                            exclude = Some(remote_worker_id);
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let res_msg = CoordinatorToWorker {
+                                    msg: Some(coordinator_to_worker::Msg::BitcodeCguResult(
+                                        BitcodeCguResult {
+                                            parent_job_id: task_parent_job_id.clone(),
+                                            cgu_id: emit.cgu_id.clone(),
+                                            compile_locally: false,
+                                            obj_digest: done.obj_digest,
+                                            obj_raw_size: done.obj_raw_size,
+                                            obj_zstd_inline: done.obj_zstd_inline,
+                                        },
+                                    )),
+                                };
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    task_shard0_tx.send(Ok(res_msg)),
+                                )
+                                .await;
+                                return obj_pin;
+                            }
+                            Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                                task_state.cancel_bitcode_cgu_task(
+                                    &task_id,
+                                    "bitcode cgu failed/timed out",
+                                );
+                                exclude = Some(remote_worker_id);
+                                continue;
+                            }
+                        }
+                    }
+
+                    send_local_bitcode_result(
+                        &task_shard0_tx,
+                        &task_parent_job_id,
+                        &emit.cgu_id,
+                    )
+                    .await;
+                    None
+                });
+            }
+            ev = shard0_event_rx.recv() => {
+                match ev {
+                    Some(JobEvent::PipelinedMetadata(_)) => {}
+                    Some(JobEvent::Completed {
+                        result,
+                        inline_outputs,
+                        duration_ms,
+                    }) => {
+                        cleanup_guard.reason = "bitcode shard0 completed";
+                        broker_tasks.abort_all();
+                        drop(cleanup_guard);
+
+                        if result.exit_code != 0 {
+                            let _ = send_completed_event(
+                                tx,
+                                result,
+                                Vec::new(),
+                                duration_ms,
+                                true,
+                                0.0,
+                            )
+                            .await;
+                            return ShardedAttemptOutcome::Done;
+                        }
+
+                        let (_inline_output_pins, verified_inline_map) = if !inline_outputs.is_empty() {
+                            let cas = Arc::clone(&state.cas);
+                            match tokio::task::spawn_blocking(move || {
+                                ingest_inline_blobs_blocking(cas, inline_outputs)
+                            })
+                            .await
+                            {
+                                Ok(Ok(pair)) => pair,
+                                Ok(Err(err)) => {
+                                    let reason = format!(
+                                        "bitcode shard0 inline output verification failed: {err}"
+                                    );
+                                    tracing::warn!(worker_id = %shard0_worker_id, error = %err, "bitcode shard0 inline output verification failed");
+                                    return ShardedAttemptOutcome::FallbackUnsharded {
+                                        reason,
+                                        failed_worker_id: Some(shard0_worker_id),
+                                    };
+                                }
+                                Err(err) => {
+                                    let reason = format!(
+                                        "bitcode shard0 inline output ingest task failed: {err}"
+                                    );
+                                    tracing::warn!(worker_id = %shard0_worker_id, error = %err, "bitcode shard0 inline output ingest task failed");
+                                    return ShardedAttemptOutcome::FallbackUnsharded {
+                                        reason,
+                                        failed_worker_id: Some(shard0_worker_id),
+                                    };
+                                }
+                            }
+                        } else {
+                            (Vec::new(), HashMap::new())
+                        };
+
+                        let _output_pins = match verify_and_pin_outputs(&state.cas, &result.outputs)
+                        {
+                            Ok(pins) => pins,
+                            Err(err) => {
+                                tracing::warn!(worker_id = %shard0_worker_id, error = %err, "bitcode shard0 job outputs missing from CAS");
+                                return ShardedAttemptOutcome::FallbackUnsharded {
+                                    reason: "bitcode shard0 job outputs missing from CAS"
+                                        .to_string(),
+                                    failed_worker_id: Some(shard0_worker_id),
+                                };
+                            }
+                        };
+
+                        if !should_skip_action_cache(req)
+                            && let Some(bk) = bitcode_key
+                            && let Err(e) = state.action_cache.put(bk, &result)
+                        {
+                            tracing::warn!(cache_key = %bk, error = %e, "failed to store bitcode sharded action cache entry");
+                        }
+
+                        state.pin_digests_for_session(
+                            &req.session_id,
+                            result.outputs.iter().map(|o| o.digest.as_str()),
+                        );
+
+                        let cas = Arc::clone(&state.cas);
+                        let hot_cache = Arc::clone(&state.hot_cache);
+                        let outputs_clone = result.outputs.clone();
+                        let omit_output_blobs = req.omit_output_blobs;
+                        let out_inline_blobs = tokio::task::spawn_blocking(move || {
+                            collect_inline_outputs_blocking(
+                                cas,
+                                hot_cache,
+                                &outputs_clone,
+                                verified_inline_map,
+                                &HashSet::new(),
+                                omit_output_blobs,
+                            )
+                        })
+                        .await
+                        .unwrap_or_default();
+
+                        let _ = send_completed_event(
+                            tx,
+                            result,
+                            out_inline_blobs,
+                            duration_ms,
+                            true,
+                            0.0,
+                        )
+                        .await;
+                        return ShardedAttemptOutcome::Done;
+                    }
+                    other => {
+                        let reason = match other {
+                            Some(JobEvent::Failed(reason)) => reason,
+                            Some(JobEvent::LinkFallback { reason, .. }) => reason,
+                            Some(ev) => format!(
+                                "unexpected event from bitcode shard0 worker {shard0_worker_id}: {ev:?}"
+                            ),
+                            None => format!(
+                                "bitcode shard0 worker {shard0_worker_id} job channel dropped"
+                            ),
+                        };
+                        cleanup_guard.reason = "bitcode shard0 aborted";
+                        state
+                            .cancel_job(&parent_job_id, "bitcode shard0 aborted")
+                            .await;
+                        broker_tasks.abort_all();
+                        return ShardedAttemptOutcome::FallbackUnsharded {
+                            reason,
+                            failed_worker_id: Some(shard0_worker_id),
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_sharded_attempt(
     state: &CoordinatorState,
@@ -2704,6 +3139,8 @@ async fn run_execute_task(
 ) {
     let sharding = analyze_cgu_sharding(&req);
     let secondary_key = compute_sharded_action_key(&req);
+    let bitcode_sharding = analyze_bitcode_sharding(&req);
+    let bitcode_key = compute_bitcode_sharded_action_key(&req);
 
     if !should_skip_action_cache(&req) {
         let max_worker_glibc = if req.link_mode == LinkMode::WorkerNativeLibc as i32 {
@@ -2715,6 +3152,7 @@ async fn run_execute_task(
             &state,
             &action_key,
             secondary_key.as_deref(),
+            bitcode_key.as_deref(),
             req.omit_output_blobs,
             max_worker_glibc,
         )
@@ -2793,7 +3231,37 @@ async fn run_execute_task(
     let mut last_failure_reason: Option<String> = None;
     let mut attempted_sharded = false;
 
-    if sharding.eligible
+    if state.config.enable_bitcode_sharding
+        && bitcode_sharding.eligible
+        && (state.config.cgu_shard_min_duration_ms == 0
+            || req.estimated_duration_ms >= state.config.cgu_shard_min_duration_ms)
+        && let Some(shard0) = state.try_assign_bitcode_shard0(&req)
+    {
+        match run_bitcode_sharded_attempt(
+            &state,
+            &tx,
+            &req,
+            bitcode_key.as_deref(),
+            &bitcode_sharding,
+            shard0,
+        )
+        .await
+        {
+            ShardedAttemptOutcome::Done | ShardedAttemptOutcome::ClientDisconnected => return,
+            ShardedAttemptOutcome::FallbackUnsharded {
+                reason,
+                failed_worker_id,
+            } => {
+                tracing::warn!(%action_key, ?failed_worker_id, %reason, "bitcode sharded attempt failed; falling back to single unsharded attempt");
+                last_failure_reason = Some(reason);
+                exclude_worker_id = failed_worker_id;
+                attempted_sharded = true;
+            }
+        }
+    }
+
+    if !attempted_sharded
+        && sharding.eligible
         && (state.config.cgu_shard_min_duration_ms == 0
             || req.estimated_duration_ms >= state.config.cgu_shard_min_duration_ms)
         && let Some(assignment) =
@@ -3472,22 +3940,12 @@ impl WorkerService for WorkerServiceImpl {
                                     );
                                 }
                                 Some(worker_to_coordinator::Msg::BitcodeCguEmit(emit)) => {
-                                    tracing::debug!(
-                                        %worker_id,
-                                        parent_job_id = %emit.parent_job_id,
-                                        cgu_id = %emit.cgu_id,
-                                        "received BitcodeCguEmit (handled in M7e-1b)"
-                                    );
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    state.deliver_bitcode_cgu_emit(session_id, emit);
                                 }
                                 Some(worker_to_coordinator::Msg::BitcodeCguDone(done)) => {
-                                    tracing::debug!(
-                                        %worker_id,
-                                        task_id = %done.task_id,
-                                        parent_job_id = %done.parent_job_id,
-                                        cgu_id = %done.cgu_id,
-                                        ok = done.ok,
-                                        "received BitcodeCguDone (handled in M7e-1b)"
-                                    );
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    state.finish_bitcode_cgu_task(session_id, done);
                                 }
                                 None => {}
                             },
@@ -3581,7 +4039,7 @@ mod tests {
     use crate::proto::execution_service_client::ExecutionServiceClient;
     use crate::proto::worker_service_client::WorkerServiceClient;
     use crate::proto::{
-        ActionResult, EMPTY_BLAKE3_HEX, InputFile, JobCompleted, JobExecutionError,
+        ActionResult, BitcodeCguDone, EMPTY_BLAKE3_HEX, InputFile, JobCompleted, JobExecutionError,
         JobLinkFallback, JobPipelinedMetadata, PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains,
         WorkerHeartbeat, WorkerRegister,
     };
@@ -9616,5 +10074,517 @@ mod tests {
             verify_and_pin_outputs_or_live(&coord.state, &[abort_out], true),
             Err(CasError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn lookup_action_cache_entry_checks_tertiary_bitcode_action_key() {
+        let coord = spawn_test_coordinator().await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let rlib_bytes = b"bitcode-cached-rlib".to_vec();
+        let rlib_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &rlib_bytes, CAS_PIN_GRACE)
+            .unwrap();
+
+        let mut req = sample_execute_request(vec![], None);
+        req.rustc_release = "1.99.0".to_string();
+        req.llvm_version = "21.1".to_string();
+        req.allow_cgu_sharding = true;
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        let action_key = compute_action_key(&req);
+        let bitcode_key = compute_bitcode_sharded_action_key(&req).expect("bitcode key");
+
+        let cached_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "libfoo.rlib".to_string(),
+                digest: rlib_digest,
+                size_bytes: rlib_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+        };
+        coord
+            .state
+            .action_cache
+            .put(&bitcode_key, &cached_result)
+            .unwrap();
+
+        // Primary-only lookup misses.
+        let miss = client
+            .get_action_result(GetActionResultRequest {
+                action_key: action_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!miss.hit);
+        assert!(miss.result.is_none());
+
+        // Lookup with tertiary bitcode_action_key hits.
+        let hit = client
+            .get_action_result(GetActionResultRequest {
+                action_key,
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: Some(bitcode_key),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(hit.hit);
+        assert_eq!(hit.result.unwrap().outputs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn coordinator_execute_bitcode_sharding_broker_retry_local_fallback_and_ac_isolation() {
+        use crate::proto::BitcodeCguEmit;
+        use crate::worker::bitcode::compress_bitcode_inline;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let commit = "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string();
+        let llvm_ver = "21.1".to_string();
+        let x86_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+        };
+        let arm_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
+        };
+
+        let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-x86-s0",
+            2,
+            5.0,
+            false,
+            vec![x86_tc],
+            Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+            }),
+        )
+        .await;
+        let (arm_fail_tx, mut arm_fail_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-arm-fail",
+            4,
+            20.0,
+            false,
+            vec![arm_tc.clone()],
+            None,
+        )
+        .await;
+        let (arm_ok_tx, mut arm_ok_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-arm-ok",
+            4,
+            10.0,
+            false,
+            vec![arm_tc],
+            None,
+        )
+        .await;
+
+        let mut req = sample_execute_request(vec![], None);
+        req.rustc_release = "1.99.0".to_string();
+        req.rustc_commit_hash = commit;
+        req.llvm_version = llvm_ver;
+        req.allow_cgu_sharding = true;
+        req.estimated_duration_ms = 5000;
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        let action_key = compute_action_key(&req);
+        let bitcode_key = compute_bitcode_sharded_action_key(&req).expect("bitcode key");
+
+        let mut stream = client
+            .execute(req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+
+        let accepted = tokio::time::timeout(Duration::from_secs(2), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(accepted.is_sharded);
+        let parent_job_id = match accepted.event {
+            Some(execute_event::Event::AcceptedJobId(id)) => id,
+            other => panic!("expected AcceptedJobId, got {other:?}"),
+        };
+
+        let assign = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on Shard 0, got {other:?}"),
+        };
+        assert_eq!(assign.job_id, parent_job_id);
+        assert!(assign.disable_pipelining);
+        assert!(assign.shard_spec.is_none());
+        let bc_spec = assign.bitcode_shard_spec.expect("bitcode_shard_spec");
+        assert_eq!(bc_spec.parent_job_id, parent_job_id);
+
+        // Emit cgu.0: w-arm-fail fails, retry succeeds on w-arm-ok.
+        let bc0 = b"BC\xc0\xde-cgu0-bitcode".to_vec();
+        let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
+        let bc0_zstd = compress_bitcode_inline(&bc0).unwrap().unwrap();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguEmit(BitcodeCguEmit {
+                    parent_job_id: parent_job_id.clone(),
+                    cgu_id: "cgu.0".to_string(),
+                    bc_digest: bc0_digest,
+                    bc_raw_size: bc0.len() as u64,
+                    bc_zstd_inline: bc0_zstd,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let task0_fail = match tokio::time::timeout(Duration::from_secs(2), arm_fail_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguTask(t)) => t,
+            other => panic!("expected BitcodeCguTask on w-arm-fail, got {other:?}"),
+        };
+        assert_eq!(task0_fail.cgu_id, "cgu.0");
+        arm_fail_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguDone(BitcodeCguDone {
+                    task_id: task0_fail.task_id,
+                    parent_job_id: parent_job_id.clone(),
+                    cgu_id: "cgu.0".to_string(),
+                    ok: false,
+                    error: "simulated failure".to_string(),
+                    obj_digest: String::new(),
+                    obj_raw_size: 0,
+                    obj_zstd_inline: Vec::new(),
+                    duration_ms: 5,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let task0_ok = match tokio::time::timeout(Duration::from_secs(2), arm_ok_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguTask(t)) => t,
+            other => panic!("expected retry BitcodeCguTask on w-arm-ok, got {other:?}"),
+        };
+        assert_eq!(task0_ok.cgu_id, "cgu.0");
+        let obj0 = b"\x7fELF-cgu0-obj".to_vec();
+        let obj0_digest = blake3::hash(&obj0).to_hex().to_string();
+        let obj0_zstd = compress_bitcode_inline(&obj0).unwrap().unwrap();
+        arm_ok_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguDone(BitcodeCguDone {
+                    task_id: task0_ok.task_id,
+                    parent_job_id: parent_job_id.clone(),
+                    cgu_id: "cgu.0".to_string(),
+                    ok: true,
+                    error: String::new(),
+                    obj_digest: obj0_digest.clone(),
+                    obj_raw_size: obj0.len() as u64,
+                    obj_zstd_inline: obj0_zstd.clone(),
+                    duration_ms: 10,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let res0 = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguResult(r)) => r,
+            other => panic!("expected BitcodeCguResult for cgu.0, got {other:?}"),
+        };
+        assert_eq!(res0.cgu_id, "cgu.0");
+        assert!(!res0.compile_locally);
+        assert_eq!(res0.obj_digest, obj0_digest);
+        assert_eq!(res0.obj_zstd_inline, obj0_zstd);
+
+        // Emit cgu.1: both remote workers fail -> compile_locally = true.
+        let bc1 = b"BC\xc0\xde-cgu1-bitcode".to_vec();
+        let bc1_digest = blake3::hash(&bc1).to_hex().to_string();
+        let bc1_zstd = compress_bitcode_inline(&bc1).unwrap().unwrap();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguEmit(BitcodeCguEmit {
+                    parent_job_id: parent_job_id.clone(),
+                    cgu_id: "cgu.1".to_string(),
+                    bc_digest: bc1_digest,
+                    bc_raw_size: bc1.len() as u64,
+                    bc_zstd_inline: bc1_zstd,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let task1_a = match tokio::time::timeout(Duration::from_secs(2), arm_fail_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguTask(t)) => t,
+            other => panic!("expected first attempt BitcodeCguTask for cgu.1, got {other:?}"),
+        };
+        arm_fail_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguDone(BitcodeCguDone {
+                    task_id: task1_a.task_id,
+                    parent_job_id: parent_job_id.clone(),
+                    cgu_id: "cgu.1".to_string(),
+                    ok: false,
+                    error: "fail 1".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+
+        let task1_b = match tokio::time::timeout(Duration::from_secs(2), arm_ok_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguTask(t)) => t,
+            other => panic!("expected second attempt BitcodeCguTask for cgu.1, got {other:?}"),
+        };
+        arm_ok_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguDone(BitcodeCguDone {
+                    task_id: task1_b.task_id,
+                    parent_job_id: parent_job_id.clone(),
+                    cgu_id: "cgu.1".to_string(),
+                    ok: false,
+                    error: "fail 2".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+
+        let res1 = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguResult(r)) => r,
+            other => panic!("expected BitcodeCguResult local fallback for cgu.1, got {other:?}"),
+        };
+        assert_eq!(res1.cgu_id, "cgu.1");
+        assert!(res1.compile_locally);
+
+        // Complete Shard 0 and verify AC isolation (written under bitcode_key, NOT action_key).
+        let rlib_bytes = b"final-repacked-rlib".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: parent_job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libfoo.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
+                    duration_ms: 42,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let completed = tokio::time::timeout(Duration::from_secs(2), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(completed.was_sharded);
+        match completed.event {
+            Some(execute_event::Event::Completed(ar)) => assert_eq!(ar.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert!(stream.message().await.unwrap().is_none());
+
+        let primary_only = client
+            .get_action_result(GetActionResultRequest {
+                action_key: action_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!primary_only.hit, "primary key must remain a miss");
+
+        let tertiary_hit = client
+            .get_action_result(GetActionResultRequest {
+                action_key,
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: Some(bitcode_key),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(tertiary_hit.hit, "bitcode_action_key must hit");
+
+        // Verify client disconnect cancels both Shard 0 and in-flight BitcodeCguTask.
+        let mut req2 = req;
+        req2.no_cache = true;
+        let mut stream2 = client.execute(req2).await.unwrap().into_inner();
+        let accepted2 = tokio::time::timeout(Duration::from_secs(2), stream2.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let parent_job_id2 = match accepted2.event {
+            Some(execute_event::Event::AcceptedJobId(id)) => id,
+            other => panic!("expected AcceptedJobId, got {other:?}"),
+        };
+        let _assign2 = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected second AssignJob on Shard 0, got {other:?}"),
+        };
+
+        let bc2 = b"BC\xc0\xde-cgu2-bitcode".to_vec();
+        let bc2_digest = blake3::hash(&bc2).to_hex().to_string();
+        let bc2_zstd = compress_bitcode_inline(&bc2).unwrap().unwrap();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguEmit(BitcodeCguEmit {
+                    parent_job_id: parent_job_id2.clone(),
+                    cgu_id: "cgu.2".to_string(),
+                    bc_digest: bc2_digest,
+                    bc_raw_size: bc2.len() as u64,
+                    bc_zstd_inline: bc2_zstd,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let task2 = match tokio::time::timeout(Duration::from_secs(2), arm_fail_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguTask(t)) => t,
+            other => panic!("expected BitcodeCguTask for cgu.2, got {other:?}"),
+        };
+
+        drop(stream2);
+
+        let cancel_s0 = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::CancelJob(c)) => c,
+            other => panic!("expected CancelJob on Shard 0, got {other:?}"),
+        };
+        assert_eq!(cancel_s0.job_id, parent_job_id2);
+
+        let cancel_cgu = match tokio::time::timeout(Duration::from_secs(2), arm_fail_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::CancelJob(c)) => c,
+            other => panic!("expected CancelJob on bitcode CGU worker, got {other:?}"),
+        };
+        assert_eq!(cancel_cgu.job_id, task2.task_id);
     }
 }

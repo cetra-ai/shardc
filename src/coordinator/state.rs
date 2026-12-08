@@ -15,9 +15,10 @@ use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::coordinator::crates_io::CratesIoFetcher;
 use crate::proto::{
-    ActionResult, BlobChunk, CancelJob, ClusterStatus, CoordinatorToWorker, ExecuteRequest,
-    GlibcVersion, InlineBlob, JobPipelinedMetadata, ShardCompileError, ShardCompleted,
-    ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
+    ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClusterStatus,
+    CoordinatorToWorker, ExecuteRequest, GlibcVersion, InlineBlob, JobPipelinedMetadata,
+    ShardCompileError, ShardCompleted, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
+    WorkerSummary, coordinator_to_worker,
 };
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
@@ -320,6 +321,14 @@ pub struct AssignedJob {
 }
 
 #[derive(Debug)]
+pub struct AssignedBitcodeCguTask {
+    pub task_id: String,
+    pub worker_id: String,
+    pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+    pub done_rx: oneshot::Receiver<BitcodeCguDone>,
+}
+
+#[derive(Debug)]
 pub struct AssignedShard {
     pub shard_index: u32,
     pub job_id: String,
@@ -360,6 +369,7 @@ struct WorkerSessionEntry {
     toolchains: Vec<ToolchainInfo>,
     glibc_version: Option<GlibcVersion>,
     active_jobs: HashSet<String>,
+    active_bitcode_tasks: HashSet<String>,
     last_speed_score: f64,
     last_rtt_ms: f64,
     auto_install_toolchains: bool,
@@ -368,6 +378,26 @@ struct WorkerSessionEntry {
     last_heartbeat: Instant,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+fn worker_active_load(w: &WorkerSessionEntry) -> usize {
+    w.active_jobs.len() + w.active_bitcode_tasks.len()
+}
+
+#[derive(Debug)]
+struct InFlightBitcodeTask {
+    worker_id: String,
+    session_id: u64,
+    parent_job_id: String,
+    cgu_id: String,
+    done_tx: oneshot::Sender<BitcodeCguDone>,
+}
+
+struct OrphanedBitcodeTask {
+    task_id: String,
+    parent_job_id: String,
+    cgu_id: String,
+    done_tx: oneshot::Sender<BitcodeCguDone>,
 }
 
 #[derive(Debug)]
@@ -430,6 +460,8 @@ impl Drop for QueueWaiterGuard {
 struct RegistryInner {
     workers: HashMap<String, WorkerSessionEntry>,
     in_flight_jobs: HashMap<String, InFlightJob>,
+    bitcode_emit_txs: HashMap<String, mpsc::UnboundedSender<BitcodeCguEmit>>,
+    bitcode_tasks: HashMap<String, InFlightBitcodeTask>,
     auto_install_history: HashMap<(String, String, String), Instant>,
     wait_queue: BTreeMap<WaiterPriorityKey, QueuedWaiter>,
     next_waiter_seq: u64,
@@ -597,7 +629,7 @@ impl CoordinatorState {
         } else {
             0.0
         };
-        let (orphaned_senders, old_shutdown_tx) = {
+        let (orphaned_senders, orphaned_bitcode, old_shutdown_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             inner
                 .auto_install_history
@@ -610,6 +642,7 @@ impl CoordinatorState {
                 toolchains: reg.toolchains,
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
+                active_bitcode_tasks: HashSet::new(),
                 last_speed_score: initial_speed,
                 last_rtt_ms,
                 auto_install_toolchains: reg.auto_install_toolchains,
@@ -621,32 +654,24 @@ impl CoordinatorState {
             };
             let old_entry = inner.workers.insert(reg.worker_id, new_entry);
             let mut senders = Vec::new();
+            let mut bitcode_orphans = Vec::new();
             let mut old_shutdown = None;
             if let Some(mut old) = old_entry {
                 old_shutdown = old.shutdown_tx.take();
-                for job_id in old.active_jobs {
-                    if let Some(existing) = inner.in_flight_jobs.get(&job_id)
-                        && existing.session_id == old.session_id
-                        && let Some(job) = inner.in_flight_jobs.remove(&job_id)
-                    {
-                        senders.push(job.event_tx);
-                    }
-                }
+                drain_worker_orphans_locked(&mut inner, old, &mut senders, &mut bitcode_orphans);
             }
             wake_eligible_waiters_locked(&mut inner);
-            (senders, old_shutdown)
+            (senders, bitcode_orphans, old_shutdown)
         };
 
         if let Some(old_tx) = old_shutdown_tx {
             let _ = old_tx.send(());
         }
-        for event_tx in orphaned_senders {
-            let _ = event_tx.send(JobEvent::Failed("worker session replaced".to_string()));
-        }
+        notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker session replaced");
     }
 
     pub fn unregister_worker_session(&self, worker_id: &str, session_id: u64) {
-        let orphaned_senders = {
+        let (orphaned_senders, orphaned_bitcode) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let is_owner = inner
                 .workers
@@ -660,21 +685,13 @@ impl CoordinatorState {
                 .auto_install_history
                 .retain(|(wid, _, _), _| wid != worker_id);
             let mut senders = Vec::new();
-            for job_id in old.active_jobs {
-                if let Some(existing) = inner.in_flight_jobs.get(&job_id)
-                    && existing.session_id == session_id
-                    && let Some(job) = inner.in_flight_jobs.remove(&job_id)
-                {
-                    senders.push(job.event_tx);
-                }
-            }
+            let mut bitcode_orphans = Vec::new();
+            drain_worker_orphans_locked(&mut inner, old, &mut senders, &mut bitcode_orphans);
             wake_eligible_waiters_locked(&mut inner);
-            senders
+            (senders, bitcode_orphans)
         };
 
-        for event_tx in orphaned_senders {
-            let _ = event_tx.send(JobEvent::Failed("worker disconnected".to_string()));
-        }
+        notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker disconnected");
     }
 
     pub fn update_heartbeat(&self, worker_id: &str, session_id: u64, hb: WorkerHeartbeat) {
@@ -719,7 +736,7 @@ impl CoordinatorState {
 
     pub fn expire_stale_workers(&self, now: Instant) -> Vec<String> {
         let lease_ttl = Duration::from_secs(self.config.lease_ttl_secs.max(1));
-        let (evicted_ids, shutdown_txs, orphaned_senders) = {
+        let (evicted_ids, shutdown_txs, orphaned_senders, orphaned_bitcode) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let expired_ids: Vec<String> = inner
                 .workers
@@ -730,19 +747,18 @@ impl CoordinatorState {
 
             let mut shutdown_txs = Vec::new();
             let mut senders = Vec::new();
+            let mut bitcode_orphans = Vec::new();
             for worker_id in &expired_ids {
                 if let Some(mut old) = inner.workers.remove(worker_id) {
                     if let Some(stx) = old.shutdown_tx.take() {
                         shutdown_txs.push(stx);
                     }
-                    for job_id in old.active_jobs {
-                        if let Some(existing) = inner.in_flight_jobs.get(&job_id)
-                            && existing.session_id == old.session_id
-                            && let Some(job) = inner.in_flight_jobs.remove(&job_id)
-                        {
-                            senders.push(job.event_tx);
-                        }
-                    }
+                    drain_worker_orphans_locked(
+                        &mut inner,
+                        old,
+                        &mut senders,
+                        &mut bitcode_orphans,
+                    );
                     inner
                         .auto_install_history
                         .retain(|(wid, _, _), _| wid != worker_id);
@@ -751,17 +767,17 @@ impl CoordinatorState {
             if !expired_ids.is_empty() {
                 wake_eligible_waiters_locked(&mut inner);
             }
-            (expired_ids, shutdown_txs, senders)
+            (expired_ids, shutdown_txs, senders, bitcode_orphans)
         };
 
         for stx in shutdown_txs {
             let _ = stx.send(());
         }
-        for event_tx in orphaned_senders {
-            let _ = event_tx.send(JobEvent::Failed(
-                "worker heartbeat lease expired".to_string(),
-            ));
-        }
+        notify_worker_orphans(
+            orphaned_senders,
+            orphaned_bitcode,
+            "worker heartbeat lease expired",
+        );
         evicted_ids
     }
 
@@ -806,7 +822,7 @@ impl CoordinatorState {
             })
             .filter(|w| {
                 has_busy_match = true;
-                w.active_jobs.len() < w.max_concurrent_jobs as usize
+                worker_active_load(w) < w.max_concurrent_jobs as usize
             })
             .collect();
 
@@ -850,7 +866,7 @@ impl CoordinatorState {
                             .as_ref()
                             .and_then(|fc| fc.get(&w.worker_id).copied())
                             .unwrap_or_else(|| {
-                                (w.max_concurrent_jobs as usize).saturating_sub(w.active_jobs.len())
+                                (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
                             })
                     };
                     cmp_single_job_worker(a, free_for(a), b, free_for(b), unit_work_ms)
@@ -1008,7 +1024,7 @@ impl CoordinatorState {
                 )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
-                    && w.active_jobs.len() < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+                    && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
             })
             .collect();
 
@@ -1106,7 +1122,7 @@ impl CoordinatorState {
                     )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
-                    && w.active_jobs.len() < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+                    && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
             })
             .collect();
 
@@ -1164,6 +1180,276 @@ impl CoordinatorState {
             shard_total: (best_m + 1) as u32,
             shards,
         })
+    }
+
+    pub fn try_assign_bitcode_shard0(&self, req: &ExecuteRequest) -> Option<AssignedJob> {
+        if req.rustc_commit_hash.is_empty()
+            || req.rustc_commit_hash == "unknown"
+            || req.llvm_version.is_empty()
+            || req.llvm_version == "unknown"
+        {
+            return None;
+        }
+        let target_arch = crate::worker::bitcode::target_arch_from_triple(&req.target_triple);
+        if target_arch.is_empty() {
+            return None;
+        }
+        let needs_glibc = request_needs_glibc(req);
+        let requires_host_abi = request_requires_host_abi(req);
+        let requires_tree_bundles = request_has_tree_bundles(req);
+        let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
+
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if !inner.wait_queue.is_empty() {
+            return None;
+        }
+
+        let candidates: Vec<&WorkerSessionEntry> = inner
+            .workers
+            .values()
+            .filter(|w| {
+                worker_matches_spec(
+                    w,
+                    &req.rustc_release,
+                    &req.rustc_commit_hash,
+                    &req.host_triple,
+                    &req.llvm_version,
+                    &req.target_triple,
+                    effective_min_glibc,
+                    req.max_worker_glibc.as_ref(),
+                    req.link_mode,
+                    needs_glibc,
+                    requires_host_abi,
+                    requires_tree_bundles,
+                    false,
+                    Some(target_arch),
+                ) && w.cpu_cores > 0
+                    && w.max_concurrent_jobs > 0
+                    && worker_active_load(w) < w.max_concurrent_jobs as usize
+                    && inner.workers.values().any(|other| {
+                        other.worker_id != w.worker_id
+                            && other.cpu_cores > 0
+                            && other.max_concurrent_jobs > 0
+                            && worker_matches_bitcode_cgu(
+                                other,
+                                &req.rustc_commit_hash,
+                                &req.llvm_version,
+                                target_arch,
+                            )
+                    })
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &candidates);
+        let chosen_id = candidates
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let a_free = (a.max_concurrent_jobs as usize).saturating_sub(worker_active_load(a));
+                let b_free = (b.max_concurrent_jobs as usize).saturating_sub(worker_active_load(b));
+                cmp_single_job_worker(a, a_free, b, b_free, unit_work_ms)
+            })
+            .map(|w| w.worker_id.clone())?;
+
+        let job_id = Uuid::new_v4().to_string();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+        worker.active_jobs.insert(job_id.clone());
+        let worker_id = worker.worker_id.clone();
+        let speed_score = effective_worker_speed(worker.last_speed_score);
+        let session_id = worker.session_id;
+        let worker_tx = worker.tx.clone();
+        inner.in_flight_jobs.insert(
+            job_id.clone(),
+            InFlightJob {
+                worker_id: worker_id.clone(),
+                session_id,
+                event_tx,
+                pipelined_sent: 0,
+            },
+        );
+        Some(AssignedJob {
+            job_id,
+            worker_id,
+            speed_score,
+            worker_tx,
+            event_rx,
+        })
+    }
+
+    pub fn register_bitcode_parent(
+        &self,
+        parent_job_id: String,
+    ) -> mpsc::UnboundedReceiver<BitcodeCguEmit> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        inner.bitcode_emit_txs.insert(parent_job_id, tx);
+        rx
+    }
+
+    pub fn deliver_bitcode_cgu_emit(&self, session_id: u64, emit: BitcodeCguEmit) {
+        let emit_tx = {
+            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let valid_session = inner
+                .in_flight_jobs
+                .get(&emit.parent_job_id)
+                .is_some_and(|j| j.session_id == session_id);
+            if !valid_session {
+                return;
+            }
+            inner.bitcode_emit_txs.get(&emit.parent_job_id).cloned()
+        };
+        if let Some(tx) = emit_tx {
+            let _ = tx.send(emit);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_assign_bitcode_cgu_task(
+        &self,
+        parent_job_id: &str,
+        cgu_id: &str,
+        shard0_worker_id: &str,
+        exclude_worker_id: Option<&str>,
+        commit_hash: &str,
+        llvm_version: &str,
+        target_arch: &str,
+    ) -> Option<AssignedBitcodeCguTask> {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if !inner.bitcode_emit_txs.contains_key(parent_job_id) {
+            return None;
+        }
+        let chosen_id = inner
+            .workers
+            .values()
+            .filter(|w| {
+                w.worker_id != shard0_worker_id
+                    && exclude_worker_id != Some(w.worker_id.as_str())
+                    && worker_matches_bitcode_cgu(w, commit_hash, llvm_version, target_arch)
+                    && w.cpu_cores > 0
+                    && w.max_concurrent_jobs > 0
+                    && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
+            })
+            .min_by(|a, b| cmp_shard_worker(a, b, 500.0))
+            .map(|w| w.worker_id.clone())?;
+
+        let task_id = format!("bc-{}-{}", parent_job_id, Uuid::new_v4());
+        let (done_tx, done_rx) = oneshot::channel();
+        let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+        worker.active_bitcode_tasks.insert(task_id.clone());
+        let worker_id = worker.worker_id.clone();
+        let session_id = worker.session_id;
+        let worker_tx = worker.tx.clone();
+        inner.bitcode_tasks.insert(
+            task_id.clone(),
+            InFlightBitcodeTask {
+                worker_id: worker_id.clone(),
+                session_id,
+                parent_job_id: parent_job_id.to_string(),
+                cgu_id: cgu_id.to_string(),
+                done_tx,
+            },
+        );
+        Some(AssignedBitcodeCguTask {
+            task_id,
+            worker_id,
+            worker_tx,
+            done_rx,
+        })
+    }
+
+    pub fn finish_bitcode_cgu_task(&self, session_id: u64, done: BitcodeCguDone) {
+        let done_tx = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(existing) = inner.bitcode_tasks.get(&done.task_id) else {
+                return;
+            };
+            if existing.session_id != session_id {
+                return;
+            }
+            let task = inner.bitcode_tasks.remove(&done.task_id).expect("checked above");
+            if let Some(worker) = inner.workers.get_mut(&task.worker_id)
+                && worker.session_id == task.session_id
+            {
+                worker.active_bitcode_tasks.remove(&done.task_id);
+                worker.last_heartbeat = Instant::now();
+            }
+            wake_eligible_waiters_locked(&mut inner);
+            task.done_tx
+        };
+        let _ = done_tx.send(done);
+    }
+
+    pub fn cancel_bitcode_cgu_task(&self, task_id: &str, reason: &str) {
+        let worker_tx = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(task) = inner.bitcode_tasks.remove(task_id) else {
+                return;
+            };
+            let tx = if let Some(worker) = inner.workers.get_mut(&task.worker_id)
+                && worker.session_id == task.session_id
+            {
+                worker.active_bitcode_tasks.remove(task_id);
+                Some(worker.tx.clone())
+            } else {
+                None
+            };
+            wake_eligible_waiters_locked(&mut inner);
+            tx
+        };
+        if let Some(tx) = worker_tx {
+            let msg = CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::CancelJob(CancelJob {
+                    job_id: task_id.to_string(),
+                    reason: reason.to_string(),
+                })),
+            };
+            if let Err(err) = tx.try_send(Ok(msg)) {
+                tracing::warn!(%task_id, error = %err, "failed to enqueue CancelJob for bitcode CGU task");
+            }
+        }
+    }
+
+    pub fn cleanup_bitcode_parent_and_tasks(&self, parent_job_id: &str, reason: &str) {
+        let cancel_targets = {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let removed_parent = inner.bitcode_emit_txs.remove(parent_job_id).is_some();
+            let task_ids: Vec<String> = inner
+                .bitcode_tasks
+                .iter()
+                .filter(|(_, t)| t.parent_job_id == parent_job_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let had_tasks = !task_ids.is_empty();
+            let mut targets = Vec::new();
+            for task_id in task_ids {
+                if let Some(task) = inner.bitcode_tasks.remove(&task_id)
+                    && let Some(worker) = inner.workers.get_mut(&task.worker_id)
+                    && worker.session_id == task.session_id
+                {
+                    worker.active_bitcode_tasks.remove(&task_id);
+                    targets.push((task_id, worker.tx.clone()));
+                }
+            }
+            if removed_parent || had_tasks {
+                wake_eligible_waiters_locked(&mut inner);
+            }
+            targets
+        };
+        for (task_id, tx) in cancel_targets {
+            let msg = CoordinatorToWorker {
+                msg: Some(coordinator_to_worker::Msg::CancelJob(CancelJob {
+                    job_id: task_id.clone(),
+                    reason: reason.to_string(),
+                })),
+            };
+            if let Err(err) = tx.try_send(Ok(msg)) {
+                tracing::warn!(%task_id, error = %err, "failed to enqueue CancelJob during bitcode parent cleanup");
+            }
+        }
     }
 
     pub fn emit_pipelined_metadata(&self, session_id: u64, pm: JobPipelinedMetadata) {
@@ -1256,7 +1542,7 @@ impl CoordinatorState {
             let mut total_active_jobs = 0u32;
 
             for w in inner.workers.values() {
-                let active = u32::try_from(w.active_jobs.len()).unwrap_or(u32::MAX);
+                let active = u32::try_from(worker_active_load(w)).unwrap_or(u32::MAX);
                 total_active_jobs = total_active_jobs.saturating_add(active);
 
                 let matches_host = match host_triple {
@@ -1633,10 +1919,12 @@ fn cmp_shard_worker(
 ) -> std::cmp::Ordering {
     let a_cap = a.max_concurrent_jobs.min(a.cpu_cores).max(1) as usize;
     let b_cap = b.max_concurrent_jobs.min(b.cpu_cores).max(1) as usize;
-    let a_free = a_cap.saturating_sub(a.active_jobs.len());
-    let b_free = b_cap.saturating_sub(b.active_jobs.len());
-    let pa = predicted_worker_completion_ms(a, unit_work_ms, a.active_jobs.len(), a_cap);
-    let pb = predicted_worker_completion_ms(b, unit_work_ms, b.active_jobs.len(), b_cap);
+    let a_load = worker_active_load(a);
+    let b_load = worker_active_load(b);
+    let a_free = a_cap.saturating_sub(a_load);
+    let b_free = b_cap.saturating_sub(b_load);
+    let pa = predicted_worker_completion_ms(a, unit_work_ms, a_load, a_cap);
+    let pb = predicted_worker_completion_ms(b, unit_work_ms, b_load, b_cap);
     pa.total_cmp(&pb)
         .then_with(|| b_free.cmp(&a_free))
         .then_with(|| b.cpu_cores.cmp(&a.cpu_cores))
@@ -1649,7 +1937,7 @@ fn free_worker_slot_counts(
     workers
         .iter()
         .filter_map(|(id, w)| {
-            let free = (w.max_concurrent_jobs as usize).saturating_sub(w.active_jobs.len());
+            let free = (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w));
             (free > 0).then(|| (id.clone(), free))
         })
         .collect()
@@ -1706,6 +1994,7 @@ fn worker_matches_spec(
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     require_cgu_sharding: bool,
+    require_bitcode_target_arch: Option<&str>,
 ) -> bool {
     if worker.max_concurrent_jobs == 0 {
         return false;
@@ -1714,6 +2003,9 @@ fn worker_matches_spec(
         return false;
     }
     if rustc_commit_hash == "unknown" || rustc_commit_hash.is_empty() {
+        return false;
+    }
+    if require_bitcode_target_arch.is_some_and(str::is_empty) {
         return false;
     }
     if needs_glibc && !glibc_at_least(worker.glibc_version.as_ref(), min_worker_glibc) {
@@ -1753,7 +2045,79 @@ fn worker_matches_spec(
             && tc.llvm_version == llvm_version
             && tc.target_triples.iter().any(|t| t == target_triple)
             && (!require_cgu_sharding || tc.cgu_sharding_supported)
+            && require_bitcode_target_arch.is_none_or(|arch| {
+                tc.bitcode_sharding_supported && tc.llvm_targets.iter().any(|t| t == arch)
+            })
     })
+}
+
+fn worker_matches_bitcode_cgu(
+    worker: &WorkerSessionEntry,
+    commit_hash: &str,
+    llvm_version: &str,
+    target_arch: &str,
+) -> bool {
+    !commit_hash.is_empty()
+        && commit_hash != "unknown"
+        && !llvm_version.is_empty()
+        && llvm_version != "unknown"
+        && !target_arch.is_empty()
+        && worker.toolchains.iter().any(|tc| {
+            tc.bitcode_sharding_supported
+                && tc.commit_hash == commit_hash
+                && tc.llvm_version == llvm_version
+                && tc.llvm_targets.iter().any(|t| t == target_arch)
+        })
+}
+
+fn drain_worker_orphans_locked(
+    inner: &mut RegistryInner,
+    old: WorkerSessionEntry,
+    job_senders: &mut Vec<mpsc::UnboundedSender<JobEvent>>,
+    bitcode_orphans: &mut Vec<OrphanedBitcodeTask>,
+) {
+    let session_id = old.session_id;
+    for job_id in old.active_jobs {
+        if let Some(existing) = inner.in_flight_jobs.get(&job_id)
+            && existing.session_id == session_id
+            && let Some(job) = inner.in_flight_jobs.remove(&job_id)
+        {
+            job_senders.push(job.event_tx);
+        }
+    }
+    for task_id in old.active_bitcode_tasks {
+        if let Some(existing) = inner.bitcode_tasks.get(&task_id)
+            && existing.session_id == session_id
+            && let Some(task) = inner.bitcode_tasks.remove(&task_id)
+        {
+            bitcode_orphans.push(OrphanedBitcodeTask {
+                task_id,
+                parent_job_id: task.parent_job_id,
+                cgu_id: task.cgu_id,
+                done_tx: task.done_tx,
+            });
+        }
+    }
+}
+
+fn notify_worker_orphans(
+    job_senders: Vec<mpsc::UnboundedSender<JobEvent>>,
+    bitcode_orphans: Vec<OrphanedBitcodeTask>,
+    reason: &str,
+) {
+    for event_tx in job_senders {
+        let _ = event_tx.send(JobEvent::Failed(reason.to_string()));
+    }
+    for orphan in bitcode_orphans {
+        let _ = orphan.done_tx.send(BitcodeCguDone {
+            task_id: orphan.task_id,
+            parent_job_id: orphan.parent_job_id,
+            cgu_id: orphan.cgu_id,
+            ok: false,
+            error: reason.to_string(),
+            ..Default::default()
+        });
+    }
 }
 
 fn matches_requirements(
@@ -1779,6 +2143,7 @@ fn matches_requirements(
         requires_host_abi,
         requires_tree_bundles,
         require_cgu_sharding,
+        None,
     )
 }
 
@@ -1801,6 +2166,7 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
             waiter.requires_host_abi,
             waiter.requires_tree_bundles,
             false,
+            None,
         )
 }
 
@@ -2809,5 +3175,235 @@ mod tests {
             LiveReadStep::Aborted(reason) => assert_eq!(reason, "network reset"),
             other => panic!("expected Aborted, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn bitcode_cgu_worker_matching_ignores_host_abi_glibc_and_respects_load_and_eviction() {
+        use crate::proto::{InputFile, InputKind};
+
+        let (_dir, state) = test_state();
+
+        let commit = "abcdef1234567890".to_string();
+        let llvm_ver = "21.1".to_string();
+
+        let x86_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+        };
+        let arm_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
+        };
+
+        let mut req = sharding_request();
+        req.rustc_release = "1.99.0".to_string();
+        req.rustc_commit_hash = commit.clone();
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.llvm_version = llvm_ver.clone();
+        req.client_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+        req.input_manifest = vec![InputFile {
+            canonical_path: "deps/libpm.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        }];
+
+        // Only x86 Shard 0 worker connected -> no other bitcode CGU worker -> None.
+        let s_x86 = state.alloc_session_id();
+        let (x86_tx, _x86_rx) = mpsc::channel(32);
+        let (x86_sd_tx, _x86_sd_rx) = oneshot::channel();
+        state.register_worker(
+            s_x86,
+            WorkerRegister {
+                worker_id: "w-x86".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![x86_tc],
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 39,
+                }),
+                auto_install_toolchains: false,
+                speed_score: 5.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+            },
+            x86_tx,
+            x86_sd_tx,
+        );
+        assert!(state.try_assign_bitcode_shard0(&req).is_none());
+
+        // Register aarch64 worker with max_concurrent_jobs = 2, cpu_cores = 1 -> slot_cap = 1,
+        // glibc_version = None, host_triple = aarch64-unknown-linux-gnu.
+        let s_arm = state.alloc_session_id();
+        let (arm_tx, _arm_rx) = mpsc::channel(32);
+        let (arm_sd_tx, _arm_sd_rx) = oneshot::channel();
+        state.register_worker(
+            s_arm,
+            WorkerRegister {
+                worker_id: "w-arm".to_string(),
+                cpu_cores: 1,
+                max_concurrent_jobs: 2,
+                toolchains: vec![arm_tc.clone()],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+            },
+            arm_tx,
+            arm_sd_tx,
+        );
+
+        let shard0 = state
+            .try_assign_bitcode_shard0(&req)
+            .expect("x86 worker should be chosen for Shard 0 even with proc-macro .so");
+        assert_eq!(shard0.worker_id, "w-x86");
+
+        let mut emit_rx = state.register_bitcode_parent(shard0.job_id.clone());
+        let emit = BitcodeCguEmit {
+            parent_job_id: shard0.job_id.clone(),
+            cgu_id: "cgu.0".to_string(),
+            bc_digest: "b".repeat(64),
+            bc_raw_size: 10,
+            bc_zstd_inline: vec![1, 2, 3],
+        };
+        // Wrong session must not deliver emit.
+        state.deliver_bitcode_cgu_emit(s_x86 + 999, emit.clone());
+        assert!(emit_rx.try_recv().is_err());
+        // Valid session delivers emit.
+        state.deliver_bitcode_cgu_emit(s_x86, emit);
+        assert_eq!(emit_rx.try_recv().unwrap().cgu_id, "cgu.0");
+
+        // Assign CGU task to aarch64 worker (ignoring host_triple / glibc / target_triples).
+        let assigned1 = state
+            .try_assign_bitcode_cgu_task(
+                &shard0.job_id,
+                "cgu.0",
+                &shard0.worker_id,
+                None,
+                &commit,
+                &llvm_ver,
+                "x86_64",
+            )
+            .expect("aarch64 worker should accept x86_64 bitcode CGU task");
+        assert_eq!(assigned1.worker_id, "w-arm");
+
+        // Active bitcode task counts against slot_cap (1) and cluster_status.
+        assert!(
+            state
+                .try_assign_bitcode_cgu_task(
+                    &shard0.job_id,
+                    "cgu.1",
+                    &shard0.worker_id,
+                    None,
+                    &commit,
+                    &llvm_ver,
+                    "x86_64",
+                )
+                .is_none(),
+            "slot_cap = min(max_concurrent_jobs=2, cpu_cores=1) = 1 must block second task"
+        );
+        let status = state.cluster_status(None).unwrap();
+        assert_eq!(status.total_active_jobs, 2); // 1 Shard 0 job + 1 bitcode task
+        let arm_summary = status
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-arm")
+            .unwrap();
+        assert_eq!(arm_summary.active_jobs, 1);
+
+        // Unregistering worker immediately fails in-flight done_rx.
+        state.unregister_worker_session("w-arm", s_arm);
+        let done_ev = assigned1
+            .done_rx
+            .await
+            .expect("done_rx should receive failure on unregister");
+        assert!(!done_ev.ok);
+        assert_eq!(done_ev.cgu_id, "cgu.0");
+        assert!(done_ev.error.contains("disconnected"));
+
+        // Re-register w-arm and verify cleanup_bitcode_parent_and_tasks prevents further assignments.
+        let s_arm2 = state.alloc_session_id();
+        let (arm_tx2, mut arm_rx2) = mpsc::channel(32);
+        let (arm_sd_tx2, _arm_sd_rx2) = oneshot::channel();
+        state.register_worker(
+            s_arm2,
+            WorkerRegister {
+                worker_id: "w-arm".to_string(),
+                cpu_cores: 2,
+                max_concurrent_jobs: 2,
+                toolchains: vec![arm_tc],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+            },
+            arm_tx2,
+            arm_sd_tx2,
+        );
+        let assigned2 = state
+            .try_assign_bitcode_cgu_task(
+                &shard0.job_id,
+                "cgu.1",
+                &shard0.worker_id,
+                None,
+                &commit,
+                &llvm_ver,
+                "x86_64",
+            )
+            .expect("re-registered w-arm should accept task");
+        state.cleanup_bitcode_parent_and_tasks(&shard0.job_id, "parent finished");
+        assert!(
+            state
+                .try_assign_bitcode_cgu_task(
+                    &shard0.job_id,
+                    "cgu.2",
+                    &shard0.worker_id,
+                    None,
+                    &commit,
+                    &llvm_ver,
+                    "x86_64",
+                )
+                .is_none(),
+            "cleanup must block any subsequent CGU task assignment for the parent"
+        );
+        let cancel_msg = arm_rx2.try_recv().unwrap().unwrap();
+        match cancel_msg.msg {
+            Some(coordinator_to_worker::Msg::CancelJob(c)) => {
+                assert_eq!(c.job_id, assigned2.task_id);
+                assert_eq!(c.reason, "parent finished");
+            }
+            other => panic!("expected CancelJob, got {other:?}"),
+        }
+        assert!(assigned2.done_rx.await.is_err());
+
+        // Cleanup shard0 job.
+        state.finish_job(s_x86, &shard0.job_id, JobEvent::Failed("done".to_string()));
     }
 }
