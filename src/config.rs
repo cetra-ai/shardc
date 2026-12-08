@@ -412,6 +412,10 @@ impl Config {
         self.resolved_data_dir().join("client").join("dag")
     }
 
+    pub fn client_staging_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("client").join("staging")
+    }
+
     pub fn client_crate_times_path(&self) -> PathBuf {
         self.resolved_data_dir()
             .join("client")
@@ -1476,5 +1480,16 @@ deterministic_build_scripts = false
                 "expected parse error for MANY_RUSTS_CLIENT_CAS_POOL_SIZE={bad_str:?}"
             );
         }
+    }
+
+    #[test]
+    fn config_client_staging_dir_path() {
+        let cfg = Config {
+            data_dir: Some(PathBuf::from("/tmp/mr-test-data")),
+            ..Default::default()
+        };
+        let staging = cfg.client_staging_dir();
+        assert_eq!(staging, PathBuf::from("/tmp/mr-test-data/client/staging"));
+        assert!(staging.ends_with("client/staging"));
     }
 }

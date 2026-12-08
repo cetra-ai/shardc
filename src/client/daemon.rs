@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufWriter, Write as _};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
+use uuid::Uuid;
 
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
 use crate::cas::{
@@ -35,14 +37,14 @@ use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BatchDownloadBlobsRequest, BlobChunk, ClusterStatus, CratesIoHint,
-    DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest, FindMissingBlobsRequest,
-    GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ReleaseSessionLeaseRequest, RemapOverride,
-    RenewSessionLeaseRequest, ShardObjectsEvent, batch_download_blob_event, execute_event,
-    execute_shards_event,
+    ActionResult, BatchDownloadBlobsRequest, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus,
+    CratesIoHint, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
+    FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind,
+    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
+    ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ShardObjectsEvent,
+    batch_download_blob_event, execute_event, execute_shards_event,
 };
 use crate::stub::{StubMetadata, hydrate_stub_atomic, is_stub_eligible_output};
 use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
@@ -58,6 +60,8 @@ const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SPAWN_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR: usize = 65_536;
 const TREE_BUNDLE_META_CACHE_MAX_ENTRIES: usize = 4_096;
+const STAGING_FILE_PREFIX: &str = ".mr-stage-";
+const MAX_TRACKED_SWEPT_STAGING_DIRS: usize = 1024;
 const TREE_BUNDLE_BYTE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const TREE_BUNDLE_BYTE_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH_UPLOAD_BLOBS: usize = 64;
@@ -166,6 +170,8 @@ pub enum DaemonRequest {
         colocated_worker: bool,
         #[serde(default)]
         crate_time_key: Option<String>,
+        #[serde(default)]
+        output_staging_dir: Option<PathBuf>,
     },
     ExecuteShards {
         coordinator_url: String,
@@ -280,6 +286,8 @@ pub enum RemoteDaemonOutcomeWire {
     Completed {
         result: SerializedActionResult,
         output_blob_count: u32,
+        #[serde(default)]
+        staged_output_files: HashMap<String, PathBuf>,
         from_action_cache: bool,
         #[serde(default)]
         was_sharded: bool,
@@ -406,6 +414,8 @@ pub enum RemoteDaemonOutcome {
     Completed {
         result: ActionResult,
         output_blobs: HashMap<String, Vec<u8>>,
+        staged_output_files: HashMap<String, PathBuf>,
+        uds_claim_guard: Option<UdsClaimGuard>,
         from_action_cache: bool,
         was_sharded: bool,
         stats: RemoteTraceStats,
@@ -1155,6 +1165,123 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Removes orphaned `.mr-stage-<pid>-*` files whose owning daemon process is confirmed dead (`ESRCH`).
+pub fn sweep_stale_staging_files(dir: &Path) -> usize {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return 0,
+    };
+    let my_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(STAGING_FILE_PREFIX) else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 || (pid as u32) == my_pid {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let alive_res = unsafe { libc::kill(pid, 0) };
+        if alive_res == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn maybe_sweep_staging_dir(state: &DaemonState, dir: &Path) {
+    let newly_inserted = {
+        let mut set = state
+            .swept_staging_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if set.contains(dir) {
+            false
+        } else {
+            if set.len() >= MAX_TRACKED_SWEPT_STAGING_DIRS {
+                set.clear();
+            }
+            set.insert(dir.to_path_buf())
+        }
+    };
+    if newly_inserted {
+        let d = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let _ = sweep_stale_staging_files(&d);
+        });
+    }
+}
+
+#[derive(Default)]
+struct SharedStagedInner {
+    closed: bool,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+struct SharedStagedTracker(Arc<std::sync::Mutex<SharedStagedInner>>);
+
+impl SharedStagedTracker {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(SharedStagedInner {
+            closed: false,
+            paths: Vec::new(),
+        })))
+    }
+
+    /// Records a finalized staged path. Returns `false` if `StagedFilesGuard` has already
+    /// dropped (e.g. UDS disconnected while a blocking writer was finishing), signaling the
+    /// writer to keep its local unlink guard armed and delete the file immediately.
+    fn record(&self, path: PathBuf) -> bool {
+        let mut guard = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.closed {
+            return false;
+        }
+        guard.paths.push(path);
+        true
+    }
+}
+
+struct StagedFilesGuard {
+    tracker: SharedStagedTracker,
+}
+
+impl Drop for StagedFilesGuard {
+    fn drop(&mut self) {
+        let paths = {
+            let mut guard = self.tracker.0.lock().unwrap_or_else(|p| p.into_inner());
+            guard.closed = true;
+            std::mem::take(&mut guard.paths)
+        };
+        for path in paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct UdsClaimGuard {
+    _stream: UnixStream,
+}
+
 struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
@@ -1188,6 +1315,8 @@ struct DaemonState {
     base_sysroot_bytes: std::sync::RwLock<HashMap<String, Arc<Vec<u8>>>>,
     elf_stub_cache: Arc<std::sync::Mutex<crate::client::sysroot::ElfStubCache>>,
     in_memory_blobs: std::sync::RwLock<InMemoryBlobCache>,
+    staging_dir: PathBuf,
+    swept_staging_dirs: std::sync::Mutex<HashSet<PathBuf>>,
 }
 
 impl DaemonState {
@@ -2051,6 +2180,13 @@ pub async fn run_daemon_with_shutdown(
         }
     });
 
+    let staging_dir = config.client_staging_dir();
+    let staging_dir_bg = staging_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&staging_dir_bg);
+        let _ = sweep_stale_staging_files(&staging_dir_bg);
+    });
+
     let local_speed_score =
         tokio::task::spawn_blocking(crate::worker::runner::measure_cpu_speed_score)
             .await
@@ -2095,6 +2231,8 @@ pub async fn run_daemon_with_shutdown(
             crate::client::sysroot::ElfStubCache::new(),
         )),
         in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+        staging_dir: staging_dir.clone(),
+        swept_staging_dirs: std::sync::Mutex::new(HashSet::from([staging_dir])),
     });
 
     let tick_interval = idle_timeout
@@ -2395,6 +2533,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             stub_input_paths,
             colocated_worker,
             crate_time_key,
+            output_staging_dir,
         } => {
             let mut exec_req = match ExecuteRequest::decode(request.prost_bytes.as_slice()) {
                 Ok(r) => r,
@@ -2456,6 +2595,22 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
 
             let (event_tx, mut event_rx) = mpsc::channel::<ExecuteRemoteStreamEvent>(8);
             let mut event_closed = false;
+            let effective_staging_dir = output_staging_dir.map(|req_dir| {
+                let dir = if req_dir.is_absolute() && std::fs::create_dir_all(&req_dir).is_ok() {
+                    req_dir
+                } else {
+                    state.staging_dir.clone()
+                };
+                maybe_sweep_staging_dir(&state, &dir);
+                dir
+            });
+            let staged_tracker = SharedStagedTracker::new();
+            let _staged_guard = StagedFilesGuard {
+                tracker: staged_tracker.clone(),
+            };
+            let staging_target = effective_staging_dir
+                .as_deref()
+                .map(|dir| (dir, &staged_tracker));
             let pipeline_fut = execute_remote_pipeline(
                 &state,
                 &coordinator_url,
@@ -2466,6 +2621,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 &stub_input_paths,
                 local_claim,
                 Some(event_tx),
+                staging_target,
             );
             tokio::pin!(pipeline_fut);
 
@@ -2548,6 +2704,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 RemotePipelineOutcome::Completed {
                     result,
                     output_blobs,
+                    staged_output_files,
                     from_action_cache,
                     remote_duration_ms,
                     was_sharded,
@@ -2566,6 +2723,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                             executed_speed_score,
                         );
                     }
+                    let has_staged_files = !staged_output_files.is_empty();
                     let output_blob_count = u32::try_from(output_blobs.len())
                         .context("output blob count exceeds u32::MAX")?;
                     let resp = DaemonResponse::ExecuteRemoteResult {
@@ -2574,6 +2732,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                                 prost_bytes: result.encode_to_vec(),
                             },
                             output_blob_count,
+                            staged_output_files,
                             from_action_cache,
                             was_sharded,
                             stats,
@@ -2582,6 +2741,9 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     write_json_frame(&mut write_half, &resp).await?;
                     if output_blob_count > 0 {
                         write_binary_blobs(&mut write_half, &output_blobs).await?;
+                    }
+                    if has_staged_files {
+                        wait_for_uds_eof(&mut read_half).await;
                     }
                 }
                 RemotePipelineOutcome::Fallback {
@@ -3070,6 +3232,7 @@ enum RemotePipelineOutcome {
     Completed {
         result: ActionResult,
         output_blobs: HashMap<String, Vec<u8>>,
+        staged_output_files: HashMap<String, PathBuf>,
         from_action_cache: bool,
         remote_duration_ms: u64,
         was_sharded: bool,
@@ -3350,6 +3513,7 @@ async fn execute_remote_pipeline(
     stub_input_paths: &HashMap<String, PathBuf>,
     mut local_claim: Option<LocalSlotClaim>,
     event_tx: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
+    staging_target: Option<(&Path, &SharedStagedTracker)>,
 ) -> RemotePipelineOutcome {
     let mut stats = RemoteTraceStats::default();
     let has_tree_bundles = request_has_tree_bundles(&req);
@@ -3517,21 +3681,21 @@ async fn execute_remote_pipeline(
                             }
                         };
                         let dl_started = Instant::now();
-                        let dl_res = download_action_outputs(
+                        let dl_res = download_outputs_for_pipeline(
                             &cas_pool,
                             &result,
                             preloaded,
                             req.omit_output_blobs,
+                            staging_target,
                         )
                         .await;
                         stats.download_ms = stats
                             .download_ms
                             .saturating_add(dl_started.elapsed().as_millis() as u64);
                         match dl_res {
-                            Ok((output_blobs, bwob_bytes_avoided)) => {
-                                stats.bytes_downloaded =
-                                    output_blobs.values().map(|v| v.len() as u64).sum();
-                                stats.bwob_bytes_avoided = bwob_bytes_avoided;
+                            Ok(dl) => {
+                                stats.bytes_downloaded = dl.bytes_downloaded;
+                                stats.bwob_bytes_avoided = dl.bwob_bytes_avoided;
                                 stats.output_files = result.outputs.len() as u32;
                                 stats.from_action_cache = true;
                                 state.mark_remote_digests_known(
@@ -3541,7 +3705,8 @@ async fn execute_remote_pipeline(
                                 local_claim.take();
                                 return RemotePipelineOutcome::Completed {
                                     result,
-                                    output_blobs,
+                                    output_blobs: dl.output_blobs,
+                                    staged_output_files: dl.staged_output_files,
                                     from_action_cache: true,
                                     remote_duration_ms: 0,
                                     was_sharded: false,
@@ -3977,22 +4142,22 @@ async fn execute_remote_pipeline(
                             preloaded.entry(digest).or_insert(data);
                         }
                         let dl_started = Instant::now();
-                        let dl_res = download_action_outputs(
+                        let dl_res = download_outputs_for_pipeline(
                             &cas_pool,
                             &result,
                             preloaded,
                             req.omit_output_blobs,
+                            staging_target,
                         )
                         .await;
                         stats.download_ms = stats
                             .download_ms
                             .saturating_add(dl_started.elapsed().as_millis() as u64);
                         match dl_res {
-                            Ok((output_blobs, bwob_bytes_avoided)) => {
+                            Ok(dl) => {
                                 stats.from_action_cache = is_ac_hit;
-                                stats.bytes_downloaded =
-                                    output_blobs.values().map(|v| v.len() as u64).sum();
-                                stats.bwob_bytes_avoided = bwob_bytes_avoided;
+                                stats.bytes_downloaded = dl.bytes_downloaded;
+                                stats.bwob_bytes_avoided = dl.bwob_bytes_avoided;
                                 stats.output_files = result.outputs.len() as u32;
                                 state.mark_remote_digests_known(
                                     coordinator_url,
@@ -4000,7 +4165,8 @@ async fn execute_remote_pipeline(
                                 );
                                 return RemotePipelineOutcome::Completed {
                                     result,
-                                    output_blobs,
+                                    output_blobs: dl.output_blobs,
+                                    staged_output_files: dl.staged_output_files,
                                     from_action_cache: is_ac_hit,
                                     remote_duration_ms: ev.remote_duration_ms,
                                     was_sharded: ev.was_sharded,
@@ -4046,6 +4212,7 @@ async fn execute_remote_pipeline(
                         return RemotePipelineOutcome::Completed {
                             result,
                             output_blobs: HashMap::new(),
+                            staged_output_files: HashMap::new(),
                             from_action_cache: false,
                             remote_duration_ms: ev.remote_duration_ms,
                             was_sharded: ev.was_sharded,
@@ -5261,6 +5428,424 @@ async fn download_verified_blob(
     Ok(buf)
 }
 
+enum DownloadWriterMsg {
+    Chunk { zstd_data: Vec<u8>, raw_len: usize },
+    Eof,
+}
+
+fn spawn_staging_file_writer(
+    staging_dir: PathBuf,
+    expected_digest: String,
+    expected_size: u64,
+    tracker: Option<SharedStagedTracker>,
+) -> (
+    mpsc::Sender<DownloadWriterMsg>,
+    tokio::task::JoinHandle<anyhow::Result<PathBuf>>,
+) {
+    let (msg_tx, mut msg_rx) = mpsc::channel::<DownloadWriterMsg>(8);
+    let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        struct UnlinkOnDrop {
+            path: Option<PathBuf>,
+        }
+        impl Drop for UnlinkOnDrop {
+            fn drop(&mut self) {
+                if let Some(p) = self.path.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+
+        std::fs::create_dir_all(&staging_dir).with_context(|| {
+            format!(
+                "failed to create client staging directory {}",
+                staging_dir.display()
+            )
+        })?;
+        let path = staging_dir.join(format!(
+            "{STAGING_FILE_PREFIX}{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("failed to create staging file {}", path.display()))?;
+        let mut unlink_guard = UnlinkOnDrop {
+            path: Some(path.clone()),
+        };
+
+        let mut writer = BufWriter::new(file);
+        let mut hasher = blake3::Hasher::new();
+        let mut written: u64 = 0;
+        let mut saw_eof = false;
+
+        while let Some(msg) = msg_rx.blocking_recv() {
+            match msg {
+                DownloadWriterMsg::Chunk { zstd_data, raw_len } => {
+                    let raw = decompress_chunk(&zstd_data, raw_len)?;
+                    let next_written = written
+                        .checked_add(raw.len() as u64)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("staging file size overflow for {expected_digest}")
+                        })?;
+                    if next_written > expected_size {
+                        anyhow::bail!(
+                            "staging file exceeded expected size for {expected_digest}: {next_written} > {expected_size}"
+                        );
+                    }
+                    hasher.update(&raw);
+                    writer.write_all(&raw)?;
+                    written = next_written;
+                }
+                DownloadWriterMsg::Eof => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+
+        if !saw_eof {
+            anyhow::bail!("staging download stream aborted before EOF for {expected_digest}");
+        }
+        if written != expected_size {
+            anyhow::bail!(
+                "staging download size mismatch for {expected_digest}: expected {expected_size}, got {written}"
+            );
+        }
+        writer.flush()?;
+        drop(writer);
+
+        let actual_digest = hasher.finalize().to_hex();
+        if actual_digest.as_str() != expected_digest {
+            anyhow::bail!(
+                "DownloadBlob BLAKE3 mismatch: expected {expected_digest}, got {actual_digest}"
+            );
+        }
+
+        let accepted = tracker.as_ref().is_none_or(|t| t.record(path.clone()));
+        if !accepted {
+            anyhow::bail!("staging guard already closed");
+        }
+        unlink_guard.path = None;
+        Ok(path)
+    });
+    (msg_tx, handle)
+}
+
+async fn download_verified_blob_to_file(
+    cas_client: &CasServiceClient<Channel>,
+    digest: &str,
+    expected_size: u64,
+    staging_dir: &Path,
+    tracker: Option<&SharedStagedTracker>,
+) -> Result<PathBuf, OutputDownloadError> {
+    CasStore::validate_digest(digest).map_err(|e| OutputDownloadError::Other(e.into()))?;
+
+    let mut client = cas_client.clone();
+    let mut stream = match client
+        .download_blob(DownloadBlobRequest {
+            digest: digest.to_string(),
+        })
+        .await
+    {
+        Ok(resp) => resp.into_inner(),
+        Err(status) if status.code() == Code::NotFound => {
+            return Err(OutputDownloadError::NotFound(digest.to_string()));
+        }
+        Err(status) if is_transport_status(&status) => {
+            return Err(OutputDownloadError::Transport(status));
+        }
+        Err(status) => return Err(OutputDownloadError::Other(status.into())),
+    };
+
+    let (msg_tx, writer_handle) = spawn_staging_file_writer(
+        staging_dir.to_path_buf(),
+        digest.to_string(),
+        expected_size,
+        tracker.cloned(),
+    );
+
+    let recv_res: Result<bool, OutputDownloadError> = async move {
+        let mut chunk_idx = 0usize;
+        let mut declared_total = 0u64;
+        let mut expected_offset = 0u64;
+
+        loop {
+            let maybe_chunk = match stream.message().await {
+                Ok(c) => c,
+                Err(status) if status.code() == Code::NotFound => {
+                    return Err(OutputDownloadError::NotFound(digest.to_string()));
+                }
+                Err(status) if is_transport_status(&status) => {
+                    return Err(OutputDownloadError::Transport(status));
+                }
+                Err(status) => return Err(OutputDownloadError::Other(status.into())),
+            };
+            let Some(chunk) = maybe_chunk else {
+                break;
+            };
+
+            if chunk_idx == 0 {
+                if chunk.digest != digest {
+                    return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                        "DownloadBlob chunk 0 digest mismatch: expected {}, got {}",
+                        digest,
+                        chunk.digest
+                    )));
+                }
+                if chunk.offset != 0 {
+                    return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                        "DownloadBlob chunk 0 offset must be 0, got {}",
+                        chunk.offset
+                    )));
+                }
+                declared_total = chunk.total_size;
+                if declared_total != expected_size {
+                    return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                        "DownloadBlob chunk 0 total_size mismatch for {digest}: expected {expected_size}, got {declared_total}"
+                    )));
+                }
+            } else {
+                if !chunk.digest.is_empty() && chunk.digest != digest {
+                    return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                        "DownloadBlob chunk {chunk_idx} digest mismatch: expected {}, got {}",
+                        digest,
+                        chunk.digest
+                    )));
+                }
+                if chunk.total_size != 0 && chunk.total_size != declared_total {
+                    return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                        "DownloadBlob chunk {chunk_idx} total_size mismatch: expected {}, got {}",
+                        declared_total,
+                        chunk.total_size
+                    )));
+                }
+                if declared_total == 0 || chunk.raw_len == 0 {
+                    return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                        "DownloadBlob unexpected empty or trailing chunk {chunk_idx} for {digest}"
+                    )));
+                }
+            }
+
+            if chunk.offset != expected_offset {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob non-contiguous offset: expected {}, got {}",
+                    expected_offset,
+                    chunk.offset
+                )));
+            }
+
+            let raw_len = usize::try_from(chunk.raw_len).map_err(|_| {
+                OutputDownloadError::Other(anyhow::anyhow!("DownloadBlob chunk raw_len overflow"))
+            })?;
+            if raw_len > CHUNK_SIZE_BYTES {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob chunk raw_len {raw_len} exceeds CHUNK_SIZE_BYTES ({CHUNK_SIZE_BYTES}) for {digest}"
+                )));
+            }
+            if (declared_total > 0 || chunk_idx > 0) && raw_len == 0 {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob zero-length chunk {chunk_idx} for non-empty blob {digest}"
+                )));
+            }
+            let next_offset = expected_offset
+                .checked_add(raw_len as u64)
+                .ok_or_else(|| {
+                    OutputDownloadError::Other(anyhow::anyhow!(
+                        "DownloadBlob size overflow for {digest}"
+                    ))
+                })?;
+            if next_offset > declared_total {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "DownloadBlob exceeded declared total_size for {digest}: {next_offset} > {declared_total}"
+                )));
+            }
+
+            if msg_tx
+                .send(DownloadWriterMsg::Chunk {
+                    zstd_data: chunk.zstd_data,
+                    raw_len,
+                })
+                .await
+                .is_err()
+            {
+                return Ok(false);
+            }
+            expected_offset = next_offset;
+            chunk_idx += 1;
+        }
+
+        if chunk_idx == 0 {
+            return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "empty DownloadBlob stream for {digest}"
+            )));
+        }
+        if expected_offset != declared_total || expected_offset != expected_size {
+            return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "DownloadBlob size mismatch for {digest}: got {expected_offset}, declared {declared_total}, expected {expected_size}"
+            )));
+        }
+
+        let _ = msg_tx.send(DownloadWriterMsg::Eof).await;
+        Ok(true)
+    }
+    .await;
+
+    match recv_res {
+        Err(err) => {
+            let _ = writer_handle.await;
+            Err(err)
+        }
+        Ok(false) => match writer_handle.await {
+            Ok(Err(e)) => Err(OutputDownloadError::Other(e)),
+            Err(je) => Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "staging writer task failed: {je}"
+            ))),
+            Ok(Ok(_)) => Err(OutputDownloadError::Other(anyhow::anyhow!(
+                "staging writer exited early"
+            ))),
+        },
+        Ok(true) => writer_handle
+            .await
+            .map_err(|je| {
+                OutputDownloadError::Other(anyhow::anyhow!("staging writer task failed: {je}"))
+            })?
+            .map_err(OutputDownloadError::Other),
+    }
+}
+
+struct DownloadedActionOutputs {
+    output_blobs: HashMap<String, Vec<u8>>,
+    staged_output_files: HashMap<String, PathBuf>,
+    bytes_downloaded: u64,
+    bwob_bytes_avoided: u64,
+}
+
+async fn download_outputs_for_pipeline(
+    cas_pool: &CasChannelPool,
+    result: &ActionResult,
+    preloaded: HashMap<String, Vec<u8>>,
+    omit_stub_eligible: bool,
+    staging_target: Option<(&Path, &SharedStagedTracker)>,
+) -> Result<DownloadedActionOutputs, OutputDownloadError> {
+    if let Some((staging_dir, tracker)) = staging_target {
+        download_action_outputs_staged(
+            cas_pool,
+            result,
+            preloaded,
+            omit_stub_eligible,
+            staging_dir,
+            tracker,
+        )
+        .await
+    } else {
+        let (output_blobs, bwob_bytes_avoided) =
+            download_action_outputs(cas_pool, result, preloaded, omit_stub_eligible).await?;
+        let bytes_downloaded = output_blobs.values().map(|v| v.len() as u64).sum();
+        Ok(DownloadedActionOutputs {
+            output_blobs,
+            staged_output_files: HashMap::new(),
+            bytes_downloaded,
+            bwob_bytes_avoided,
+        })
+    }
+}
+
+async fn download_action_outputs_staged(
+    cas_pool: &CasChannelPool,
+    result: &ActionResult,
+    mut preloaded: HashMap<String, Vec<u8>>,
+    omit_stub_eligible: bool,
+    staging_dir: &Path,
+    tracker: &SharedStagedTracker,
+) -> Result<DownloadedActionOutputs, OutputDownloadError> {
+    let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
+    let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
+    let mut skipped_digests: HashSet<&str> = HashSet::new();
+    let mut bwob_bytes_avoided: u64 = 0;
+    for output in &result.outputs {
+        if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+            if skipped_digests.insert(output.digest.as_str()) {
+                bwob_bytes_avoided = bwob_bytes_avoided.saturating_add(output.size_bytes);
+            }
+            continue;
+        }
+        if let Some(&existing_size) = expected_sizes.get(&output.digest) {
+            if existing_size != output.size_bytes {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "duplicate output digest {} size mismatch: cached {} vs {}",
+                    output.digest,
+                    existing_size,
+                    output.size_bytes
+                )));
+            }
+            continue;
+        }
+        expected_sizes.insert(output.digest.clone(), output.size_bytes);
+        unique_outputs.push((output.digest.clone(), output.size_bytes));
+    }
+
+    let mut output_blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut staged_output_files: HashMap<String, PathBuf> =
+        HashMap::with_capacity(unique_outputs.len());
+    let mut bytes_downloaded: u64 = 0;
+    let mut join_set: JoinSet<Result<(String, u64, PathBuf), OutputDownloadError>> = JoinSet::new();
+
+    for (digest, expected_size) in unique_outputs {
+        if let Some(data) = preloaded.remove(&digest) {
+            if data.len() as u64 != expected_size {
+                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                    "inline output digest {} size mismatch: expected {}, got {}",
+                    digest,
+                    expected_size,
+                    data.len()
+                )));
+            }
+            bytes_downloaded = bytes_downloaded.saturating_add(expected_size);
+            output_blobs.insert(digest, data);
+            continue;
+        }
+        while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+            let (d, sz, path) = join_set
+                .join_next()
+                .await
+                .expect("join_set non-empty")
+                .map_err(|e| {
+                    OutputDownloadError::Other(anyhow::anyhow!(
+                        "output download task failed: {e}"
+                    ))
+                })??;
+            bytes_downloaded = bytes_downloaded.saturating_add(sz);
+            staged_output_files.insert(d, path);
+        }
+        let client = cas_pool.next_client();
+        let dir = staging_dir.to_path_buf();
+        let tr = tracker.clone();
+        join_set.spawn(async move {
+            let path =
+                download_verified_blob_to_file(&client, &digest, expected_size, &dir, Some(&tr))
+                    .await?;
+            Ok((digest, expected_size, path))
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        let (d, sz, path) = joined.map_err(|e| {
+            OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
+        })??;
+        bytes_downloaded = bytes_downloaded.saturating_add(sz);
+        staged_output_files.insert(d, path);
+    }
+
+    Ok(DownloadedActionOutputs {
+        output_blobs,
+        staged_output_files,
+        bytes_downloaded,
+        bwob_bytes_avoided,
+    })
+}
+
 async fn finish_and_hydrate_blob(
     digest: &str,
     expected_size: u64,
@@ -5982,6 +6567,7 @@ impl DaemonClient {
             colocated_worker,
             None,
             None,
+            None,
         )
         .await
     }
@@ -5997,6 +6583,7 @@ impl DaemonClient {
         colocated_worker: bool,
         crate_time_key: Option<&str>,
         on_event: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
+        output_staging_dir: Option<&Path>,
     ) -> anyhow::Result<RemoteDaemonOutcome> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
@@ -6018,6 +6605,7 @@ impl DaemonClient {
                 stub_input_paths: stub_input_paths.clone(),
                 colocated_worker,
                 crate_time_key: crate_time_key.map(ToOwned::to_owned),
+                output_staging_dir: output_staging_dir.map(Path::to_path_buf),
             },
         )
         .await?;
@@ -6094,6 +6682,7 @@ impl DaemonClient {
                     RemoteDaemonOutcomeWire::Completed {
                         result,
                         output_blob_count,
+                        staged_output_files,
                         from_action_cache,
                         was_sharded,
                         stats,
@@ -6105,9 +6694,13 @@ impl DaemonClient {
                         } else {
                             HashMap::new()
                         };
+                        let uds_claim_guard = (!staged_output_files.is_empty())
+                            .then_some(UdsClaimGuard { _stream: stream });
                         return Ok(RemoteDaemonOutcome::Completed {
                             result: action_result,
                             output_blobs,
+                            staged_output_files,
+                            uds_claim_guard,
                             from_action_cache,
                             was_sharded,
                             stats,
@@ -7143,6 +7736,8 @@ esac
                 crate::client::sysroot::ElfStubCache::new(),
             )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+            staging_dir: dir.path().join("staging"),
+            swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -7232,6 +7827,8 @@ esac
                 crate::client::sysroot::ElfStubCache::new(),
             )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+            staging_dir: dir.path().join("staging"),
+            swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -7395,6 +7992,8 @@ esac
                 crate::client::sysroot::ElfStubCache::new(),
             )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+            staging_dir: dir.path().join("staging"),
+            swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -7609,6 +8208,7 @@ esac
             &empty_stubs,
             None,
             None,
+            None,
         )
         .await;
         match out1 {
@@ -7651,6 +8251,7 @@ esac
             &empty_stubs,
             None,
             None,
+            None,
         )
         .await;
         match out2 {
@@ -7689,6 +8290,7 @@ esac
             &paths3,
             &empty_specs,
             &empty_stubs,
+            None,
             None,
             None,
         )
@@ -8172,6 +8774,8 @@ esac
                 crate::client::sysroot::ElfStubCache::new(),
             )),
             in_memory_blobs: std::sync::RwLock::new(InMemoryBlobCache::default()),
+            staging_dir: dir.join("staging"),
+            swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
         })
     }
 
@@ -8281,6 +8885,7 @@ esac
                 false,
                 Some(key),
                 Some(ev_tx),
+                None,
             )
             .await
             .unwrap();
@@ -8303,6 +8908,7 @@ esac
                 false,
                 Some(key),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -8321,6 +8927,7 @@ esac
                 &empty_stubs,
                 false,
                 Some(key),
+                None,
                 None,
             )
             .await
@@ -8393,6 +9000,7 @@ esac
                 &blob_paths,
                 &empty_specs,
                 &empty_stubs,
+                None,
                 None,
                 None,
             )
@@ -9771,6 +10379,7 @@ esac
             &empty_stubs,
             None,
             None,
+            None,
         )
         .await;
         match outcome {
@@ -10216,6 +10825,7 @@ esac
                 false,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -10254,6 +10864,7 @@ esac
                 &empty_specs,
                 &stub_input_paths,
                 false,
+                None,
                 None,
                 None,
             )
@@ -10597,6 +11208,7 @@ esac
                 false,
                 None,
                 Some(ev_tx),
+                None,
             )
             .await
             .unwrap();
@@ -11338,6 +11950,7 @@ esac
                     false,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -11651,6 +12264,7 @@ esac
                 &empty_stubs,
                 None,
                 None,
+                None,
             )
             .await;
             assert!(matches!(
@@ -11694,6 +12308,7 @@ esac
             &blob_paths,
             &empty_specs,
             &empty_stubs,
+            None,
             None,
             None,
         )
@@ -11839,6 +12454,7 @@ esac
                 false,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -11858,6 +12474,7 @@ esac
                 &empty_specs,
                 &empty_stubs,
                 false,
+                None,
                 None,
                 None,
             )
@@ -12133,6 +12750,7 @@ esac
             &empty_stubs,
             None,
             None,
+            None,
         )
         .await;
         match out_gar {
@@ -12178,6 +12796,7 @@ esac
             &empty_stubs,
             Some(claim_inline),
             None,
+            None,
         )
         .await;
         match out_inline {
@@ -12207,6 +12826,7 @@ esac
             &empty_specs,
             &empty_stubs,
             Some(claim_fb),
+            None,
             None,
         )
         .await;
@@ -12268,6 +12888,7 @@ esac
             &empty_paths,
             &tb_specs,
             &empty_stubs,
+            None,
             None,
             None,
         )
@@ -12933,6 +13554,7 @@ esac
             &empty_paths,
             &empty_specs,
             &empty_stubs,
+            None,
             None,
             None,
         )
@@ -14338,6 +14960,7 @@ esac
             &empty_stubs,
             None,
             None,
+            None,
         )
         .await
         {
@@ -14372,6 +14995,7 @@ esac
             &empty_stubs,
             None,
             None,
+            None,
         )
         .await
         {
@@ -14401,6 +15025,7 @@ esac
             &input_paths,
             &empty_specs,
             &empty_stubs,
+            None,
             None,
             None,
         )
@@ -14796,6 +15421,508 @@ esac
         assert_eq!(bytes.len(), payload.len());
         assert_eq!(blake3::hash(bytes).to_hex().as_str(), digest.as_str());
 
+        server_task.abort();
+    }
+
+    #[test]
+    fn sweep_stale_staging_files_removes_dead_pid_and_preserves_live_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead_path = dir.path().join(".mr-stage-99999999-dead");
+        let live_path = dir
+            .path()
+            .join(format!(".mr-stage-{}-live", std::process::id()));
+        let unrelated_path = dir.path().join("unrelated.rlib");
+
+        std::fs::write(&dead_path, b"stale").unwrap();
+        std::fs::write(&live_path, b"live").unwrap();
+        std::fs::write(&unrelated_path, b"keep").unwrap();
+
+        let removed = sweep_stale_staging_files(dir.path());
+        assert_eq!(removed, 1);
+        assert!(!dead_path.exists());
+        assert!(live_path.exists());
+        assert!(unrelated_path.exists());
+    }
+
+    #[test]
+    fn shared_staged_tracker_unlinks_late_recording_after_guard_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path1 = dir.path().join("staged_1");
+        let path2 = dir.path().join("staged_2");
+        std::fs::write(&path1, b"one").unwrap();
+        std::fs::write(&path2, b"two").unwrap();
+
+        let tracker = SharedStagedTracker::new();
+        let guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+        assert!(tracker.record(path1.clone()));
+        drop(guard);
+
+        assert!(!path1.exists(), "StagedFilesGuard::drop must unlink tracked files");
+        assert!(
+            !tracker.record(path2),
+            "late record after StagedFilesGuard::drop must return false"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_verified_blob_to_file_streams_and_cleans_up_on_digest_mismatch() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, ReleaseSessionLeaseResponse, RenewSessionLeaseResponse,
+            UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct DownloadTestCas {
+            streams: Arc<HashMap<String, Vec<BlobChunk>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for DownloadTestCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                let Some(chunks) = self.streams.get(&digest).cloned() else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let valid_payload: Vec<u8> = (0..(CHUNK_SIZE_BYTES + 256 * 1024))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let valid_digest = blake3::hash(&valid_payload).to_hex().to_string();
+        let valid_chunks = encode_blob_chunks(&valid_digest, &valid_payload).unwrap();
+
+        // Corrupt digest case: stream valid chunks for wrong_payload under corrupt_digest.
+        let expected_bad = vec![b'A'; 64 * 1024];
+        let corrupt_digest = blake3::hash(&expected_bad).to_hex().to_string();
+        let wrong_payload = vec![b'B'; 64 * 1024];
+        let corrupt_chunks = encode_blob_chunks(&corrupt_digest, &wrong_payload).unwrap();
+
+        // Truncated stream case: multi-chunk payload missing final chunk.
+        let trunc_payload = vec![b'C'; CHUNK_SIZE_BYTES + 4096];
+        let trunc_digest = blake3::hash(&trunc_payload).to_hex().to_string();
+        let mut trunc_chunks = encode_blob_chunks(&trunc_digest, &trunc_payload).unwrap();
+        assert!(trunc_chunks.len() >= 2);
+        trunc_chunks.pop();
+
+        let mut streams = HashMap::new();
+        streams.insert(valid_digest.clone(), valid_chunks);
+        streams.insert(corrupt_digest.clone(), corrupt_chunks);
+        streams.insert(trunc_digest.clone(), trunc_chunks);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let mock_cas = DownloadTestCas {
+            streams: Arc::new(streams),
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client = CasServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        let tracker = SharedStagedTracker::new();
+        let guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        // 1. Valid multi-chunk stream writes exact bytes and registers in tracker.
+        let staged_path = download_verified_blob_to_file(
+            &cas_client,
+            &valid_digest,
+            valid_payload.len() as u64,
+            &staging_dir,
+            Some(&tracker),
+        )
+        .await
+        .expect("valid download should succeed");
+        assert!(
+            staged_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(STAGING_FILE_PREFIX))
+        );
+        assert_eq!(std::fs::read(&staged_path).unwrap(), valid_payload);
+        drop(guard);
+        assert!(!staged_path.exists());
+
+        // 2. Corrupt digest stream fails and leaves no temp staging files behind.
+        let corrupt_res = download_verified_blob_to_file(
+            &cas_client,
+            &corrupt_digest,
+            expected_bad.len() as u64,
+            &staging_dir,
+            None,
+        )
+        .await;
+        assert!(matches!(corrupt_res, Err(OutputDownloadError::Other(_))));
+
+        // 3. Truncated stream fails and leaves no temp staging files behind.
+        let trunc_res = download_verified_blob_to_file(
+            &cas_client,
+            &trunc_digest,
+            trunc_payload.len() as u64,
+            &staging_dir,
+            None,
+        )
+        .await;
+        assert!(matches!(trunc_res, Err(OutputDownloadError::Other(_))));
+
+        let remaining: Vec<_> = std::fs::read_dir(&staging_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "failed downloads must unlink all staging files: {remaining:?}"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_remote_with_staging_dir_delivers_file_paths_and_cleans_unclaimed_on_guard_drop()
+    {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, ReleaseSessionLeaseResponse, RenewSessionLeaseResponse,
+            UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct StagedMockCas {
+            digest: String,
+            bytes: Arc<Vec<u8>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for StagedMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let d = request.into_inner().digest;
+                if d != self.digest {
+                    return Err(tonic::Status::not_found(d));
+                }
+                let chunks = encode_blob_chunks(&self.digest, &self.bytes).unwrap();
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        let _ = tx.send(Ok(chunk)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct StagedMockExec {
+            digest: String,
+            size_bytes: u64,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for StagedMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Ok(tonic::Response::new(GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                let (tx, rx) = mpsc::channel(4);
+                let digest = self.digest.clone();
+                let size_bytes = self.size_bytes;
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs: vec![OutputFile {
+                                    rel_path: "liblarge_staged.rlib".to_string(),
+                                    digest,
+                                    size_bytes,
+                                    is_executable: false,
+                                }],
+                                linked_glibc: None,
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 5,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 1.0,
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let large_bytes: Vec<u8> = (0..(320 * 1024)).map(|i| (i % 241) as u8).collect();
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let mock_cas = StagedMockCas {
+            digest: large_digest.clone(),
+            bytes: Arc::new(large_bytes.clone()),
+        };
+        let mock_exec = StagedMockExec {
+            digest: large_digest.clone(),
+            size_bytes: large_bytes.len() as u64,
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_state = Arc::clone(&state);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = uds_listener.accept().await.unwrap();
+                let conn_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(conn_state, stream).await;
+                });
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: sock_path,
+        };
+        let staging_dir = dir.path().join("target_staging");
+        let mut req = make_client_test_request("1.88.0", false);
+        req.omit_output_blobs = false;
+
+        let outcome = client
+            .execute_remote_streaming(
+                &coord_url,
+                &req,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                false,
+                None,
+                None,
+                Some(&staging_dir),
+            )
+            .await
+            .unwrap();
+
+        let (staged_path, guard) = match outcome {
+            RemoteDaemonOutcome::Completed {
+                result,
+                output_blobs,
+                staged_output_files,
+                uds_claim_guard,
+                ..
+            } => {
+                assert_eq!(result.exit_code, 0);
+                assert!(
+                    !output_blobs.contains_key(&large_digest),
+                    "large CAS output must not be buffered in output_blobs when staged"
+                );
+                let path = staged_output_files
+                    .get(&large_digest)
+                    .expect("staged_output_files should contain large output")
+                    .clone();
+                assert_eq!(path.parent(), Some(staging_dir.as_path()));
+                assert_eq!(std::fs::read(&path).unwrap(), large_bytes);
+                let guard = uds_claim_guard.expect("uds_claim_guard should be present");
+                (path, guard)
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        };
+
+        assert!(staged_path.exists());
+        drop(guard);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while staged_path.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "unclaimed staged file was not unlinked after dropping UdsClaimGuard"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        accept_task.abort();
         server_task.abort();
     }
 }

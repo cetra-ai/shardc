@@ -1884,6 +1884,7 @@ async fn run_wrap_traced(
                         config.client.colocated_worker,
                         crate_time_key.as_deref(),
                         Some(stream_tx),
+                        Some(&mapping.emit_root),
                     ));
                     let mut hedge_fut = Box::pin(run_speculative_local(
                         rustc_path,
@@ -2152,6 +2153,7 @@ async fn run_wrap_traced(
                         config.client.colocated_worker,
                         crate_time_key.as_deref(),
                         Some(stream_tx),
+                        Some(&mapping.emit_root),
                     ));
                     loop {
                         tokio::select! {
@@ -3494,6 +3496,8 @@ fn try_finalize_remote(
         Ok(RemoteDaemonOutcome::Completed {
             result,
             output_blobs,
+            staged_output_files,
+            uds_claim_guard,
             from_action_cache,
             was_sharded,
             stats,
@@ -3504,9 +3508,10 @@ fn try_finalize_remote(
                 t.set_from_action_cache(from_action_cache);
             }
             if result.exit_code == 0 {
-                match materialize_remote_outputs(
+                let mat_res = materialize_remote_outputs(
                     &result,
                     &output_blobs,
+                    &staged_output_files,
                     mapping,
                     client_env,
                     dag_store,
@@ -3516,7 +3521,9 @@ fn try_finalize_remote(
                     emit_stubs,
                     is_proc_macro_crate,
                     dag_native_libs,
-                ) {
+                );
+                drop(uds_claim_guard);
+                match mat_res {
                     Ok(out) => {
                         if let Some(t) = trace {
                             let outcome = if from_action_cache {
@@ -3559,6 +3566,7 @@ fn try_finalize_remote(
                     }
                 }
             } else {
+                drop(uds_claim_guard);
                 let mut stderr = rewrite_stderr(&result.stderr, mapping);
                 if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
                     tracing::debug!(
@@ -5828,10 +5836,34 @@ fn validate_output_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+fn copy_staged_to_dest_atomic(
+    staged_path: &Path,
+    dest: &Path,
+    is_executable: bool,
+    unlink_staged: bool,
+) -> anyhow::Result<()> {
+    let dest_parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
+    let mut src = fs::File::open(staged_path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
+    std::io::copy(&mut src, &mut tmp)?;
+    tmp.as_file().flush()?;
+    let mode = if is_executable { 0o755 } else { 0o644 };
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    tmp.persist(dest).map_err(|e| e.error)?;
+    if unlink_staged {
+        let _ = fs::remove_file(staged_path);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_remote_outputs(
     result: &ActionResult,
     output_blobs: &HashMap<String, Vec<u8>>,
+    staged_output_files: &HashMap<String, PathBuf>,
     mapping: &PathMapping,
     client_env: &HashMap<String, String>,
     dag_store: &DagStore,
@@ -5848,6 +5880,10 @@ fn materialize_remote_outputs(
             data: std::borrow::Cow<'a, [u8]>,
             is_executable: bool,
         },
+        StagedFile {
+            path: &'a Path,
+            is_executable: bool,
+        },
     }
 
     struct StagedOutput<'a> {
@@ -5858,11 +5894,14 @@ fn materialize_remote_outputs(
     }
 
     let mut staged: Vec<StagedOutput<'_>> = Vec::with_capacity(result.outputs.len());
+    let mut staged_digest_uses: HashMap<&str, usize> = HashMap::new();
 
     // Validate digests and rewrite every `.d` `# env-dep:` BEFORE persisting any file or stub.
     for output in &result.outputs {
         let rel_path = validate_output_rel_path(&output.rel_path)?;
         let kind = ArtifactKind::from_path(&rel_path);
+        let is_pipelined = pipelined_emitted
+            .is_some_and(|pm| rel_path == pm.rel_path && output.digest == pm.digest);
         let content = if emit_stubs && is_stub_eligible_output(&output.rel_path) {
             CasStore::validate_digest(&output.digest)
                 .map_err(|e| MaterializeError::Other(e.into()))?;
@@ -5878,10 +5917,7 @@ fn materialize_remote_outputs(
                 artifact_kind: StubArtifactKind::from_path(&rel_path),
                 linked_glibc,
             })
-        } else {
-            let raw = output_blobs
-                .get(&output.digest)
-                .ok_or_else(|| MaterializeError::NotFound(output.digest.clone()))?;
+        } else if let Some(raw) = output_blobs.get(&output.digest) {
             if raw.len() as u64 != output.size_bytes {
                 return Err(MaterializeError::Other(anyhow::anyhow!(
                     "output blob {} size mismatch: expected {}, got {}",
@@ -5902,6 +5938,42 @@ fn materialize_remote_outputs(
                 data,
                 is_executable: output.is_executable,
             }
+        } else if let Some(staged_path) = staged_output_files.get(&output.digest) {
+            let meta = fs::symlink_metadata(staged_path)
+                .map_err(|e| MaterializeError::Other(e.into()))?;
+            if !meta.file_type().is_file() {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "staged output {} is not a regular file",
+                    staged_path.display()
+                )));
+            }
+            if meta.len() != output.size_bytes {
+                return Err(MaterializeError::Other(anyhow::anyhow!(
+                    "staged output {} size mismatch: expected {}, got {}",
+                    output.digest,
+                    output.size_bytes,
+                    meta.len()
+                )));
+            }
+            if output.rel_path.ends_with(".d") {
+                let raw = fs::read(staged_path).map_err(|e| MaterializeError::Other(e.into()))?;
+                let rewritten = rewrite_dep_info_and_verify_env(&raw, mapping, client_env)
+                    .map_err(MaterializeError::EnvDepMismatch)?;
+                StagedContent::Real {
+                    data: std::borrow::Cow::Owned(rewritten),
+                    is_executable: output.is_executable,
+                }
+            } else {
+                if !is_pipelined {
+                    *staged_digest_uses.entry(output.digest.as_str()).or_insert(0) += 1;
+                }
+                StagedContent::StagedFile {
+                    path: staged_path.as_path(),
+                    is_executable: output.is_executable,
+                }
+            }
+        } else {
+            return Err(MaterializeError::NotFound(output.digest.clone()));
         };
         staged.push(StagedOutput {
             rel_path,
@@ -5945,6 +6017,35 @@ fn materialize_remote_outputs(
                     .map_err(|e| MaterializeError::Other(e.into()))?;
                 tmp.persist(&dest)
                     .map_err(|e| MaterializeError::Other(e.error.into()))?;
+            }
+            StagedContent::StagedFile {
+                path,
+                is_executable,
+            } => {
+                let dest_parent = dest.parent().ok_or_else(|| {
+                    anyhow::anyhow!("output path {} has no parent", dest.display())
+                })?;
+                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
+                let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
+                    anyhow::anyhow!("missing staged digest count for {}", entry.digest)
+                })?;
+                if *rem > 1 {
+                    *rem -= 1;
+                    copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
+                        .map_err(MaterializeError::Other)?;
+                } else {
+                    let mode = if *is_executable { 0o755 } else { 0o644 };
+                    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    match fs::rename(path, &dest) {
+                        Ok(()) => {}
+                        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                            copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
+                                .map_err(MaterializeError::Other)?;
+                        }
+                        Err(e) => return Err(MaterializeError::Other(e.into())),
+                    }
+                }
             }
         }
     }
@@ -6081,9 +6182,11 @@ async fn finalize_remote_success(
         output_blobs.insert(output.digest.clone(), data);
     }
 
+    let empty_staged = HashMap::new();
     materialize_remote_outputs(
         result,
         &output_blobs,
+        &empty_staged,
         mapping,
         client_env,
         dag_store,
@@ -7933,9 +8036,11 @@ mod tests {
         // 1. Env-dep mismatch must fail BEFORE writing any stub or `.d` file!
         let mut wrong_env = HashMap::new();
         wrong_env.insert("EXPECTED_FLAG".to_string(), "no".to_string());
+        let empty_staged = HashMap::new();
         let err_res = materialize_remote_outputs(
             &result,
             &output_blobs,
+            &empty_staged,
             &mapping,
             &wrong_env,
             &dag_store,
@@ -7957,6 +8062,7 @@ mod tests {
         let ok_out = materialize_remote_outputs(
             &result,
             &output_blobs,
+            &empty_staged,
             &mapping,
             &ok_env,
             &dag_store,
@@ -8243,9 +8349,11 @@ mod tests {
         // 1. emit_stubs = true (BwoB proc-macro): stub `.so` carries linked_glibc == (2, 35),
         //    DagStore records empty edges [] and `.glibc.json == (2, 35)`.
         let empty_blobs = HashMap::new();
+        let empty_staged = HashMap::new();
         let out_stub = materialize_remote_outputs(
             &result,
             &empty_blobs,
+            &empty_staged,
             &mapping,
             &HashMap::new(),
             &dag_store,
@@ -8285,6 +8393,7 @@ mod tests {
         let out_real = materialize_remote_outputs(
             &result,
             &real_blobs,
+            &empty_staged,
             &mapping2,
             &HashMap::new(),
             &dag_store2,
@@ -8351,9 +8460,11 @@ mod tests {
             native_dirs: Vec::new(),
         };
 
+        let empty_staged = HashMap::new();
         let out = materialize_remote_outputs(
             &result,
             &output_blobs,
+            &empty_staged,
             &mapping,
             &HashMap::new(),
             &dag_store,
@@ -9006,5 +9117,131 @@ mod tests {
         // Truncated/corrupt ELF bytes trigger conservative local fallback.
         let truncated_elf = make_raw_dep("libtrunc_pm.so", b"\x7fELF\x02\x01\x01\x00");
         assert!(has_non_portable_local_so_dep(&[truncated_elf]));
+    }
+
+    #[test]
+    fn materialize_remote_outputs_renames_staged_file_and_handles_duplicate_digest_modes() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+
+        let single_bytes = b"single-staged-binary".to_vec();
+        let single_digest = blake3::hash(&single_bytes).to_hex().to_string();
+        let staged_single = emit_root.join(".mr-stage-1-single");
+        fs::write(&staged_single, &single_bytes).unwrap();
+
+        let dup_bytes = b"shared-duplicate-payload".to_vec();
+        let dup_digest = blake3::hash(&dup_bytes).to_hex().to_string();
+        let staged_dup = emit_root.join(".mr-stage-1-dup");
+        fs::write(&staged_dup, &dup_bytes).unwrap();
+
+        let dep_bytes = format!(
+            "{}/emit/libfoo.rlib: {}/src/lib.rs\n# env-dep:FOO=bar\n",
+            CANONICAL_PREFIX, CANONICAL_PREFIX
+        )
+        .into_bytes();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+        let staged_dep = emit_root.join(".mr-stage-1-dep");
+        fs::write(&staged_dep, &dep_bytes).unwrap();
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "my_bin".to_string(),
+                    digest: single_digest.clone(),
+                    size_bytes: single_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "dup_exec".to_string(),
+                    digest: dup_digest.clone(),
+                    size_bytes: dup_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "dup_nonexec".to_string(),
+                    digest: dup_digest.clone(),
+                    size_bytes: dup_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "libfoo.d".to_string(),
+                    digest: dep_digest.clone(),
+                    size_bytes: dep_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+        };
+
+        let mut staged_output_files = HashMap::new();
+        staged_output_files.insert(single_digest, staged_single.clone());
+        staged_output_files.insert(dup_digest, staged_dup.clone());
+        staged_output_files.insert(dep_digest, staged_dep.clone());
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+        };
+        let mut client_env = HashMap::new();
+        client_env.insert("FOO".to_string(), "bar".to_string());
+
+        let out = materialize_remote_outputs(
+            &result,
+            &HashMap::new(),
+            &staged_output_files,
+            &mapping,
+            &client_env,
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            &[],
+        )
+        .unwrap_or_else(|_| panic!("staged materialization should succeed"));
+        assert_eq!(out.exit_code, 0);
+
+        let bin_dest = emit_root.join("my_bin");
+        assert_eq!(fs::read(&bin_dest).unwrap(), single_bytes);
+        assert_eq!(
+            fs::metadata(&bin_dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(
+            !staged_single.exists(),
+            "single-use staged file must be consumed by atomic rename"
+        );
+
+        let dup_exec_dest = emit_root.join("dup_exec");
+        let dup_nonexec_dest = emit_root.join("dup_nonexec");
+        assert_eq!(fs::read(&dup_exec_dest).unwrap(), dup_bytes);
+        assert_eq!(fs::read(&dup_nonexec_dest).unwrap(), dup_bytes);
+        assert_eq!(
+            fs::metadata(&dup_exec_dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&dup_nonexec_dest).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(
+            !staged_dup.exists(),
+            "last duplicate-digest output consumes the staged file via rename"
+        );
+
+        let dep_written = fs::read_to_string(emit_root.join("libfoo.d")).unwrap();
+        assert!(dep_written.contains(&format!("{}/libfoo.rlib", emit_root.display())));
+        assert!(dep_written.contains(&format!("{}/lib.rs", src_root.display())));
     }
 }
