@@ -2770,11 +2770,17 @@ async fn run_bitcode_sharded_attempt(
                         inline_outputs,
                         duration_ms,
                     }) => {
-                        cleanup_guard.reason = "bitcode shard0 completed";
+                        let ice_under_parallel_frontend =
+                            result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
+                        cleanup_guard.reason = if ice_under_parallel_frontend {
+                            "bitcode shard0 exited with code 101 under -Z threads"
+                        } else {
+                            "bitcode shard0 completed"
+                        };
                         broker_tasks.abort_all();
                         drop(cleanup_guard);
 
-                        if result.exit_code == 101 && shard0_parallel_frontend_threads >= 2 {
+                        if ice_under_parallel_frontend {
                             tracing::warn!(
                                 worker_id = %shard0_worker_id,
                                 threads = shard0_parallel_frontend_threads,

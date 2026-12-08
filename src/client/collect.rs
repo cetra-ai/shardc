@@ -3220,6 +3220,44 @@ exclude = ["crates"]
         )
         .expect("bundle collection should succeed");
         assert_eq!(bundled.source_bytes, expected_src_bytes);
+
+        // Standalone single-file invocation (manifest_dir == None) sets source_bytes to that file's byte length.
+        let standalone_dir = tmp.path().join("standalone");
+        fs::create_dir_all(&standalone_dir).unwrap();
+        let standalone_src = "fn main() { println!(\"standalone\"); }\n";
+        fs::write(standalone_dir.join("main.rs"), standalone_src).unwrap();
+        let standalone_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            target_dir.to_string_lossy().into_owned(),
+            "main.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(standalone_classified) = classify_rustc_args(
+            &standalone_args,
+            &standalone_dir,
+            None,
+            None,
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible for standalone");
+        };
+        for use_tree_bundles in [false, true] {
+            let standalone = collect_cargo_inputs_with_options(
+                &standalone_classified,
+                &empty_resolved_deps(),
+                None,
+                None,
+                1024 * 1024,
+                CollectOptions {
+                    use_tree_bundles,
+                    out_dir_hygiene: true,
+                },
+            )
+            .expect("standalone collection should succeed");
+            assert_eq!(standalone.source_bytes, standalone_src.len() as u64);
+        }
     }
 
     #[test]
@@ -3245,6 +3283,23 @@ exclude = ["crates"]
         assert!(detect_is_workspace_crate(Some(&ws_pkg), &empty_env));
         assert!(!detect_is_workspace_crate(Some(&reg_crate), &empty_env));
         assert!(!detect_is_workspace_crate(Some(&dot_cargo_git), &empty_env));
+
+        // HOME-only fallback branch (CARGO_HOME unset): HOME/.cargo/registry/src/... (even without
+        // .cargo-ok) and HOME/.cargo/git/checkouts/... must both return false.
+        let home_only = tmp.path().join("home-only");
+        let home_reg = home_only.join(".cargo/registry/src/index-abc/serde-1.0.0");
+        let home_git = home_only.join(".cargo/git/checkouts/tokio-abc/deadbeef");
+        fs::create_dir_all(&home_reg).unwrap();
+        fs::create_dir_all(&home_git).unwrap();
+        assert!(detect_is_workspace_crate(Some(&home_reg), &empty_env));
+        let mut env_home_only = HashMap::new();
+        env_home_only.insert(
+            "HOME".to_string(),
+            home_only.to_string_lossy().into_owned(),
+        );
+        assert!(detect_is_workspace_crate(Some(&ws_pkg), &env_home_only));
+        assert!(!detect_is_workspace_crate(Some(&home_reg), &env_home_only));
+        assert!(!detect_is_workspace_crate(Some(&home_git), &env_home_only));
 
         let mut env_cargo_home = HashMap::new();
         env_cargo_home.insert(

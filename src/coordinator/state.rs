@@ -2268,7 +2268,7 @@ fn worker_supports_parallel_frontend(
         return false;
     };
     let requires_host_abi = request_requires_host_abi(req);
-    worker.toolchains.iter().any(|tc| {
+    let matches = |tc: &&ToolchainInfo, require_host: bool| -> bool {
         toolchain_matches_spec(
             tc,
             &req.rustc_release,
@@ -2277,11 +2277,25 @@ fn worker_supports_parallel_frontend(
             &req.llvm_version,
             &req.target_triple,
             parsed_link_mode,
-            requires_host_abi,
+            require_host,
             false,
             require_bitcode_target_arch,
-        ) && tc.parallel_frontend_supported
-    })
+        )
+    };
+    // Prefer exact host_triple match when present; fall back to cross-host match when
+    // !requires_host_abi (mirroring worker::runner::find_matching_toolchain_inner).
+    worker
+        .toolchains
+        .iter()
+        .find(|tc| matches(tc, true))
+        .or_else(|| {
+            if requires_host_abi {
+                None
+            } else {
+                worker.toolchains.iter().find(|tc| matches(tc, false))
+            }
+        })
+        .is_some_and(|tc| tc.parallel_frontend_supported)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4144,5 +4158,86 @@ mod tests {
                 assert_eq!(worker_active_load(w), 0);
             }
         }
+    }
+
+    #[test]
+    fn worker_supports_parallel_frontend_prefers_exact_host_triple_over_cross_host() {
+        let base_tc = ToolchainInfo {
+            rustc_release: "1.88.0".to_string(),
+            commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            commit_date: "2025-06-23".to_string(),
+            host_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: true,
+        };
+        let exact_no_pf = ToolchainInfo {
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            parallel_frontend_supported: false,
+            ..base_tc.clone()
+        };
+        let exact_with_pf = ToolchainInfo {
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            parallel_frontend_supported: true,
+            ..base_tc.clone()
+        };
+        let cross_no_pf = ToolchainInfo {
+            parallel_frontend_supported: false,
+            ..base_tc.clone()
+        };
+
+        let make_worker = |toolchains: Vec<ToolchainInfo>| -> WorkerSessionEntry {
+            let (tx, _rx) = mpsc::channel(1);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            WorkerSessionEntry {
+                session_id: 1,
+                worker_id: "w".to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                active_jobs: HashSet::new(),
+                active_bitcode_tasks: HashSet::new(),
+                reserved_extra_slots: HashMap::new(),
+                toolchains,
+                glibc_version: None,
+                auto_install_toolchains: false,
+                last_speed_score: 1.0,
+                last_rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                cas_advertise_url: None,
+                direct_fetch_hmac_secret: None,
+                supports_conditional_overlapped_upload: false,
+                last_heartbeat: Instant::now(),
+                tx,
+                shutdown_tx: Some(sd_tx),
+            }
+        };
+
+        let req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            link_mode: crate::proto::LinkMode::None as i32,
+            ..Default::default()
+        };
+
+        // Cross-host appears first with parallel_frontend=true, exact host appears second with false:
+        // worker picks exact host, so worker_supports_parallel_frontend must return false.
+        let w_exact_false = make_worker(vec![base_tc.clone(), exact_no_pf]);
+        assert!(!worker_supports_parallel_frontend(&w_exact_false, &req, None));
+
+        // Cross-host appears first with false, exact host appears second with true -> true.
+        let w_exact_true = make_worker(vec![cross_no_pf, exact_with_pf]);
+        assert!(worker_supports_parallel_frontend(&w_exact_true, &req, None));
+
+        // Only cross-host present and !requires_host_abi -> falls back to cross-host.
+        let w_cross_only = make_worker(vec![base_tc]);
+        assert!(worker_supports_parallel_frontend(&w_cross_only, &req, None));
     }
 }

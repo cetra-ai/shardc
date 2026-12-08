@@ -4055,6 +4055,12 @@ async fn run_assigned_job(
     drop(_assemble_mb_guard);
 
     match &outcome {
+        ExecutionOutcome::Completed { result, .. } if result.exit_code == 101 => {
+            lease.release_abnormal();
+            if let Some(handle) = forwarder_task {
+                let _ = handle.await;
+            }
+        }
         ExecutionOutcome::Completed { .. }
         | ExecutionOutcome::ShardCompleted { .. }
         | ExecutionOutcome::LinkFallback { .. } => {
@@ -7452,6 +7458,232 @@ mod tests {
             initial_score.to_bits(),
             "LinkFallback must not decay worker speed_score"
         );
+    }
+
+    #[tokio::test]
+    async fn worker_run_assigned_job_ice_101_rotates_jobserver_and_preserves_pipelined_ordering() {
+        use std::io::Read as _;
+
+        struct MockIce101Executor {
+            leak_fifo_token: bool,
+            exit_code: i32,
+        }
+
+        #[async_trait::async_trait]
+        impl Executor for MockIce101Executor {
+            async fn execute(
+                &self,
+                ctx: ExecutionContext,
+                _cancel: oneshot::Receiver<()>,
+                _cas_uploader: Arc<dyn OutputUploader>,
+            ) -> ExecutionOutcome {
+                if self.leak_fifo_token {
+                    // Simulate a -Z threads helper thread acquiring a FIFO token and exiting via
+                    // std::process::exit(101) without writing the token back.
+                    let fifo_path = ctx
+                        .jobserver_fifo
+                        .as_ref()
+                        .expect("jobserver_fifo should be provided");
+                    let mut fifo = std::fs::File::open(fifo_path).expect("open jobserver FIFO");
+                    let mut buf = [0u8; 1];
+                    fifo.read_exact(&mut buf)
+                        .expect("read one token from jobserver FIFO");
+                }
+                if let Some(tx) = &ctx.pipelined_tx {
+                    let _ = tx
+                        .send(PipelinedMetadataEmit {
+                            metadata: crate::proto::OutputFile {
+                                rel_path: "libfoo.rmeta".to_string(),
+                                digest: "a".repeat(64),
+                                size_bytes: 4,
+                                is_executable: false,
+                            },
+                            json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}\n".to_vec(),
+                            inline_blob: None,
+                        })
+                        .await;
+                }
+                ExecutionOutcome::Completed {
+                    result: crate::proto::ActionResult {
+                        exit_code: self.exit_code,
+                        stdout: Vec::new(),
+                        stderr: b"ICE".to_vec(),
+                        outputs: Vec::new(),
+                        linked_glibc: None,
+                    },
+                    inline_outputs: Vec::new(),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox_mgr = Arc::new(
+            SandboxManager::new(
+                dir.path().join("cas"),
+                dir.path().join("work"),
+                10 * 1024 * 1024,
+                true,
+            )
+            .unwrap(),
+        );
+        let jobserver = EpochJobserver::new(dir.path().join("jobserver"), 2).unwrap();
+        assert_eq!(jobserver.current_epoch_id(), 0);
+
+        let tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.88.0".to_string(),
+                commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+                commit_date: "2025-06-23".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.5".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: true,
+            },
+            rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+        let toolchains = Arc::new(RwLock::new(vec![tc]));
+
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(lazy_ch)));
+        let speed_score = Arc::new(AtomicU64::new(5.0f64.to_bits()));
+        let active_jobs = Arc::new(AtomicU32::new(0));
+        let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+        let semaphore = Arc::new(Semaphore::new(2));
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("job-ice-101".to_string(), cancel_tx);
+
+        let req = ExecuteRequest {
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "6b00bc3880198600130e1cf62b8f8a93494488cc".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.5".to_string(),
+            link_mode: LinkMode::None as i32,
+            parallel_frontend_threads: 2,
+            ..Default::default()
+        };
+
+        run_assigned_job(
+            "job-ice-101".to_string(),
+            req.clone(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            cancel_rx,
+            Arc::clone(&cas_pool),
+            Arc::clone(&sandbox_mgr),
+            Arc::clone(&toolchains),
+            Arc::clone(&semaphore),
+            jobserver.clone(),
+            Arc::clone(&active_jobs),
+            Arc::clone(&active_cancels),
+            Arc::new(MockIce101Executor {
+                leak_fifo_token: true,
+                exit_code: 101,
+            }),
+            out_tx.clone(),
+            Duration::from_secs(10),
+            Arc::clone(&speed_score),
+            5.0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        .await;
+
+        // Pipelined metadata forwarder must have been awaited before JobCompleted.
+        let first = out_rx.recv().await.expect("expected JobPipelinedMetadata");
+        assert!(matches!(
+            first.msg,
+            Some(worker_to_coordinator::Msg::JobPipelinedMetadata(ref pm)) if pm.job_id == "job-ice-101"
+        ));
+        let second = out_rx.recv().await.expect("expected JobCompleted");
+        match second.msg {
+            Some(worker_to_coordinator::Msg::JobCompleted(jc)) => {
+                assert_eq!(jc.job_id, "job-ice-101");
+                assert_eq!(jc.result.unwrap().exit_code, 101);
+            }
+            other => panic!("expected JobCompleted, got {other:?}"),
+        }
+
+        // Abnormal release rotated the jobserver epoch and reclaimed the leaked FIFO token.
+        assert_eq!(jobserver.current_epoch_id(), 1);
+        assert_eq!(jobserver.free_slots_estimate(), 2);
+        let l1 = jobserver
+            .try_acquire(0)
+            .unwrap()
+            .expect("first reclaimed token should be acquirable");
+        let l2 = jobserver
+            .try_acquire(0)
+            .unwrap()
+            .expect("second reclaimed token should be acquirable");
+        assert!(jobserver.try_acquire(0).unwrap().is_none());
+        l1.release_normal();
+        l2.release_normal();
+
+        // Non-ICE compile error (exit_code == 1) releases normally without rotating epoch.
+        let (cancel_tx2, cancel_rx2) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert("job-err-1".to_string(), cancel_tx2);
+        run_assigned_job(
+            "job-err-1".to_string(),
+            req,
+            true,
+            None,
+            None,
+            None,
+            None,
+            cancel_rx2,
+            cas_pool,
+            sandbox_mgr,
+            toolchains,
+            semaphore,
+            jobserver.clone(),
+            active_jobs,
+            active_cancels,
+            Arc::new(MockIce101Executor {
+                leak_fifo_token: false,
+                exit_code: 1,
+            }),
+            out_tx,
+            Duration::from_secs(10),
+            speed_score,
+            5.0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        .await;
+        let msg = out_rx.recv().await.expect("expected JobCompleted");
+        assert!(matches!(
+            msg.msg,
+            Some(worker_to_coordinator::Msg::JobCompleted(ref jc))
+                if jc.job_id == "job-err-1" && jc.result.as_ref().unwrap().exit_code == 1
+        ));
+        assert_eq!(jobserver.current_epoch_id(), 1);
+        assert_eq!(jobserver.free_slots_estimate(), 2);
     }
 
     #[tokio::test]
