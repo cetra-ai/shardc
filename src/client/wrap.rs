@@ -1633,7 +1633,9 @@ async fn run_wrap_traced(
         )
     });
 
-    let allow_cgu_sharding = !is_remote_link
+    let allow_cgu_sharding = (!is_remote_link
+        || (selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
+            && !classified.is_proc_macro_crate))
         && should_allow_cgu_sharding(config.client.cgu_sharding, classified.is_metadata_only);
 
     let rustup_toolchain_hint = client_env
@@ -5334,6 +5336,10 @@ async fn try_remote_execute(
             None
         };
         if selected == LinkMode::ClientVirtualSysroot {
+            if !is_proc_macro_crate {
+                req.allow_cgu_sharding =
+                    should_allow_cgu_sharding(config.client.cgu_sharding, false);
+            }
             if let Some(bundle) = initial_sysroot_bundle {
                 upsert_sysroot_manifest_entry(&mut req.input_manifest, bundle.digest.clone());
                 blobs.insert(bundle.digest.clone(), bundle.bytes);

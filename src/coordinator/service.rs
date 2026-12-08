@@ -2719,8 +2719,12 @@ async fn run_bitcode_sharded_attempt(
                             (Vec::new(), HashMap::new())
                         };
 
-                        let _output_pins = match verify_and_pin_outputs(&state.cas, &result.outputs)
-                        {
+                        let allow_live = should_allow_overlapped_upload(req);
+                        let _output_pins = match verify_and_pin_outputs_or_live(
+                            state,
+                            &result.outputs,
+                            allow_live,
+                        ) {
                             Ok(pins) => pins,
                             Err(err) => {
                                 tracing::warn!(worker_id = %shard0_worker_id, error = %err, "bitcode shard0 job outputs missing from CAS");
@@ -2784,10 +2788,26 @@ async fn run_bitcode_sharded_attempt(
                         .await;
                         return ShardedAttemptOutcome::Done;
                     }
+                    Some(JobEvent::LinkFallback {
+                        reason,
+                        missing_native_libs,
+                    }) => {
+                        cleanup_guard.reason = "bitcode shard0 link fallback";
+                        broker_tasks.abort_all();
+                        drop(cleanup_guard);
+                        let _ = send_execute_event(
+                            tx,
+                            execute_event::Event::LinkFallback(LinkFallbackEvent {
+                                reason,
+                                missing_native_libs,
+                            }),
+                        )
+                        .await;
+                        return ShardedAttemptOutcome::Done;
+                    }
                     other => {
                         let reason = match other {
                             Some(JobEvent::Failed(reason)) => reason,
-                            Some(JobEvent::LinkFallback { reason, .. }) => reason,
                             Some(ev) => format!(
                                 "unexpected event from bitcode shard0 worker {shard0_worker_id}: {ev:?}"
                             ),
@@ -3437,7 +3457,11 @@ async fn run_execute_task(
                 AssignDecision::NoEligibleWorker {
                     auto_install_targets,
                 } => {
-                    drop(waiter);
+                    waiter = None;
+                    if attempted_sharded && exclude_worker_id.is_some() {
+                        exclude_worker_id = None;
+                        continue;
+                    }
                     if attempt == 0 && !auto_install_targets.is_empty() {
                         let install_msg = CoordinatorToWorker {
                             msg: Some(coordinator_to_worker::Msg::InstallToolchain(
@@ -10809,5 +10833,389 @@ mod tests {
             hit_event.direct_blob_hints.is_empty(),
             "Action Cache hit must never emit direct_blob_hints"
         );
+    }
+
+    async fn connect_mock_bitcode_virtual_sysroot_worker(
+        ch: Channel,
+        worker_id: &str,
+        speed_score: f64,
+        supports_tree_bundles: bool,
+        toolchains: Vec<ToolchainInfo>,
+        glibc_version: Option<GlibcVersion>,
+    ) -> (
+        mpsc::Sender<WorkerToCoordinator>,
+        tonic::Streaming<CoordinatorToWorker>,
+    ) {
+        let mut client = worker_client(ch);
+        let (tx, rx) = mpsc::channel(32);
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: worker_id.to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains,
+                glibc_version,
+                auto_install_toolchains: false,
+                speed_score,
+                rtt_ms: 0.0,
+                supports_tree_bundles,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        let mut resp_stream = client
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        match resp_stream.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::Registered(reg)) => {
+                assert_eq!(reg.worker_id, worker_id);
+            }
+            other => panic!("expected WorkerRegistered, got {other:?}"),
+        }
+        (tx, resp_stream)
+    }
+
+    fn sample_virtual_sysroot_bitcode_fixture(
+        coord: &TestCoordinator,
+    ) -> (ToolchainInfo, ToolchainInfo, ExecuteRequest) {
+        let sysroot_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"MRTB0001-sysroot", Duration::from_secs(60))
+            .unwrap();
+        let commit = "4d91de4e48198da2e33413efdcd9cd2cc0c46688".to_string();
+        let llvm_ver = "21.1".to_string();
+        let s0_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: true,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+        };
+        let arm_tc = ToolchainInfo {
+            rustc_release: "1.99.0".to_string(),
+            commit_hash: commit.clone(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: llvm_ver.clone(),
+            target_triples: vec!["aarch64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
+        };
+        let glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 39,
+        });
+        let mut req = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: sysroot_digest,
+                symlink_target: String::new(),
+            }],
+            glibc,
+        );
+        req.rustc_release = "1.99.0".to_string();
+        req.rustc_commit_hash = commit;
+        req.llvm_version = llvm_ver;
+        req.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        req.no_cache = true;
+        req.allow_cgu_sharding = true;
+        req.estimated_duration_ms = 5000;
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/main.rs".to_string(),
+        ];
+        (s0_tc, arm_tc, req)
+    }
+
+    #[tokio::test]
+    async fn coordinator_bitcode_sharding_forwards_link_fallback_directly_to_client() {
+        use crate::proto::BitcodeCguEmit;
+        use crate::worker::bitcode::compress_bitcode_inline;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let (s0_tc, arm_tc, req) = sample_virtual_sysroot_bitcode_fixture(&coord);
+        let backup_tc = ToolchainInfo {
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            ..s0_tc.clone()
+        };
+        let glibc = req.client_glibc;
+
+        let (x86_tx, mut x86_rx) = connect_mock_bitcode_virtual_sysroot_worker(
+            coord.channel.clone(),
+            "w-x86-s0",
+            20.0,
+            true,
+            vec![s0_tc],
+            glibc,
+        )
+        .await;
+        let (_backup_tx, mut backup_rx) = connect_mock_bitcode_virtual_sysroot_worker(
+            coord.channel.clone(),
+            "w-x86-backup",
+            10.0,
+            true,
+            vec![backup_tc],
+            glibc,
+        )
+        .await;
+        let (_arm_tx, mut arm_rx) = connect_mock_bitcode_virtual_sysroot_worker(
+            coord.channel.clone(),
+            "w-arm",
+            15.0,
+            false,
+            vec![arm_tc],
+            None,
+        )
+        .await;
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let accepted = tokio::time::timeout(Duration::from_secs(2), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(accepted.is_sharded);
+        let parent_job_id = match accepted.event {
+            Some(execute_event::Event::AcceptedJobId(id)) => id,
+            other => panic!("expected AcceptedJobId, got {other:?}"),
+        };
+
+        let assign = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on Shard 0, got {other:?}"),
+        };
+        assert_eq!(assign.job_id, parent_job_id);
+        assert!(assign.bitcode_shard_spec.is_some());
+
+        // Emit one active bitcode CGU task so we verify LinkFallback cancels it.
+        let bc0 = b"BC\xc0\xde-cgu0-bitcode".to_vec();
+        let bc0_digest = blake3::hash(&bc0).to_hex().to_string();
+        let bc0_zstd = compress_bitcode_inline(&bc0).unwrap().unwrap();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguEmit(BitcodeCguEmit {
+                    parent_job_id: parent_job_id.clone(),
+                    cgu_id: "cgu.0".to_string(),
+                    bc_digest: bc0_digest,
+                    bc_raw_size: bc0.len() as u64,
+                    bc_zstd_inline: bc0_zstd,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let task0 = match tokio::time::timeout(Duration::from_secs(2), arm_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguTask(t)) => t,
+            other => panic!("expected BitcodeCguTask on w-arm, got {other:?}"),
+        };
+
+        // Shard 0 reports genuine linker LinkFallback while task0 is in-flight.
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobLinkFallback(
+                    JobLinkFallback {
+                        job_id: parent_job_id,
+                        reason: "lld missing native library: libfoo.so.1".to_string(),
+                        missing_native_libs: vec!["libfoo.so.1".to_string()],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let cancel_cgu = match tokio::time::timeout(Duration::from_secs(2), arm_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::CancelJob(c)) => c,
+            other => panic!("expected CancelJob on bitcode CGU worker, got {other:?}"),
+        };
+        assert_eq!(cancel_cgu.job_id, task0.task_id);
+
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::LinkFallback(fb) => {
+                assert_eq!(fb.reason, "lld missing native library: libfoo.so.1");
+                assert_eq!(fb.missing_native_libs, vec!["libfoo.so.1".to_string()]);
+            }
+            other => panic!("expected LinkFallback terminal event, got {other:?}"),
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), backup_rx.message())
+                .await
+                .is_err(),
+            "backup worker must receive 0 AssignJobs after LinkFallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_bitcode_sharding_sole_worker_failure_retries_unsharded_on_same_worker() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let (s0_tc, arm_tc, req) = sample_virtual_sysroot_bitcode_fixture(&coord);
+        let glibc = req.client_glibc;
+
+        let (x86_tx, mut x86_rx) = connect_mock_bitcode_virtual_sysroot_worker(
+            coord.channel.clone(),
+            "w-x86-sole",
+            20.0,
+            true,
+            vec![s0_tc],
+            glibc,
+        )
+        .await;
+        let (_arm_tx, _arm_rx) = connect_mock_bitcode_virtual_sysroot_worker(
+            coord.channel.clone(),
+            "w-arm",
+            15.0,
+            false,
+            vec![arm_tc],
+            None,
+        )
+        .await;
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let accepted1 = tokio::time::timeout(Duration::from_secs(2), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(accepted1.is_sharded);
+        let parent_job_id = match accepted1.event {
+            Some(execute_event::Event::AcceptedJobId(id)) => id,
+            other => panic!("expected AcceptedJobId, got {other:?}"),
+        };
+
+        let assign1 = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected first AssignJob on Shard 0, got {other:?}"),
+        };
+        assert_eq!(assign1.job_id, parent_job_id);
+        assert!(assign1.bitcode_shard_spec.is_some());
+
+        // Fail Shard 0 with a bitcode infrastructure error -> JobEvent::Failed.
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobError(JobExecutionError {
+                    job_id: parent_job_id,
+                    reason: "bitcode lld swap failed".to_string(),
+                })),
+            })
+            .await
+            .unwrap();
+
+        // Since w-x86-sole is the sole eligible ClientVirtualSysroot worker, coordinator must
+        // clear exclude_worker_id and retry unsharded on w-x86-sole rather than failing.
+        let accepted2 = tokio::time::timeout(Duration::from_secs(2), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!accepted2.is_sharded);
+        let retry_job_id = match accepted2.event {
+            Some(execute_event::Event::AcceptedJobId(id)) => id,
+            other => panic!("expected second AcceptedJobId, got {other:?}"),
+        };
+
+        let assign2 = match tokio::time::timeout(Duration::from_secs(2), x86_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected unsharded retry AssignJob on w-x86-sole, got {other:?}"),
+        };
+        assert_eq!(assign2.job_id, retry_job_id);
+        assert!(assign2.bitcode_shard_spec.is_none());
+        assert!(assign2.shard_spec.is_none());
+
+        let bin_bytes = b"\x7fELF-linked-binary".to_vec();
+        let bin_digest = blake3::hash(&bin_bytes).to_hex().to_string();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: retry_job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_digest.clone(),
+                            size_bytes: bin_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
+                    duration_ms: 25,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let completed = tokio::time::timeout(Duration::from_secs(2), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!completed.was_sharded);
+        match completed.event {
+            Some(execute_event::Event::Completed(ar)) => assert_eq!(ar.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert!(stream.message().await.unwrap().is_none());
     }
 }

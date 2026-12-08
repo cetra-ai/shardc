@@ -402,8 +402,10 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
         explicit_codegen_units: None,
     };
 
+    let link_mode_ok = req.link_mode == crate::proto::LinkMode::None as i32
+        || req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32;
     if !req.allow_cgu_sharding
-        || req.link_mode != crate::proto::LinkMode::None as i32
+        || !link_mode_ok
         || !req.target_triple.contains("-linux-")
         || req.rustc_commit_hash.is_empty()
         || req.rustc_commit_hash == "unknown"
@@ -412,6 +414,8 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
     {
         return ineligible();
     }
+    let is_client_virtual_sysroot =
+        req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32;
 
     let mut opt_level = "0".to_string();
     let mut explicit_lto: Option<String> = None;
@@ -594,8 +598,17 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
     }
 
     let opt_level_ok = matches!(opt_level.as_str(), "1" | "2" | "3" | "s" | "z");
-    let crate_type_ok = !crate_types.is_empty()
-        && crate_types.iter().all(|ct| ct == "lib" || ct == "rlib");
+    let crate_type_ok = if is_client_virtual_sysroot {
+        !args_are_proc_macro(&req.normalized_args)
+            && ((!is_test
+                && (crate_types.is_empty()
+                    || (crate_types.len() == 1 && crate_types[0] == "bin")))
+                || (is_test && crate_types.iter().all(|ct| ct == "bin")))
+    } else {
+        !is_test
+            && !crate_types.is_empty()
+            && crate_types.iter().all(|ct| ct == "lib" || ct == "rlib")
+    };
     let emit_ok = emit_kinds.is_empty()
         || (emit_kinds.iter().any(|e| e == "link")
             && !emit_kinds.iter().any(|e| {
@@ -610,8 +623,7 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
         return ineligible();
     };
 
-    if is_test
-        || !opt_level_ok
+    if !opt_level_ok
         || !crate_type_ok
         || !emit_ok
         || has_save_temps
@@ -633,13 +645,20 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
             target_features: target_feature_parts.join(","),
             reloc_model,
             code_model,
-            embed_bitcode,
+            embed_bitcode: if is_client_virtual_sysroot {
+                false
+            } else {
+                embed_bitcode
+            },
         },
         explicit_codegen_units,
     }
 }
 
 pub fn compute_bitcode_sharded_action_key(req: &ExecuteRequest) -> Option<String> {
+    if req.link_mode != crate::proto::LinkMode::None as i32 {
+        return None;
+    }
     let analysis = analyze_bitcode_sharding(req);
     if !analysis.eligible {
         return None;
@@ -1455,6 +1474,98 @@ mod tests {
         assert_ne!(bc_key, primary_key);
         assert_ne!(bc_key, m5a2_key);
         assert_eq!(compute_bitcode_sharded_action_key(&opt0), None);
+    }
+
+    #[test]
+    fn bitcode_sharding_analysis_client_virtual_sysroot_bin_and_test() {
+        let mut base = sample_request();
+        base.allow_cgu_sharding = true;
+        base.rustc_release = "1.99.1".to_string();
+        base.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+
+        // Eligible: explicit --crate-type bin with opt-level=2 -> embed_bitcode=false, no action key.
+        let mut explicit_bin = base.clone();
+        explicit_bin.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/main.rs".to_string(),
+        ];
+        let a_bin = analyze_bitcode_sharding(&explicit_bin);
+        assert!(a_bin.eligible);
+        assert!(!a_bin.codegen_spec.embed_bitcode);
+        assert_eq!(a_bin.codegen_spec.opt_level, "2");
+        assert_eq!(compute_bitcode_sharded_action_key(&explicit_bin), None);
+
+        // Eligible: implicit empty crate-types (defaults to bin) with opt-level=2.
+        let mut implicit_bin = base.clone();
+        implicit_bin.normalized_args = vec![
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/main.rs".to_string(),
+        ];
+        let a_imp = analyze_bitcode_sharding(&implicit_bin);
+        assert!(a_imp.eligible);
+        assert!(!a_imp.codegen_spec.embed_bitcode);
+        assert_eq!(compute_bitcode_sharded_action_key(&implicit_bin), None);
+
+        // Eligible: --test (both with explicit --crate-type bin and implicit empty crate-types).
+        let mut test_explicit = explicit_bin.clone();
+        test_explicit.normalized_args.push("--test".to_string());
+        let a_test_exp = analyze_bitcode_sharding(&test_explicit);
+        assert!(a_test_exp.eligible);
+        assert!(!a_test_exp.codegen_spec.embed_bitcode);
+        assert_eq!(compute_bitcode_sharded_action_key(&test_explicit), None);
+
+        let mut test_implicit = implicit_bin.clone();
+        test_implicit.normalized_args.push("--test".to_string());
+        let a_test_imp = analyze_bitcode_sharding(&test_implicit);
+        assert!(a_test_imp.eligible);
+        assert!(!a_test_imp.codegen_spec.embed_bitcode);
+        assert_eq!(compute_bitcode_sharded_action_key(&test_implicit), None);
+
+        // Rejects proc-macro under ClientVirtualSysroot.
+        let mut proc_macro = base.clone();
+        proc_macro.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        assert!(!analyze_bitcode_sharding(&proc_macro).eligible);
+
+        // Rejects WorkerNativeLibc even for valid bin args.
+        let mut native_libc = explicit_bin.clone();
+        native_libc.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+        assert!(!analyze_bitcode_sharding(&native_libc).eligible);
+
+        // Rejects -C lto=thin, -C lto=fat, -C codegen-units=1, -C opt-level=0.
+        for bad_flag in [
+            "-C lto=thin",
+            "-C lto=fat",
+            "-C codegen-units=1",
+            "-C opt-level=0",
+        ] {
+            let mut req = explicit_bin.clone();
+            for part in bad_flag.split_whitespace() {
+                req.normalized_args.push(part.to_string());
+            }
+            assert!(
+                !analyze_bitcode_sharding(&req).eligible,
+                "expected {bad_flag} to be rejected"
+            );
+        }
+
+        // Rejects LinkMode::None for --test and bin.
+        let mut none_bin = explicit_bin.clone();
+        none_bin.link_mode = crate::proto::LinkMode::None as i32;
+        assert!(!analyze_bitcode_sharding(&none_bin).eligible);
+
+        let mut none_test = test_explicit.clone();
+        none_test.link_mode = crate::proto::LinkMode::None as i32;
+        assert!(!analyze_bitcode_sharding(&none_test).eligible);
     }
 
     #[test]
