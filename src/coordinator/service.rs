@@ -40,7 +40,8 @@ use crate::proto::{
     HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
     LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
-    PipelinedMetadataEvent, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
+    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, ShardCguArtifact, ShardObjectsEvent,
     ShardRole, ShardSpec, ShardsAccepted, UploadBlobLiveAck, UploadBlobLiveStage,
     UploadBlobResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
@@ -1781,6 +1782,13 @@ impl ExecutionService for ExecutionServiceImpl {
                 inline_blobs: Vec::new(),
             })),
         }
+    }
+
+    async fn prepare_action(
+        &self,
+        _request: Request<PrepareActionRequest>,
+    ) -> Result<Response<PrepareActionResponse>, Status> {
+        Err(Status::unimplemented("PrepareAction not implemented"))
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;
@@ -4615,6 +4623,7 @@ mod tests {
         let mut dl_empty = client
             .download_blob(DownloadBlobRequest {
                 digest: EMPTY_BLAKE3_HEX.to_string(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -4630,6 +4639,7 @@ mod tests {
         let mut dl_multi = client
             .download_blob(DownloadBlobRequest {
                 digest: multi_digest.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -4645,6 +4655,7 @@ mod tests {
         let err_missing = client
             .download_blob(DownloadBlobRequest {
                 digest: "f".repeat(64),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap_err();
@@ -4653,6 +4664,7 @@ mod tests {
         let err_invalid_dl = client
             .download_blob(DownloadBlobRequest {
                 digest: "bad".to_string(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap_err();
@@ -5721,7 +5733,10 @@ mod tests {
         assert_eq!(coord.state.hot_cache.stats().entries, 1);
 
         let mut dl1 = cas
-            .download_blob(DownloadBlobRequest { digest: d1.clone() })
+            .download_blob(DownloadBlobRequest {
+                digest: d1.clone(),
+                preferred_zstd_level: 0,
+            })
             .await
             .unwrap()
             .into_inner();
@@ -5745,7 +5760,10 @@ mod tests {
             .unwrap();
         // Download da to populate hot_cache on miss.
         let mut dl_a = cas
-            .download_blob(DownloadBlobRequest { digest: da.clone() })
+            .download_blob(DownloadBlobRequest {
+                digest: da.clone(),
+                preferred_zstd_level: 0,
+            })
             .await
             .unwrap()
             .into_inner();
@@ -5765,7 +5783,10 @@ mod tests {
         // without incrementing hot_cache hits.
         let hits_before_evicted = coord.state.hot_cache.stats().hits;
         let err = cas
-            .download_blob(DownloadBlobRequest { digest: da.clone() })
+            .download_blob(DownloadBlobRequest {
+                digest: da.clone(),
+                preferred_zstd_level: 0,
+            })
             .await
             .unwrap_err();
         assert_eq!(err.code(), Code::NotFound);
@@ -7692,6 +7713,7 @@ mod tests {
         let mut empty_dl = client
             .batch_download_blobs(BatchDownloadBlobsRequest {
                 digests: Vec::new(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -7737,6 +7759,7 @@ mod tests {
                     EMPTY_BLAKE3_HEX.to_string(),
                     small_digest.clone(),
                 ],
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -7772,6 +7795,7 @@ mod tests {
         let mut dl_stream = client
             .batch_download_blobs(BatchDownloadBlobsRequest {
                 digests: vec![d1.clone(), missing.clone(), d2.clone()],
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -7786,6 +7810,7 @@ mod tests {
         let err = client
             .batch_download_blobs(BatchDownloadBlobsRequest {
                 digests: vec![d1, "bad-digest".to_string()],
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap_err();
@@ -9794,6 +9819,7 @@ mod tests {
         let mut dl1 = cas
             .download_blob(DownloadBlobRequest {
                 digest: small_digest.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -9813,6 +9839,7 @@ mod tests {
         let mut dl2 = cas
             .download_blob(DownloadBlobRequest {
                 digest: small_digest.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -9831,6 +9858,7 @@ mod tests {
         let mut dl_large = cas
             .download_blob(DownloadBlobRequest {
                 digest: large_digest.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -9849,6 +9877,7 @@ mod tests {
         let mut batch_stream = cas
             .batch_download_blobs(BatchDownloadBlobsRequest {
                 digests: vec![large_digest.clone()],
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -9912,6 +9941,7 @@ mod tests {
         let mut dl_a = cas
             .download_blob(DownloadBlobRequest {
                 digest: digest_a.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -9999,6 +10029,7 @@ mod tests {
         let mut dl_b1 = cas
             .download_blob(DownloadBlobRequest {
                 digest: digest_b1.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -10132,6 +10163,7 @@ mod tests {
         let mut dl_c = cas
             .download_blob(DownloadBlobRequest {
                 digest: digest_c.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -10201,6 +10233,7 @@ mod tests {
         let mut dl_z1 = cas
             .download_blob(DownloadBlobRequest {
                 digest: EMPTY_BLAKE3_HEX.to_string(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -10257,6 +10290,7 @@ mod tests {
         let mut dl_z2 = cas_z2
             .download_blob(DownloadBlobRequest {
                 digest: EMPTY_BLAKE3_HEX.to_string(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()
@@ -10306,6 +10340,7 @@ mod tests {
         let mut dl_shadow = cas
             .download_blob(DownloadBlobRequest {
                 digest: cas_digest.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()

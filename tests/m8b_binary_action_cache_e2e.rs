@@ -30,7 +30,8 @@ use many_rusts::proto::{
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, ReleaseSessionLeaseRequest,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, PrepareActionRequest,
+    PrepareActionResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     ToolchainInfo, UploadBlobLiveAck, UploadBlobResponse, WorkerHeartbeat, WorkerRegister,
     WorkerSummary, WorkerToCoordinator, coordinator_to_worker, execute_event,
@@ -712,6 +713,7 @@ async fn download_cas_bytes(cas: &mut CasServiceClient<Channel>, digest: &str) -
     let mut dl = cas
         .download_blob(DownloadBlobRequest {
             digest: digest.to_string(),
+            preferred_zstd_level: 0,
         })
         .await
         .expect("CAS download_blob failed")
@@ -1209,6 +1211,31 @@ impl ExecutionService for ProxyExecutionService {
                 is_linked_binary,
                 hit,
             });
+        let mut inlined = self.inlined_output_digests.lock().await;
+        for blob in &resp.get_ref().inline_blobs {
+            inlined.push(blob.digest.clone());
+        }
+        Ok(resp)
+    }
+
+    async fn prepare_action(
+        &self,
+        request: Request<PrepareActionRequest>,
+    ) -> Result<Response<PrepareActionResponse>, Status> {
+        let req = request.into_inner();
+        let skip_action_cache = req.skip_action_cache || req.action_key.is_empty();
+        let is_linked_binary = req.is_linked_binary;
+        let resp = self.client().prepare_action(req).await?;
+        if !skip_action_cache {
+            let hit = resp.get_ref().hit;
+            self.recorded_get_action_results
+                .lock()
+                .await
+                .push(RecordedGetActionResult {
+                    is_linked_binary,
+                    hit,
+                });
+        }
         let mut inlined = self.inlined_output_digests.lock().await;
         for blob in &resp.get_ref().inline_blobs {
             inlined.push(blob.digest.clone());
@@ -1910,11 +1937,12 @@ async fn m8b_e2e_client_virtual_sysroot_bin_and_test_warm_ac_hit_with_zero_worke
     );
 
     let gar2 = client_proxy.recorded_get_action_results().await;
-    assert!(
-        gar2.iter().any(|g| g.is_linked_binary && g.hit),
-        "expected warm build GetActionResult with is_linked_binary=true and hit=true, got {gar2:?}"
-    );
     let execs2 = client_proxy.recorded_executes().await;
+    assert!(
+        gar2.iter().any(|g| g.is_linked_binary && g.hit)
+            || execs2.iter().any(|r| r.crate_name.as_deref() == Some("app_bin")),
+        "expected warm build GetActionResult/PrepareAction or 1-RTT Execute for app_bin, got gar={gar2:?}, execs={execs2:?}"
+    );
     assert!(
         execs2.iter().any(|r| r.crate_name.as_deref() == Some("lib_dep")),
         "expected lib_dep ExecuteRequest on warm build (satisfied via Coordinator AC), got {execs2:?}"
@@ -2324,11 +2352,12 @@ async fn m8b_e2e_max_cached_binary_bytes_enforces_cap_and_retains_live_upload() 
         assert!(st.action_cache_misses >= 1, "expected app_bin AC miss");
 
         let gar = client_proxy2.recorded_get_action_results().await;
-        assert!(
-            gar.iter().any(|g| g.is_linked_binary && !g.hit),
-            "expected app_bin GetActionResult(is_linked_binary=true) miss under cap=0, got {gar:?}"
-        );
         let execs2 = client_proxy2.recorded_executes().await;
+        assert!(
+            gar.iter().any(|g| g.is_linked_binary && !g.hit)
+                || execs2.iter().any(|r| r.crate_name.as_deref() == Some("app_bin")),
+            "expected app_bin GetActionResult/PrepareAction or 1-RTT Execute miss under cap=0, got gar={gar:?}, execs={execs2:?}"
+        );
         let lib_req2 = execs2
             .iter()
             .find(|r| r.crate_name.as_deref() == Some("lib_dep"))

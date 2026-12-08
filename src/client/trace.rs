@@ -7,6 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RemoteTraceStats {
+    pub ac_lookup_ms: u64,
     pub find_missing_ms: u64,
     pub upload_ms: u64,
     pub queue_wait_ms: u64,
@@ -23,6 +24,7 @@ pub struct RemoteTraceStats {
 impl RemoteTraceStats {
     /// Accumulates counters from a subsequent attempt (e.g. reactive sysroot or tree-bundle retry).
     pub fn merge_from(&mut self, other: &Self) {
+        self.ac_lookup_ms = self.ac_lookup_ms.saturating_add(other.ac_lookup_ms);
         self.find_missing_ms = self.find_missing_ms.saturating_add(other.find_missing_ms);
         self.upload_ms = self.upload_ms.saturating_add(other.upload_ms);
         self.queue_wait_ms = self.queue_wait_ms.saturating_add(other.queue_wait_ms);
@@ -65,6 +67,8 @@ pub struct TraceRecord {
     pub exit_code: i32,
     pub classify_ms: u64,
     pub collect_ms: u64,
+    #[serde(default)]
+    pub ac_lookup_ms: u64,
     pub find_missing_ms: u64,
     pub upload_ms: u64,
     pub queue_wait_ms: u64,
@@ -254,6 +258,7 @@ impl TraceSession {
                 exit_code: 0,
                 classify_ms: 0,
                 collect_ms: 0,
+                ac_lookup_ms: 0,
                 find_missing_ms: 0,
                 upload_ms: 0,
                 queue_wait_ms: 0,
@@ -309,6 +314,10 @@ impl TraceSession {
     }
 
     pub fn merge_remote_stats(&mut self, stats: &RemoteTraceStats) {
+        self.record.ac_lookup_ms = self
+            .record
+            .ac_lookup_ms
+            .saturating_add(stats.ac_lookup_ms);
         self.record.find_missing_ms = self
             .record
             .find_missing_ms
@@ -514,6 +523,7 @@ mod tests {
                         exit_code: 0,
                         classify_ms: 1,
                         collect_ms: 2,
+                        ac_lookup_ms: 1,
                         find_missing_ms: 3,
                         upload_ms: 4,
                         queue_wait_ms: 5,
@@ -558,6 +568,7 @@ mod tests {
         assert_eq!(empty, RemoteTraceStats::default());
 
         let mut acc = RemoteTraceStats {
+            ac_lookup_ms: 5,
             find_missing_ms: 10,
             upload_ms: 20,
             queue_wait_ms: 30,
@@ -571,6 +582,7 @@ mod tests {
             was_sharded: false,
         };
         let next = RemoteTraceStats {
+            ac_lookup_ms: 2,
             find_missing_ms: 1,
             upload_ms: 2,
             queue_wait_ms: 3,
@@ -587,6 +599,7 @@ mod tests {
         assert_eq!(
             acc,
             RemoteTraceStats {
+                ac_lookup_ms: 7,
                 find_missing_ms: 11,
                 upload_ms: 22,
                 queue_wait_ms: 33,
@@ -600,5 +613,30 @@ mod tests {
                 was_sharded: true,
             }
         );
+    }
+
+    #[test]
+    fn trace_record_deserializes_legacy_json_without_ac_lookup_ms() {
+        let legacy_json = r#"{"crate_name":"legacy","crate_type":"lib","opt_level":"2","target_triple":"x86_64-unknown-linux-gnu","is_build_script":false,"is_proc_macro":false,"pid":1,"start_unix_ms":1700000000000,"total_ms":42,"exit_code":0,"classify_ms":1,"collect_ms":2,"find_missing_ms":3,"upload_ms":4,"queue_wait_ms":5,"remote_exec_ms":20,"download_ms":7,"local_exec_ms":0,"bytes_uploaded":1024,"bytes_downloaded":2048,"bwob_bytes_avoided":0,"input_files":10,"output_files":2,"outcome":"remote_miss","fallback_reason":null,"cgu_sharded":false,"from_action_cache":false,"link_mode":null}"#;
+        let rec: TraceRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(rec.ac_lookup_ms, 0);
+        assert_eq!(rec.find_missing_ms, 3);
+    }
+
+    #[test]
+    fn trace_session_merges_ac_lookup_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let mut session = TraceSession::start(path, &vec_args(&["--crate-name", "demo"]));
+        session.merge_remote_stats(&RemoteTraceStats {
+            ac_lookup_ms: 42,
+            find_missing_ms: 15,
+            ..Default::default()
+        });
+        session.set_outcome("remote_miss", None);
+        let record = session.into_record(0);
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains("\"ac_lookup_ms\":42"), "json={json}");
+        assert!(json.contains("\"find_missing_ms\":15"), "json={json}");
     }
 }

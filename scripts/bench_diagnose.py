@@ -30,6 +30,7 @@ TRACE_RECORD_FIELDS: tuple[str, ...] = (
     "exit_code",
     "classify_ms",
     "collect_ms",
+    "ac_lookup_ms",
     "find_missing_ms",
     "upload_ms",
     "queue_wait_ms",
@@ -51,6 +52,7 @@ TRACE_RECORD_FIELDS: tuple[str, ...] = (
 PHASE_FIELDS: tuple[str, ...] = (
     "classify_ms",
     "collect_ms",
+    "ac_lookup_ms",
     "find_missing_ms",
     "upload_ms",
     "queue_wait_ms",
@@ -796,6 +798,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
             "exit_code": 0,
             "classify_ms": 2,
             "collect_ms": 8,
+            "ac_lookup_ms": 0,
             "find_missing_ms": 5,
             "upload_ms": 10,
             "queue_wait_ms": 15,
@@ -816,10 +819,51 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
         rec.update(overrides)
         return rec
 
-    def test_trace_record_schema_has_exact_28_fields(self) -> None:
-        self.assertEqual(len(TRACE_RECORD_FIELDS), 28)
+    def test_trace_record_schema_has_exact_29_fields(self) -> None:
+        self.assertEqual(len(TRACE_RECORD_FIELDS), 29)
         rec = self._make_record()
         self.assertEqual(tuple(rec.keys()), TRACE_RECORD_FIELDS)
+
+    def test_ac_lookup_ms_budget_and_legacy_trace_compat(self) -> None:
+        rec_new = self._make_record(
+            crate_name="warm_hit",
+            total_ms=100,
+            classify_ms=2,
+            collect_ms=8,
+            ac_lookup_ms=25,
+            find_missing_ms=0,
+            upload_ms=0,
+            queue_wait_ms=0,
+            remote_exec_ms=0,
+            download_ms=15,
+            outcome="remote_hit",
+            from_action_cache=True,
+        )
+        rec_legacy = self._make_record(
+            crate_name="legacy_rec",
+            total_ms=100,
+            classify_ms=2,
+            collect_ms=8,
+            find_missing_ms=10,
+            upload_ms=10,
+            queue_wait_ms=10,
+            remote_exec_ms=40,
+            download_ms=10,
+        )
+        rec_legacy.pop("ac_lookup_ms")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = Path(tmp) / "trace.jsonl"
+            with open(trace_path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec_new) + "\n")
+                fh.write(json.dumps(rec_legacy) + "\n")
+            parsed, malformed = parse_trace_jsonl(trace_path)
+            self.assertEqual(malformed, 0)
+            self.assertEqual(len(parsed), 2)
+            report = build_diagnostic_report(parsed, title="AC Lookup Test")
+            self.assertIn("| `ac_lookup_ms` | 0.025 | 25 |", report)
+            # other_ms: (100 - (2+8+25+15)) + (100 - (2+8+0+10+10+10+40+10)) = 50 + 10 = 60 ms
+            self.assertIn("| `other_ms` | 0.060 | 60 |", report)
 
     def test_trace_parsing_summary_phase_budget_and_top15(self) -> None:
         base_t = 1_700_000_000_000

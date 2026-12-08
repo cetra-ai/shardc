@@ -4932,7 +4932,10 @@ async fn run_batch_download_or_fallback(
     let digests: Vec<String> = batch.iter().map(|t| t.digest.clone()).collect();
     let mut client = pool.next_client();
     let mut stream = match client
-        .batch_download_blobs(BatchDownloadBlobsRequest { digests })
+        .batch_download_blobs(BatchDownloadBlobsRequest {
+            digests,
+            preferred_zstd_level: 0,
+        })
         .await
     {
         Ok(resp) => resp.into_inner(),
@@ -5352,6 +5355,7 @@ async fn download_tree_blob_single(
     let mut stream = cas_client
         .download_blob(DownloadBlobRequest {
             digest: digest.to_string(),
+            preferred_zstd_level: 0,
         })
         .await?
         .into_inner();
@@ -5496,6 +5500,7 @@ async fn download_blob_into_cas(
     let mut stream = cas_client
         .download_blob(DownloadBlobRequest {
             digest: key.digest.clone(),
+            preferred_zstd_level: 0,
         })
         .await?
         .into_inner();
@@ -8829,6 +8834,7 @@ mod tests {
             let tok = mint_direct_fetch_token(&secret_bytes, &worker_id, &non_exec_digest, future_exp);
             let mut req = tonic::Request::new(DownloadBlobRequest {
                 digest: non_exec_digest.clone(),
+                preferred_zstd_level: 0,
             });
             req.metadata_mut().insert(
                 "authorization",
@@ -8852,6 +8858,7 @@ mod tests {
             let tok = mint_direct_fetch_token(&secret_bytes, &worker_id, digest, future_exp);
             let mut req = tonic::Request::new(DownloadBlobRequest {
                 digest: digest.clone(),
+                preferred_zstd_level: 0,
             });
             req.metadata_mut().insert(
                 "authorization",
@@ -8870,6 +8877,7 @@ mod tests {
         // 4. Missing, malformed, expired, wrong-digest, and wrong-worker tokens fail with Code::Unauthenticated.
         let missing_req = tonic::Request::new(DownloadBlobRequest {
             digest: non_exec_digest.clone(),
+            preferred_zstd_level: 0,
         });
         assert_eq!(
             client.download_blob(missing_req).await.unwrap_err().code(),
@@ -8878,6 +8886,7 @@ mod tests {
 
         let mut bad_scheme_req = tonic::Request::new(DownloadBlobRequest {
             digest: non_exec_digest.clone(),
+            preferred_zstd_level: 0,
         });
         bad_scheme_req
             .metadata_mut()
@@ -8891,6 +8900,7 @@ mod tests {
             mint_direct_fetch_token(&secret_bytes, &worker_id, &non_exec_digest, now.saturating_sub(10));
         let mut expired_req = tonic::Request::new(DownloadBlobRequest {
             digest: non_exec_digest.clone(),
+            preferred_zstd_level: 0,
         });
         expired_req.metadata_mut().insert(
             "authorization",
@@ -8905,6 +8915,7 @@ mod tests {
             mint_direct_fetch_token(&secret_bytes, &worker_id, &exec_digest, future_exp);
         let mut wrong_digest_req = tonic::Request::new(DownloadBlobRequest {
             digest: non_exec_digest.clone(),
+            preferred_zstd_level: 0,
         });
         wrong_digest_req.metadata_mut().insert(
             "authorization",
@@ -8923,6 +8934,7 @@ mod tests {
             mint_direct_fetch_token(&secret_bytes, "other-worker", &non_exec_digest, future_exp);
         let mut wrong_worker_req = tonic::Request::new(DownloadBlobRequest {
             digest: non_exec_digest.clone(),
+            preferred_zstd_level: 0,
         });
         wrong_worker_req.metadata_mut().insert(
             "authorization",
@@ -8942,6 +8954,7 @@ mod tests {
             mint_direct_fetch_token(&secret_bytes, &worker_id, "not-a-digest", future_exp);
         let mut bad_digest_req = tonic::Request::new(DownloadBlobRequest {
             digest: "not-a-digest".to_string(),
+            preferred_zstd_level: 0,
         });
         bad_digest_req.metadata_mut().insert(
             "authorization",
@@ -8961,6 +8974,7 @@ mod tests {
             mint_direct_fetch_token(&secret_bytes, &worker_id, &missing_digest, future_exp);
         let mut not_found_req = tonic::Request::new(DownloadBlobRequest {
             digest: missing_digest,
+            preferred_zstd_level: 0,
         });
         not_found_req.metadata_mut().insert(
             "authorization",
@@ -9016,6 +9030,7 @@ mod tests {
             client
                 .batch_download_blobs(BatchDownloadBlobsRequest {
                     digests: vec![non_exec_digest.clone()],
+                    preferred_zstd_level: 0,
                 })
                 .await
                 .unwrap_err()
@@ -9050,6 +9065,7 @@ mod tests {
             mint_direct_fetch_token(&secret_bytes, &worker_id, &non_exec_digest, future_exp);
         let mut post_drop_req = tonic::Request::new(DownloadBlobRequest {
             digest: non_exec_digest,
+            preferred_zstd_level: 0,
         });
         post_drop_req.metadata_mut().insert(
             "authorization",

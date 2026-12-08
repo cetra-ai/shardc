@@ -47,6 +47,8 @@ pub struct ClientConfig {
     pub direct_fetch_connect_timeout_ms: u64,
     pub cache_linked_binaries: bool,
     pub parallel_frontend_threads: u32,
+    pub wan_rtt_threshold_ms: u64,
+    pub wan_zstd_level: u32,
 }
 
 impl Default for ClientConfig {
@@ -78,6 +80,8 @@ impl Default for ClientConfig {
                 crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
             cache_linked_binaries: true,
             parallel_frontend_threads: 0,
+            wan_rtt_threshold_ms: 10,
+            wan_zstd_level: 5,
         }
     }
 }
@@ -170,7 +174,7 @@ impl Default for WorkerConfig {
             work_dir: None,
             cas_max_bytes: 20 * 1024 * 1024 * 1024,
             max_concurrent_jobs: default_worker_max_concurrent_jobs(),
-            job_timeout_secs: 300,
+            job_timeout_secs: 600,
             allow_root: false,
             auto_install_toolchains: false,
             enable_cgu_sharding: true,
@@ -403,6 +407,14 @@ impl Config {
             config.client.parallel_frontend_threads =
                 parse_env_int("MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS") {
+            config.client.wan_rtt_threshold_ms =
+                parse_env_int("MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL") {
+            config.client.wan_zstd_level =
+                parse_env_int("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL", &val)?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
         }
@@ -457,6 +469,11 @@ impl Config {
             is_valid_parallel_frontend_threads(config.coordinator.parallel_frontend_threads),
             "coordinator.parallel_frontend_threads must be 0 or in 2..={MAX_PARALLEL_FRONTEND_THREADS}, got {}",
             config.coordinator.parallel_frontend_threads
+        );
+        anyhow::ensure!(
+            config.client.wan_zstd_level <= 9,
+            "client.wan_zstd_level must be in 0..=9, got {}",
+            config.client.wan_zstd_level
         );
         if let Some(listen) = &config.worker.cas_listen {
             listen.parse::<std::net::SocketAddr>().with_context(|| {
@@ -684,6 +701,9 @@ mod tests {
         );
         assert_eq!(cfg.coordinator.parallel_frontend_threads, 0);
         assert_eq!(cfg.client.parallel_frontend_threads, 0);
+        assert_eq!(cfg.client.wan_rtt_threshold_ms, 10);
+        assert_eq!(cfg.client.wan_zstd_level, 5);
+        assert_eq!(cfg.worker.job_timeout_secs, 600);
         assert_eq!(cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
         assert_eq!(
             cfg.worker.max_concurrent_jobs,
@@ -1873,5 +1893,31 @@ max_cached_binary_bytes = 67108864
             32_768
         );
         assert_eq!(env_cfg.coordinator.cold_shard_min_registry_source_bytes, 0);
+    }
+
+    #[test]
+    fn client_wan_zstd_env_overrides_and_validation() {
+        let cfg = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS" => Some("0".to_string()),
+            "MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL" => Some("6".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.client.wan_rtt_threshold_ms, 0);
+        assert_eq!(cfg.client.wan_zstd_level, 6);
+
+        let disabled = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(disabled.client.wan_zstd_level, 0);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL" => Some("10".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("client.wan_zstd_level"));
     }
 }

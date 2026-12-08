@@ -25,7 +25,8 @@ use many_rusts::proto::{
     ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent, ExecuteRequest,
     ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
     GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest, GlibcVersion,
-    JobLinkFallback, LinkMode, MAX_GRPC_MESSAGE_BYTES, ReleaseSessionLeaseRequest,
+    JobLinkFallback, LinkMode, MAX_GRPC_MESSAGE_BYTES, PrepareActionRequest,
+    PrepareActionResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     UploadBlobResponse, WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
 };
@@ -688,6 +689,18 @@ impl ExecutionService for ProxyExecutionService {
             .client()
             .get_action_result(request.into_inner())
             .await?;
+        let mut inlined = self.inlined_output_digests.lock().await;
+        for blob in &resp.get_ref().inline_blobs {
+            inlined.push(blob.digest.clone());
+        }
+        Ok(resp)
+    }
+
+    async fn prepare_action(
+        &self,
+        request: Request<PrepareActionRequest>,
+    ) -> Result<Response<PrepareActionResponse>, Status> {
+        let resp = self.client().prepare_action(request.into_inner()).await?;
         let mut inlined = self.inlined_output_digests.lock().await;
         for blob in &resp.get_ref().inline_blobs {
             inlined.push(blob.digest.clone());

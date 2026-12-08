@@ -5739,6 +5739,7 @@ async fn download_verified_blob(
     let mut stream = match client
         .download_blob(DownloadBlobRequest {
             digest: digest.to_string(),
+            preferred_zstd_level: 0,
         })
         .await
     {
@@ -7729,6 +7730,15 @@ mod tests {
                     result: None,
                     inline_blobs: Vec::new(),
                 }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PrepareAction not implemented",
+                ))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<

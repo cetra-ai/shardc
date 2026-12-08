@@ -118,6 +118,9 @@ message UploadBlobLiveAck {
 
 message DownloadBlobRequest {
   string digest = 1;
+  // Optional preferred zstd compression level for WAN downloads.
+  // 0 = server default (adaptive_zstd_level); 1..=9 = requested level.
+  uint32 preferred_zstd_level = 2;
 }
 
 message BatchUploadBlobsResponse {
@@ -126,6 +129,9 @@ message BatchUploadBlobsResponse {
 
 message BatchDownloadBlobsRequest {
   repeated string digests = 1;
+  // Optional preferred zstd compression level for WAN downloads.
+  // 0 = server default (adaptive_zstd_level); 1..=9 = requested level.
+  uint32 preferred_zstd_level = 2;
 }
 
 message BatchDownloadBlobEvent {
@@ -208,6 +214,30 @@ message GetActionResultResponse {
   bool hit = 1;
   optional ActionResult result = 2;
   repeated InlineBlob inline_blobs = 3;
+}
+
+message PrepareActionRequest {
+  // When true (or action_key is empty), skip Action Cache lookup and run only
+  // FindMissingBlobs + crates.io prefetch + input session pinning.
+  bool skip_action_cache = 1;
+  string action_key = 2;
+  optional string secondary_action_key = 3;
+  bool omit_output_blobs = 4;
+  string session_id = 5;
+  optional GlibcVersion max_worker_glibc = 6;
+  optional string bitcode_action_key = 7;
+  bool is_linked_binary = 8;
+  repeated string digests = 9;
+  repeated CratesIoHint crates_io_hints = 10;
+}
+
+message PrepareActionResponse {
+  bool hit = 1;
+  optional ActionResult result = 2;
+  repeated InlineBlob inline_blobs = 3;
+  repeated string missing_digests = 4;
+  uint64 ac_lookup_ms = 5;
+  uint64 find_missing_ms = 6;
 }
 
 message ExecuteRequest {
@@ -323,6 +353,7 @@ message ExecuteShardsEvent {
 service ExecutionService {
   rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
   rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
+  rpc PrepareAction(PrepareActionRequest) returns (PrepareActionResponse);
   rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
   rpc ExecuteShards(ExecuteShardsRequest) returns (stream ExecuteShardsEvent);
 }

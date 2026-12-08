@@ -25,7 +25,8 @@ use many_rusts::proto::{
     BlobChunk, ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest,
     ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
     GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, ReleaseSessionLeaseRequest,
+    MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, PrepareActionRequest,
+    PrepareActionResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     UploadBlobResponse, execute_event,
 };
@@ -1054,6 +1055,15 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                 result: None,
                 inline_blobs: Vec::new(),
             }))
+        }
+
+        async fn prepare_action(
+            &self,
+            _request: tonic::Request<PrepareActionRequest>,
+        ) -> Result<tonic::Response<PrepareActionResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "PrepareAction not implemented",
+            ))
         }
 
         type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;

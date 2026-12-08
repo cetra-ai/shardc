@@ -23,7 +23,8 @@ use many_rusts::proto::{
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, InputFile, InputKind, JobCompleted,
-    LinkMode, MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, ReleaseSessionLeaseRequest,
+    LinkMode, MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, PrepareActionRequest,
+    PrepareActionResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     ToolchainInfo, UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, WorkerRegister,
     WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
@@ -624,6 +625,13 @@ impl ExecutionService for ProxyExecutionService {
         self.client()
             .get_action_result(request.into_inner())
             .await
+    }
+
+    async fn prepare_action(
+        &self,
+        request: Request<PrepareActionRequest>,
+    ) -> Result<Response<PrepareActionResponse>, Status> {
+        self.client().prepare_action(request.into_inner()).await
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;

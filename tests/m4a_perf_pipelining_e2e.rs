@@ -728,6 +728,7 @@ async fn e2e_m4a_inline_small_blobs_and_hot_cache_hit() {
         let mut dl = cas
             .download_blob(DownloadBlobRequest {
                 digest: large_digest.clone(),
+                preferred_zstd_level: 0,
             })
             .await
             .unwrap()

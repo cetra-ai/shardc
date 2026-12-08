@@ -28,7 +28,8 @@ use many_rusts::proto::{
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, InputKind, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    MAX_GRPC_MESSAGE_BYTES, PrepareActionRequest, PrepareActionResponse,
+    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, ToolchainInfo, UploadBlobLiveAck,
     UploadBlobResponse, WorkerHeartbeat, WorkerRegister, WorkerSummary, WorkerToCoordinator,
     coordinator_to_worker, execute_event, worker_to_coordinator,
@@ -643,6 +644,7 @@ async fn download_cas_bytes(cas: &mut CasServiceClient<Channel>, digest: &str) -
     let mut dl = cas
         .download_blob(DownloadBlobRequest {
             digest: digest.to_string(),
+            preferred_zstd_level: 0,
         })
         .await
         .expect("CAS download_blob failed")
@@ -1132,6 +1134,18 @@ impl ExecutionService for ProxyExecutionService {
             .client()
             .get_action_result(request.into_inner())
             .await?;
+        let mut inlined = self.inlined_output_digests.lock().await;
+        for blob in &resp.get_ref().inline_blobs {
+            inlined.push(blob.digest.clone());
+        }
+        Ok(resp)
+    }
+
+    async fn prepare_action(
+        &self,
+        request: Request<PrepareActionRequest>,
+    ) -> Result<Response<PrepareActionResponse>, Status> {
+        let resp = self.client().prepare_action(request.into_inner()).await?;
         let mut inlined = self.inlined_output_digests.lock().await;
         for blob in &resp.get_ref().inline_blobs {
             inlined.push(blob.digest.clone());

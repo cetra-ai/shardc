@@ -753,6 +753,7 @@ async fn download_cas_bytes(cas: &mut CasServiceClient<Channel>, digest: &str) -
     let mut dl = cas
         .download_blob(DownloadBlobRequest {
             digest: digest.to_string(),
+            preferred_zstd_level: 0,
         })
         .await
         .expect("CAS download_blob failed")

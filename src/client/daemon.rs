@@ -5500,6 +5500,7 @@ async fn open_download_blob_stream(
 
     let mut req = tonic::Request::new(DownloadBlobRequest {
         digest: digest.to_string(),
+        preferred_zstd_level: 0,
     });
     if let Some(tok) = bearer_token {
         let val = tonic::metadata::MetadataValue::try_from(format!("Bearer {tok}")).map_err(
@@ -6196,7 +6197,10 @@ async fn hydrate_targets_via_cas(
     if !use_fallback {
         let mut client = cas_pool.next_client();
         match client
-            .batch_download_blobs(BatchDownloadBlobsRequest { digests })
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests,
+                preferred_zstd_level: 0,
+            })
             .await
         {
             Ok(resp) => {
@@ -8969,6 +8973,13 @@ esac
             }))
         }
 
+        async fn prepare_action(
+            &self,
+            _request: tonic::Request<crate::proto::PrepareActionRequest>,
+        ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+        }
+
         type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
             Result<crate::proto::ExecuteEvent, tonic::Status>,
         >;
@@ -9468,6 +9479,13 @@ esac
                 _request: tonic::Request<GetActionResultRequest>,
             ) -> Result<tonic::Response<crate::proto::GetActionResultResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
@@ -10740,6 +10758,13 @@ esac
                 }))
             }
 
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -10924,6 +10949,13 @@ esac
                 _request: tonic::Request<GetActionResultRequest>,
             ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream =
@@ -11152,6 +11184,13 @@ esac
                     result: None,
                     inline_blobs: Vec::new(),
                 }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream =
@@ -11505,6 +11544,13 @@ esac
                     result: None,
                     inline_blobs: Vec::new(),
                 }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream =
@@ -12347,6 +12393,13 @@ esac
                 }))
             }
 
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -12688,6 +12741,13 @@ esac
                 }))
             }
 
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -12888,6 +12948,13 @@ esac
                     result: None,
                     inline_blobs: Vec::new(),
                 }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream =
@@ -13120,6 +13187,13 @@ esac
                         inline_blobs: Vec::new(),
                     }))
                 }
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream =
@@ -13620,6 +13694,13 @@ esac
                 Err(tonic::Status::unimplemented("unused"))
             }
 
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -13935,6 +14016,13 @@ esac
                     result: None,
                     inline_blobs: Vec::new(),
                 }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream =
@@ -14356,6 +14444,13 @@ esac
                 }))
             }
 
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
             async fn execute(
                 &self,
@@ -14630,6 +14725,12 @@ esac
                     result: None,
                     inline_blobs: Vec::new(),
                 }))
+            }
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
             async fn execute(
@@ -15028,6 +15129,13 @@ esac
                 _req: tonic::Request<GetActionResultRequest>,
             ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
         }
 
@@ -15435,6 +15543,13 @@ esac
                         }))
                     }
                 }
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
@@ -16425,6 +16540,13 @@ esac
                 }))
             }
 
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -17103,6 +17225,13 @@ esac
                 }))
             }
 
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
             async fn execute(
@@ -17542,6 +17671,13 @@ esac
                     result: None,
                     inline_blobs: Vec::new(),
                 }))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<crate::proto::PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<

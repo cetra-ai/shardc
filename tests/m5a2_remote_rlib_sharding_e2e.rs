@@ -830,6 +830,7 @@ async fn fetch_output_bytes(
     let mut dl = cas
         .download_blob(DownloadBlobRequest {
             digest: output.digest.clone(),
+            preferred_zstd_level: 0,
         })
         .await
         .expect("CAS download_blob failed")

@@ -840,6 +840,7 @@ async fn download_blob_full(cas: &mut CasServiceClient<Channel>, digest: &str) -
     let mut stream = cas
         .download_blob(DownloadBlobRequest {
             digest: digest.to_string(),
+            preferred_zstd_level: 0,
         })
         .await
         .unwrap()
@@ -949,6 +950,7 @@ async fn m7c2_e2e_overlapped_uncached_upload_streams_cut_through_to_client_befor
     let mut dl_stream = cas
         .download_blob(DownloadBlobRequest {
             digest: rlib_out.digest.clone(),
+            preferred_zstd_level: 0,
         })
         .await
         .unwrap()
@@ -1073,6 +1075,7 @@ async fn m7c2_e2e_slow_reader_ring_overflow_fails_over_to_disk_and_committed_cas
     let mut dl_stream = cas
         .download_blob(DownloadBlobRequest {
             digest: digest.clone(),
+            preferred_zstd_level: 0,
         })
         .await
         .unwrap()
