@@ -46,6 +46,7 @@ use crate::client::sysroot::{
     AugmentedSysrootRequest, BaseSysrootCacheData, ElfStubCache, ExternalLibKind,
     ExternalLibRequest, build_augmented_sysroot, build_client_base_sysroot_with_data,
 };
+use crate::client::trace::TraceSession;
 use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
@@ -205,6 +206,68 @@ pub fn is_fast_probe(args: &[String]) -> bool {
     false
 }
 
+fn start_trace_session(config: &Config, args: &[String]) -> Option<TraceSession> {
+    config
+        .client
+        .trace_file
+        .as_ref()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| TraceSession::start(p.clone(), args))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_local_early_traced(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    daemon: Option<&DaemonClient>,
+    outcome: &str,
+    reason: &str,
+) -> anyhow::Result<WrapOutput> {
+    let mut trace = start_trace_session(config, args);
+    let dag_store = DagStore::new(config.client_dag_dir());
+    let exec_started = trace.is_some().then(Instant::now);
+    match run_local_with_dag(
+        config,
+        rustc_path,
+        args,
+        cwd,
+        client_env,
+        true,
+        true,
+        &dag_store,
+        None,
+        daemon,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(out) => {
+            if let Some(mut t) = trace.take() {
+                if let Some(started) = exec_started {
+                    t.add_local_exec_ms(started.elapsed().as_millis() as u64);
+                }
+                t.set_outcome(outcome, Some(reason.to_string()));
+                t.finish_and_write(out.exit_code);
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            if let Some(mut t) = trace.take() {
+                if let Some(started) = exec_started {
+                    t.add_local_exec_ms(started.elapsed().as_millis() as u64);
+                }
+                t.set_outcome("error", Some(err.to_string()));
+                t.finish_and_write(1);
+            }
+            Err(err)
+        }
+    }
+}
+
 pub async fn run_wrap(
     config: &Config,
     rustc_path: &Path,
@@ -218,42 +281,28 @@ pub async fn run_wrap(
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     let out = if config.client.disable || is_fast_probe(args) {
-        let dag_store = DagStore::new(config.client_dag_dir());
-        run_local_with_dag(
-            config,
-            rustc_path,
-            args,
-            cwd,
-            &client_env,
-            true,
-            true,
-            &dag_store,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?
+        let (outcome, reason) = if config.client.disable {
+            ("disabled", "disabled")
+        } else {
+            ("local_only", "fast_probe")
+        };
+        run_local_early_traced(config, rustc_path, args, cwd, &client_env, None, outcome, reason)
+            .await?
     } else {
         let daemon = DaemonClient::connect_or_spawn(config).await.ok();
         if has_non_utf8_critical_env {
             tracing::debug!(
                 "non-UTF-8 CARGO_MANIFEST_DIR, OUT_DIR, or CARGO_TARGET_DIR; forcing local rustc"
             );
-            let dag_store = DagStore::new(config.client_dag_dir());
-            run_local_with_dag(
+            run_local_early_traced(
                 config,
                 rustc_path,
                 args,
                 cwd,
                 &client_env,
-                true,
-                true,
-                &dag_store,
-                None,
                 daemon.as_ref(),
-                None,
-                None,
+                "local_only",
+                "non_utf8_critical_env",
             )
             .await?
         } else {
@@ -645,6 +694,53 @@ fn upsert_sysroot_manifest_entry(input_manifest: &mut Vec<InputFile>, digest: St
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_local_fallback_traced(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    dag_store: &DagStore,
+    dag_ctx: Option<&DagLocalContext>,
+    daemon: Option<&DaemonClient>,
+    suppress_emitted_metadata_path: Option<&str>,
+    crate_time_key: Option<&str>,
+    trace: Option<&mut TraceSession>,
+) -> anyhow::Result<WrapOutput> {
+    let exec_started = trace.is_some().then(Instant::now);
+    let res = run_local_with_dag(
+        config,
+        rustc_path,
+        args,
+        cwd,
+        client_env,
+        inherit_os_env,
+        stream_stdio,
+        dag_store,
+        dag_ctx,
+        daemon,
+        suppress_emitted_metadata_path,
+        crate_time_key,
+    )
+    .await;
+    if let Some(t) = trace {
+        if let Some(started) = exec_started {
+            t.add_local_exec_ms(started.elapsed().as_millis() as u64);
+        }
+        if t.outcome() != "local_only" {
+            let reason = t
+                .fallback_reason()
+                .unwrap_or("local_fallback")
+                .to_string();
+            t.set_fallback(reason);
+        }
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_shardable_or_local_fallback(
     shardable_fallback: Option<ClassifiedLocalLink>,
     fallback_dag_ctx: DagLocalContext,
@@ -661,6 +757,7 @@ async fn run_shardable_or_local_fallback(
     out_dir_env: Option<&Path>,
     suppress_emitted_metadata_path: Option<&str>,
     fallback_crate_time_key: Option<&str>,
+    mut trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
         && !fallback_dag_ctx.is_proc_macro_crate
@@ -687,7 +784,7 @@ async fn run_shardable_or_local_fallback(
                 glibc,
             ),
             Ok((None, _)) => {
-                return run_local_with_dag(
+                return run_local_fallback_traced(
                     config,
                     rustc_path,
                     args,
@@ -700,6 +797,7 @@ async fn run_shardable_or_local_fallback(
                     daemon,
                     suppress_emitted_metadata_path,
                     fallback_crate_time_key,
+                    trace,
                 )
                 .await;
             }
@@ -708,7 +806,7 @@ async fn run_shardable_or_local_fallback(
                     error = %err,
                     "daemon ProbeDriver failed for ShardableLocalLink; falling back locally"
                 );
-                return run_local_with_dag(
+                return run_local_fallback_traced(
                     config,
                     rustc_path,
                     args,
@@ -721,10 +819,15 @@ async fn run_shardable_or_local_fallback(
                     daemon,
                     suppress_emitted_metadata_path,
                     fallback_crate_time_key,
+                    trace,
                 )
                 .await;
             }
         };
+
+        if let Some(t) = trace.as_deref_mut() {
+            t.set_target_triple_if_missing(&toolchain.host_triple);
+        }
 
         let target_triple = local_link
             .remote_shard
@@ -765,6 +868,7 @@ async fn run_shardable_or_local_fallback(
                 out_dir_env.map(Path::to_path_buf),
                 local_crate_time_key.as_deref(),
                 local_link,
+                trace.as_deref_mut(),
             )
             .await
             {
@@ -779,7 +883,7 @@ async fn run_shardable_or_local_fallback(
             }
         }
 
-        return run_local_with_dag(
+        return run_local_fallback_traced(
             config,
             rustc_path,
             args,
@@ -794,11 +898,12 @@ async fn run_shardable_or_local_fallback(
             local_crate_time_key
                 .as_deref()
                 .or(fallback_crate_time_key),
+            trace,
         )
         .await;
     }
 
-    run_local_with_dag(
+    run_local_fallback_traced(
         config,
         rustc_path,
         args,
@@ -811,6 +916,7 @@ async fn run_shardable_or_local_fallback(
         daemon,
         suppress_emitted_metadata_path,
         fallback_crate_time_key,
+        trace,
     )
     .await
 }
@@ -826,10 +932,60 @@ async fn run_wrap_inner(
     stream_stdio: bool,
     daemon: Option<&DaemonClient>,
 ) -> anyhow::Result<WrapOutput> {
+    let mut trace = start_trace_session(config, args);
+    let res = run_wrap_traced(
+        config,
+        rustc_path,
+        args,
+        cwd,
+        client_env,
+        inherit_os_env,
+        stream_stdio,
+        daemon,
+        &mut trace,
+    )
+    .await;
+    match res {
+        Ok(out) => {
+            if let Some(t) = trace.take() {
+                t.finish_and_write(out.exit_code);
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            if let Some(mut t) = trace.take() {
+                t.set_outcome("error", Some(err.to_string()));
+                t.finish_and_write(1);
+            }
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_wrap_traced(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    daemon: Option<&DaemonClient>,
+    trace: &mut Option<TraceSession>,
+) -> anyhow::Result<WrapOutput> {
     let dag_store = DagStore::new(config.client_dag_dir());
 
     if config.client.disable || is_fast_probe(args) {
-        return run_local_with_dag(
+        if let Some(t) = trace.as_mut() {
+            if config.client.disable {
+                t.set_outcome("disabled", Some("disabled".to_string()));
+            } else {
+                t.set_outcome("local_only", Some("fast_probe".to_string()));
+            }
+        }
+        let exec_started = trace.is_some().then(Instant::now);
+        let res = run_local_with_dag(
             config,
             rustc_path,
             args,
@@ -844,6 +1000,10 @@ async fn run_wrap_inner(
             None,
         )
         .await;
+        if let (Some(t), Some(started)) = (trace.as_mut(), exec_started) {
+            t.add_local_exec_ms(started.elapsed().as_millis() as u64);
+        }
+        return res;
     }
 
     let manifest_dir_norm = client_env
@@ -865,14 +1025,20 @@ async fn run_wrap_inner(
 
     let bwob_enabled = config.resolved_bwob(false);
 
-    let (classified, shardable_fallback, fallback_dag_ctx, is_remote_link) = match classify_rustc_args(
+    let classify_started = trace.is_some().then(Instant::now);
+    let classification = classify_rustc_args(
         args,
         cwd,
         manifest_dir,
         out_dir_env,
         cargo_target_dir_env,
         &config.client.exclude_crates,
-    ) {
+    );
+    if let (Some(t), Some(started)) = (trace.as_mut(), classify_started) {
+        t.set_classify_ms(started.elapsed().as_millis() as u64);
+    }
+
+    let (classified, shardable_fallback, fallback_dag_ctx, is_remote_link) = match classification {
         Classification::RemoteEligible(c) => {
             let dag_ctx = dag_context_from_classified(&c);
             (c, None, dag_ctx, false)
@@ -888,6 +1054,9 @@ async fn run_wrap_inner(
                 RemoteLinkKind::None => false,
             };
             if !want_remote_link {
+                if let Some(t) = trace.as_mut() {
+                    t.set_outcome("local_only", Some("remote_link_disabled".to_string()));
+                }
                 return run_shardable_or_local_fallback(
                     shardable_fallback,
                     dag_ctx,
@@ -904,6 +1073,7 @@ async fn run_wrap_inner(
                     out_dir_env,
                     None,
                     None,
+                    trace.as_mut(),
                 )
                 .await;
             }
@@ -911,6 +1081,9 @@ async fn run_wrap_inner(
         }
         Classification::ShardableLocalLink(local_link) => {
             let fallback_dag_ctx = local_link.dag_ctx.clone();
+            if let Some(t) = trace.as_mut() {
+                t.set_outcome("local_only", Some("shardable_local_link".to_string()));
+            }
             return run_shardable_or_local_fallback(
                 Some(local_link),
                 fallback_dag_ctx,
@@ -927,11 +1100,15 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 None,
+                trace.as_mut(),
             )
             .await;
         }
         Classification::LocalOnly { reason, dag_ctx } => {
             tracing::debug!(reason, "rustc invocation classified as local-only");
+            if let Some(t) = trace.as_mut() {
+                t.set_outcome("local_only", Some(reason.to_string()));
+            }
             return run_shardable_or_local_fallback(
                 None,
                 dag_ctx,
@@ -948,6 +1125,7 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 None,
+                trace.as_mut(),
             )
             .await;
         }
@@ -967,6 +1145,9 @@ async fn run_wrap_inner(
                 Some(glibc),
             ),
             Ok((None, _)) => {
+                if let Some(t) = trace.as_mut() {
+                    t.set_fallback("probe_driver_unsupported");
+                }
                 return run_shardable_or_local_fallback(
                     shardable_fallback,
                     fallback_dag_ctx,
@@ -983,6 +1164,7 @@ async fn run_wrap_inner(
                     out_dir_env,
                     None,
                     None,
+                    trace.as_mut(),
                 )
                 .await;
             }
@@ -991,6 +1173,9 @@ async fn run_wrap_inner(
                 let Some(tc) =
                     verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
                 else {
+                    if let Some(t) = trace.as_mut() {
+                        t.set_fallback("probe_driver_failed");
+                    }
                     return run_shardable_or_local_fallback(
                         shardable_fallback,
                         fallback_dag_ctx,
@@ -1007,6 +1192,7 @@ async fn run_wrap_inner(
                         out_dir_env,
                         None,
                         None,
+                        trace.as_mut(),
                     )
                     .await;
                 };
@@ -1016,6 +1202,9 @@ async fn run_wrap_inner(
     } else {
         let Some(tc) = verify_driver_and_probe(rustc_path, cwd, client_env, inherit_os_env).await
         else {
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback("probe_driver_failed");
+            }
             return run_shardable_or_local_fallback(
                 shardable_fallback,
                 fallback_dag_ctx,
@@ -1032,11 +1221,16 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 None,
+                trace.as_mut(),
             )
             .await;
         };
         (tc, None)
     };
+
+    if let Some(t) = trace.as_mut() {
+        t.set_target_triple_if_missing(&toolchain.host_triple);
+    }
 
     let target_triple = classified
         .target_triple
@@ -1053,6 +1247,9 @@ async fn run_wrap_inner(
             is_metadata_only = classified.is_metadata_only,
             "split-debuginfo mode unsupported for remote target; falling back locally"
         );
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("unsupported_split_debuginfo");
+        }
         return run_shardable_or_local_fallback(
             shardable_fallback,
             fallback_dag_ctx,
@@ -1069,6 +1266,7 @@ async fn run_wrap_inner(
             out_dir_env,
             None,
             None,
+            trace.as_mut(),
         )
         .await;
     }
@@ -1086,6 +1284,9 @@ async fn run_wrap_inner(
             ?client_glibc,
             "target not eligible for native Linux glibc remote linking; falling back"
         );
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("ineligible_remote_link_target");
+        }
         return run_shardable_or_local_fallback(
             shardable_fallback,
             fallback_dag_ctx,
@@ -1102,6 +1303,7 @@ async fn run_wrap_inner(
             out_dir_env,
             None,
             None,
+            trace.as_mut(),
         )
         .await;
     }
@@ -1125,6 +1327,9 @@ async fn run_wrap_inner(
     };
     let Some(resolved_deps) = resolved_deps_opt else {
         tracing::debug!("transitive DAG closure incomplete; falling back to local rustc");
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("dag_closure_incomplete");
+        }
         return run_shardable_or_local_fallback(
             shardable_fallback,
             fallback_dag_ctx,
@@ -1141,11 +1346,15 @@ async fn run_wrap_inner(
             out_dir_env,
             None,
             None,
+            trace.as_mut(),
         )
         .await;
     };
 
     if resolved_deps.has_so_inputs && has_non_portable_local_so_dep(&resolved_deps.files) {
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("non_portable_local_so_dep");
+        }
         return run_shardable_or_local_fallback(
             None,
             fallback_dag_ctx,
@@ -1162,6 +1371,7 @@ async fn run_wrap_inner(
             out_dir_env,
             None,
             None,
+            trace.as_mut(),
         )
         .await;
     }
@@ -1180,6 +1390,9 @@ async fn run_wrap_inner(
         tracing::debug!(
             "proc-macro crate has external dynamic library dependency; falling back locally"
         );
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("proc_macro_external_dylib");
+        }
         return run_shardable_or_local_fallback(
             shardable_fallback,
             fallback_dag_ctx,
@@ -1196,6 +1409,7 @@ async fn run_wrap_inner(
             out_dir_env,
             None,
             None,
+            trace.as_mut(),
         )
         .await;
     }
@@ -1203,6 +1417,9 @@ async fn run_wrap_inner(
     let min_worker_glibc = if resolved_deps.has_so_inputs {
         let Some(g) = resolved_deps.min_worker_glibc(client_glibc) else {
             tracing::debug!("proc-macro .so inputs require glibc detection; falling back locally");
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback("missing_client_glibc");
+            }
             return run_shardable_or_local_fallback(
                 shardable_fallback,
                 fallback_dag_ctx,
@@ -1219,6 +1436,7 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 None,
+                trace.as_mut(),
             )
             .await;
         };
@@ -1239,6 +1457,9 @@ async fn run_wrap_inner(
             host_triple = %toolchain.host_triple,
             "proc-macro host-dylib input has no matching-host online worker; short-circuiting locally"
         );
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("no_matching_host_worker");
+        }
         return run_shardable_or_local_fallback(
             shardable_fallback,
             fallback_dag_ctx,
@@ -1255,6 +1476,7 @@ async fn run_wrap_inner(
             out_dir_env,
             None,
             None,
+            trace.as_mut(),
         )
         .await;
     }
@@ -1328,6 +1550,9 @@ async fn run_wrap_inner(
                 has_base_sysroot = sysroot_meta.is_some(),
                 "cluster has no compatible remote link worker for target; falling back"
             );
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback("no_compatible_link_worker");
+            }
             return run_shardable_or_local_fallback(
                 shardable_fallback,
                 fallback_dag_ctx,
@@ -1344,6 +1569,7 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 None,
+                trace.as_mut(),
             )
             .await;
         };
@@ -1355,6 +1581,9 @@ async fn run_wrap_inner(
     let mut base_normalized_args = classified.normalized_args.clone();
     for ext in &classified.direct_externs {
         let Some(canon_path) = resolved_deps.direct_extern_canonical.get(&ext.path) else {
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback("missing_direct_extern_canonical");
+            }
             return run_shardable_or_local_fallback(
                 shardable_fallback,
                 fallback_dag_ctx,
@@ -1371,6 +1600,7 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 None,
+                trace.as_mut(),
             )
             .await;
         };
@@ -1454,6 +1684,16 @@ async fn run_wrap_inner(
         None if is_remote_link => LinkMode::WorkerNativeLibc as i32,
         None => LinkMode::None as i32,
     };
+    if let Some(t) = trace.as_mut() {
+        let mode_str = match selected_link_mode {
+            Some(LinkMode::WorkerNativeLibc) => Some("worker_native_libc"),
+            Some(LinkMode::ClientVirtualSysroot) => Some("client_virtual_sysroot"),
+            Some(LinkMode::None) => None,
+            None if is_remote_link => Some("worker_native_libc"),
+            None => None,
+        };
+        t.set_link_mode(mode_str);
+    }
     let max_worker_glibc = if selected_link_mode == Some(LinkMode::WorkerNativeLibc) {
         client_glibc
     } else {
@@ -1485,7 +1725,8 @@ async fn run_wrap_inner(
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
-            let Some(mut collected) = collect_cargo_inputs_with_daemon_options(
+            let collect_started = trace.is_some().then(Instant::now);
+            let collected_opt = collect_cargo_inputs_with_daemon_options(
                 &classified,
                 &resolved_deps,
                 manifest_dir,
@@ -1497,11 +1738,20 @@ async fn run_wrap_inner(
                     out_dir_hygiene: config.client.out_dir_hygiene,
                 },
             )
-            .await
-            else {
+            .await;
+            if let (Some(t), Some(started)) = (trace.as_mut(), collect_started) {
+                t.add_collect_ms(started.elapsed().as_millis() as u64);
+            }
+            let Some(mut collected) = collected_opt else {
                 tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
+                if let Some(t) = trace.as_mut() {
+                    t.set_fallback("input_collection_failed");
+                }
                 break;
             };
+            if let Some(t) = trace.as_mut() {
+                t.set_input_files(collected.input_manifest.len() as u32);
+            }
 
             if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
                 && let Some(ref sysroot_meta) = base_sysroot_meta
@@ -1525,6 +1775,9 @@ async fn run_wrap_inner(
                     error = %err,
                     "failed to collect in-target native .so stubs; falling back locally"
                 );
+                if let Some(t) = trace.as_mut() {
+                    t.set_fallback("in_target_native_stubs_failed");
+                }
                 break;
             }
 
@@ -1714,6 +1967,7 @@ async fn run_wrap_inner(
                                     stream_stdio,
                                     req.omit_output_blobs,
                                     is_proc_macro_crate,
+                                    trace.as_mut(),
                                 ) {
                                     FinalizeRemoteOutcome::Completed(out) => {
                                         if let Some(tx) = hedge_cancel_tx.take() {
@@ -1771,6 +2025,16 @@ async fn run_wrap_inner(
                                                         &dag_native_libs,
                                                     ) {
                                                         Ok(out) => {
+                                                            if let Some(t) = trace.as_mut() {
+                                                                let r = t
+                                                                    .fallback_reason()
+                                                                    .unwrap_or("remote_fallback")
+                                                                    .to_string();
+                                                                t.set_fallback(r);
+                                                                t.add_local_exec_ms(
+                                                                    spec_duration_ms,
+                                                                );
+                                                            }
                                                             if out.exit_code == 0
                                                                 && let Some(ref key) = crate_time_key
                                                             {
@@ -1788,6 +2052,13 @@ async fn run_wrap_inner(
                                                                 error = %err,
                                                                 "failed to promote speculative local outputs; falling back locally"
                                                             );
+                                                            if let Some(t) = trace.as_mut()
+                                                                && t.outcome() != "local_fallback"
+                                                            {
+                                                                t.set_fallback(
+                                                                    "speculative_promote_failed",
+                                                                );
+                                                            }
                                                             break AttemptOutcome::Fallback {
                                                                 missing_native_libs,
                                                             };
@@ -1832,6 +2103,10 @@ async fn run_wrap_inner(
                                             &dag_native_libs,
                                         ) {
                                             Ok(out) => {
+                                                if let Some(t) = trace.as_mut() {
+                                                    t.set_fallback("speculative_hedge_won");
+                                                    t.add_local_exec_ms(spec_duration_ms);
+                                                }
                                                 if out.exit_code == 0
                                                     && let Some(ref key) = crate_time_key
                                                 {
@@ -1846,6 +2121,11 @@ async fn run_wrap_inner(
                                                     error = %err,
                                                     "failed to promote speculative local outputs; falling back locally"
                                                 );
+                                                if let Some(t) = trace.as_mut()
+                                                    && t.outcome() != "local_fallback"
+                                                {
+                                                    t.set_fallback("speculative_promote_failed");
+                                                }
                                                 break AttemptOutcome::Fallback {
                                                     missing_native_libs: Vec::new(),
                                                 };
@@ -1914,6 +2194,7 @@ async fn run_wrap_inner(
                                     stream_stdio,
                                     req.omit_output_blobs,
                                     is_proc_macro_crate,
+                                    trace.as_mut(),
                                 ) {
                                     FinalizeRemoteOutcome::Completed(out) => {
                                         break AttemptOutcome::Completed(out);
@@ -2047,11 +2328,13 @@ async fn run_wrap_inner(
             out_dir_env,
             suppress_emitted_metadata_path,
             crate_time_key.as_deref(),
+            trace.as_mut(),
         )
         .await;
     }
 
-    let Some(mut collected) = collect_cargo_inputs_with_options(
+    let collect_started = trace.is_some().then(Instant::now);
+    let collected_opt = collect_cargo_inputs_with_options(
         &classified,
         &resolved_deps,
         manifest_dir,
@@ -2061,8 +2344,15 @@ async fn run_wrap_inner(
             use_tree_bundles: false,
             out_dir_hygiene: config.client.out_dir_hygiene,
         },
-    ) else {
+    );
+    if let (Some(t), Some(started)) = (trace.as_mut(), collect_started) {
+        t.add_collect_ms(started.elapsed().as_millis() as u64);
+    }
+    let Some(mut collected) = collected_opt else {
         tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
+        if let Some(t) = trace.as_mut() {
+            t.set_fallback("input_collection_failed");
+        }
         return run_shardable_or_local_fallback(
             shardable_fallback,
             fallback_dag_ctx,
@@ -2079,9 +2369,13 @@ async fn run_wrap_inner(
             out_dir_env,
             None,
             None,
+            trace.as_mut(),
         )
         .await;
     };
+    if let Some(t) = trace.as_mut() {
+        t.set_input_files(collected.input_manifest.len() as u32);
+    }
 
     let mut normalized_args = base_normalized_args;
     // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
@@ -2153,11 +2447,22 @@ async fn run_wrap_inner(
     )
     .await
     {
-        Ok(RemoteExecuteOutcome::Completed(out)) => Ok(out),
+        Ok(RemoteExecuteOutcome::Completed(out)) => {
+            if let Some(t) = trace.as_mut() {
+                t.set_outcome("remote_miss", None);
+            }
+            Ok(out)
+        }
         Ok(RemoteExecuteOutcome::MissingStubs(missing_stubs)) => {
+            if let Some(t) = trace.as_mut() {
+                t.set_outcome("error", Some("missing_stubs".to_string()));
+            }
             Ok(missing_stub_wrap_output(&missing_stubs, &dag_store, stream_stdio))
         }
         Ok(RemoteExecuteOutcome::Fallback) => {
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback("direct_remote_fallback");
+            }
             run_shardable_or_local_fallback(
                 shardable_fallback,
                 fallback_dag_ctx,
@@ -2174,11 +2479,15 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 crate_time_key.as_deref(),
+                trace.as_mut(),
             )
             .await
         }
         Err(err) => {
             tracing::warn!(error = %err, "remote execution failed; falling back to local rustc");
+            if let Some(t) = trace.as_mut() {
+                t.set_fallback(format!("direct_remote_error: {err}"));
+            }
             run_shardable_or_local_fallback(
                 shardable_fallback,
                 fallback_dag_ctx,
@@ -2195,6 +2504,7 @@ async fn run_wrap_inner(
                 out_dir_env,
                 None,
                 crate_time_key.as_deref(),
+                trace.as_mut(),
             )
             .await
         }
@@ -3178,13 +3488,21 @@ fn try_finalize_remote(
     stream_stdio: bool,
     emit_stubs: bool,
     is_proc_macro_crate: bool,
+    mut trace: Option<&mut TraceSession>,
 ) -> FinalizeRemoteOutcome {
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
             result,
             output_blobs,
-            ..
+            from_action_cache,
+            was_sharded,
+            stats,
         }) => {
+            if let Some(t) = trace.as_deref_mut() {
+                t.merge_remote_stats(&stats);
+                t.set_cgu_sharded(was_sharded);
+                t.set_from_action_cache(from_action_cache);
+            }
             if result.exit_code == 0 {
                 match materialize_remote_outputs(
                     &result,
@@ -3199,24 +3517,45 @@ fn try_finalize_remote(
                     is_proc_macro_crate,
                     dag_native_libs,
                 ) {
-                    Ok(out) => return FinalizeRemoteOutcome::Completed(out),
+                    Ok(out) => {
+                        if let Some(t) = trace {
+                            let outcome = if from_action_cache {
+                                "remote_hit"
+                            } else if was_sharded {
+                                "sharded"
+                            } else {
+                                "remote_miss"
+                            };
+                            t.set_outcome(outcome, None);
+                        }
+                        return FinalizeRemoteOutcome::Completed(out);
+                    }
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
                         tracing::warn!(
                             key = %mismatch.key,
                             "remote output failed # env-dep verification; falling back locally"
                         );
+                        if let Some(t) = trace {
+                            t.set_fallback("materialize_env_dep_mismatch");
+                        }
                     }
                     Err(MaterializeError::NotFound(digest)) => {
                         tracing::warn!(
                             %digest,
                             "remote output missing from daemon payload; falling back locally"
                         );
+                        if let Some(t) = trace {
+                            t.set_fallback("materialize_blob_not_found");
+                        }
                     }
                     Err(MaterializeError::Other(err)) => {
                         tracing::warn!(
                             error = %err,
                             "failed to materialize remote outputs; falling back locally"
                         );
+                        if let Some(t) = trace {
+                            t.set_fallback("materialize_failed");
+                        }
                     }
                 }
             } else {
@@ -3226,6 +3565,9 @@ fn try_finalize_remote(
                         exit_code = result.exit_code,
                         "remote compile error matched local fallback heuristic; falling back"
                     );
+                    if let Some(t) = trace {
+                        t.set_fallback("compile_error_local_fallback");
+                    }
                 } else {
                     if stream_stdio
                         && let Some(pm) = pipelined_emitted
@@ -3234,6 +3576,16 @@ fn try_finalize_remote(
                             &stderr,
                             &pm.rewritten_artifact_path,
                         );
+                    }
+                    if let Some(t) = trace {
+                        let outcome = if from_action_cache {
+                            "remote_hit"
+                        } else if was_sharded {
+                            "sharded"
+                        } else {
+                            "remote_miss"
+                        };
+                        t.set_outcome(outcome, None);
                     }
                     return FinalizeRemoteOutcome::Completed(WrapOutput {
                         exit_code: result.exit_code,
@@ -3247,6 +3599,7 @@ fn try_finalize_remote(
             reason,
             retry_without_tree_bundles,
             missing_native_libs,
+            stats,
         }) => {
             tracing::debug!(
                 %reason,
@@ -3254,6 +3607,10 @@ fn try_finalize_remote(
                 ?missing_native_libs,
                 "daemon remote execution advised local fallback"
             );
+            if let Some(t) = trace {
+                t.merge_remote_stats(&stats);
+                t.set_fallback(reason);
+            }
             if retry_without_tree_bundles {
                 return FinalizeRemoteOutcome::RetryWithoutTreeBundles;
             }
@@ -3261,7 +3618,14 @@ fn try_finalize_remote(
                 missing_native_libs,
             };
         }
-        Ok(RemoteDaemonOutcome::MissingStubs { missing_stubs }) => {
+        Ok(RemoteDaemonOutcome::MissingStubs {
+            missing_stubs,
+            stats,
+        }) => {
+            if let Some(t) = trace {
+                t.merge_remote_stats(&stats);
+                t.set_outcome("error", Some("missing_stubs".to_string()));
+            }
             return FinalizeRemoteOutcome::Completed(missing_stub_wrap_output(
                 &missing_stubs,
                 dag_store,
@@ -3273,6 +3637,9 @@ fn try_finalize_remote(
                 error = %err,
                 "daemon ExecuteRemote failed; falling back to local rustc"
             );
+            if let Some(t) = trace {
+                t.set_fallback(format!("daemon_execute_remote_error: {err}"));
+            }
         }
     }
     FinalizeRemoteOutcome::Fallback {
@@ -3652,6 +4019,7 @@ async fn try_client_assembler_sharding(
     out_dir_env_norm: Option<PathBuf>,
     crate_time_key: Option<&str>,
     local_link: ClassifiedLocalLink,
+    mut trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<Option<WrapOutput>> {
     // 1. Check split-debuginfo compatibility.
     if !is_split_debuginfo_remote_supported(
@@ -3679,9 +4047,15 @@ async fn try_client_assembler_sharding(
     {
         Ok(LocalHydrationResult::Hydrated { .. }) => {}
         Ok(LocalHydrationResult::MissingStubs { missing }) => {
+            if let Some(t) = trace.as_deref_mut() {
+                t.set_outcome("error", Some("missing_stubs".to_string()));
+            }
             return Ok(Some(missing_stub_wrap_output(&missing, dag_store, stream_stdio)));
         }
         Err(err) => {
+            if let Some(t) = trace.as_deref_mut() {
+                t.set_outcome("error", Some("hydration_failed".to_string()));
+            }
             return Ok(Some(error_wrap_output(
                 format!("many-rusts: pre-local hydration failed: {err:#}"),
                 stream_stdio,
@@ -3798,7 +4172,8 @@ async fn try_client_assembler_sharding(
 
     for bundle_attempt in 0..2 {
         let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
-        let Some(collected) = collect_cargo_inputs_with_daemon_options(
+        let collect_started = trace.is_some().then(Instant::now);
+        let collected_opt = collect_cargo_inputs_with_daemon_options(
             &local_link.remote_shard,
             &resolved_deps,
             manifest_dir,
@@ -3810,11 +4185,17 @@ async fn try_client_assembler_sharding(
                 out_dir_hygiene: config.client.out_dir_hygiene,
             },
         )
-        .await
-        else {
+        .await;
+        if let (Some(t), Some(started)) = (trace.as_deref_mut(), collect_started) {
+            t.add_collect_ms(started.elapsed().as_millis() as u64);
+        }
+        let Some(collected) = collected_opt else {
             tracing::debug!("input collection failed or exceeded budget; falling back locally");
             return Ok(None);
         };
+        if let Some(t) = trace.as_deref_mut() {
+            t.set_input_files(collected.input_manifest.len() as u32);
+        }
 
         if plugin_path_opt.is_none() {
             let Some(built) = ensure_plugin_built_async(
@@ -3994,6 +4375,10 @@ async fn try_client_assembler_sharding(
                 if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
                     return Ok(None);
                 }
+                if let Some(t) = trace.as_deref_mut() {
+                    t.set_cgu_sharded(true);
+                    t.set_outcome("sharded", None);
+                }
                 return Ok(Some(WrapOutput {
                     exit_code,
                     stdout,
@@ -4001,6 +4386,9 @@ async fn try_client_assembler_sharding(
                 }));
             }
             Ok(ClientShardsEvent::MissingStubs { missing_stubs }) => {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.set_outcome("error", Some("missing_stubs".to_string()));
+                }
                 return Ok(Some(missing_stub_wrap_output(
                     &missing_stubs,
                     dag_store,
@@ -4158,6 +4546,7 @@ async fn try_client_assembler_sharding(
     let mut received_shards: HashSet<u32> = HashSet::new();
     let mut seen_cgu_names: HashSet<String> = HashSet::new();
     let mut imported_modules: Vec<ShardManifestModule> = Vec::new();
+    let mut barrier_ready_sent = false;
     let mut stream_done = false;
 
     loop {
@@ -4353,12 +4742,15 @@ async fn try_client_assembler_sharding(
                             }
                             if let Some(tx) = decision_tx.take() {
                                 let _ = tx.send(BarrierDecision::Ready);
+                                barrier_ready_sent = true;
                             }
-                            stream_done = true;
                         }
                     }
-                    Ok(ClientShardsEvent::Done) => {
+                    Ok(ClientShardsEvent::Done { stats }) => {
                         if received_shards.len() == (shard_total - 1) as usize {
+                            if let Some(t) = trace.as_deref_mut() {
+                                t.merge_remote_stats(&stats);
+                            }
                             stream_done = true;
                         } else {
                             abort_local_shard0(
@@ -4403,6 +4795,10 @@ async fn try_client_assembler_sharding(
                         {
                             return Ok(None);
                         }
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.set_cgu_sharded(true);
+                            t.set_outcome("sharded", None);
+                        }
                         return Ok(Some(WrapOutput {
                             exit_code,
                             stdout,
@@ -4410,22 +4806,30 @@ async fn try_client_assembler_sharding(
                         }));
                     }
                     Ok(ClientShardsEvent::Unavailable { reason, .. }) => {
-                        tracing::debug!(%reason, "ExecuteShards became unavailable; aborting Local Shard 0");
-                        abort_local_shard0(
-                            &mut decision_tx,
-                            shards_stream.take(),
-                            &mut child,
-                            pid,
-                            &mut pg_guard,
-                            stdout_task,
-                            stderr_task,
-                            &mut barrier_guard,
-                            permit,
-                            shard_dir,
-                            reason,
-                        )
-                        .await;
-                        return Ok(None);
+                        if barrier_ready_sent {
+                            tracing::debug!(
+                                %reason,
+                                "ExecuteShards unavailable after BarrierDecision::Ready; continuing Local Shard 0"
+                            );
+                            stream_done = true;
+                        } else {
+                            tracing::debug!(%reason, "ExecuteShards became unavailable; aborting Local Shard 0");
+                            abort_local_shard0(
+                                &mut decision_tx,
+                                shards_stream.take(),
+                                &mut child,
+                                pid,
+                                &mut pg_guard,
+                                stdout_task,
+                                stderr_task,
+                                &mut barrier_guard,
+                                permit,
+                                shard_dir,
+                                reason,
+                            )
+                            .await;
+                            return Ok(None);
+                        }
                     }
                     Ok(ClientShardsEvent::Accepted { .. }) => {
                         abort_local_shard0(
@@ -4464,6 +4868,9 @@ async fn try_client_assembler_sharding(
                             reason,
                         )
                         .await;
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.set_outcome("error", Some("missing_stubs".to_string()));
+                        }
                         return Ok(Some(missing_stub_wrap_output(
                             &missing_stubs,
                             dag_store,
@@ -4471,26 +4878,44 @@ async fn try_client_assembler_sharding(
                         )));
                     }
                     Err(err) => {
-                        tracing::debug!(error = %err, "ExecuteShards stream error; aborting Local Shard 0");
-                        abort_local_shard0(
-                            &mut decision_tx,
-                            shards_stream.take(),
-                            &mut child,
-                            pid,
-                            &mut pg_guard,
-                            stdout_task,
-                            stderr_task,
-                            &mut barrier_guard,
-                            permit,
-                            shard_dir,
-                            format!("ExecuteShards stream error: {err:#}"),
-                        )
-                        .await;
-                        return Ok(None);
+                        if barrier_ready_sent {
+                            tracing::debug!(
+                                error = %err,
+                                "ExecuteShards stream ended after BarrierDecision::Ready; continuing Local Shard 0"
+                            );
+                            stream_done = true;
+                        } else {
+                            tracing::debug!(error = %err, "ExecuteShards stream error; aborting Local Shard 0");
+                            abort_local_shard0(
+                                &mut decision_tx,
+                                shards_stream.take(),
+                                &mut child,
+                                pid,
+                                &mut pg_guard,
+                                stdout_task,
+                                stderr_task,
+                                &mut barrier_guard,
+                                permit,
+                                shard_dir,
+                                format!("ExecuteShards stream error: {err:#}"),
+                            )
+                            .await;
+                            return Ok(None);
+                        }
                     }
                 }
             }
             status_res = child.wait() => {
+                if trace.is_some()
+                    && barrier_ready_sent
+                    && !stream_done
+                    && let Some(ref mut s) = shards_stream
+                    && let Ok(Ok(ClientShardsEvent::Done { stats })) =
+                        tokio::time::timeout(Duration::from_millis(250), s.next_event()).await
+                    && let Some(t) = trace.as_deref_mut()
+                {
+                    t.merge_remote_stats(&stats);
+                }
                 drop(shards_stream.take());
                 let status = match status_res {
                     Ok(s) => {
@@ -4563,6 +4988,10 @@ async fn try_client_assembler_sharding(
                         record_emitted_rmeta_pairs(dag_store, &emitted);
                     }
                     drop(shard_dir);
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.set_cgu_sharded(true);
+                        t.set_outcome("sharded", None);
+                    }
                     return Ok(Some(WrapOutput {
                         exit_code: 0,
                         stdout,
@@ -4581,6 +5010,10 @@ async fn try_client_assembler_sharding(
                 }
 
                 drop(shard_dir);
+                if let Some(t) = trace.as_deref_mut() {
+                    t.set_cgu_sharded(true);
+                    t.set_outcome("sharded", None);
+                }
                 return Ok(Some(WrapOutput {
                     exit_code,
                     stdout,
