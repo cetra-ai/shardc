@@ -369,6 +369,27 @@ fn should_allow_cgu_sharding(client_cgu_sharding: bool, is_metadata_only: bool) 
     client_cgu_sharding && !is_metadata_only
 }
 
+/// Returns whether Action Cache lookup/writes should be disabled (`ExecuteRequest.no_cache`)
+/// for an invocation, enabling caching for `LinkMode::ClientVirtualSysroot` non-`proc-macro`
+/// executables when `cache_linked_binaries` is enabled.
+fn should_set_no_cache_for_remote_link(
+    is_remote_link: bool,
+    is_proc_macro_crate: bool,
+    selected_link_mode: Option<LinkMode>,
+    client_no_cache: bool,
+    cache_linked_binaries: bool,
+) -> bool {
+    if is_remote_link && !is_proc_macro_crate {
+        if selected_link_mode == Some(LinkMode::ClientVirtualSysroot) && cache_linked_binaries {
+            client_no_cache
+        } else {
+            true
+        }
+    } else {
+        client_no_cache
+    }
+}
+
 /// Returns whether remote execution should wait in the extended BwoB remote queue rather than
 /// overflowing to local execution (`thin-client` mode or stub hydration above the local threshold).
 fn should_prefer_remote_queue(
@@ -1666,11 +1687,13 @@ async fn run_wrap_traced(
     } else {
         bwob_enabled
     };
-    let no_cache = if is_remote_link && !is_proc_macro_crate {
-        true
-    } else {
-        config.client.no_cache
-    };
+    let no_cache = should_set_no_cache_for_remote_link(
+        is_remote_link,
+        is_proc_macro_crate,
+        selected_link_mode,
+        config.client.no_cache,
+        config.client.cache_linked_binaries,
+    );
     let link_mode = match selected_link_mode {
         Some(mode) => mode as i32,
         None if is_remote_link => LinkMode::WorkerNativeLibc as i32,
@@ -5330,6 +5353,13 @@ async fn try_remote_execute(
         };
         selected_mode = Some(selected);
         req.link_mode = selected as i32;
+        req.no_cache = should_set_no_cache_for_remote_link(
+            true,
+            is_proc_macro_crate,
+            Some(selected),
+            config.client.no_cache,
+            config.client.cache_linked_binaries,
+        );
         req.max_worker_glibc = if selected == LinkMode::WorkerNativeLibc {
             req.client_glibc
         } else {
@@ -5381,7 +5411,7 @@ async fn try_remote_execute(
                         None
                     },
                     bitcode_action_key,
-                    is_linked_binary: false,
+                    is_linked_binary: crate::action_key::request_is_linked_binary(&req),
                 })
                 .await?
                 .into_inner();
@@ -9277,5 +9307,91 @@ mod tests {
         let dep_written = fs::read_to_string(emit_root.join("libfoo.d")).unwrap();
         assert!(dep_written.contains(&format!("{}/libfoo.rlib", emit_root.display())));
         assert!(dep_written.contains(&format!("{}/lib.rs", src_root.display())));
+    }
+
+    #[test]
+    fn should_set_no_cache_for_remote_link_matrix() {
+        let modes = [
+            None,
+            Some(LinkMode::None),
+            Some(LinkMode::WorkerNativeLibc),
+            Some(LinkMode::ClientVirtualSysroot),
+        ];
+        for is_remote_link in [false, true] {
+            for is_proc_macro_crate in [false, true] {
+                for selected_link_mode in modes {
+                    for client_no_cache in [false, true] {
+                        for cache_linked_binaries in [false, true] {
+                            let actual = should_set_no_cache_for_remote_link(
+                                is_remote_link,
+                                is_proc_macro_crate,
+                                selected_link_mode,
+                                client_no_cache,
+                                cache_linked_binaries,
+                            );
+                            let expected = if is_remote_link && !is_proc_macro_crate {
+                                if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
+                                    && cache_linked_binaries
+                                {
+                                    client_no_cache
+                                } else {
+                                    true
+                                }
+                            } else {
+                                client_no_cache
+                            };
+                            assert_eq!(
+                                actual,
+                                expected,
+                                "mismatch for remote={is_remote_link}, pm={is_proc_macro_crate}, mode={selected_link_mode:?}, no_cache={client_no_cache}, cache_bin={cache_linked_binaries}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Explicit spot checks for key combinations:
+        assert!(!should_set_no_cache_for_remote_link(
+            true,
+            false,
+            Some(LinkMode::ClientVirtualSysroot),
+            false,
+            true,
+        ));
+        assert!(should_set_no_cache_for_remote_link(
+            true,
+            false,
+            Some(LinkMode::ClientVirtualSysroot),
+            false,
+            false,
+        ));
+        assert!(should_set_no_cache_for_remote_link(
+            true,
+            false,
+            Some(LinkMode::ClientVirtualSysroot),
+            true,
+            true,
+        ));
+        assert!(should_set_no_cache_for_remote_link(
+            true,
+            false,
+            Some(LinkMode::WorkerNativeLibc),
+            false,
+            true,
+        ));
+        assert!(!should_set_no_cache_for_remote_link(
+            true,
+            true,
+            Some(LinkMode::WorkerNativeLibc),
+            false,
+            false,
+        ));
+        assert!(!should_set_no_cache_for_remote_link(
+            true,
+            true,
+            Some(LinkMode::ClientVirtualSysroot),
+            false,
+            false,
+        ));
     }
 }

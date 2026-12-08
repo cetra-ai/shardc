@@ -1483,7 +1483,8 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
     );
 
     // 2. Warm build in a fresh target dir against the same Coordinator:
-    //    my_macro hits the Action Cache (0 new worker executions for my_macro!) and app_bin runs cleanly.
+    //    my_macro, core_lib, AND app_bin all hit the Action Cache (0 new worker executions for
+    //    my_macro and app_bin!) and app_bin runs cleanly.
     let st_before_warm = coord.status().await;
     worker_proxy.clear_assigned_jobs().await;
     client_proxy.clear_observations().await;
@@ -1505,17 +1506,16 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
         "warm second-build my_macro must hit Action Cache with 0 new worker executions, got {assigned2:?}"
     );
     assert!(
-        assigned2.iter().any(|j| {
-            j.crate_name.as_deref() == Some("app_bin")
-                && j.link_mode == LinkMode::ClientVirtualSysroot as i32
-        }),
-        "expected warm build to execute app_bin on worker via ClientVirtualSysroot, got {assigned2:?}"
+        assigned2
+            .iter()
+            .all(|j| j.crate_name.as_deref() != Some("app_bin")),
+        "warm second-build app_bin must hit Action Cache with 0 new worker executions, got {assigned2:?}"
     );
 
     let st_after_warm = coord.status().await;
     assert!(
-        st_after_warm.action_cache_hits >= st_before_warm.action_cache_hits + 2,
-        "expected Coordinator AC hit counter to increase by at least 2 (before={}, after={})",
+        st_after_warm.action_cache_hits >= st_before_warm.action_cache_hits + 3,
+        "expected Coordinator AC hit counter to increase by at least 3 (before={}, after={})",
         st_before_warm.action_cache_hits,
         st_after_warm.action_cache_hits
     );

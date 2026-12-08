@@ -1768,10 +1768,13 @@ async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zer
         .expect("expected ExecuteRequest for app_bin");
     assert_eq!(app_bin_req.link_mode, LinkMode::ClientVirtualSysroot as i32);
     assert!(app_bin_req.has_sysroot_tree_bundle);
-    assert!(app_bin_req.no_cache, "app_bin must set no_cache = true");
-    assert_eq!(
-        app_bin_req.bitcode_action_key, None,
-        "ClientVirtualSysroot app_bin must not compute a bitcode_action_key"
+    assert!(
+        !app_bin_req.no_cache,
+        "ClientVirtualSysroot app_bin must set no_cache = false when cache_linked_binaries is enabled"
+    );
+    assert!(
+        app_bin_req.bitcode_action_key.is_some(),
+        "ClientVirtualSysroot bitcode-sharded app_bin must compute a bitcode_action_key"
     );
 
     let it_test_req = execs
@@ -1780,7 +1783,7 @@ async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zer
         .expect("expected ExecuteRequest for it_test");
     assert_eq!(it_test_req.link_mode, LinkMode::ClientVirtualSysroot as i32);
     assert!(it_test_req.has_sysroot_tree_bundle);
-    assert!(it_test_req.no_cache);
+    assert!(!it_test_req.no_cache);
 
     let completions = client_proxy.recorded_completions().await;
     assert!(
@@ -1804,7 +1807,7 @@ async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zer
         "expected bitcode-sharded ClientVirtualSysroot completion for it_test, got {completions:?}"
     );
 
-    // Verify Action Cache is NOT populated for app_bin (`no_cache = true`).
+    // Verify Action Cache IS populated for M7e-2 sharded ClientVirtualSysroot app_bin.
     let ac_resp = coord
         .exec_client
         .get_action_result(GetActionResultRequest {
@@ -1813,15 +1816,15 @@ async fn m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zer
             omit_output_blobs: false,
             session_id: String::new(),
             max_worker_glibc: None,
-            bitcode_action_key: None,
-            is_linked_binary: false,
+            bitcode_action_key: app_bin_req.bitcode_action_key.clone(),
+            is_linked_binary: true,
         })
         .await
         .unwrap()
         .into_inner();
     assert!(
-        !ac_resp.hit,
-        "linked binary app_bin must NOT be cached in Action Cache (no_cache = true)"
+        ac_resp.hit,
+        "M7e-2 sharded ClientVirtualSysroot app_bin must populate Action Cache via bitcode_action_key"
     );
 
     // Verify lib_dep.rlib remains a BwoB stub and was NEVER downloaded or inlined.

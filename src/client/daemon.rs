@@ -3745,7 +3745,7 @@ async fn execute_remote_pipeline(
                         None
                     },
                     bitcode_action_key,
-                    is_linked_binary: false,
+                    is_linked_binary: crate::action_key::request_is_linked_binary(&req),
                 })
                 .await
             {
@@ -17490,5 +17490,195 @@ esac
 
         coord_task.abort();
         worker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_remote_pipeline_sets_is_linked_binary_on_get_action_result() {
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let g235 = crate::proto::GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+
+        #[derive(Clone)]
+        struct GarRecordingExec {
+            recorded_get_action_results: Arc<std::sync::Mutex<Vec<GetActionResultRequest>>>,
+            linked_glibc: Option<crate::proto::GlibcVersion>,
+        }
+
+        #[tonic::async_trait]
+        impl crate::proto::execution_service_server::ExecutionService for GarRecordingExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetActionResultResponse>, tonic::Status> {
+                self.recorded_get_action_results
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner());
+                Ok(tonic::Response::new(crate::proto::GetActionResultResponse {
+                    hit: false,
+                    result: None,
+                    inline_blobs: Vec::new(),
+                }))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                let (tx, rx) = mpsc::channel(4);
+                let linked_glibc = self.linked_glibc;
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(crate::proto::ExecuteEvent {
+                            event: Some(execute_event::Event::Completed(ActionResult {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                outputs: Vec::new(),
+                                linked_glibc,
+                            })),
+                            inline_blobs: Vec::new(),
+                            slow_spillover: false,
+                            remote_duration_ms: 1,
+                            is_sharded: false,
+                            was_sharded: false,
+                            executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
+                        }))
+                        .await;
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<crate::proto::ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let recorded_get_action_results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_exec = GarRecordingExec {
+            recorded_get_action_results: Arc::clone(&recorded_get_action_results),
+            linked_glibc: Some(g235),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(crate::proto::cas_service_server::CasServiceServer::new(
+                    MockCoordCas,
+                ))
+                .add_service(
+                    crate::proto::execution_service_server::ExecutionServiceServer::new(mock_exec),
+                )
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+
+        let cases = [
+            (b'a', "bin", crate::proto::LinkMode::ClientVirtualSysroot, true),
+            (b'b', "rlib", crate::proto::LinkMode::None, false),
+            (
+                b'c',
+                "proc-macro",
+                crate::proto::LinkMode::ClientVirtualSysroot,
+                false,
+            ),
+        ];
+
+        for (idx, (fill, crate_type, link_mode, expected_is_linked_binary)) in
+            cases.into_iter().enumerate()
+        {
+            // Distinct input > MAX_INLINE_INPUT_FILE_BYTES per case so known-remote cache
+            // does not skip non_inlined_digests and bypass GetActionResult.
+            let big_bytes = vec![fill; MAX_INLINE_INPUT_FILE_BYTES + 64];
+            let big_digest = blake3::hash(&big_bytes).to_hex().to_string();
+            let big_path = dir.path().join(format!("big_{idx}.rlib"));
+            std::fs::write(&big_path, &big_bytes).unwrap();
+            let mut input_paths = HashMap::new();
+            input_paths.insert(big_digest.clone(), big_path);
+            let manifest = vec![crate::proto::InputFile {
+                canonical_path: "deps/libbig.rlib".to_string(),
+                kind: crate::proto::InputKind::Regular as i32,
+                is_executable: false,
+                digest: big_digest,
+                symlink_target: String::new(),
+            }];
+
+            let mut req = make_client_test_request("1.88.0", false);
+            req.link_mode = link_mode as i32;
+            req.client_glibc = Some(g235);
+            req.input_manifest = manifest;
+            req.normalized_args = vec![
+                "--crate-name".to_string(),
+                "demo_crate".to_string(),
+                "--crate-type".to_string(),
+                crate_type.to_string(),
+                "/__many_rusts__/src/lib.rs".to_string(),
+            ];
+            let action_key = crate::action_key::compute_action_key(&req);
+            let out = execute_remote_pipeline(
+                &state,
+                &coord_url,
+                req,
+                &action_key,
+                &input_paths,
+                &empty_specs,
+                &empty_stubs,
+                None,
+                None,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(out, RemotePipelineOutcome::Completed { .. }),
+                "expected Completed for {crate_type}, got {out:?}"
+            );
+
+            let recorded = recorded_get_action_results.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                idx + 1,
+                "expected GetActionResult for case {idx} ({crate_type})"
+            );
+            assert_eq!(
+                recorded[idx].is_linked_binary, expected_is_linked_binary,
+                "unexpected GetActionResultRequest.is_linked_binary for {crate_type} ({link_mode:?})"
+            );
+        }
+
+        server_task.abort();
     }
 }
