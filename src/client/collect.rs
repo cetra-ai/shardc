@@ -16,6 +16,21 @@ use crate::client::sysroot::{
 };
 use crate::proto::{InputFile, InputKind};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectOptions {
+    pub use_tree_bundles: bool,
+    pub out_dir_hygiene: bool,
+}
+
+impl Default for CollectOptions {
+    fn default() -> Self {
+        Self {
+            use_tree_bundles: false,
+            out_dir_hygiene: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TreeBundleSpec {
     pub root: PathBuf,
@@ -285,6 +300,7 @@ fn walk_source_tree<F>(
     root_norm: &Path,
     canonical_prefix: &str,
     filter_fn: F,
+    entry_exclusions: Option<&crate::tree_bundle::TreePackExclusions>,
     track_rel_rs: Option<&str>,
     source_bytes: &mut u64,
     max_source_bytes: u64,
@@ -318,6 +334,11 @@ where
         let Some(rel_str) = all_normal_components(rel_path) else {
             continue;
         };
+        if let Some(ex) = entry_exclusions
+            && !crate::tree_bundle::tree_entry_allowed(&rel_str, entry.depth(), ft.is_file(), ex)
+        {
+            continue;
+        }
         let canonical_path = format!("{canonical_prefix}/{rel_str}");
 
         if ft.is_file() {
@@ -368,6 +389,7 @@ fn walk_source_tree_pending<F>(
     root_norm: &Path,
     canonical_prefix: &str,
     filter_fn: F,
+    entry_exclusions: Option<&crate::tree_bundle::TreePackExclusions>,
     track_rel_rs: Option<&str>,
     source_bytes: &mut u64,
     max_source_bytes: u64,
@@ -400,6 +422,11 @@ where
         let Some(rel_str) = all_normal_components(rel_path) else {
             continue;
         };
+        if let Some(ex) = entry_exclusions
+            && !crate::tree_bundle::tree_entry_allowed(&rel_str, entry.depth(), ft.is_file(), ex)
+        {
+            continue;
+        }
         let canonical_path = format!("{canonical_prefix}/{rel_str}");
 
         if ft.is_file() {
@@ -468,6 +495,244 @@ fn build_manifest_tree_exclusions(
     }
 }
 
+fn push_link_tok<'a>(tok: &'a str, out: &mut Vec<&'a str>) {
+    out.push(tok);
+    if let Some(wl) = tok.strip_prefix("-Wl,") {
+        for part in wl.split(',') {
+            out.push(part);
+            if let Some((_, after)) = part.split_once('=') {
+                out.push(after);
+            }
+        }
+    } else if let Some((_, after)) = tok.split_once('=') {
+        out.push(after);
+    }
+}
+
+fn process_codegen_val<'a>(val: &'a str, out: &mut Vec<&'a str>) {
+    let (raw_key, rhs) = match val.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (val, None),
+    };
+    let key = raw_key.replace('_', "-");
+    if key == "link-args" {
+        if let Some(v) = rhs {
+            for w in v.split_whitespace() {
+                push_link_tok(w, out);
+            }
+        }
+    } else if let Some(v) = rhs {
+        push_link_tok(v, out);
+    }
+}
+
+fn iter_cli_path_tokens(normalized_args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < normalized_args.len() {
+        let arg = &normalized_args[i];
+        if arg == "--remap-path-prefix" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--remap-path-prefix=") {
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = normalized_args.get(i + 1) {
+                process_codegen_val(val, &mut out);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--codegen=") {
+            process_codegen_val(val, &mut out);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C") {
+            process_codegen_val(val, &mut out);
+            i += 1;
+            continue;
+        }
+        out.push(arg.as_str());
+        if let Some((_, after)) = arg.split_once('=') {
+            out.push(after);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn build_out_dir_tree_exclusions(
+    odir_norm: &Path,
+    classified: &ClassifiedRemote,
+    out_dir_hygiene: bool,
+) -> crate::tree_bundle::TreePackExclusions {
+    if !out_dir_hygiene {
+        return crate::tree_bundle::TreePackExclusions::default();
+    }
+
+    let odir_canon = fs::canonicalize(odir_norm).ok();
+
+    let mut dedup_archive_rel_dirs = Vec::new();
+    for dir in &classified.native_search_dirs {
+        let dir_norm = lexical_normalize(&dir.path);
+        let rel_opt: Option<PathBuf> = dir_norm
+            .strip_prefix(odir_norm)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                odir_canon.as_ref().and_then(|odir_c| {
+                    fs::canonicalize(&dir.path)
+                        .ok()
+                        .and_then(|c| c.strip_prefix(odir_c).ok().map(Path::to_path_buf))
+                })
+            });
+        if let Some(rel) = rel_opt {
+            if rel.as_os_str().is_empty() {
+                dedup_archive_rel_dirs.push(String::new());
+            } else if let Some(rel_str) = all_normal_components(&rel) {
+                dedup_archive_rel_dirs.push(rel_str);
+            }
+        }
+    }
+
+    let mut keep_rel_paths = Vec::new();
+    let canon_out_prefix = format!("{}/out/", crate::proto::CANONICAL_PREFIX);
+    for tok in iter_cli_path_tokens(&classified.normalized_args) {
+        if let Some(rest) = tok.strip_prefix(&canon_out_prefix) {
+            let norm_rel = lexical_normalize(Path::new(rest));
+            if let Some(s) = all_normal_components(&norm_rel)
+                && !s.is_empty()
+            {
+                keep_rel_paths.push(s);
+            }
+        } else if Path::new(tok).is_absolute() {
+            let tok_norm = lexical_normalize(Path::new(tok));
+            let rel_opt: Option<PathBuf> = tok_norm
+                .strip_prefix(odir_norm)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    odir_canon.as_ref().and_then(|odir_c| {
+                        tok_norm
+                            .strip_prefix(odir_c)
+                            .ok()
+                            .map(Path::to_path_buf)
+                            .or_else(|| {
+                                fs::canonicalize(&tok_norm)
+                                    .ok()
+                                    .and_then(|c| c.strip_prefix(odir_c).ok().map(Path::to_path_buf))
+                            })
+                    })
+                });
+            if let Some(rel) = rel_opt
+                && let Some(s) = all_normal_components(&rel)
+                && !s.is_empty()
+            {
+                keep_rel_paths.push(s);
+            }
+        }
+    }
+
+    if let Ok(rel) = classified.input_rs_abs.strip_prefix(odir_norm)
+        && let Some(s) = all_normal_components(rel)
+        && !s.is_empty()
+    {
+        keep_rel_paths.push(s);
+    }
+
+    dedup_archive_rel_dirs.sort();
+    dedup_archive_rel_dirs.dedup();
+    keep_rel_paths.sort();
+    keep_rel_paths.dedup();
+
+    crate::tree_bundle::TreePackExclusions {
+        out_dir_hygiene: true,
+        dedup_archive_rel_dirs,
+        keep_rel_paths,
+        ..Default::default()
+    }
+}
+
+fn extract_native_dir_cli_referenced_files(
+    dir: &SearchDir,
+    classified: &ClassifiedRemote,
+) -> HashSet<String> {
+    let dir_norm = lexical_normalize(&dir.path);
+    let dir_canon = fs::canonicalize(&dir.path).ok();
+    let canon_native_prefix = format!("{}/native/{}/", crate::proto::CANONICAL_PREFIX, dir.idx);
+    let mut out = HashSet::new();
+
+    for tok in iter_cli_path_tokens(&classified.normalized_args) {
+        if let Some(rest) = tok.strip_prefix(&canon_native_prefix) {
+            if !rest.is_empty()
+                && !rest.contains('/')
+                && rest != "."
+                && rest != ".."
+                && !rest.contains('\0')
+            {
+                out.insert(rest.to_string());
+            }
+        } else if Path::new(tok).is_absolute() {
+            let tok_norm = lexical_normalize(Path::new(tok));
+            let rel_opt: Option<PathBuf> = tok_norm
+                .strip_prefix(&dir_norm)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    dir_canon.as_ref().and_then(|dir_c| {
+                        tok_norm
+                            .strip_prefix(dir_c)
+                            .ok()
+                            .map(Path::to_path_buf)
+                            .or_else(|| {
+                                fs::canonicalize(&tok_norm)
+                                    .ok()
+                                    .and_then(|c| c.strip_prefix(dir_c).ok().map(Path::to_path_buf))
+                            })
+                    })
+                });
+            if let Some(rel) = rel_opt {
+                let mut comps = rel.components();
+                if let (Some(Component::Normal(name)), None) = (comps.next(), comps.next())
+                    && let Some(name_str) = name.to_str()
+                    && !name_str.contains('\0')
+                {
+                    out.insert(name_str.to_string());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn native_dir_entry_allowed(
+    path: &Path,
+    filename: &str,
+    classified: &ClassifiedRemote,
+    cli_ref_files: &HashSet<String>,
+    out_dir_hygiene: bool,
+) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    let is_archive_ext = if out_dir_hygiene {
+        matches!(ext, Some("a" | "lib"))
+    } else {
+        matches!(ext, Some("a" | "o" | "lib"))
+    };
+    let is_verbatim = classified
+        .verbatim_static_files
+        .iter()
+        .any(|v| v == filename);
+    let is_cli_ref = out_dir_hygiene && cli_ref_files.contains(filename);
+    is_archive_ext || is_verbatim || is_cli_ref
+}
+
 pub fn collect_cargo_inputs(
     classified: &ClassifiedRemote,
     resolved_deps: &ResolvedDeps,
@@ -475,13 +740,13 @@ pub fn collect_cargo_inputs(
     out_dir_env: Option<&Path>,
     max_source_bytes: u64,
 ) -> Option<CollectedCargoInputs> {
-    collect_cargo_inputs_with_mode(
+    collect_cargo_inputs_with_options(
         classified,
         resolved_deps,
         manifest_dir,
         out_dir_env,
         max_source_bytes,
-        false,
+        CollectOptions::default(),
     )
 }
 
@@ -493,6 +758,28 @@ pub fn collect_cargo_inputs_with_mode(
     max_source_bytes: u64,
     use_tree_bundles: bool,
 ) -> Option<CollectedCargoInputs> {
+    collect_cargo_inputs_with_options(
+        classified,
+        resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        max_source_bytes,
+        CollectOptions {
+            use_tree_bundles,
+            out_dir_hygiene: true,
+        },
+    )
+}
+
+pub fn collect_cargo_inputs_with_options(
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    max_source_bytes: u64,
+    options: CollectOptions,
+) -> Option<CollectedCargoInputs> {
+    let use_tree_bundles = options.use_tree_bundles;
     let out_dir_env_norm = out_dir_env.map(lexical_normalize);
     let mut input_manifest = Vec::new();
     let mut blob_bytes: HashMap<String, Vec<u8>> = HashMap::new();
@@ -558,6 +845,7 @@ pub fn collect_cargo_inputs_with_mode(
                         &excluded_member_dirs,
                     )
                 },
+                None,
                 Some(&rel_rs_canonical),
                 &mut source_bytes,
                 max_source_bytes,
@@ -613,13 +901,12 @@ pub fn collect_cargo_inputs_with_mode(
         match fs::symlink_metadata(odir) {
             Ok(meta) if meta.file_type().is_symlink() => return None,
             Ok(meta) if meta.is_dir() => {
+                let out_exclusions = build_out_dir_tree_exclusions(
+                    odir,
+                    classified,
+                    options.out_dir_hygiene,
+                );
                 if bundle_dirs {
-                    let out_exclusions = crate::tree_bundle::TreePackExclusions {
-                        skip_standard_dirs: false,
-                        skip_cargo_markers: false,
-                        excluded_abs_dirs: Vec::new(),
-                        ..Default::default()
-                    };
                     let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
                     let packed = crate::tree_bundle::pack_directory(
                         odir,
@@ -653,7 +940,8 @@ pub fn collect_cargo_inputs_with_mode(
                     walk_source_tree(
                         odir,
                         "out",
-                        |_| true,
+                        |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
+                        Some(&out_exclusions),
                         None,
                         &mut source_bytes,
                         max_source_bytes,
@@ -701,6 +989,11 @@ pub fn collect_cargo_inputs_with_mode(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
+        let cli_ref_files = if options.out_dir_hygiene {
+            extract_native_dir_cli_referenced_files(dir, classified)
+        } else {
+            HashSet::new()
+        };
         for entry_res in entries {
             let entry = entry_res.ok()?;
             let path = entry.path();
@@ -718,13 +1011,13 @@ pub fn collect_cargo_inputs_with_mode(
             if filename.contains('\0') {
                 continue;
             }
-            let ext = path.extension().and_then(|e| e.to_str());
-            let is_archive_ext = matches!(ext, Some("a" | "o" | "lib"));
-            let is_verbatim = classified
-                .verbatim_static_files
-                .iter()
-                .any(|v| v == &filename);
-            if !is_archive_ext && !is_verbatim {
+            if !native_dir_entry_allowed(
+                &path,
+                &filename,
+                classified,
+                &cli_ref_files,
+                options.out_dir_hygiene,
+            ) {
                 continue;
             }
 
@@ -773,14 +1066,14 @@ pub async fn collect_cargo_inputs_with_daemon(
     max_source_bytes: u64,
     daemon: &DaemonClient,
 ) -> Option<CollectedCargoInputs> {
-    collect_cargo_inputs_with_daemon_mode(
+    collect_cargo_inputs_with_daemon_options(
         classified,
         resolved_deps,
         manifest_dir,
         out_dir_env,
         max_source_bytes,
         daemon,
-        false,
+        CollectOptions::default(),
     )
     .await
 }
@@ -794,6 +1087,31 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
     daemon: &DaemonClient,
     use_tree_bundles: bool,
 ) -> Option<CollectedCargoInputs> {
+    collect_cargo_inputs_with_daemon_options(
+        classified,
+        resolved_deps,
+        manifest_dir,
+        out_dir_env,
+        max_source_bytes,
+        daemon,
+        CollectOptions {
+            use_tree_bundles,
+            out_dir_hygiene: true,
+        },
+    )
+    .await
+}
+
+pub async fn collect_cargo_inputs_with_daemon_options(
+    classified: &ClassifiedRemote,
+    resolved_deps: &ResolvedDeps,
+    manifest_dir: Option<&Path>,
+    out_dir_env: Option<&Path>,
+    max_source_bytes: u64,
+    daemon: &DaemonClient,
+    options: CollectOptions,
+) -> Option<CollectedCargoInputs> {
+    let use_tree_bundles = options.use_tree_bundles;
     let out_dir_env_norm = out_dir_env.map(lexical_normalize);
     let mut input_manifest = Vec::new();
     let mut pending_files: Vec<PendingRegularFile> = Vec::new();
@@ -857,6 +1175,7 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
                         &excluded_member_dirs,
                     )
                 },
+                None,
                 Some(&rel_rs_canonical),
                 &mut source_bytes,
                 max_source_bytes,
@@ -900,13 +1219,12 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
         match fs::symlink_metadata(odir) {
             Ok(meta) if meta.file_type().is_symlink() => return None,
             Ok(meta) if meta.is_dir() => {
+                let out_exclusions = build_out_dir_tree_exclusions(
+                    odir,
+                    classified,
+                    options.out_dir_hygiene,
+                );
                 if bundle_dirs {
-                    let out_exclusions = crate::tree_bundle::TreePackExclusions {
-                        skip_standard_dirs: false,
-                        skip_cargo_markers: false,
-                        excluded_abs_dirs: Vec::new(),
-                        ..Default::default()
-                    };
                     let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
                     let packed = daemon
                         .pack_tree_bundle(odir, &out_exclusions, None, out_max_bytes)
@@ -933,7 +1251,8 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
                     walk_source_tree_pending(
                         odir,
                         "out",
-                        |_| true,
+                        |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
+                        Some(&out_exclusions),
                         None,
                         &mut source_bytes,
                         max_source_bytes,
@@ -954,6 +1273,11 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
+        let cli_ref_files = if options.out_dir_hygiene {
+            extract_native_dir_cli_referenced_files(dir, classified)
+        } else {
+            HashSet::new()
+        };
         for entry_res in entries {
             let entry = entry_res.ok()?;
             let path = entry.path();
@@ -971,13 +1295,13 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
             if filename.contains('\0') {
                 continue;
             }
-            let ext = path.extension().and_then(|e| e.to_str());
-            let is_archive_ext = matches!(ext, Some("a" | "o" | "lib"));
-            let is_verbatim = classified
-                .verbatim_static_files
-                .iter()
-                .any(|v| v == &filename);
-            if !is_archive_ext && !is_verbatim {
+            if !native_dir_entry_allowed(
+                &path,
+                &filename,
+                classified,
+                &cli_ref_files,
+                options.out_dir_hygiene,
+            ) {
                 continue;
             }
 
@@ -2254,5 +2578,504 @@ exclude = ["crates"]
         .unwrap_err();
         assert!(err.to_string().contains("duplicate canonical_path"));
         assert_eq!(input_manifest.len(), before_len);
+    }
+
+    #[tokio::test]
+    async fn collect_out_dir_hygiene_filters_intermediates_and_dedups_native_archives_both_modes() {
+        use crate::client::daemon::run_daemon_with_shutdown;
+        use crate::config::{ClientConfig, Config};
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let target_dir = tmp.path().join("target");
+        let deps_dir = target_dir.join("debug/deps");
+        let out_dir = target_dir.join("debug/build/pkg-123/out");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(out_dir.join("CMakeFiles")).unwrap();
+        fs::create_dir_all(out_dir.join("build/deep")).unwrap();
+
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"hygiene_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(out_dir.join("gen.rs"), "pub const X: i32 = 1;\n").unwrap();
+        // Exceeds tight max_source_bytes (4096) so collection fails unless filtered.
+        fs::write(out_dir.join("huge.o"), vec![b'H'; 8192]).unwrap();
+        fs::write(out_dir.join("dep.d"), b"gen.rs: src/lib.rs\n").unwrap();
+        fs::write(out_dir.join("CMakeFiles/tmp.o"), b"cmake-obj").unwrap();
+        // Large enough that duplicating libfoo.a + libsub.a in OUT_DIR would exceed budget (4096).
+        fs::write(out_dir.join("libfoo.a"), vec![b'A'; 3072]).unwrap();
+        fs::write(out_dir.join("build/libsub.a"), vec![b'B'; 3072]).unwrap();
+        fs::write(out_dir.join("build/deep/libdeep.a"), b"deep-archive").unwrap();
+        fs::write(out_dir.join("extra.o"), b"extra-obj").unwrap();
+        fs::write(out_dir.join("remapped.o"), b"remapped-obj").unwrap();
+
+        let tight_budget = 4096;
+        let args = vec![
+            "--crate-name".to_string(),
+            "hygiene_pkg".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "-L".to_string(),
+            format!("native={}", out_dir.display()),
+            "-L".to_string(),
+            format!("native={}", out_dir.join("build").display()),
+            "-C".to_string(),
+            format!("link-arg={}", out_dir.join("extra.o").display()),
+            format!("--remap-path-prefix={}=/r", out_dir.join("remapped.o").display()),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        let assert_native_entries = |collected: &CollectedCargoInputs| {
+            let native_paths: Vec<&str> = collected
+                .input_manifest
+                .iter()
+                .map(|f| f.canonical_path.as_str())
+                .filter(|p| p.starts_with("native/"))
+                .collect();
+            assert_eq!(
+                native_paths,
+                vec![
+                    "native/0/extra.o",
+                    "native/0/libfoo.a",
+                    "native/1/libsub.a",
+                ]
+            );
+        };
+
+        // 1. Direct non-bundle mode (`use_tree_bundles = false`, `out_dir_hygiene = true`).
+        let direct_legacy = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            tight_budget,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+            },
+        )
+        .expect("direct non-bundle collection should fit under tight budget");
+
+        let legacy_out_paths: Vec<&str> = direct_legacy
+            .input_manifest
+            .iter()
+            .map(|f| f.canonical_path.as_str())
+            .filter(|p| p.starts_with("out/"))
+            .collect();
+        assert_eq!(
+            legacy_out_paths,
+            vec!["out/build/deep/libdeep.a", "out/extra.o", "out/gen.rs"]
+        );
+        assert_native_entries(&direct_legacy);
+
+        // 2. Direct tree-bundle mode (`use_tree_bundles = true`, `out_dir_hygiene = true`).
+        let direct_bundled = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            tight_budget,
+            CollectOptions {
+                use_tree_bundles: true,
+                out_dir_hygiene: true,
+            },
+        )
+        .expect("direct tree-bundle collection should fit under tight budget");
+
+        let out_bundle_entry = direct_bundled
+            .input_manifest
+            .iter()
+            .find(|f| f.canonical_path == "out")
+            .expect("expected out TreeBundle entry");
+        assert_eq!(out_bundle_entry.kind, InputKind::TreeBundle as i32);
+        let out_bytes = direct_bundled
+            .blob_bytes
+            .get(&out_bundle_entry.digest)
+            .expect("out bundle bytes present");
+        let out_decoded = crate::tree_bundle::decode_tree_bundle(out_bytes, tight_budget).unwrap();
+        let bundled_out_paths: Vec<&str> = out_decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            bundled_out_paths,
+            vec!["build/deep/libdeep.a", "extra.o", "gen.rs"]
+        );
+        assert_native_entries(&direct_bundled);
+
+        // 3. Daemon-assisted parity for both modes.
+        let daemon_dir = tempfile::tempdir().unwrap();
+        let sock_path = daemon_dir.path().join("daemon.sock");
+        let cfg = Config {
+            data_dir: Some(daemon_dir.path().to_path_buf()),
+            client: ClientConfig {
+                max_local_jobs: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = sock_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if tokio::net::UnixStream::connect(&sock_path).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let client = DaemonClient::for_socket(&sock_path);
+
+        let daemon_legacy = collect_cargo_inputs_with_daemon_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            tight_budget,
+            &client,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+            },
+        )
+        .await
+        .expect("daemon non-bundle collection should fit under tight budget");
+        assert_eq!(daemon_legacy.input_manifest, direct_legacy.input_manifest);
+
+        let daemon_bundled = collect_cargo_inputs_with_daemon_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            tight_budget,
+            &client,
+            CollectOptions {
+                use_tree_bundles: true,
+                out_dir_hygiene: true,
+            },
+        )
+        .await
+        .expect("daemon tree-bundle collection should fit under tight budget");
+        assert_eq!(daemon_bundled.input_manifest, direct_bundled.input_manifest);
+
+        let _ = shutdown_tx.send(());
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn collect_out_dir_hygiene_disabled_restores_legacy_behavior() {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let target_dir = tmp.path().join("target");
+        let deps_dir = target_dir.join("debug/deps");
+        let out_dir = target_dir.join("debug/build/pkg-123/out");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(out_dir.join("CMakeFiles")).unwrap();
+
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"legacy_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(out_dir.join("gen.rs"), "pub const X: i32 = 1;\n").unwrap();
+        fs::write(out_dir.join("huge.o"), vec![b'H'; 8192]).unwrap();
+        fs::write(out_dir.join("CMakeFiles/tmp.o"), b"cmake-obj").unwrap();
+        fs::write(out_dir.join("libfoo.a"), b"archive").unwrap();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "legacy_pkg".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "-L".to_string(),
+            format!("native={}", out_dir.display()),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        // Under tight budget, unfiltered huge.o causes budget exhaustion in both modes.
+        for use_tree_bundles in [false, true] {
+            assert!(
+                collect_cargo_inputs_with_options(
+                    &classified,
+                    &empty_resolved_deps(),
+                    Some(&pkg),
+                    Some(&out_dir),
+                    4096,
+                    CollectOptions {
+                        use_tree_bundles,
+                        out_dir_hygiene: false,
+                    },
+                )
+                .is_none()
+            );
+        }
+
+        // Under large budget, OUT_DIR keeps *.o / CMakeFiles/ / libfoo.a and native/0/ sweeps *.o.
+        let non_bundle = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: false,
+            },
+        )
+        .expect("large budget non-bundle should succeed");
+        let out_paths: Vec<&str> = non_bundle
+            .input_manifest
+            .iter()
+            .map(|f| f.canonical_path.as_str())
+            .filter(|p| p.starts_with("out/"))
+            .collect();
+        assert_eq!(
+            out_paths,
+            vec![
+                "out/CMakeFiles/tmp.o",
+                "out/gen.rs",
+                "out/huge.o",
+                "out/libfoo.a",
+            ]
+        );
+        let native_paths: Vec<&str> = non_bundle
+            .input_manifest
+            .iter()
+            .map(|f| f.canonical_path.as_str())
+            .filter(|p| p.starts_with("native/"))
+            .collect();
+        assert_eq!(
+            native_paths,
+            vec!["native/0/huge.o", "native/0/libfoo.a"]
+        );
+
+        let bundled = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: true,
+                out_dir_hygiene: false,
+            },
+        )
+        .expect("large budget bundle should succeed");
+        let out_entry = bundled
+            .input_manifest
+            .iter()
+            .find(|f| f.canonical_path == "out")
+            .unwrap();
+        let out_decoded = crate::tree_bundle::decode_tree_bundle(
+            &bundled.blob_bytes[&out_entry.digest],
+            1024 * 1024,
+        )
+        .unwrap();
+        let bundled_out_paths: Vec<&str> = out_decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(
+            bundled_out_paths,
+            vec!["CMakeFiles/tmp.o", "gen.rs", "huge.o", "libfoo.a"]
+        );
+        let bundled_native_paths: Vec<&str> = bundled
+            .input_manifest
+            .iter()
+            .map(|f| f.canonical_path.as_str())
+            .filter(|p| p.starts_with("native/"))
+            .collect();
+        assert_eq!(
+            bundled_native_paths,
+            vec!["native/0/huge.o", "native/0/libfoo.a"]
+        );
+    }
+
+    #[test]
+    fn collect_out_dir_hygiene_handles_symlinked_native_dir_alias() {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let target_dir = tmp.path().join("target");
+        let deps_dir = target_dir.join("debug/deps");
+        let out_dir = target_dir.join("debug/build/pkg-123/out");
+        let sym_out = target_dir.join("sym_out");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(out_dir.join("build")).unwrap();
+        std::os::unix::fs::symlink(&out_dir, &sym_out).unwrap();
+
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"sym_pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        fs::write(out_dir.join("gen.rs"), "pub const X: i32 = 1;\n").unwrap();
+        fs::write(out_dir.join("build/libsub.a"), b"sub-archive").unwrap();
+
+        let args = vec![
+            "--crate-name".to_string(),
+            "sym_pkg".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "-L".to_string(),
+            format!("native={}", sym_out.join("build").display()),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+        assert_eq!(classified.native_search_dirs.len(), 1);
+
+        let non_bundle = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+            },
+        )
+        .expect("non-bundle collection should succeed");
+        let out_paths: Vec<&str> = non_bundle
+            .input_manifest
+            .iter()
+            .map(|f| f.canonical_path.as_str())
+            .filter(|p| p.starts_with("out/"))
+            .collect();
+        assert_eq!(out_paths, vec!["out/gen.rs"]);
+        assert!(
+            non_bundle
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == "native/0/libsub.a")
+        );
+
+        let bundled = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: true,
+                out_dir_hygiene: true,
+            },
+        )
+        .expect("bundle collection should succeed");
+        let out_entry = bundled
+            .input_manifest
+            .iter()
+            .find(|f| f.canonical_path == "out")
+            .unwrap();
+        assert_eq!(
+            bundled.tree_bundle_specs[&out_entry.digest]
+                .exclusions
+                .dedup_archive_rel_dirs,
+            vec!["build".to_string()]
+        );
+        let out_decoded = crate::tree_bundle::decode_tree_bundle(
+            &bundled.blob_bytes[&out_entry.digest],
+            1024 * 1024,
+        )
+        .unwrap();
+        let bundled_out_paths: Vec<&str> = out_decoded.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(bundled_out_paths, vec!["gen.rs"]);
+    }
+
+    #[test]
+    fn collect_native_dir_keeps_verbatim_dot_o_under_hygiene() {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let target_dir = tmp.path().join("target");
+        let native_dir = target_dir.join("debug/build/native_out");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&native_dir).unwrap();
+
+        fs::write(pkg.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        fs::write(native_dir.join("custom.o"), b"verbatim-dot-o").unwrap();
+        fs::write(native_dir.join("stray.o"), b"stray-dot-o").unwrap();
+
+        let args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            target_dir.join("debug/deps").to_string_lossy().into_owned(),
+            "-L".to_string(),
+            format!("native={}", native_dir.display()),
+            "-l".to_string(),
+            "static:+verbatim=custom.o".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            None,
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        let collected = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            None,
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+            },
+        )
+        .expect("collection should succeed");
+
+        let native_paths: Vec<&str> = collected
+            .input_manifest
+            .iter()
+            .map(|f| f.canonical_path.as_str())
+            .filter(|p| p.starts_with("native/"))
+            .collect();
+        assert_eq!(native_paths, vec!["native/0/custom.o"]);
     }
 }

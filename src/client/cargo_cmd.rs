@@ -342,6 +342,13 @@ pub fn matching_cluster_cores(status: &ClusterStatus, target_triple: &str) -> u3
         .fold(0u32, |acc, w| acc.saturating_add(w.max_concurrent_jobs))
 }
 
+fn should_inject_zero_ar_date(
+    deterministic_build_scripts: bool,
+    existing_zero_ar_date: Option<&std::ffi::OsStr>,
+) -> bool {
+    deterministic_build_scripts && existing_zero_ar_date.is_none()
+}
+
 /// Launches `cargo <cargo_args...>` with `RUSTC_WRAPPER`, propagated CLI flags,
 /// and cluster-amplified `CARGO_BUILD_JOBS`.
 pub async fn run_cargo(
@@ -377,6 +384,12 @@ pub async fn run_cargo(
         && std::env::var_os("CARGO_BUILD_INCREMENTAL").is_none()
     {
         cmd.env("CARGO_INCREMENTAL", "0");
+    }
+    if should_inject_zero_ar_date(
+        config.client.deterministic_build_scripts,
+        std::env::var_os("ZERO_AR_DATE").as_deref(),
+    ) {
+        cmd.env("ZERO_AR_DATE", "1");
     }
 
     let bwob_enabled = config.resolved_bwob(true);
@@ -876,5 +889,13 @@ mod tests {
         assert!(is_rustdoc_wrapper_path(&symlink_path, &symlink_path, &exe_v2));
         assert!(is_rustdoc_wrapper_path(&exe_v2, &symlink_path, &exe_v2));
         assert!(!is_rustdoc_wrapper_path(other_rustdoc, &symlink_path, &exe_v2));
+    }
+
+    #[test]
+    fn should_inject_zero_ar_date_respects_toggle_and_existing_env() {
+        assert!(should_inject_zero_ar_date(true, None));
+        assert!(!should_inject_zero_ar_date(true, Some(OsStr::new("0"))));
+        assert!(!should_inject_zero_ar_date(true, Some(OsStr::new(""))));
+        assert!(!should_inject_zero_ar_date(false, None));
     }
 }

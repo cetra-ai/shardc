@@ -21,8 +21,9 @@ use crate::client::classify::{
     SearchDir, classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
 };
 use crate::client::collect::{
-    append_in_target_native_so_stubs_daemon, append_in_target_native_so_stubs_sync,
-    collect_cargo_inputs, collect_cargo_inputs_with_daemon_mode, detect_crates_io_hint,
+    CollectOptions, append_in_target_native_so_stubs_daemon,
+    append_in_target_native_so_stubs_sync, collect_cargo_inputs_with_daemon_options,
+    collect_cargo_inputs_with_options, detect_crates_io_hint,
 };
 use crate::client::daemon::{
     ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
@@ -1484,14 +1485,17 @@ async fn run_wrap_inner(
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
-            let Some(mut collected) = collect_cargo_inputs_with_daemon_mode(
+            let Some(mut collected) = collect_cargo_inputs_with_daemon_options(
                 &classified,
                 &resolved_deps,
                 manifest_dir,
                 out_dir_env,
                 config.client.max_source_bytes,
                 dc,
-                use_bundles_this_attempt,
+                CollectOptions {
+                    use_tree_bundles: use_bundles_this_attempt,
+                    out_dir_hygiene: config.client.out_dir_hygiene,
+                },
             )
             .await
             else {
@@ -2047,12 +2051,16 @@ async fn run_wrap_inner(
         .await;
     }
 
-    let Some(mut collected) = collect_cargo_inputs(
+    let Some(mut collected) = collect_cargo_inputs_with_options(
         &classified,
         &resolved_deps,
         manifest_dir,
         out_dir_env,
         config.client.max_source_bytes,
+        CollectOptions {
+            use_tree_bundles: false,
+            out_dir_hygiene: config.client.out_dir_hygiene,
+        },
     ) else {
         tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
         return run_shardable_or_local_fallback(
@@ -3790,14 +3798,17 @@ async fn try_client_assembler_sharding(
 
     for bundle_attempt in 0..2 {
         let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
-        let Some(collected) = collect_cargo_inputs_with_daemon_mode(
+        let Some(collected) = collect_cargo_inputs_with_daemon_options(
             &local_link.remote_shard,
             &resolved_deps,
             manifest_dir,
             out_dir_env,
             config.client.max_source_bytes,
             dc,
-            use_bundles_this_attempt,
+            CollectOptions {
+                use_tree_bundles: use_bundles_this_attempt,
+                out_dir_hygiene: config.client.out_dir_hygiene,
+            },
         )
         .await
         else {
@@ -5905,8 +5916,14 @@ mod tests {
             panic!("expected RemoteEligible");
         };
 
-        let collected = collect_cargo_inputs(&classified, &empty_deps, Some(&mdir), None, 1024 * 1024)
-            .expect("collect_cargo_inputs should succeed");
+        let collected = crate::client::collect::collect_cargo_inputs(
+            &classified,
+            &empty_deps,
+            Some(&mdir),
+            None,
+            1024 * 1024,
+        )
+        .expect("collect_cargo_inputs should succeed");
 
         assert_eq!(collected.rel_rs_canonical, "src/lib.rs");
         assert_eq!(collected.client_src_root, mdir);
@@ -5944,7 +5961,16 @@ mod tests {
             Classification::LocalOnly { .. }
         ));
         // Exceeding max_source_bytes -> None
-        assert!(collect_cargo_inputs(&classified, &empty_deps, Some(&mdir), None, 4).is_none());
+        assert!(
+            crate::client::collect::collect_cargo_inputs(
+                &classified,
+                &empty_deps,
+                Some(&mdir),
+                None,
+                4,
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]
