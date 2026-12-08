@@ -1500,7 +1500,12 @@ mod tests {
         let nonpie_profile = nonpie_target.join("release");
         let mut np_rlib_digests = Vec::new();
         for crate_name in ["sys_dep", "mid_lib"] {
-            for p in find_crate_artifacts(&nonpie_profile, crate_name, "rlib") {
+            let rlibs = find_crate_artifacts(&nonpie_profile, crate_name, "rlib");
+            assert!(
+                !rlibs.is_empty(),
+                "expected non-PIE .rlib artifact for {crate_name}"
+            );
+            for p in rlibs {
                 np_rlib_digests.push(assert_is_stub(&p).digest);
             }
         }
@@ -1516,6 +1521,10 @@ mod tests {
 
         let np_out_dirs =
             find_parent_dirs_containing(&nonpie_profile.join("build"), "libintarget.so");
+        assert!(
+            !np_out_dirs.is_empty(),
+            "expected non-PIE build OUT_DIR containing libintarget.so"
+        );
         let mut np_ld_paths = vec![ext_dir.clone()];
         np_ld_paths.extend(np_out_dirs);
         let np_ld_path = std::env::join_paths(&np_ld_paths).unwrap();
@@ -1938,11 +1947,20 @@ pub fn get() -> i32 {
     assert_output_ok(&out, "m6d2 test 4 cargo build --release with 4096-byte cap");
 
     let execs = client_proxy.recorded_executes().await;
+    let completions = client_proxy.recorded_completions().await;
     assert!(
         execs
             .iter()
             .any(|r| r.crate_name.as_deref() == Some("dep_lib") && r.link_mode == LinkMode::None as i32),
         "expected dep_lib to compile remotely as rlib stub, got {execs:?}"
+    );
+    assert!(
+        completions.iter().any(|c| {
+            c.crate_name.as_deref() == Some("dep_lib")
+                && c.exit_code == 0
+                && c.link_mode == LinkMode::None as i32
+        }),
+        "expected dep_lib remote stub completion with exit_code=0, got {completions:?}"
     );
     assert!(
         execs.iter().all(|r| r.crate_name.as_deref() != Some("app_bin")),
@@ -2066,6 +2084,7 @@ pub fn computed_val(_: TokenStream) -> TokenStream {
     assert_output_ok(&out, "m6d2 test 5 cargo build --release");
 
     let execs = client_proxy.recorded_executes().await;
+    let completions = client_proxy.recorded_completions().await;
     assert!(
         execs
             .iter()
@@ -2073,8 +2092,24 @@ pub fn computed_val(_: TokenStream) -> TokenStream {
         "expected dyn_dep to compile remotely as rlib stub, got {execs:?}"
     );
     assert!(
+        completions.iter().any(|c| {
+            c.crate_name.as_deref() == Some("dyn_dep")
+                && c.exit_code == 0
+                && c.link_mode == LinkMode::None as i32
+        }),
+        "expected dyn_dep remote stub completion with exit_code=0, got {completions:?}"
+    );
+    assert!(
+        !client_proxy.downloaded_digests().await.is_empty(),
+        "expected CAS hydration download for dyn_dep.rlib before local dyn_macro fallback"
+    );
+    assert!(
         execs.iter().all(|r| r.crate_name.as_deref() != Some("dyn_macro")),
         "dyn_macro with transitive external dylib must be rejected locally BEFORE any ExecuteRequest RPC, got {execs:?}"
+    );
+    assert!(
+        execs.iter().all(|r| r.crate_name.as_deref() != Some("app_bin")),
+        "app_bin depending on non-portable local libdyn_macro.so must fall back locally BEFORE any ExecuteRequest RPC, got {execs:?}"
     );
 
     let bwob_profile = ws.path().join("target/bwob/release");
@@ -2082,6 +2117,13 @@ pub fn computed_val(_: TokenStream) -> TokenStream {
     assert!(!macro_sos.is_empty(), "expected local libdyn_macro.so");
     for p in &macro_sos {
         assert_is_real_artifact(p);
+        let bytes = std::fs::read(p).unwrap();
+        let needed = many_rusts::elf::parse_dt_needed(&bytes).unwrap();
+        assert!(
+            needed.iter().any(|n| n == "libextver.so.1"),
+            "expected {} DT_NEEDED to contain libextver.so.1, got {needed:?}",
+            p.display()
+        );
     }
 
     let app_bin = bwob_profile.join("app_bin");

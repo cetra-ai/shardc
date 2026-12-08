@@ -1146,7 +1146,7 @@ async fn run_wrap_inner(
 
     if resolved_deps.has_so_inputs && has_non_portable_local_so_dep(&resolved_deps.files) {
         return run_shardable_or_local_fallback(
-            shardable_fallback,
+            None,
             fallback_dag_ctx,
             daemon,
             config,
@@ -3693,6 +3693,13 @@ async fn try_client_assembler_sharding(
         tracing::debug!("transitive DAG closure incomplete for ShardableLocalLink; falling back");
         return Ok(None);
     };
+
+    if resolved_deps.has_so_inputs && has_non_portable_local_so_dep(&resolved_deps.files) {
+        tracing::debug!(
+            "skipping client-assembler sharding because local proc-macro .so has external DT_NEEDED"
+        );
+        return Ok(None);
+    }
 
     // 3. Host-ABI and glibc checks.
     let client_glibc = daemon_glibc.or_else(detect_glibc_version);
@@ -8516,5 +8523,28 @@ mod tests {
             stub_so,
             external_so,
         ]));
+
+        let make_raw_dep = |name: &str, bytes: &[u8]| {
+            let path = tmp.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            crate::client::dag::ResolvedDepFile {
+                local_path: path,
+                canonical_path: format!("/build/deps/{name}"),
+                digest: format!("digest-{name}"),
+                size_bytes: bytes.len() as u64,
+                is_executable: false,
+                is_so: true,
+                is_stub: false,
+                linked_glibc: None,
+            }
+        };
+
+        // Non-ELF bytes are ignored rather than treated as non-portable.
+        let non_elf = make_raw_dep("libnonelf_pm.so", b"not an elf");
+        assert!(!has_non_portable_local_so_dep(&[non_elf]));
+
+        // Truncated/corrupt ELF bytes trigger conservative local fallback.
+        let truncated_elf = make_raw_dep("libtrunc_pm.so", b"\x7fELF\x02\x01\x01\x00");
+        assert!(has_non_portable_local_so_dep(&[truncated_elf]));
     }
 }
