@@ -18,9 +18,10 @@ use crate::action_key::{
     should_allow_overlapped_upload, should_skip_action_cache,
 };
 use crate::cas::{
-    CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, adaptive_zstd_level,
-    compress_chunk_level, decode_inline_blob, decompress_chunk, encode_inline_blob,
-    hot_chunks_from_inline_blob, inline_blob_from_hot_chunks, spawn_stream_encode_file_chunks,
+    CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, ZSTD_LEVEL_DEFAULT,
+    adaptive_zstd_level, compress_chunk_level, decode_inline_blob, decompress_chunk,
+    encode_inline_blob, hot_chunks_from_inline_blob, inline_blob_from_hot_chunks,
+    resolve_download_zstd_level, spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::Config;
 use crate::coordinator::state::{
@@ -33,7 +34,7 @@ use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceS
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
-    BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
+    BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, CratesIoHint, DeliverShardObjects,
     DirectBlobHint, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
@@ -261,7 +262,7 @@ fn collect_inline_outputs_blocking(
         }
         let blob = encode_inline_blob(out.digest.clone(), data);
         if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
-            hot_cache.insert(out.digest.clone(), chunks);
+            hot_cache.insert_with_level(out.digest.clone(), chunks, ZSTD_LEVEL_DEFAULT);
         }
         running_total += out.size_bytes as usize;
         inline_blobs.push(blob);
@@ -486,6 +487,42 @@ fn collect_shard_output_files(
     Ok(shard_files)
 }
 
+async fn find_missing_and_pin_blobs(
+    state: &CoordinatorState,
+    digests: Vec<String>,
+    crates_io_hints: &[CratesIoHint],
+    session_id: &str,
+) -> Vec<String> {
+    let keys: Vec<CasBlobKey> = digests
+        .into_iter()
+        .map(|d| CasBlobKey::new(d, false))
+        .collect();
+    let mut missing_digests: Vec<String> = state
+        .cas
+        .find_missing(&keys)
+        .into_iter()
+        .map(|k| k.digest)
+        .collect();
+    if !missing_digests.is_empty()
+        && !crates_io_hints.is_empty()
+        && let Some(ref fetcher) = state.crates_io_fetcher
+    {
+        let fetched = fetcher
+            .fetch_missing(&state.cas, &missing_digests, crates_io_hints, CAS_PIN_GRACE)
+            .await;
+        missing_digests.retain(|d| !fetched.contains(d));
+    }
+    if !session_id.is_empty() {
+        let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
+        let present = keys
+            .iter()
+            .map(|k| k.digest.as_str())
+            .filter(|d| !missing_set.contains(d));
+        state.pin_digests_for_session(session_id, present);
+    }
+    missing_digests
+}
+
 #[tonic::async_trait]
 impl CasService for CasServiceImpl {
     async fn find_missing_blobs(
@@ -493,40 +530,13 @@ impl CasService for CasServiceImpl {
         request: Request<FindMissingBlobsRequest>,
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
         let req = request.into_inner();
-        let keys: Vec<CasBlobKey> = req
-            .digests
-            .into_iter()
-            .map(|d| CasBlobKey::new(d, false))
-            .collect();
-        let mut missing_digests: Vec<String> = self
-            .state
-            .cas
-            .find_missing(&keys)
-            .into_iter()
-            .map(|k| k.digest)
-            .collect();
-        if !missing_digests.is_empty()
-            && !req.crates_io_hints.is_empty()
-            && let Some(ref fetcher) = self.state.crates_io_fetcher
-        {
-            let fetched = fetcher
-                .fetch_missing(
-                    &self.state.cas,
-                    &missing_digests,
-                    &req.crates_io_hints,
-                    CAS_PIN_GRACE,
-                )
-                .await;
-            missing_digests.retain(|d| !fetched.contains(d));
-        }
-        if !req.session_id.is_empty() {
-            let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
-            let present = keys
-                .iter()
-                .map(|k| k.digest.as_str())
-                .filter(|d| !missing_set.contains(d));
-            self.state.pin_digests_for_session(&req.session_id, present);
-        }
+        let missing_digests = find_missing_and_pin_blobs(
+            &self.state,
+            req.digests,
+            &req.crates_io_hints,
+            &req.session_id,
+        )
+        .await;
         Ok(Response::new(FindMissingBlobsResponse { missing_digests }))
     }
 
@@ -794,10 +804,12 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<DownloadBlobRequest>,
     ) -> Result<Response<Self::DownloadBlobStream>, Status> {
-        let digest = request.into_inner().digest;
+        let req = request.into_inner();
+        let digest = req.digest;
+        let preferred_zstd_level = req.preferred_zstd_level;
         CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
 
-        let source = prepare_blob_stream_source(&self.state, &digest)?
+        let source = prepare_blob_stream_source(&self.state, &digest, preferred_zstd_level)?
             .ok_or_else(|| cas_err_to_status(CasError::NotFound(digest.clone())))?;
 
         let state = Arc::clone(&self.state);
@@ -867,7 +879,9 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<BatchDownloadBlobsRequest>,
     ) -> Result<Response<Self::BatchDownloadBlobsStream>, Status> {
-        let digests = request.into_inner().digests;
+        let req = request.into_inner();
+        let digests = req.digests;
+        let preferred_zstd_level = req.preferred_zstd_level;
         for digest in &digests {
             CasStore::validate_digest(digest).map_err(cas_err_to_status)?;
         }
@@ -876,7 +890,7 @@ impl CasService for CasServiceImpl {
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             for digest in digests {
-                match prepare_blob_stream_source(&state, &digest) {
+                match prepare_blob_stream_source(&state, &digest, preferred_zstd_level) {
                     Ok(Some(source)) => {
                         match stream_blob_source(
                             &state,
@@ -981,6 +995,7 @@ enum BlobStreamSource {
         path: PathBuf,
         total_size: u64,
         pin: PinGuard,
+        zstd_level: i32,
     },
     Live(Arc<LiveUploadEntry>),
 }
@@ -1109,6 +1124,7 @@ async fn stream_remaining_from_committed_cas(
 fn prepare_blob_stream_source(
     state: &CoordinatorState,
     digest: &str,
+    preferred_zstd_level: u32,
 ) -> Result<Option<BlobStreamSource>, Status> {
     let key = CasBlobKey::new(digest.to_string(), false);
     let pin_result = match state.cas.pin_with_size(&key, Duration::ZERO) {
@@ -1132,7 +1148,11 @@ fn prepare_blob_stream_source(
     };
 
     let (pin, total_size) = pin_result.map_err(cas_err_to_status)?;
-    if let Some(chunks) = state.hot_cache.get(digest) {
+    let effective_level = resolve_download_zstd_level(total_size, preferred_zstd_level);
+    if let Some(chunks) = state
+        .hot_cache
+        .get_with_min_level(digest, effective_level)
+    {
         drop(pin);
         return Ok(Some(BlobStreamSource::Hot(chunks)));
     }
@@ -1141,6 +1161,7 @@ fn prepare_blob_stream_source(
         path,
         total_size,
         pin,
+        zstd_level: effective_level,
     }))
 }
 
@@ -1163,14 +1184,16 @@ async fn stream_blob_source(
             path,
             total_size,
             pin,
+            zstd_level,
         } => {
             let (chunk_tx, mut chunk_rx) = mpsc::channel(8);
-            let enc_handle = spawn_stream_encode_file_chunks(
+            let enc_handle = spawn_stream_encode_file_chunks_with_level(
                 digest.clone(),
                 path,
                 total_size,
                 String::new(),
                 Some(pin),
+                Some(zstd_level),
                 chunk_tx,
             );
 
@@ -1211,7 +1234,9 @@ async fn stream_blob_source(
             if let Some(acc) = hot_accum
                 && !acc.is_empty()
             {
-                state.hot_cache.insert(digest, Arc::new(acc));
+                state
+                    .hot_cache
+                    .insert_with_level(digest, Arc::new(acc), zstd_level);
             }
             Ok(true)
         }
@@ -1507,7 +1532,11 @@ impl ActiveBlobUpload {
         }
         let committed_bytes = self.writer.commit(CAS_PIN_GRACE).map_err(cas_err_to_status)?;
         if let Some(chunks) = self.hot_accum {
-            hot_cache.insert(self.expected_digest.clone(), Arc::new(chunks));
+            hot_cache.insert_with_level(
+                self.expected_digest.clone(),
+                Arc::new(chunks),
+                adaptive_zstd_level(self.expected_total_size),
+            );
         }
         Ok(UploadBlobResponse {
             digest: self.expected_digest,
@@ -1786,9 +1815,74 @@ impl ExecutionService for ExecutionServiceImpl {
 
     async fn prepare_action(
         &self,
-        _request: Request<PrepareActionRequest>,
+        request: Request<PrepareActionRequest>,
     ) -> Result<Response<PrepareActionResponse>, Status> {
-        Err(Status::unimplemented("PrepareAction not implemented"))
+        let req = request.into_inner();
+        let mut ac_lookup_ms: u64 = 0;
+
+        if !req.skip_action_cache && !req.action_key.is_empty() {
+            let ac_started = Instant::now();
+            let hit = lookup_action_cache_entry(
+                &self.state,
+                &req.action_key,
+                req.secondary_action_key.as_deref(),
+                req.bitcode_action_key.as_deref(),
+                req.omit_output_blobs,
+                req.max_worker_glibc.as_ref(),
+                req.is_linked_binary,
+            )
+            .await;
+            ac_lookup_ms = ac_started.elapsed().as_millis() as u64;
+
+            match hit {
+                Ok(Some((result, inline_blobs))) => {
+                    if !req.session_id.is_empty() {
+                        self.state.pin_digests_for_session(
+                            &req.session_id,
+                            result.outputs.iter().map(|o| o.digest.as_str()),
+                        );
+                    }
+                    return Ok(Response::new(PrepareActionResponse {
+                        hit: true,
+                        result: Some(result),
+                        inline_blobs,
+                        missing_digests: Vec::new(),
+                        ac_lookup_ms,
+                        find_missing_ms: 0,
+                    }));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        action_key = %req.action_key,
+                        error = %err,
+                        "prepare_action action cache lookup failed"
+                    );
+                    return Err(Status::internal(format!(
+                        "action cache lookup failed: {err}"
+                    )));
+                }
+            }
+        }
+
+        let find_started = Instant::now();
+        let missing_digests = find_missing_and_pin_blobs(
+            &self.state,
+            req.digests,
+            &req.crates_io_hints,
+            &req.session_id,
+        )
+        .await;
+        let find_missing_ms = find_started.elapsed().as_millis() as u64;
+
+        Ok(Response::new(PrepareActionResponse {
+            hit: false,
+            result: None,
+            inline_blobs: Vec::new(),
+            missing_digests,
+            ac_lookup_ms,
+            find_missing_ms,
+        }))
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;
@@ -3768,7 +3862,11 @@ async fn run_execute_task(
                                 if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
                                     let blob = encode_inline_blob(meta.digest.clone(), data);
                                     if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
-                                        state.hot_cache.insert(meta.digest.clone(), chunks);
+                                        state.hot_cache.insert_with_level(
+                                            meta.digest.clone(),
+                                            chunks,
+                                            ZSTD_LEVEL_DEFAULT,
+                                        );
                                     }
                                     if !omit_this_inline {
                                         out_inline.push(blob);
@@ -3825,7 +3923,11 @@ async fn run_execute_task(
                                 {
                                     let blob = encode_inline_blob(meta.digest.clone(), data);
                                     if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
-                                        state.hot_cache.insert(meta.digest.clone(), chunks);
+                                        state.hot_cache.insert_with_level(
+                                            meta.digest.clone(),
+                                            chunks,
+                                            ZSTD_LEVEL_DEFAULT,
+                                        );
                                     }
                                     out_inline.push(blob);
                                 }
@@ -10326,7 +10428,7 @@ mod tests {
             PathBuf::from("/tmp/nonexistent-shadow.tmp"),
             shadow_chunk,
         );
-        match prepare_blob_stream_source(&coord.state, &cas_digest).unwrap() {
+        match prepare_blob_stream_source(&coord.state, &cas_digest, 0).unwrap() {
             Some(BlobStreamSource::Hot(_)) | Some(BlobStreamSource::Disk { .. }) => {}
             other => panic!(
                 "committed CAS must win over live entry, got {}",
@@ -12452,5 +12554,348 @@ mod tests {
             execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
             other => panic!("expected Completed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_action_hit_short_circuits_find_missing_and_pins_only_outputs() {
+        let coord = spawn_test_coordinator().await;
+        let mut cas = cas_client(coord.channel.clone());
+        let mut exec = exec_client(coord.channel.clone());
+
+        let session_id = "sess-pa-hit".to_string();
+        cas.renew_session_lease(RenewSessionLeaseRequest {
+            session_id: session_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let in_bytes = vec![0x11u8; 123];
+        let in_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &in_bytes, Duration::ZERO)
+            .unwrap();
+        let out_bytes = vec![0x22u8; 456];
+        let out_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &out_bytes, Duration::ZERO)
+            .unwrap();
+        let missing_input_digest = "a".repeat(64);
+
+        let action_key = "prepare-hit-key".to_string();
+        coord
+            .state
+            .action_cache
+            .put(
+                &action_key,
+                &ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libfoo.rlib".to_string(),
+                        digest: out_digest.clone(),
+                        size_bytes: out_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    linked_glibc: None,
+                },
+            )
+            .unwrap();
+
+        let resp = exec
+            .prepare_action(PrepareActionRequest {
+                skip_action_cache: false,
+                action_key,
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id,
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: false,
+                digests: vec![in_digest.clone(), missing_input_digest],
+                crates_io_hints: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(resp.hit);
+        assert!(resp.missing_digests.is_empty());
+        assert_eq!(resp.find_missing_ms, 0);
+        let result = resp.result.expect("AC hit must carry ActionResult");
+        assert_eq!(result.outputs.len(), 1);
+        assert_eq!(result.outputs[0].digest, out_digest);
+
+        // Only output digests were pinned to the session; input digest was NOT pinned.
+        assert_eq!(
+            coord.state.session_lease_pinned_bytes(),
+            out_bytes.len() as u64
+        );
+        let past_grace = std::time::Instant::now() + Duration::from_secs(120);
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 1);
+        assert!(
+            !coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(in_digest, false))
+        );
+        assert!(
+            coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(out_digest, false))
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_action_hit_enforces_max_cached_binary_bytes() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.max_cached_binary_bytes = 100;
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        let in_bytes = vec![0x33u8; 50];
+        let in_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &in_bytes, Duration::from_secs(60))
+            .unwrap();
+        let big_bin_bytes = vec![0x44u8; 200];
+        let big_bin_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &big_bin_bytes, Duration::from_secs(60))
+            .unwrap();
+        let missing_digest = "b".repeat(64);
+
+        let action_key = "prepare-bin-cap-key".to_string();
+        coord
+            .state
+            .action_cache
+            .put(
+                &action_key,
+                &ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "app_bin".to_string(),
+                        digest: big_bin_digest,
+                        size_bytes: big_bin_bytes.len() as u64,
+                        is_executable: true,
+                    }],
+                    linked_glibc: None,
+                },
+            )
+            .unwrap();
+
+        let resp_bin = exec
+            .prepare_action(PrepareActionRequest {
+                skip_action_cache: false,
+                action_key: action_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: true,
+                digests: vec![in_digest, missing_digest.clone()],
+                crates_io_hints: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resp_bin.hit);
+        assert!(resp_bin.result.is_none());
+        assert_eq!(resp_bin.missing_digests, vec![missing_digest]);
+
+        // Non-linked-binary query on the same entry still hits.
+        let resp_non_bin = exec
+            .prepare_action(PrepareActionRequest {
+                skip_action_cache: false,
+                action_key,
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: false,
+                digests: Vec::new(),
+                crates_io_hints: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp_non_bin.hit);
+        assert!(resp_non_bin.result.is_some());
+    }
+
+    #[tokio::test]
+    async fn prepare_action_miss_returns_missing_digests_and_pins_present_inputs() {
+        let coord = spawn_test_coordinator().await;
+        let mut cas = cas_client(coord.channel.clone());
+        let mut exec = exec_client(coord.channel.clone());
+
+        let session_id = "sess-pa-miss".to_string();
+        cas.renew_session_lease(RenewSessionLeaseRequest {
+            session_id: session_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let present_bytes = vec![0x55u8; 321];
+        let present_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &present_bytes, Duration::ZERO)
+            .unwrap();
+        let missing_digest = "c".repeat(64);
+
+        let resp = exec
+            .prepare_action(PrepareActionRequest {
+                skip_action_cache: false,
+                action_key: "nonexistent-action-key".to_string(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id,
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: false,
+                digests: vec![present_digest.clone(), missing_digest.clone()],
+                crates_io_hints: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert!(!resp.hit);
+        assert!(resp.result.is_none());
+        assert!(resp.inline_blobs.is_empty());
+        assert_eq!(resp.missing_digests, vec![missing_digest]);
+        assert_eq!(
+            coord.state.session_lease_pinned_bytes(),
+            present_bytes.len() as u64
+        );
+
+        let past_grace = std::time::Instant::now() + Duration::from_secs(120);
+        assert_eq!(coord.state.cas.evict_to_bytes_at(0, past_grace), 0);
+        assert!(
+            coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(present_digest, false))
+        );
+    }
+
+    #[tokio::test]
+    async fn download_blob_preferred_zstd_level_bypasses_lower_hot_cache_and_upgrades() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.hot_cache_max_bytes = 4 * 1024 * 1024;
+        })
+        .await;
+        let mut cas = cas_client(coord.channel.clone());
+
+        // Build a deterministic ~300 KiB structured payload where zstd level 6 compresses strictly
+        // smaller than level 1 (many overlapping short/medium matches across varied lines).
+        let mut payload = Vec::with_capacity(320 * 1024);
+        for i in 0..4000usize {
+            let line = format!(
+                "fn crate_{}_item_{:04}(x_{}: u64, y_{}: u64) -> u64 {{ x_{}.wrapping_mul({}).wrapping_add(y_{}) }}\n",
+                i % 13,
+                i,
+                i % 7,
+                i % 11,
+                i % 7,
+                (i * 17 + 3) % 997,
+                i % 11,
+            );
+            payload.extend_from_slice(line.as_bytes());
+        }
+        let digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &payload, Duration::from_secs(60))
+            .unwrap();
+
+        let lvl1_compressed = compress_chunk_level(&payload, 1).unwrap();
+        let lvl6_compressed = compress_chunk_level(&payload, 6).unwrap();
+        assert!(
+            lvl6_compressed.len() < lvl1_compressed.len(),
+            "expected level 6 ({}) < level 1 ({})",
+            lvl6_compressed.len(),
+            lvl1_compressed.len()
+        );
+        let lvl1_wire_bytes = lvl1_compressed.len();
+        let lvl1_chunks = vec![BlobChunk {
+            digest: digest.clone(),
+            total_size: payload.len() as u64,
+            offset: 0,
+            zstd_data: lvl1_compressed,
+            raw_len: payload.len() as u32,
+            session_id: String::new(),
+        }];
+        coord
+            .state
+            .hot_cache
+            .insert_with_level(digest.clone(), Arc::new(lvl1_chunks), 1);
+
+        // Request level 6: must bypass level-1 hot cache, re-encode at level 6, and upgrade hot cache.
+        let mut stream1 = cas
+            .download_blob(DownloadBlobRequest {
+                digest: digest.clone(),
+                preferred_zstd_level: 6,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut wire1 = 0usize;
+        let mut decoded1 = Vec::new();
+        while let Some(chunk) = stream1.message().await.unwrap() {
+            wire1 += chunk.zstd_data.len();
+            decoded1.extend_from_slice(
+                &decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap(),
+            );
+        }
+        assert!(
+            wire1 < lvl1_wire_bytes,
+            "expected level-6 wire bytes ({wire1}) < level-1 ({lvl1_wire_bytes})"
+        );
+        assert_eq!(blake3::hash(&decoded1).to_hex().to_string(), digest);
+        assert_eq!(decoded1, payload);
+
+        // Hot cache must now satisfy min_zstd_level = 6.
+        assert!(
+            coord
+                .state
+                .hot_cache
+                .get_with_min_level(&digest, 6)
+                .is_some()
+        );
+
+        let stats_before_second = coord.state.hot_cache.stats();
+        let mut stream2 = cas
+            .download_blob(DownloadBlobRequest {
+                digest: digest.clone(),
+                preferred_zstd_level: 6,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut wire2 = 0usize;
+        let mut decoded2 = Vec::new();
+        while let Some(chunk) = stream2.message().await.unwrap() {
+            wire2 += chunk.zstd_data.len();
+            decoded2.extend_from_slice(
+                &decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap(),
+            );
+        }
+        let stats_after_second = coord.state.hot_cache.stats();
+        assert_eq!(stats_after_second.hits, stats_before_second.hits + 1);
+        assert_eq!(stats_after_second.misses, stats_before_second.misses);
+        assert_eq!(wire2, wire1);
+        assert_eq!(decoded2, payload);
     }
 }

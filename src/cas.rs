@@ -762,6 +762,7 @@ impl CasStore {
 pub const ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 pub const ZSTD_LEVEL_DEFAULT: i32 = 3;
 pub const ZSTD_LEVEL_FAST: i32 = 1;
+pub const MAX_PREFERRED_ZSTD_LEVEL: i32 = 9;
 pub const STREAM_ENCODE_MAX_PARALLEL: usize = 4;
 
 pub fn adaptive_zstd_level(total_size: u64) -> i32 {
@@ -769,6 +770,19 @@ pub fn adaptive_zstd_level(total_size: u64) -> i32 {
         ZSTD_LEVEL_DEFAULT
     } else {
         ZSTD_LEVEL_FAST
+    }
+}
+
+/// Resolve the effective zstd compression level for a download stream.
+/// `preferred_zstd_level == 0` preserves legacy `adaptive_zstd_level(total_size)`.
+/// Non-zero values are clamped to `1..=MAX_PREFERRED_ZSTD_LEVEL`.
+pub fn resolve_download_zstd_level(total_size: u64, preferred_zstd_level: u32) -> i32 {
+    if preferred_zstd_level == 0 {
+        adaptive_zstd_level(total_size)
+    } else {
+        i32::try_from(preferred_zstd_level)
+            .unwrap_or(MAX_PREFERRED_ZSTD_LEVEL)
+            .clamp(1, MAX_PREFERRED_ZSTD_LEVEL)
     }
 }
 
@@ -901,6 +915,33 @@ pub fn spawn_stream_encode_file_chunks(
     keep_alive: Option<PinGuard>,
     tx: tokio::sync::mpsc::Sender<Result<BlobChunk, CasError>>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_stream_encode_file_chunks_with_level(
+        digest,
+        path,
+        expected_size,
+        session_id,
+        keep_alive,
+        None,
+        tx,
+    )
+}
+
+/// Spawns a bounded-parallel streaming file-chunk encoder (`<= STREAM_ENCODE_MAX_PARALLEL`
+/// concurrent `pread` + zstd blocking tasks) sending ordered `BlobChunk`s to `tx`.
+///
+/// When `zstd_level` is `None`, falls back to `adaptive_zstd_level(expected_size)`.
+/// If `keep_alive` is provided (e.g. a coordinator `CasStore` `PinGuard`), it is explicitly
+/// dropped BEFORE sending any terminal `Err` and BEFORE dropping `tx` on every exit path so
+/// callers observing `Err` or stream EOF never race pin release.
+pub fn spawn_stream_encode_file_chunks_with_level(
+    digest: String,
+    path: PathBuf,
+    expected_size: u64,
+    session_id: String,
+    keep_alive: Option<PinGuard>,
+    zstd_level: Option<i32>,
+    tx: tokio::sync::mpsc::Sender<Result<BlobChunk, CasError>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let open_path = path.clone();
         let open_res = tokio::task::spawn_blocking(move || -> Result<(fs::File, u64), CasError> {
@@ -958,7 +999,7 @@ pub fn spawn_stream_encode_file_chunks(
         }
 
         let file = Arc::new(file);
-        let level = adaptive_zstd_level(expected_size);
+        let level = zstd_level.unwrap_or_else(|| adaptive_zstd_level(expected_size));
         let parallelism = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
@@ -1163,6 +1204,7 @@ struct HotEntry {
     chunks: Arc<Vec<BlobChunk>>,
     bytes: u64,
     last_used: u64,
+    zstd_level: i32,
 }
 
 #[derive(Debug, Default)]
@@ -1201,8 +1243,21 @@ impl HotChunkCache {
     }
 
     pub fn get(&self, digest: &str) -> Option<Arc<Vec<BlobChunk>>> {
+        self.get_with_min_level(digest, 0)
+    }
+
+    pub fn get_with_min_level(
+        &self,
+        digest: &str,
+        min_zstd_level: i32,
+    ) -> Option<Arc<Vec<BlobChunk>>> {
         let mut inner = self.inner.lock().expect("hot cache mutex poisoned");
-        let Some(old_seq) = inner.entries.get(digest).map(|e| e.last_used) else {
+        let Some(old_seq) = inner
+            .entries
+            .get(digest)
+            .filter(|e| e.zstd_level >= min_zstd_level)
+            .map(|e| e.last_used)
+        else {
             inner.misses += 1;
             return None;
         };
@@ -1219,6 +1274,10 @@ impl HotChunkCache {
     }
 
     pub fn insert(&self, digest: String, chunks: Arc<Vec<BlobChunk>>) {
+        self.insert_with_level(digest, chunks, ZSTD_LEVEL_DEFAULT);
+    }
+
+    pub fn insert_with_level(&self, digest: String, chunks: Arc<Vec<BlobChunk>>, zstd_level: i32) {
         let entry_bytes = chunks
             .iter()
             .map(|c| c.zstd_data.len() as u64)
@@ -1229,6 +1288,11 @@ impl HotChunkCache {
         }
 
         let mut inner = self.inner.lock().expect("hot cache mutex poisoned");
+        if let Some(old_level) = inner.entries.get(&digest).map(|e| e.zstd_level)
+            && old_level > zstd_level
+        {
+            return;
+        }
         if let Some(old_entry) = inner.entries.remove(&digest) {
             inner.lru.remove(&(old_entry.last_used, digest.clone()));
             inner.total_bytes = inner.total_bytes.saturating_sub(old_entry.bytes);
@@ -1242,6 +1306,7 @@ impl HotChunkCache {
                 chunks,
                 bytes: entry_bytes,
                 last_used: seq,
+                zstd_level,
             },
         );
         inner.total_bytes = inner.total_bytes.saturating_add(entry_bytes);
@@ -1676,6 +1741,61 @@ mod tests {
         assert!(cache.get("k0").is_none());
         assert_eq!(cache.stats().entries, 3);
         assert_eq!(cache.stats().total_bytes, 300);
+    }
+
+    #[test]
+    fn resolve_download_zstd_level_defaults_and_clamps() {
+        assert_eq!(
+            resolve_download_zstd_level(1024, 0),
+            adaptive_zstd_level(1024)
+        );
+        assert_eq!(
+            resolve_download_zstd_level(ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES + 1, 0),
+            adaptive_zstd_level(ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES + 1)
+        );
+        assert_eq!(resolve_download_zstd_level(1024, 5), 5);
+        assert_eq!(
+            resolve_download_zstd_level(1024, 99),
+            MAX_PREFERRED_ZSTD_LEVEL
+        );
+        assert_eq!(
+            resolve_download_zstd_level(1024, u32::MAX),
+            MAX_PREFERRED_ZSTD_LEVEL
+        );
+    }
+
+    #[test]
+    fn hot_chunk_cache_min_level_hit_miss_and_no_downgrade() {
+        let make_chunks = |digest: &str, payload: u8| {
+            Arc::new(vec![BlobChunk {
+                digest: digest.to_string(),
+                total_size: 80,
+                offset: 0,
+                zstd_data: vec![payload; 80],
+                raw_len: 80,
+                session_id: String::new(),
+            }])
+        };
+
+        let cache = HotChunkCache::new(1024);
+        cache.insert_with_level("d1".to_string(), make_chunks("d1", 1), 1);
+
+        assert!(cache.get_with_min_level("d1", 1).is_some());
+        assert!(cache.get_with_min_level("d1", 5).is_none());
+        let stats_after_miss = cache.stats();
+        assert_eq!(stats_after_miss.hits, 1);
+        assert_eq!(stats_after_miss.misses, 1);
+
+        // Upgrade level 1 -> level 5.
+        cache.insert_with_level("d1".to_string(), make_chunks("d1", 5), 5);
+        let got5 = cache.get_with_min_level("d1", 5).expect("level 5 hit");
+        assert_eq!(got5[0].zstd_data[0], 5);
+        assert!(cache.get_with_min_level("d1", 1).is_some());
+
+        // Subsequent insert at lower level 1 must NOT downgrade the level-5 entry.
+        cache.insert_with_level("d1".to_string(), make_chunks("d1", 9), 1);
+        let still5 = cache.get_with_min_level("d1", 5).expect("still level 5");
+        assert_eq!(still5[0].zstd_data[0], 5);
     }
 
     #[test]

@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::action_key::{request_link_mode, request_requires_host_abi};
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, PinGuard, decode_inline_blob, decompress_chunk,
-    encode_blob_chunks, spawn_stream_encode_file_chunks,
+    encode_blob_chunks, resolve_download_zstd_level, spawn_stream_encode_file_chunks,
+    spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::Config;
 use crate::direct_fetch::{
@@ -482,7 +483,9 @@ impl crate::proto::cas_service_server::CasService for DirectCasServiceImpl {
             .clone()
             .ok_or_else(|| tonic::Status::unauthenticated("direct fetch inactive"))?;
 
-        let digest = request.into_inner().digest;
+        let inner = request.into_inner();
+        let digest = inner.digest;
+        let preferred_zstd_level = inner.preferred_zstd_level;
         CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
 
         if !verify_direct_fetch_token(
@@ -512,13 +515,15 @@ impl crate::proto::cas_service_server::CasService for DirectCasServiceImpl {
         };
         let blob_path = self.cas.blob_path(&key).map_err(cas_err_to_status)?;
 
+        let level = resolve_download_zstd_level(size_bytes, preferred_zstd_level);
         let (enc_tx, mut enc_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
-        let enc_handle = spawn_stream_encode_file_chunks(
+        let enc_handle = spawn_stream_encode_file_chunks_with_level(
             digest,
             blob_path,
             size_bytes,
             String::new(),
             Some(pin),
+            Some(level),
             enc_tx,
         );
         let (out_tx, out_rx) = mpsc::channel::<Result<BlobChunk, tonic::Status>>(16);
