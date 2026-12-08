@@ -7711,6 +7711,7 @@ mod tests {
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });

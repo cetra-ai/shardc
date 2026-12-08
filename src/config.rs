@@ -39,6 +39,8 @@ pub struct ClientConfig {
     pub deterministic_build_scripts: bool,
     pub trace_file: Option<PathBuf>,
     pub cas_pool_size: usize,
+    pub direct_fetch: bool,
+    pub direct_fetch_connect_timeout_ms: u64,
 }
 
 impl Default for ClientConfig {
@@ -65,6 +67,9 @@ impl Default for ClientConfig {
             deterministic_build_scripts: true,
             trace_file: None,
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
+            direct_fetch: true,
+            direct_fetch_connect_timeout_ms:
+                crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
         }
     }
 }
@@ -137,6 +142,8 @@ pub struct WorkerConfig {
     pub allow_root: bool,
     pub auto_install_toolchains: bool,
     pub enable_cgu_sharding: bool,
+    pub cas_listen: Option<String>,
+    pub cas_advertise: Option<String>,
 }
 
 impl Default for WorkerConfig {
@@ -151,6 +158,8 @@ impl Default for WorkerConfig {
             allow_root: false,
             auto_install_toolchains: false,
             enable_cgu_sharding: true,
+            cas_listen: None,
+            cas_advertise: None,
         }
     }
 }
@@ -340,6 +349,20 @@ impl Config {
             config.client.cas_pool_size =
                 parse_env_int("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_DIRECT_FETCH") {
+            config.client.direct_fetch =
+                parse_env_bool("MANY_RUSTS_CLIENT_DIRECT_FETCH", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS") {
+            config.client.direct_fetch_connect_timeout_ms =
+                parse_env_int("MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
+            config.worker.cas_listen = Some(val);
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_CAS_ADVERTISE") {
+            config.worker.cas_advertise = Some(val);
+        }
         if config
             .client
             .trace_file
@@ -374,6 +397,19 @@ impl Config {
             "client.cas_pool_size must be in 1..=16, got {}",
             config.client.cas_pool_size
         );
+        anyhow::ensure!(
+            (10..=5000).contains(&config.client.direct_fetch_connect_timeout_ms),
+            "client.direct_fetch_connect_timeout_ms must be in 10..=5000, got {}",
+            config.client.direct_fetch_connect_timeout_ms
+        );
+        if let Some(listen) = &config.worker.cas_listen {
+            listen.parse::<std::net::SocketAddr>().with_context(|| {
+                format!("invalid worker.cas_listen socket address {listen:?}")
+            })?;
+        }
+        if let Some(advertise) = &config.worker.cas_advertise {
+            crate::direct_fetch::validate_direct_cas_url(advertise)?;
+        }
 
         Ok(config)
     }
@@ -1532,5 +1568,102 @@ deterministic_build_scripts = false
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn config_direct_fetch_worker_and_client_settings() {
+        let default_cfg = Config::default();
+        assert!(default_cfg.client.direct_fetch);
+        assert_eq!(default_cfg.client.direct_fetch_connect_timeout_ms, 200);
+        assert!(default_cfg.worker.cas_listen.is_none());
+        assert!(default_cfg.worker.cas_advertise.is_none());
+
+        // Single-sided worker config in TOML/env succeeds in load_with_env (paired completeness
+        // is enforced after CLI merge and in worker startup).
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            r#"
+[client]
+direct_fetch = false
+direct_fetch_connect_timeout_ms = 500
+
+[worker]
+cas_listen = "0.0.0.0:9900"
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(!toml_cfg.client.direct_fetch);
+        assert_eq!(toml_cfg.client.direct_fetch_connect_timeout_ms, 500);
+        assert_eq!(toml_cfg.worker.cas_listen.as_deref(), Some("0.0.0.0:9900"));
+        assert!(toml_cfg.worker.cas_advertise.is_none());
+
+        // Env overrides TOML.
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_CLIENT_DIRECT_FETCH" => Some("true".to_string()),
+            "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some("150".to_string()),
+            "MANY_RUSTS_WORKER_CAS_LISTEN" => Some("127.0.0.1:9910".to_string()),
+            "MANY_RUSTS_WORKER_CAS_ADVERTISE" => Some("http://10.0.0.5:9910/".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_cfg.client.direct_fetch);
+        assert_eq!(env_cfg.client.direct_fetch_connect_timeout_ms, 150);
+        assert_eq!(
+            env_cfg.worker.cas_listen.as_deref(),
+            Some("127.0.0.1:9910")
+        );
+        assert_eq!(
+            env_cfg.worker.cas_advertise.as_deref(),
+            Some("http://10.0.0.5:9910/")
+        );
+
+        // Timeout bounds (10..=5000).
+        for ok in ["10", "5000"] {
+            let cfg = Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some(ok.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(
+                cfg.client.direct_fetch_connect_timeout_ms,
+                ok.parse::<u64>().unwrap()
+            );
+        }
+        for bad in ["9", "5001", "not-an-int"] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some(bad.to_string()),
+                    _ => None,
+                })
+                .is_err()
+            );
+        }
+
+        // Individual worker syntax validation rejects invalid socket/URL/empty strings.
+        for bad_listen in ["", "not-a-socket", "127.0.0.1"] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_WORKER_CAS_LISTEN" => Some(bad_listen.to_string()),
+                    _ => None,
+                })
+                .is_err()
+            );
+        }
+        for bad_adv in [
+            "",
+            "http://user:pass@10.0.0.1:9900",
+            "http://10.0.0.1:9900/cas",
+            "http://10.0.0.1:0",
+        ] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_WORKER_CAS_ADVERTISE" => Some(bad_adv.to_string()),
+                    _ => None,
+                })
+                .is_err()
+            );
+        }
     }
 }

@@ -1086,6 +1086,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                         is_sharded: false,
                         was_sharded: false,
                         executed_speed_score: 1.0,
+                        direct_blob_hints: Vec::new(),
                     }))
                     .await;
             });

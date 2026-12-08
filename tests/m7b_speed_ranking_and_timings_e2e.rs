@@ -350,6 +350,7 @@ impl MockWorkerHandle {
                     rtt_ms: opts.rtt_ms,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    cas_advertise_url: String::new(),
                 })),
             })
             .await

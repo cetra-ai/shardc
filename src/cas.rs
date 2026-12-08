@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -427,6 +427,81 @@ impl CasStore {
         tmp_guard.disarm();
 
         Ok(actual_digest)
+    }
+
+    /// Stores an already-verified file into CAS without re-hashing, hardlinking when `src_path`
+    /// has a single link (`nlink == 1`) or copying when `nlink > 1` (so `.r` and `.x` keys in
+    /// `DigestAndExec` mode never share an inode).
+    pub fn put_verified_file(
+        &self,
+        expected_digest: &str,
+        is_executable: bool,
+        src_path: &Path,
+        grace: Duration,
+    ) -> Result<u64, CasError> {
+        Self::validate_digest(expected_digest)?;
+        let key = self.normalize_key(&CasBlobKey::new(
+            expected_digest.to_string(),
+            is_executable,
+        ));
+        let final_path = Self::blob_path_in(&self.root, self.mode, &key)?;
+
+        {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            if inner.entries.contains_key(&key) && final_path.is_file() {
+                let now = Instant::now();
+                let seq = inner.alloc_seq();
+                if let Some(entry) = inner.entries.get_mut(&key) {
+                    entry.grace_until = entry.grace_until.max(now + grace);
+                    entry.last_used_seq = seq;
+                    return Ok(entry.size_bytes);
+                }
+            }
+        }
+
+        let meta = fs::symlink_metadata(src_path)?;
+        if !meta.is_file() {
+            return Err(CasError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("source path {} is not a regular file", src_path.display()),
+            )));
+        }
+        let size_bytes = meta.len();
+
+        let tmp_path = self
+            .root
+            .join("tmp")
+            .join(format!("put-{}.tmp", Uuid::new_v4()));
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+        if meta.nlink() == 1 {
+            if fs::hard_link(src_path, &tmp_path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+                fs::copy(src_path, &tmp_path)?;
+            }
+        } else {
+            fs::copy(src_path, &tmp_path)?;
+        }
+
+        let mode_bits = self.file_mode_bits(key.is_executable);
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode_bits))?;
+
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        self.commit_temp_file_locked(
+            &mut inner,
+            &tmp_path,
+            &final_path,
+            &key,
+            size_bytes,
+            grace,
+        )?;
+        tmp_guard.disarm();
+
+        Ok(size_bytes)
     }
 
     pub fn begin_write(
@@ -1205,7 +1280,6 @@ impl HotChunkCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
     use crate::proto::EMPTY_BLAKE3_HEX;
@@ -2005,5 +2079,91 @@ mod tests {
         drop(rx_drop);
         h_drop.await.unwrap();
         assert_eq!(store.evict_to_bytes(0), 1);
+    }
+
+    #[test]
+    fn cas_put_verified_file_hardlinks_sets_mode_and_dedups() {
+        let dir = TempDir::new().unwrap();
+        let store = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+
+        let src_dir = TempDir::new().unwrap();
+        let non_exec_src = src_dir.path().join("libfoo.rlib");
+        let non_exec_bytes = b"rlib payload bytes";
+        fs::write(&non_exec_src, non_exec_bytes).unwrap();
+        let non_exec_digest = blake3::hash(non_exec_bytes).to_hex().to_string();
+
+        // Single-link non-exec source hardlinks O(1) and gets 0o444 permissions.
+        let sz1 = store
+            .put_verified_file(&non_exec_digest, false, &non_exec_src, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(sz1, non_exec_bytes.len() as u64);
+        let non_exec_key = CasBlobKey::new(non_exec_digest.clone(), false);
+        let non_exec_cas_path = store.blob_path(&non_exec_key).unwrap();
+        let cas_meta = fs::symlink_metadata(&non_exec_cas_path).unwrap();
+        let src_meta = fs::symlink_metadata(&non_exec_src).unwrap();
+        assert_eq!(cas_meta.ino(), src_meta.ino());
+        assert_eq!(cas_meta.mode() & 0o777, 0o444);
+
+        let (_pin1, pinned_sz1) = store.pin_with_size(&non_exec_key, Duration::ZERO).unwrap();
+        assert_eq!(pinned_sz1, non_exec_bytes.len() as u64);
+        assert_eq!(store.read_bytes(&non_exec_key).unwrap(), non_exec_bytes);
+
+        // Storing the same multi-link file under the executable key MUST copy (separate inode)
+        // so `.r` stays 0o444 while `.x` gets 0o555.
+        let sz_exec_from_same = store
+            .put_verified_file(&non_exec_digest, true, &non_exec_src, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(sz_exec_from_same, non_exec_bytes.len() as u64);
+        let exec_same_key = CasBlobKey::new(non_exec_digest.clone(), true);
+        let exec_same_path = store.blob_path(&exec_same_key).unwrap();
+        let exec_same_meta = fs::symlink_metadata(&exec_same_path).unwrap();
+        assert_ne!(exec_same_meta.ino(), cas_meta.ino());
+        assert_eq!(exec_same_meta.mode() & 0o777, 0o555);
+        assert_eq!(
+            fs::symlink_metadata(&non_exec_cas_path).unwrap().mode() & 0o777,
+            0o444
+        );
+
+        // Dedup fast-path succeeds even after the original source file is removed.
+        fs::remove_file(&non_exec_src).unwrap();
+        let sz_dedup = store
+            .put_verified_file(&non_exec_digest, false, &non_exec_src, Duration::from_secs(120))
+            .unwrap();
+        assert_eq!(sz_dedup, non_exec_bytes.len() as u64);
+
+        // Separate fresh executable source gets 0o555 and pin_with_size parity.
+        let exec_src = src_dir.path().join("my_bin");
+        let exec_bytes = b"#!/bin/sh\necho hi\n";
+        fs::write(&exec_src, exec_bytes).unwrap();
+        let exec_digest = blake3::hash(exec_bytes).to_hex().to_string();
+        let sz_exec = store
+            .put_verified_file(&exec_digest, true, &exec_src, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(sz_exec, exec_bytes.len() as u64);
+        let exec_key = CasBlobKey::new(exec_digest, true);
+        let (_pin2, pinned_sz2) = store.pin_with_size(&exec_key, Duration::ZERO).unwrap();
+        assert_eq!(pinned_sz2, exec_bytes.len() as u64);
+        assert_eq!(
+            fs::symlink_metadata(store.blob_path(&exec_key).unwrap())
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        // Symlinks are rejected.
+        let link_src = src_dir.path().join("sym");
+        std::os::unix::fs::symlink(&exec_src, &link_src).unwrap();
+        let missing_digest = "c".repeat(64);
+        assert!(
+            store
+                .put_verified_file(&missing_digest, false, &link_src, Duration::ZERO)
+                .is_err()
+        );
     }
 }

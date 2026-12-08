@@ -252,6 +252,13 @@ message LinkFallbackEvent {
   repeated string missing_native_libs = 2;
 }
 
+message DirectBlobHint {
+  string digest = 1;
+  string url = 2;
+  string token = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
 message ExecuteEvent {
   oneof event {
     string accepted_job_id = 1;
@@ -268,6 +275,7 @@ message ExecuteEvent {
   bool is_sharded = 10;
   bool was_sharded = 11;
   double executed_speed_score = 13; // executing worker speed_score on non-cached Completed (0.0 if unknown/cache hit)
+  repeated DirectBlobHint direct_blob_hints = 14;
 }
 
 message RemapOverride {
@@ -326,6 +334,7 @@ message WorkerRegister {
   double rtt_ms = 8;
   bool supports_tree_bundles = 9;
   bool supports_native_linking = 10;
+  string cas_advertise_url = 11;
 }
 
 message WorkerHeartbeat {
@@ -501,6 +510,7 @@ message WorkerToCoordinator {
 message WorkerRegistered {
   string worker_id = 1;
   uint64 heartbeat_interval_ms = 2;
+  bytes direct_fetch_hmac_secret = 3;
 }
 
 message AssignJob {

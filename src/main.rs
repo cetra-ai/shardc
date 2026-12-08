@@ -89,6 +89,8 @@ fn run() -> anyhow::Result<i32> {
                     worker_id,
                     allow_root,
                     auto_install_toolchains,
+                    cas_listen,
+                    cas_advertise,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -111,6 +113,16 @@ fn run() -> anyhow::Result<i32> {
                     if auto_install_toolchains {
                         config.worker.auto_install_toolchains = true;
                     }
+                    if let Some(listen) = cas_listen {
+                        config.worker.cas_listen = Some(listen);
+                    }
+                    if let Some(advertise) = cas_advertise {
+                        config.worker.cas_advertise = Some(advertise);
+                    }
+                    many_rusts::direct_fetch::validate_worker_direct_cas_config(
+                        &config.worker.cas_listen,
+                        &config.worker.cas_advertise,
+                    )?;
                     rt.block_on(run_worker(&config))?;
                     Ok(0)
                 }

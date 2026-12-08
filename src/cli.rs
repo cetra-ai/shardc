@@ -56,6 +56,10 @@ pub enum Command {
         allow_root: bool,
         #[arg(long)]
         auto_install_toolchains: bool,
+        #[arg(long)]
+        cas_listen: Option<String>,
+        #[arg(long)]
+        cas_advertise: Option<String>,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -342,6 +346,10 @@ mod tests {
                 "--worker-id",
                 "rig-01",
                 "--auto-install-toolchains",
+                "--cas-listen",
+                "0.0.0.0:9900",
+                "--cas-advertise",
+                "http://10.0.0.5:9900",
             ]),
             false,
         )
@@ -356,6 +364,8 @@ mod tests {
                     worker_id,
                     allow_root,
                     auto_install_toolchains,
+                    cas_listen,
+                    cas_advertise,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -364,6 +374,8 @@ mod tests {
                     assert_eq!(worker_id.as_deref(), Some("rig-01"));
                     assert!(!allow_root);
                     assert!(auto_install_toolchains);
+                    assert_eq!(cas_listen.as_deref(), Some("0.0.0.0:9900"));
+                    assert_eq!(cas_advertise.as_deref(), Some("http://10.0.0.5:9900"));
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -379,10 +391,14 @@ mod tests {
                 Command::Worker {
                     worker_id,
                     auto_install_toolchains,
+                    cas_listen,
+                    cas_advertise,
                     ..
                 } => {
                     assert!(worker_id.is_none());
                     assert!(!auto_install_toolchains);
+                    assert!(cas_listen.is_none());
+                    assert!(cas_advertise.is_none());
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },

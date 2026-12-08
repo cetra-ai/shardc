@@ -1432,6 +1432,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     mut shutdown: oneshot::Receiver<()>,
     driver_target_exe: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    crate::direct_fetch::validate_worker_direct_cas_config(
+        &config.worker.cas_listen,
+        &config.worker.cas_advertise,
+    )?;
     let worker_id = config
         .worker
         .worker_id
@@ -1666,6 +1670,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 rtt_ms: 0.0,
                 supports_tree_bundles: true,
                 supports_native_linking,
+                cas_advertise_url: String::new(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {

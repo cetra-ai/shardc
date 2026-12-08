@@ -227,6 +227,7 @@ async fn send_execute_event_with_blobs(
         is_sharded: false,
         was_sharded: false,
         executed_speed_score: 0.0,
+        direct_blob_hints: Vec::new(),
     }))
     .await
     .is_ok()
@@ -248,6 +249,7 @@ async fn send_completed_event(
         is_sharded: false,
         was_sharded,
         executed_speed_score,
+        direct_blob_hints: Vec::new(),
     }))
     .await
     .is_ok()
@@ -267,6 +269,7 @@ async fn send_accepted_event(
         is_sharded,
         was_sharded: false,
         executed_speed_score: 0.0,
+        direct_blob_hints: Vec::new(),
     }))
     .await
     .is_ok()
@@ -3839,6 +3842,7 @@ impl WorkerService for WorkerServiceImpl {
             msg: Some(coordinator_to_worker::Msg::Registered(WorkerRegistered {
                 worker_id: worker_id.clone(),
                 heartbeat_interval_ms,
+                direct_fetch_hmac_secret: Vec::new(),
             })),
         };
         if tx.send(Ok(registered)).await.is_err() {
@@ -4191,6 +4195,7 @@ mod tests {
                 rtt_ms: 0.0,
                 supports_tree_bundles: false,
                 supports_native_linking,
+                cas_advertise_url: String::new(),
             })),
         })
         .await
@@ -7313,6 +7318,7 @@ mod tests {
                 rtt_ms: 0.0,
                 supports_tree_bundles,
                 supports_native_linking: false,
+                cas_advertise_url: String::new(),
             })),
         })
         .await
@@ -7971,6 +7977,7 @@ mod tests {
                 rtt_ms: 0.0,
                 supports_tree_bundles: true,
                 supports_native_linking: false,
+                cas_advertise_url: String::new(),
             })),
         })
         .await
@@ -8639,6 +8646,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: true,
                     supports_native_linking: false,
+                    cas_advertise_url: String::new(),
                 })),
             })
             .await
@@ -9130,6 +9138,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles,
                     supports_native_linking: false,
+                    cas_advertise_url: String::new(),
                 })),
             })
             .await

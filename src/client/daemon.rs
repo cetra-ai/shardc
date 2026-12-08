@@ -8178,6 +8178,7 @@ esac
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    cas_advertise_url: String::new(),
                 })),
             })
             .await
@@ -8706,6 +8707,7 @@ esac
                         is_sharded,
                         was_sharded: false,
                         executed_speed_score: 0.0,
+                        direct_blob_hints: Vec::new(),
                     }))
                     .await;
                 if let Some(gate) = complete_gate
@@ -8728,6 +8730,7 @@ esac
                         is_sharded,
                         was_sharded,
                         executed_speed_score,
+                        direct_blob_hints: Vec::new(),
                     }))
                     .await;
             });
@@ -10475,6 +10478,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -10888,6 +10892,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -11244,6 +11249,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                     let _ = tx
@@ -11264,6 +11270,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -12078,6 +12085,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -12418,6 +12426,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -12619,6 +12628,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -12862,6 +12872,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -14348,6 +14359,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 0.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
@@ -15156,6 +15168,7 @@ esac
                                     is_sharded: false,
                                     was_sharded: false,
                                     executed_speed_score: 0.0,
+                                    direct_blob_hints: Vec::new(),
                                 }))
                                 .await;
                             let _ = tx
@@ -15167,6 +15180,7 @@ esac
                                     is_sharded: false,
                                     was_sharded: false,
                                     executed_speed_score: 1.0,
+                                    direct_blob_hints: Vec::new(),
                                 }))
                                 .await;
                         }
@@ -15180,6 +15194,7 @@ esac
                                     is_sharded: false,
                                     was_sharded: false,
                                     executed_speed_score: 0.0,
+                                    direct_blob_hints: Vec::new(),
                                 }))
                                 .await;
                         }
@@ -16149,6 +16164,7 @@ esac
                             is_sharded: false,
                             was_sharded: false,
                             executed_speed_score: 1.0,
+                            direct_blob_hints: Vec::new(),
                         }))
                         .await;
                 });
