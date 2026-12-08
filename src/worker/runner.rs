@@ -3674,9 +3674,8 @@ async fn run_assigned_job(
     }
 
     let link_mode = request_link_mode(&req);
-    let allow_overlapped_upload = crate::action_key::should_allow_overlapped_upload(&req)
-        && validated_shard.is_none()
-        && validated_bitcode.is_none();
+    let allow_overlapped_upload =
+        crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
     let job_id_clone = job_id.clone();
     let manifest = req.input_manifest;
     let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
@@ -8817,5 +8816,114 @@ mod tests {
         drop(gate_tx);
         supervisor.shutdown().await;
         server_task.abort();
+    }
+
+    #[test]
+    fn find_matching_toolchain_for_bitcode_shard0_requires_both_lld_and_llvm_for_virtual_sysroot() {
+        let dir = tempfile::tempdir().unwrap();
+        let lld_path = dir.path().join("rust-lld");
+        let llvm_path = dir.path().join("libLLVM.so");
+        std::fs::write(&lld_path, b"lld").unwrap();
+        std::fs::write(&llvm_path, b"llvm").unwrap();
+
+        let base_info = ToolchainInfo {
+            rustc_release: "1.99.1".to_string(),
+            commit_hash: "58cf8f9c35b355199727627d07ae34a4e2846d67".to_string(),
+            commit_date: "2026-10-13".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            llvm_version: "23.1.1".to_string(),
+            llvm_targets: vec!["x86_64".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+        };
+
+        let req = ExecuteRequest {
+            rustc_release: base_info.rustc_release.clone(),
+            rustc_commit_hash: base_info.commit_hash.clone(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: base_info.llvm_version.clone(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            ..Default::default()
+        };
+
+        let lld_only = DiscoveredToolchain {
+            info: ToolchainInfo {
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: false,
+                ..base_info.clone()
+            },
+            rustc_bin: PathBuf::from("/opt/lld-only/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: Some(lld_path.clone()),
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+        let llvm_only = DiscoveredToolchain {
+            info: ToolchainInfo {
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: true,
+                ..base_info.clone()
+            },
+            rustc_bin: PathBuf::from("/opt/llvm-only/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: Some(llvm_path.clone()),
+            rustup_toolchain_name: None,
+        };
+        let both = DiscoveredToolchain {
+            info: ToolchainInfo {
+                supports_sysroot_lld_linking: true,
+                bitcode_sharding_supported: true,
+                ..base_info
+            },
+            rustc_bin: PathBuf::from("/opt/both/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: Some(lld_path.clone()),
+            llvm_lib_path: Some(llvm_path.clone()),
+            rustup_toolchain_name: None,
+        };
+
+        // Split capabilities across two distinct toolchains must NOT match.
+        assert_eq!(
+            find_matching_toolchain_for_bitcode_shard0(
+                &[lld_only.clone(), llvm_only.clone()],
+                &req,
+                "x86_64",
+            ),
+            None
+        );
+
+        // Missing lld_bin or llvm_lib_path file on disk must NOT match.
+        let mut missing_lld_file = both.clone();
+        missing_lld_file.lld_bin = Some(dir.path().join("missing-lld"));
+        assert_eq!(
+            find_matching_toolchain_for_bitcode_shard0(&[missing_lld_file], &req, "x86_64"),
+            None
+        );
+        let mut missing_llvm_file = both.clone();
+        missing_llvm_file.llvm_lib_path = Some(dir.path().join("missing-llvm.so"));
+        assert_eq!(
+            find_matching_toolchain_for_bitcode_shard0(&[missing_llvm_file], &req, "x86_64"),
+            None
+        );
+
+        // Toolchain with BOTH capabilities and existing files matches.
+        assert_eq!(
+            find_matching_toolchain_for_bitcode_shard0(
+                &[lld_only, llvm_only, both],
+                &req,
+                "x86_64",
+            ),
+            Some(MatchedToolchain {
+                rustc_bin: PathBuf::from("/opt/both/bin/rustc"),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                cgu_plugin_path: None,
+                lld_bin: Some(lld_path),
+                llvm_lib_path: Some(llvm_path),
+            })
+        );
     }
 }

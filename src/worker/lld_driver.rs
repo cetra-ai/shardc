@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::Context;
 
@@ -10,11 +12,26 @@ pub const ENV_LLD_BIN: &str = "MANY_RUSTS_LLD_BIN";
 pub const ENV_SYSROOT_DIR: &str = "MANY_RUSTS_SYSROOT_DIR";
 pub const ENV_RUSTC_SYSROOT: &str = "MANY_RUSTS_RUSTC_SYSROOT";
 pub const ENV_LLD_FALLBACK_FILE: &str = "MANY_RUSTS_LLD_FALLBACK_FILE";
+pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "MANY_RUSTS_LLD_BITCODE_IPC_SOCKET";
+pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "MANY_RUSTS_LLD_BITCODE_ERROR_FILE";
 pub const LLD_DRIVER_BIN_NAME: &str = "many-rusts-lld-driver";
 
 const MAX_RSP_DEPTH: usize = 8;
 const MAX_RSP_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
 const DRIVER_RSP_THRESHOLD_BYTES: usize = 64 * 1024;
+const MAX_BITCODE_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct LldBitcodeSwapRequest {
+    pub bitcode_objects: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct LldBitcodeSwapResponse {
+    pub ok: bool,
+    pub replacements: HashMap<String, String>,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum LldDriverError {
@@ -351,6 +368,19 @@ fn push_raw_ld_arg(
     }
 }
 
+fn is_single_token_lto_flag(tok: &str) -> bool {
+    tok.starts_with("-plugin-opt=")
+        || tok.starts_with("--plugin-opt=")
+        || tok.starts_with("--lto-")
+        || tok.starts_with("-lto-")
+        || tok == "-flto"
+        || tok.starts_with("-flto=")
+}
+
+fn is_two_token_lto_flag(tok: &str) -> bool {
+    matches!(tok, "-plugin-opt" | "--plugin-opt")
+}
+
 /// Expands `@<response_file>` arguments (GNU/LLVM quoting: whitespace split, `'...'`, `"..."`
 /// with `\"`/`\\`, backslash escapes outside quotes, max nesting depth 8, max expanded total
 /// bytes 16 MiB) and translates `rustc` cc-flavor arguments into raw `ld.lld` arguments
@@ -368,6 +398,19 @@ pub fn translate_cc_args_to_lld(
     sysroot_dir: &Path,
     rustc_sysroot: &Path,
     meta: &crate::client::sysroot::SysrootMetadata,
+) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
+    translate_cc_args_to_lld_with_options(args, lld_bin, sysroot_dir, rustc_sysroot, meta, false)
+}
+
+/// Like [`translate_cc_args_to_lld`], additionally stripping LTO linker-plugin flags when
+/// `strip_lto_flags` is `true` (used during Shard 0 bitcode `.o` swap linking).
+pub fn translate_cc_args_to_lld_with_options(
+    args: &[String],
+    lld_bin: &Path,
+    sysroot_dir: &Path,
+    rustc_sysroot: &Path,
+    meta: &crate::client::sysroot::SysrootMetadata,
+    strip_lto_flags: bool,
 ) -> Result<(Vec<String>, Vec<String>), LldDriverError> {
     if !sysroot_dir.is_absolute() {
         return Err(LldDriverError::InvalidEnv(format!(
@@ -428,6 +471,21 @@ pub fn translate_cc_args_to_lld(
     let mut i = 0;
     while i < expanded.len() {
         let arg = &expanded[i];
+
+        if strip_lto_flags {
+            if is_single_token_lto_flag(arg) {
+                i += 1;
+                continue;
+            }
+            if is_two_token_lto_flag(arg) {
+                if i + 1 < expanded.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
 
         // Strip GCC-only driver flags.
         if matches!(
@@ -496,6 +554,22 @@ pub fn translate_cc_args_to_lld(
                 let Some(next) = expanded.get(i + 1) else {
                     return Err(LldDriverError::UnsupportedFlag("-Xlinker".to_string()));
                 };
+                if strip_lto_flags {
+                    if is_single_token_lto_flag(next) {
+                        i += 2;
+                        continue;
+                    }
+                    if is_two_token_lto_flag(next) {
+                        if expanded.get(i + 2).map(String::as_str) == Some("-Xlinker")
+                            && expanded.get(i + 3).is_some()
+                        {
+                            i += 4;
+                        } else {
+                            i += 2;
+                        }
+                        continue;
+                    }
+                }
                 if matches!(
                     next.as_str(),
                     "-L" | "-library-path" | "--library-path"
@@ -547,6 +621,20 @@ pub fn translate_cc_args_to_lld(
             let mut j = 0;
             while j < parts.len() {
                 let tok = parts[j];
+                if strip_lto_flags {
+                    if is_single_token_lto_flag(tok) {
+                        j += 1;
+                        continue;
+                    }
+                    if is_two_token_lto_flag(tok) {
+                        if j + 1 < parts.len() {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                }
                 if matches!(tok, "-L" | "-library-path" | "--library-path") {
                     let Some(&dir) = parts.get(j + 1) else {
                         return Err(LldDriverError::UnsupportedFlag(tok.to_string()));
@@ -669,12 +757,132 @@ pub fn format_gnu_response_file(args: &[String]) -> String {
     out
 }
 
+fn is_value_taking_lld_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-o" | "--output"
+            | "-L"
+            | "--library-path"
+            | "-library-path"
+            | "--dynamic-linker"
+            | "-dynamic-linker"
+            | "-soname"
+            | "--soname"
+            | "-h"
+            | "-rpath"
+            | "--rpath"
+            | "--version-script"
+            | "-version-script"
+            | "-z"
+            | "-u"
+            | "--undefined"
+            | "-e"
+            | "--entry"
+            | "-m"
+            | "-l"
+            | "--library"
+            | "-Map"
+            | "--Map"
+    )
+}
+
+fn collect_bitcode_object_arg_indices(lld_args: &[String], cwd: &Path) -> Vec<(usize, PathBuf)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lld_args.len() {
+        let arg = &lld_args[i];
+        if is_value_taking_lld_flag(arg) {
+            i += 2;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            let path = Path::new(arg);
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".o"))
+            {
+                let abs_path = if path.is_relative() {
+                    cwd.join(path)
+                } else {
+                    path.to_path_buf()
+                };
+                if let Ok(mut file) = File::open(&abs_path) {
+                    let mut magic = [0u8; 4];
+                    if file.read_exact(&mut magic).is_ok()
+                        && magic == crate::worker::bitcode::LLVM_BITCODE_MAGIC
+                    {
+                        out.push((i, abs_path));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn record_fallback_and_report(fallback_file: Option<&Path>, msg: &str, code: i32) -> i32 {
     if let Some(path) = fallback_file {
         let _ = std::fs::write(path, msg);
     }
     eprintln!("{LLD_DRIVER_BIN_NAME}: {msg}");
     code
+}
+
+fn record_bitcode_error_and_report(
+    bitcode_err_file: Option<&Path>,
+    msg: &str,
+    code: i32,
+) -> i32 {
+    if let Some(path) = bitcode_err_file {
+        let _ = std::fs::write(path, msg);
+    }
+    eprintln!("{LLD_DRIVER_BIN_NAME}: {msg}");
+    code
+}
+
+fn swap_bitcode_objects_over_uds(
+    sock_path: &Path,
+    bitcode_objects: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        format!(
+            "failed connecting to bitcode IPC socket {}: {e}",
+            sock_path.display()
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(600)));
+
+    let req = LldBitcodeSwapRequest { bitcode_objects };
+    let mut payload = serde_json::to_string(&req)
+        .map_err(|e| format!("failed serializing bitcode swap request: {e}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending bitcode swap request: {e}"))?;
+
+    let mut reader = BufReader::new(stream.take(MAX_BITCODE_IPC_RESPONSE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading bitcode swap response: {e}"))?;
+    if n == 0 {
+        return Err("bitcode IPC socket closed before response".to_string());
+    }
+    if line.len() > MAX_BITCODE_IPC_RESPONSE_BYTES {
+        return Err("bitcode swap response exceeded 4 MiB limit".to_string());
+    }
+    let resp: LldBitcodeSwapResponse = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+        .map_err(|e| format!("invalid bitcode swap response JSON: {e}"))?;
+    if !resp.ok {
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "bitcode swap failed without error message".to_string()));
+    }
+    Ok(resp.replacements)
 }
 
 fn read_required_path_env(name: &str) -> Result<PathBuf, LldDriverError> {
@@ -684,38 +892,16 @@ fn read_required_path_env(name: &str) -> Result<PathBuf, LldDriverError> {
     Ok(PathBuf::from(val))
 }
 
-/// Entry point invoked synchronously from `main.rs` when `argv[0]` is `many-rusts-lld-driver`.
-/// - Reads `ENV_LLD_BIN`, `ENV_SYSROOT_DIR`, `ENV_RUSTC_SYSROOT`, optional `ENV_LLD_FALLBACK_FILE`.
-/// - Loads & validates `SysrootMetadata` via `crate::client::sysroot::load_sysroot_metadata`.
-/// - Calls `translate_cc_args_to_lld`. On **any** error (missing/invalid env vars,
-///   `load_sysroot_metadata` failure, `translate_cc_args_to_lld` error, or `lld_bin` spawn
-///   failure): writes the error message to `ENV_LLD_FALLBACK_FILE` (if set), writes diagnostic to
-///   stderr, and returns exit code `2` (or `1` on spawn failure).
-/// - Otherwise spawns `lld_bin` with `prefix_args` ALWAYS passed directly on `Command::args`.
-///   If `lld_args` total bytes > 64 KiB, writes `format_gnu_response_file(&lld_args)` to a
-///   `tempfile::NamedTempFile` in `TMPDIR` (or `std::env::temp_dir()`) and passes
-///   `format!("@{}", rsp.path().display())` (kept alive until child exits); otherwise passes
-///   `lld_args` directly. Inherits stdin/stdout/stderr and returns `status.code().unwrap_or(1)`.
-pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
-    let fallback_file = std::env::var_os(ENV_LLD_FALLBACK_FILE)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let fallback_ref = fallback_file.as_deref();
-
-    let lld_bin = match read_required_path_env(ENV_LLD_BIN) {
-        Ok(p) => p,
-        Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
-    };
-    let sysroot_dir = match read_required_path_env(ENV_SYSROOT_DIR) {
-        Ok(p) => p,
-        Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
-    };
-    let rustc_sysroot = match read_required_path_env(ENV_RUSTC_SYSROOT) {
-        Ok(p) => p,
-        Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
-    };
-
-    let meta = match crate::client::sysroot::load_sysroot_metadata(&sysroot_dir) {
+fn run_lld_driver_inner(
+    args: &[String],
+    lld_bin: &Path,
+    sysroot_dir: &Path,
+    rustc_sysroot: &Path,
+    fallback_ref: Option<&Path>,
+    bitcode_ipc_sock: Option<&Path>,
+    bitcode_err_file: Option<&Path>,
+) -> i32 {
+    let meta = match crate::client::sysroot::load_sysroot_metadata(sysroot_dir) {
         Ok(m) => m,
         Err(e) => {
             return record_fallback_and_report(
@@ -726,19 +912,63 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         }
     };
 
-    let (prefix_args, lld_args) =
-        match translate_cc_args_to_lld(args, &lld_bin, &sysroot_dir, &rustc_sysroot, &meta) {
-            Ok(res) => res,
-            Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
+    let (prefix_args, mut lld_args) = match translate_cc_args_to_lld_with_options(
+        args,
+        lld_bin,
+        sysroot_dir,
+        rustc_sysroot,
+        &meta,
+        bitcode_ipc_sock.is_some(),
+    ) {
+        Ok(res) => res,
+        Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
+    };
+
+    if let Some(sock_path) = bitcode_ipc_sock {
+        let cwd = match std::env::current_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                return record_bitcode_error_and_report(
+                    bitcode_err_file,
+                    &format!("failed reading current_dir for bitcode swap: {e}"),
+                    3,
+                );
+            }
         };
+        let targets = collect_bitcode_object_arg_indices(&lld_args, &cwd);
+        if !targets.is_empty() {
+            let mut seen = HashSet::new();
+            let mut bitcode_objects = Vec::new();
+            for (_, abs_path) in &targets {
+                let s = abs_path.to_string_lossy().into_owned();
+                if seen.insert(s.clone()) {
+                    bitcode_objects.push(s);
+                }
+            }
+            let replacements = match swap_bitcode_objects_over_uds(sock_path, bitcode_objects) {
+                Ok(r) => r,
+                Err(msg) => return record_bitcode_error_and_report(bitcode_err_file, &msg, 3),
+            };
+            for (idx, abs_path) in targets {
+                let key = abs_path.to_string_lossy().into_owned();
+                let Some(replacement) = replacements.get(&key) else {
+                    return record_bitcode_error_and_report(
+                        bitcode_err_file,
+                        &format!("bitcode swap response missing replacement for {key}"),
+                        3,
+                    );
+                };
+                lld_args[idx] = replacement.clone();
+            }
+        }
+    }
 
     let total_bytes: usize = lld_args.iter().map(String::len).sum();
     let mut _rsp_guard: Option<tempfile::NamedTempFile> = None;
 
-    let mut cmd = Command::new(&lld_bin);
+    let mut cmd = Command::new(lld_bin);
     cmd.args(&prefix_args);
     if total_bytes > DRIVER_RSP_THRESHOLD_BYTES {
-        use std::io::Write;
         let tmp_dir = std::env::var_os("TMPDIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -779,6 +1009,49 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
             1,
         ),
     }
+}
+
+/// Entry point invoked synchronously from `main.rs` when `argv[0]` is `many-rusts-lld-driver`.
+/// - Reads `ENV_LLD_BIN`, `ENV_SYSROOT_DIR`, `ENV_RUSTC_SYSROOT`, optional `ENV_LLD_FALLBACK_FILE`,
+///   and optional `ENV_LLD_BITCODE_IPC_SOCKET` / `ENV_LLD_BITCODE_ERROR_FILE`.
+/// - Delegates to `run_lld_driver_inner` to validate sysroot metadata, translate args (stripping
+///   LTO plugin flags when `ENV_LLD_BITCODE_IPC_SOCKET` is set), swap any bitcode `.o` inputs via
+///   UDS (recording swap errors to `ENV_LLD_BITCODE_ERROR_FILE` with exit code `3`, never
+///   `ENV_LLD_FALLBACK_FILE`), and spawn `lld_bin` with `@rsp` batching.
+pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
+    let fallback_file = std::env::var_os(ENV_LLD_FALLBACK_FILE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let fallback_ref = fallback_file.as_deref();
+
+    let lld_bin = match read_required_path_env(ENV_LLD_BIN) {
+        Ok(p) => p,
+        Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
+    };
+    let sysroot_dir = match read_required_path_env(ENV_SYSROOT_DIR) {
+        Ok(p) => p,
+        Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
+    };
+    let rustc_sysroot = match read_required_path_env(ENV_RUSTC_SYSROOT) {
+        Ok(p) => p,
+        Err(e) => return record_fallback_and_report(fallback_ref, &e.to_string(), 2),
+    };
+    let bitcode_ipc_sock = std::env::var_os(ENV_LLD_BITCODE_IPC_SOCKET)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let bitcode_err_file = std::env::var_os(ENV_LLD_BITCODE_ERROR_FILE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    run_lld_driver_inner(
+        args,
+        &lld_bin,
+        &sysroot_dir,
+        &rustc_sysroot,
+        fallback_ref,
+        bitcode_ipc_sock.as_deref(),
+        bitcode_err_file.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -1199,6 +1472,268 @@ mod tests {
                 sysroot_dir.join("ext/1").to_string_lossy().into_owned(),
                 sysroot_dir.join("lib").to_string_lossy().into_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn lld_driver_strips_lto_plugin_flags_and_detects_bitcode_objects() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_bc");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let work_dir = dir.path().join("work");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let meta = sample_meta(true);
+        let ld_lld = PathBuf::from("/usr/bin/ld.lld");
+        let input_args = vec![
+            "-pie".into(),
+            "-Wl,-plugin-opt=O2,-plugin-opt=mcpu=x86-64,--as-needed".into(),
+            "-Wl,-plugin-opt,O1".into(),
+            "-Xlinker".into(),
+            "-plugin-opt".into(),
+            "-Xlinker".into(),
+            "O3".into(),
+            "-Xlinker".into(),
+            "--plugin-opt=thinlto".into(),
+            "-Xlinker".into(),
+            "-plugin-opt".into(),
+            "main.o".into(),
+            "--lto-O2".into(),
+            "-lto-O3".into(),
+            "-flto=thin".into(),
+            "-flto".into(),
+            "-plugin-opt".into(),
+            "emulated".into(),
+            "dep.rlib".into(),
+            "-o".into(),
+            "out_bin".into(),
+        ];
+
+        // 1. strip_lto_flags == true strips all LTO plugin flags while preserving regular flags,
+        //    dangling-followed positional `main.o`, and `dep.rlib`.
+        let (_, stripped) = translate_cc_args_to_lld_with_options(
+            &input_args,
+            &ld_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            true,
+        )
+        .unwrap();
+        assert!(stripped.contains(&"--as-needed".to_string()));
+        assert!(stripped.contains(&"main.o".to_string()));
+        assert!(stripped.contains(&"dep.rlib".to_string()));
+        assert!(stripped.contains(&"out_bin".to_string()));
+        for forbidden in [
+            "-plugin-opt=O2",
+            "-plugin-opt=mcpu=x86-64",
+            "-plugin-opt",
+            "O1",
+            "O3",
+            "--plugin-opt=thinlto",
+            "--lto-O2",
+            "-lto-O3",
+            "-flto=thin",
+            "-flto",
+            "emulated",
+        ] {
+            assert!(
+                !stripped.contains(&forbidden.to_string()),
+                "expected {forbidden:?} to be stripped from {stripped:?}"
+            );
+        }
+
+        // 2. strip_lto_flags == false preserves LTO flags untouched.
+        let (_, unstripped) = translate_cc_args_to_lld_with_options(
+            &[
+                "-pie".into(),
+                "-Wl,-plugin-opt=O2".into(),
+                "--lto-O2".into(),
+                "-flto=thin".into(),
+                "main.o".into(),
+            ],
+            &ld_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            &meta,
+            false,
+        )
+        .unwrap();
+        assert!(unstripped.contains(&"-plugin-opt=O2".to_string()));
+        assert!(unstripped.contains(&"--lto-O2".to_string()));
+        assert!(unstripped.contains(&"-flto=thin".to_string()));
+
+        // 3. collect_bitcode_object_arg_indices detects BC magic, skips ELF .o, -o <out>.o, short/missing files, and .rlib.
+        let bc_rel = work_dir.join("rel.rcgu.o");
+        let bc_abs = work_dir.join("abs.rcgu.o");
+        let elf_o = work_dir.join("native.o");
+        let out_bc_o = work_dir.join("out.o");
+        let short_o = work_dir.join("short.o");
+        let rlib = work_dir.join("libfoo.rlib");
+        let mut bc_bytes = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc_bytes.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&bc_rel, &bc_bytes).unwrap();
+        std::fs::write(&bc_abs, &bc_bytes).unwrap();
+        std::fs::write(&elf_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&out_bc_o, &bc_bytes).unwrap();
+        std::fs::write(&short_o, b"BC").unwrap();
+        std::fs::write(&rlib, &bc_bytes).unwrap();
+
+        let lld_args = vec![
+            "--sysroot=/tmp/sys".to_string(),
+            "rel.rcgu.o".to_string(),
+            "-o".to_string(),
+            "out.o".to_string(),
+            elf_o.to_string_lossy().into_owned(),
+            bc_abs.to_string_lossy().into_owned(),
+            "short.o".to_string(),
+            "missing.o".to_string(),
+            rlib.to_string_lossy().into_owned(),
+        ];
+        let detected = collect_bitcode_object_arg_indices(&lld_args, &work_dir);
+        assert_eq!(detected, vec![(1, bc_rel), (5, bc_abs)]);
+    }
+
+    #[test]
+    fn lld_driver_uds_bitcode_swap_succeeds_and_separates_ipc_error_from_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_uds");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let rustc_sysroot = dir.path().join("toolchain");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let recorded_args_path = dir.path().join("recorded_lld_args.txt");
+        let fake_lld = dir.path().join("fake-ld.lld");
+        std::fs::write(
+            &fake_lld,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                recorded_args_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bc_o = dir.path().join("cgu.0.rcgu.o");
+        let elf_o = dir.path().join("swapped.0.o");
+        let mut bc_bytes = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc_bytes.extend_from_slice(&[1, 2, 3, 4]);
+        std::fs::write(&bc_o, &bc_bytes).unwrap();
+        std::fs::write(&elf_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let sock_ok = std::env::temp_dir().join(format!(
+            "mr-test-lld-ok-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&sock_ok);
+        let listener_ok = UnixListener::bind(&sock_ok).unwrap();
+        let bc_o_str = bc_o.to_string_lossy().into_owned();
+        let elf_o_str = elf_o.to_string_lossy().into_owned();
+        let server_ok = std::thread::spawn(move || {
+            let (mut stream, _) = listener_ok.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: LldBitcodeSwapRequest = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req.bitcode_objects, vec![bc_o_str.clone()]);
+            let mut replacements = HashMap::new();
+            replacements.insert(bc_o_str, elf_o_str);
+            let resp = LldBitcodeSwapResponse {
+                ok: true,
+                replacements,
+                error: None,
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            stream.write_all(out.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let fallback_file = dir.path().join("fallback.txt");
+        let bitcode_err_file = dir.path().join("bc_err.txt");
+        let code_ok = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                "-Wl,-plugin-opt=O2".to_string(),
+                bc_o.to_string_lossy().into_owned(),
+            ],
+            &fake_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            Some(&sock_ok),
+            Some(&bitcode_err_file),
+        );
+        server_ok.join().unwrap();
+        let _ = std::fs::remove_file(&sock_ok);
+
+        assert_eq!(code_ok, 0);
+        assert!(!fallback_file.exists());
+        assert!(!bitcode_err_file.exists());
+        let recorded = std::fs::read_to_string(&recorded_args_path).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(lines.contains(&elf_o.to_string_lossy().as_ref()));
+        assert!(!lines.contains(&bc_o.to_string_lossy().as_ref()));
+        assert!(!lines.iter().any(|l| l.contains("plugin-opt")));
+
+        // (b) ok: false response writes bitcode_err_file (NOT fallback_file) and returns exit code 3.
+        let sock_err = std::env::temp_dir().join(format!(
+            "mr-test-lld-err-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&sock_err);
+        let listener_err = UnixListener::bind(&sock_err).unwrap();
+        let server_err = std::thread::spawn(move || {
+            let (mut stream, _) = listener_err.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let resp = LldBitcodeSwapResponse {
+                ok: false,
+                replacements: HashMap::new(),
+                error: Some("remote CGU swap rejected".to_string()),
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            stream.write_all(out.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let code_err = run_lld_driver_inner(
+            &["-pie".to_string(), bc_o.to_string_lossy().into_owned()],
+            &fake_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            Some(&sock_err),
+            Some(&bitcode_err_file),
+        );
+        server_err.join().unwrap();
+        let _ = std::fs::remove_file(&sock_err);
+
+        assert_eq!(code_err, 3);
+        assert!(
+            !fallback_file.exists(),
+            "IPC error must NOT write fallback_file"
+        );
+        let err_contents = std::fs::read_to_string(&bitcode_err_file).unwrap();
+        assert!(
+            err_contents.contains("remote CGU swap rejected"),
+            "unexpected bitcode_err_file contents: {err_contents}"
         );
     }
 }

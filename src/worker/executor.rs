@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use walkdir::WalkDir;
 
 use crate::cas::encode_inline_blob;
@@ -610,6 +610,87 @@ impl Drop for ProcessGroupGuard {
             h.abort();
         }
     }
+}
+
+struct UnlinkOnDrop(PathBuf);
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn kill_child_pg_and_wait(
+    pid: Option<u32>,
+    child: &mut tokio::process::Child,
+    pg_guard: &mut ProcessGroupGuard,
+) {
+    if let Some(pid) = pid {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.wait().await;
+    pg_guard.disarm_process();
+}
+
+async fn send_bitcode_swap_response(
+    stream: &mut tokio::net::UnixStream,
+    resp: &crate::worker::lld_driver::LldBitcodeSwapResponse,
+) -> Result<(), String> {
+    let mut payload = serde_json::to_string(resp)
+        .map_err(|e| format!("failed serializing bitcode lld IPC response: {e}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| format!("bitcode lld IPC write failed: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("bitcode lld IPC flush failed: {e}"))?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+fn build_bitcode_lld_swap_replacements(
+    bitcode_objects: Vec<String>,
+    compiled_objs: &HashMap<String, PathBuf>,
+    bc_obj_dir: &Path,
+    llvm_lib_path: &Path,
+    codegen_spec: &crate::worker::bitcode::BitcodeCodeGenSpec,
+) -> anyhow::Result<HashMap<String, String>> {
+    let mut replacements = HashMap::with_capacity(bitcode_objects.len());
+    let mut shim_idx = 0usize;
+    for obj_path_str in bitcode_objects {
+        if replacements.contains_key(&obj_path_str) {
+            continue;
+        }
+        let file_name = Path::new(&obj_path_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("invalid bitcode object path {obj_path_str}"))?;
+        if let Some(elf_path) = match_rlib_member_to_cgu(file_name, compiled_objs) {
+            replacements.insert(obj_path_str, elf_path.to_string_lossy().into_owned());
+        } else {
+            let bc_bytes = std::fs::read(&obj_path_str)
+                .with_context(|| format!("failed reading bitcode object {obj_path_str}"))?;
+            anyhow::ensure!(
+                crate::worker::bitcode::is_llvm_bitcode_bytes(&bc_bytes),
+                "bitcode swap object {obj_path_str} is not valid LLVM bitcode"
+            );
+            let obj_bytes = crate::worker::bitcode::compile_bc_to_obj(
+                llvm_lib_path,
+                &bc_bytes,
+                codegen_spec,
+            )?;
+            let out_path = bc_obj_dir.join(format!("shim-{shim_idx}.o"));
+            shim_idx += 1;
+            atomic_write_file(bc_obj_dir, &out_path, &obj_bytes)?;
+            replacements.insert(obj_path_str, out_path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(replacements)
 }
 
 pub(crate) fn rewrite_args_for_bitcode_shard0(
@@ -1334,6 +1415,38 @@ impl Executor for LocalProcessExecutor {
                     fallback_path,
                 );
         }
+        let (bc_lld_sock_path, bc_lld_err_path, _bc_lld_sock_guard, bc_lld_listener) =
+            if is_bitcode_shard && ctx.link_mode == LinkMode::ClientVirtualSysroot {
+                let sock_path = std::env::temp_dir().join(format!(
+                    "mr-bc-lld-{}.sock",
+                    &uuid::Uuid::new_v4().simple().to_string()[..16]
+                ));
+                let _ = std::fs::remove_file(&sock_path);
+                let listener = match tokio::net::UnixListener::bind(&sock_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed binding bitcode lld IPC socket {}: {e}",
+                            sock_path.display()
+                        ));
+                    }
+                };
+                let err_path = ctx.sandbox.job_dir.join("bc_lld_err.txt");
+                let guard = UnlinkOnDrop(sock_path.clone());
+                (Some(sock_path), Some(err_path), Some(guard), Some(listener))
+            } else {
+                (None, None, None, None)
+            };
+        if let (Some(sock_path), Some(err_path)) = (&bc_lld_sock_path, &bc_lld_err_path) {
+            cmd.env(
+                crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET,
+                sock_path,
+            )
+            .env(
+                crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE,
+                err_path,
+            );
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1594,32 +1707,23 @@ impl Executor for LocalProcessExecutor {
         let cancel_fut = recv_cancel(cancel);
         tokio::pin!(cancel_fut);
 
+        let mut bc_lld_swap_err: Option<String> = None;
+        let mut lld_swap_handled = false;
+
         let status = if let Some(ref mut drv) = bc_driver {
-            loop {
+            'rustc_wait: loop {
                 tokio::select! {
                     biased;
                     _ = &mut cancel_fut => {
                         drv.watcher_stop.store(true, Ordering::Release);
                         drv.bg_tasks.abort_all();
-                        if let Some(pid) = pid {
-                            unsafe {
-                                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                            }
-                        }
-                        let _ = child.wait().await;
-                        pg_guard.disarm_process();
+                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
                         return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
                     }
                     _ = &mut sleep => {
                         drv.watcher_stop.store(true, Ordering::Release);
                         drv.bg_tasks.abort_all();
-                        if let Some(pid) = pid {
-                            unsafe {
-                                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                            }
-                        }
-                        let _ = child.wait().await;
-                        pg_guard.disarm_process();
+                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
                         return ExecutionOutcome::ExecutionError(format!(
                             "job {} timed out after {:?}",
                             ctx.job_id, ctx.timeout
@@ -1659,29 +1763,327 @@ impl Executor for LocalProcessExecutor {
                                 if let Err(exec_err) = handle_cgu_bg_outcome(drv, outcome) {
                                     drv.watcher_stop.store(true, Ordering::Release);
                                     drv.bg_tasks.abort_all();
-                                    if let Some(pid) = pid {
-                                        unsafe {
-                                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                                        }
-                                    }
-                                    let _ = child.wait().await;
-                                    pg_guard.disarm_process();
+                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
                                     return exec_err;
                                 }
                             }
                             Err(join_err) => {
                                 drv.watcher_stop.store(true, Ordering::Release);
                                 drv.bg_tasks.abort_all();
-                                if let Some(pid) = pid {
-                                    unsafe {
-                                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                                    }
-                                }
-                                let _ = child.wait().await;
-                                pg_guard.disarm_process();
+                                kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
                                 return ExecutionOutcome::ExecutionError(format!(
                                     "bitcode background task panicked: {join_err}"
                                 ));
+                            }
+                        }
+                    }
+                    accept_res = async { bc_lld_listener.as_ref().expect("checked").accept().await }, if bc_lld_listener.is_some() && !lld_swap_handled => {
+                        lld_swap_handled = true;
+                        match accept_res {
+                            Err(e) => {
+                                bc_lld_swap_err = Some(format!("bitcode lld IPC accept failed: {e}"));
+                            }
+                            Ok((mut stream, _)) => {
+                                const MAX_BITCODE_IPC_BYTES: u64 = 4 * 1024 * 1024;
+                                let mut req_line = String::new();
+                                let read_res = {
+                                    let mut reader =
+                                        BufReader::new((&mut stream).take(MAX_BITCODE_IPC_BYTES + 1));
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut cancel_fut => {
+                                            drv.watcher_stop.store(true, Ordering::Release);
+                                            drv.bg_tasks.abort_all();
+                                            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                            return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                        }
+                                        _ = &mut sleep => {
+                                            drv.watcher_stop.store(true, Ordering::Release);
+                                            drv.bg_tasks.abort_all();
+                                            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                            return ExecutionOutcome::ExecutionError(format!(
+                                                "job {} timed out after {:?}",
+                                                ctx.job_id, ctx.timeout
+                                            ));
+                                        }
+                                        res = child.wait() => {
+                                            pg_guard.disarm_process();
+                                            match res {
+                                                Ok(status) => break 'rustc_wait status,
+                                                Err(e) => {
+                                                    drv.watcher_stop.store(true, Ordering::Release);
+                                                    drv.bg_tasks.abort_all();
+                                                    return ExecutionOutcome::ExecutionError(format!(
+                                                        "failed waiting on child process: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        res = reader.read_line(&mut req_line) => res,
+                                    }
+                                };
+
+                                let parsed_req: Result<
+                                    crate::worker::lld_driver::LldBitcodeSwapRequest,
+                                    String,
+                                > = match read_res {
+                                    Ok(0) => Err("bitcode lld IPC stream closed before request".to_string()),
+                                    Ok(_) if req_line.len() > MAX_BITCODE_IPC_BYTES as usize => {
+                                        Err("bitcode lld IPC request exceeded 4 MiB limit".to_string())
+                                    }
+                                    Ok(_) => serde_json::from_str(
+                                        req_line.trim_end_matches(['\r', '\n']),
+                                    )
+                                    .map_err(|e| format!("invalid bitcode lld IPC request JSON: {e}")),
+                                    Err(e) => Err(format!("bitcode lld IPC read failed: {e}")),
+                                };
+
+                                let swap_req = match parsed_req {
+                                    Ok(req) => req,
+                                    Err(err_msg) => {
+                                        bc_lld_swap_err = Some(err_msg.clone());
+                                        let resp = crate::worker::lld_driver::LldBitcodeSwapResponse {
+                                            ok: false,
+                                            replacements: HashMap::new(),
+                                            error: Some(err_msg),
+                                        };
+                                        tokio::select! {
+                                            biased;
+                                            _ = &mut cancel_fut => {
+                                                drv.watcher_stop.store(true, Ordering::Release);
+                                                drv.bg_tasks.abort_all();
+                                                kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                                return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                            }
+                                            _ = &mut sleep => {
+                                                drv.watcher_stop.store(true, Ordering::Release);
+                                                drv.bg_tasks.abort_all();
+                                                kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                                return ExecutionOutcome::ExecutionError(format!(
+                                                    "job {} timed out after {:?}",
+                                                    ctx.job_id, ctx.timeout
+                                                ));
+                                            }
+                                            res = child.wait() => {
+                                                pg_guard.disarm_process();
+                                                match res {
+                                                    Ok(status) => break 'rustc_wait status,
+                                                    Err(e) => {
+                                                        drv.watcher_stop.store(true, Ordering::Release);
+                                                        drv.bg_tasks.abort_all();
+                                                        return ExecutionOutcome::ExecutionError(format!(
+                                                            "failed waiting on child process: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            _ = send_bitcode_swap_response(&mut stream, &resp) => {}
+                                        }
+                                        continue;
+                                    }
+                                };
+
+                                drv.watcher_stop.store(true, Ordering::Release);
+                                if let Some(watcher_handle) = drv.watcher_handle.take() {
+                                    let watcher_res = tokio::select! {
+                                        biased;
+                                        _ = &mut cancel_fut => {
+                                            drv.bg_tasks.abort_all();
+                                            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                            return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                        }
+                                        _ = &mut sleep => {
+                                            drv.bg_tasks.abort_all();
+                                            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                            return ExecutionOutcome::ExecutionError(format!(
+                                                "job {} timed out after {:?}",
+                                                ctx.job_id, ctx.timeout
+                                            ));
+                                        }
+                                        res = child.wait() => {
+                                            pg_guard.disarm_process();
+                                            match res {
+                                                Ok(status) => break 'rustc_wait status,
+                                                Err(e) => {
+                                                    drv.bg_tasks.abort_all();
+                                                    return ExecutionOutcome::ExecutionError(format!(
+                                                        "failed waiting on child process: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        res = watcher_handle => res,
+                                    };
+                                    if let Err(e) = watcher_res {
+                                        drv.bg_tasks.abort_all();
+                                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                        return ExecutionOutcome::ExecutionError(format!(
+                                            "bitcode CGU watcher task failed: {e}"
+                                        ));
+                                    }
+                                }
+                                while let Ok(bc_path) = drv.bc_path_rx.try_recv() {
+                                    handle_bc_path(drv, bc_path, &cas_uploader);
+                                }
+                                drv.bc_rx_closed = true;
+
+                                while !drv.pending_remote.is_empty() || !drv.bg_tasks.is_empty() {
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut cancel_fut => {
+                                            drv.bg_tasks.abort_all();
+                                            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                            return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                        }
+                                        _ = &mut sleep => {
+                                            drv.bg_tasks.abort_all();
+                                            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                            return ExecutionOutcome::ExecutionError(format!(
+                                                "job {} timed out after {:?}",
+                                                ctx.job_id, ctx.timeout
+                                            ));
+                                        }
+                                        res = child.wait() => {
+                                            pg_guard.disarm_process();
+                                            match res {
+                                                Ok(status) => break 'rustc_wait status,
+                                                Err(e) => {
+                                                    drv.bg_tasks.abort_all();
+                                                    return ExecutionOutcome::ExecutionError(format!(
+                                                        "failed waiting on child process: {e}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        maybe_res = drv.bc_cfg.result_rx.recv(), if !drv.result_rx_closed && !drv.pending_remote.is_empty() => {
+                                            match maybe_res {
+                                                Some(res) => handle_bitcode_cgu_result(drv, res, &cas_uploader),
+                                                None => {
+                                                    drv.result_rx_closed = true;
+                                                    drain_pending_remote_locally(drv);
+                                                }
+                                            }
+                                        }
+                                        Some(joined) = drv.bg_tasks.join_next(), if !drv.bg_tasks.is_empty() => {
+                                            match joined {
+                                                Ok(outcome) => {
+                                                    if let Err(exec_err) = handle_cgu_bg_outcome(drv, outcome) {
+                                                        drv.bg_tasks.abort_all();
+                                                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                                        return exec_err;
+                                                    }
+                                                }
+                                                Err(join_err) => {
+                                                    drv.bg_tasks.abort_all();
+                                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                                    return ExecutionOutcome::ExecutionError(format!(
+                                                        "bitcode background task panicked: {join_err}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let bitcode_objects = swap_req.bitcode_objects;
+                                let compiled_objs = drv.compiled_objs.clone();
+                                let bc_obj_dir = drv.bc_obj_dir.clone();
+                                let llvm_lib_path = drv.bc_cfg.llvm_lib_path.clone();
+                                let codegen_spec = drv.bc_cfg.codegen_spec.clone();
+                                let swap_join_res = tokio::select! {
+                                    biased;
+                                    _ = &mut cancel_fut => {
+                                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                    }
+                                    _ = &mut sleep => {
+                                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                        return ExecutionOutcome::ExecutionError(format!(
+                                            "job {} timed out after {:?}",
+                                            ctx.job_id, ctx.timeout
+                                        ));
+                                    }
+                                    res = child.wait() => {
+                                        pg_guard.disarm_process();
+                                        match res {
+                                            Ok(status) => break 'rustc_wait status,
+                                            Err(e) => {
+                                                return ExecutionOutcome::ExecutionError(format!(
+                                                    "failed waiting on child process: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    res = tokio::task::spawn_blocking(move || {
+                                        build_bitcode_lld_swap_replacements(
+                                            bitcode_objects,
+                                            &compiled_objs,
+                                            &bc_obj_dir,
+                                            &llvm_lib_path,
+                                            &codegen_spec,
+                                        )
+                                    }) => res,
+                                };
+
+                                let resp = match swap_join_res {
+                                    Ok(Ok(replacements)) => {
+                                        crate::worker::lld_driver::LldBitcodeSwapResponse {
+                                            ok: true,
+                                            replacements,
+                                            error: None,
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        let msg = format!("{e:#}");
+                                        bc_lld_swap_err = Some(msg.clone());
+                                        crate::worker::lld_driver::LldBitcodeSwapResponse {
+                                            ok: false,
+                                            replacements: HashMap::new(),
+                                            error: Some(msg),
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("bitcode lld swap task failed: {e}");
+                                        bc_lld_swap_err = Some(msg.clone());
+                                        crate::worker::lld_driver::LldBitcodeSwapResponse {
+                                            ok: false,
+                                            replacements: HashMap::new(),
+                                            error: Some(msg),
+                                        }
+                                    }
+                                };
+
+                                let write_res = tokio::select! {
+                                    biased;
+                                    _ = &mut cancel_fut => {
+                                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                    }
+                                    _ = &mut sleep => {
+                                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                        return ExecutionOutcome::ExecutionError(format!(
+                                            "job {} timed out after {:?}",
+                                            ctx.job_id, ctx.timeout
+                                        ));
+                                    }
+                                    res = child.wait() => {
+                                        pg_guard.disarm_process();
+                                        match res {
+                                            Ok(status) => break 'rustc_wait status,
+                                            Err(e) => {
+                                                return ExecutionOutcome::ExecutionError(format!(
+                                                    "failed waiting on child process: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    res = send_bitcode_swap_response(&mut stream, &resp) => res,
+                                };
+                                if let Err(e) = write_res
+                                    && bc_lld_swap_err.is_none()
+                                {
+                                    bc_lld_swap_err = Some(e);
+                                }
                             }
                         }
                     }
@@ -1783,6 +2185,32 @@ impl Executor for LocalProcessExecutor {
                 "child process terminated by signal".to_string(),
             );
         };
+
+        if bc_lld_err_path.as_ref().is_some_and(|p| p.exists()) || bc_lld_swap_err.is_some() {
+            if let Some(mut drv) = bc_driver.take() {
+                drv.watcher_stop.store(true, Ordering::Release);
+                drv.bg_tasks.abort_all();
+                while drv.bg_tasks.join_next().await.is_some() {}
+            }
+            let file_msg = if let Some(ref p) = bc_lld_err_path
+                && p.exists()
+            {
+                tokio::fs::read_to_string(p)
+                    .await
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let msg = match (bc_lld_swap_err, file_msg) {
+                (Some(a), Some(b)) if a != b => format!("{a}; driver: {b}"),
+                (Some(a), _) => a,
+                (None, Some(b)) => b,
+                (None, None) => "bitcode lld swap error sentinel present".to_string(),
+            };
+            return ExecutionOutcome::ExecutionError(format!("bitcode lld swap failed: {msg}"));
+        }
 
         let mut stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
         if is_bitcode_shard && !original_requested_llvm_bc {
@@ -1922,43 +2350,45 @@ impl Executor for LocalProcessExecutor {
                 }
             }
 
-            let emit_dir = ctx.sandbox.emit_dir.clone();
-            let bc_obj_dir = drv.bc_obj_dir.clone();
-            let llvm_lib_path = drv.bc_cfg.llvm_lib_path.clone();
-            let codegen_spec = drv.bc_cfg.codegen_spec.clone();
-            let compiled_objs = std::mem::take(&mut drv.compiled_objs);
-            let repack_res = tokio::select! {
-                biased;
-                _ = &mut cancel_fut => {
-                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
-                }
-                _ = &mut sleep => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "job {} timed out after {:?}",
-                        ctx.job_id, ctx.timeout
-                    ));
-                }
-                res = tokio::task::spawn_blocking(move || {
-                    reconcile_and_repack_bitcode_rlibs(
-                        &emit_dir,
-                        &bc_obj_dir,
-                        &llvm_lib_path,
-                        &codegen_spec,
-                        &compiled_objs,
-                    )
-                }) => res,
-            };
-            match repack_res {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "bitcode rlib repack failed: {e:#}"
-                    ));
-                }
-                Err(e) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "bitcode rlib repack task failed: {e}"
-                    ));
+            if ctx.link_mode != LinkMode::ClientVirtualSysroot {
+                let emit_dir = ctx.sandbox.emit_dir.clone();
+                let bc_obj_dir = drv.bc_obj_dir.clone();
+                let llvm_lib_path = drv.bc_cfg.llvm_lib_path.clone();
+                let codegen_spec = drv.bc_cfg.codegen_spec.clone();
+                let compiled_objs = std::mem::take(&mut drv.compiled_objs);
+                let repack_res = tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                    }
+                    _ = &mut sleep => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "job {} timed out after {:?}",
+                            ctx.job_id, ctx.timeout
+                        ));
+                    }
+                    res = tokio::task::spawn_blocking(move || {
+                        reconcile_and_repack_bitcode_rlibs(
+                            &emit_dir,
+                            &bc_obj_dir,
+                            &llvm_lib_path,
+                            &codegen_spec,
+                            &compiled_objs,
+                        )
+                    }) => res,
+                };
+                match repack_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "bitcode rlib repack failed: {e:#}"
+                        ));
+                    }
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "bitcode rlib repack task failed: {e}"
+                        ));
+                    }
                 }
             }
 
@@ -5476,5 +5906,105 @@ rust-lld: error: unable to find library -l\"quoted\n\
             match_rlib_member_to_cgu("lib.rmeta", &compiled),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn executor_bitcode_lld_error_sentinel_returns_execution_error_not_link_fallback() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let tc_bin_dir = dir.path().join("toolchain").join("bin");
+        std::fs::create_dir_all(&tc_bin_dir).unwrap();
+        let fake_rustc = tc_bin_dir.join("rustc");
+        std::fs::write(
+            &fake_rustc,
+            concat!(
+                "#!/bin/sh\n",
+                "printf 'swap IPC failed\\n' > \"$MANY_RUSTS_LLD_BITCODE_ERROR_FILE\"\n",
+                "printf 'fallback sentinel should be ignored\\n' > \"$MANY_RUSTS_LLD_FALLBACK_FILE\"\n",
+                "printf 'error: linking with `many-rusts-lld-driver` failed: exit status: 3\\n' >&2\n",
+                "exit 1\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_bc_lld_err_sentinel", &[]).unwrap();
+        let sysroot_dir = sb.job_dir.join("sysroot");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        let meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            client_glibc: (2, 31),
+            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            has_pie_crt: true,
+            has_non_pie_crt: true,
+            ext_dirs: Vec::new(),
+        };
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let (emit_tx, _emit_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_result_tx, result_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let uploader = Arc::new(MockUploader::default());
+
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_bc_lld_err_sentinel".to_string(),
+                    rustc_bin: fake_rustc,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "src/main.rs".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: dir.path().join("rust-lld"),
+                        driver_bin: dir.path().join("many-rusts-lld-driver"),
+                    }),
+                    bitcode_shard: Some(BitcodeShardExecutionConfig {
+                        parent_job_id: "job_bc_lld_err_sentinel".to_string(),
+                        llvm_lib_path: dir.path().join("libLLVM.so"),
+                        codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec {
+                            embed_bitcode: false,
+                            ..Default::default()
+                        },
+                        explicit_codegen_units: 4,
+                        emit_tx,
+                        result_rx,
+                    }),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        match outcome {
+            ExecutionOutcome::ExecutionError(msg) => {
+                assert!(
+                    msg.contains("bitcode lld swap failed") && msg.contains("swap IPC failed"),
+                    "unexpected ExecutionError message: {msg}"
+                );
+            }
+            other => panic!("expected ExecutionError, got {other:?}"),
+        }
     }
 }
