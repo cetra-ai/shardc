@@ -1749,4 +1749,27 @@ mod tests {
         });
         assert!(!should_skip_action_cache(&native_pm));
     }
+
+    #[test]
+    fn m8d_non_keyed_fields_do_not_change_action_key_or_bitcode_key() {
+        let mut req1 = sample_request();
+        req1.allow_cgu_sharding = true;
+        req1.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "opt-level=2".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+
+        let mut req2 = req1.clone();
+        req2.source_bytes = 2 * 1024 * 1024;
+        req2.is_workspace_crate = true;
+        req2.parallel_frontend_threads = 6;
+
+        assert_eq!(compute_action_key(&req1), compute_action_key(&req2));
+        let bc1 = compute_bitcode_sharded_action_key(&req1).expect("bitcode eligible");
+        let bc2 = compute_bitcode_sharded_action_key(&req2).expect("bitcode eligible");
+        assert_eq!(bc1, bc2);
+    }
 }

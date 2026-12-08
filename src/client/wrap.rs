@@ -23,7 +23,7 @@ use crate::client::classify::{
 use crate::client::collect::{
     CollectOptions, append_in_target_native_so_stubs_daemon,
     append_in_target_native_so_stubs_sync, collect_cargo_inputs_with_daemon_options,
-    collect_cargo_inputs_with_options, detect_crates_io_hint,
+    collect_cargo_inputs_with_options, detect_crates_io_hint, detect_is_workspace_crate,
 };
 use crate::client::daemon::{
     ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
@@ -1842,9 +1842,9 @@ async fn run_wrap_traced(
                 link_mode,
                 min_worker_glibc,
                 max_worker_glibc,
-                source_bytes: 0,
-                is_workspace_crate: false,
-                parallel_frontend_threads: 0,
+                source_bytes: collected.source_bytes,
+                is_workspace_crate: detect_is_workspace_crate(manifest_dir, client_env),
+                parallel_frontend_threads: config.client.parallel_frontend_threads,
             };
 
             let mapping = PathMapping {
@@ -2435,9 +2435,9 @@ async fn run_wrap_traced(
         link_mode,
         min_worker_glibc,
         max_worker_glibc,
-        source_bytes: 0,
-        is_workspace_crate: false,
-        parallel_frontend_threads: 0,
+        source_bytes: collected.source_bytes,
+        is_workspace_crate: detect_is_workspace_crate(manifest_dir, client_env),
+        parallel_frontend_threads: config.client.parallel_frontend_threads,
     };
 
     let mapping = PathMapping {
@@ -4342,9 +4342,9 @@ async fn try_client_assembler_sharding(
             link_mode: LinkMode::None as i32,
             min_worker_glibc,
             max_worker_glibc: None,
-            source_bytes: 0,
-            is_workspace_crate: false,
-            parallel_frontend_threads: 0,
+            source_bytes: collected.source_bytes,
+            is_workspace_crate: detect_is_workspace_crate(manifest_dir, client_env),
+            parallel_frontend_threads: config.client.parallel_frontend_threads,
         };
 
         let mapping = PathMapping {

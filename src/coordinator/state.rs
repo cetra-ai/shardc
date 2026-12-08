@@ -325,6 +325,7 @@ pub struct AssignedJob {
     pub supports_conditional_overlapped_upload: bool,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
+    pub parallel_frontend_threads: u32,
 }
 
 #[derive(Debug)]
@@ -378,6 +379,7 @@ struct WorkerSessionEntry {
     glibc_version: Option<GlibcVersion>,
     active_jobs: HashSet<String>,
     active_bitcode_tasks: HashSet<String>,
+    reserved_extra_slots: HashMap<String, usize>,
     last_speed_score: f64,
     last_rtt_ms: f64,
     auto_install_toolchains: bool,
@@ -392,7 +394,92 @@ struct WorkerSessionEntry {
 }
 
 fn worker_active_load(w: &WorkerSessionEntry) -> usize {
-    w.active_jobs.len() + w.active_bitcode_tasks.len()
+    w.active_jobs.len()
+        + w.active_bitcode_tasks.len()
+        + w.reserved_extra_slots.values().sum::<usize>()
+}
+
+pub(crate) fn should_try_bitcode_sharding(
+    config: &CoordinatorConfig,
+    req: &ExecuteRequest,
+) -> bool {
+    if config.cgu_shard_min_duration_ms == 0 {
+        return true;
+    }
+    if req.estimated_duration_ms > 0 {
+        return req.estimated_duration_ms >= config.cgu_shard_min_duration_ms;
+    }
+    let ws_hit = req.is_workspace_crate
+        && config.cold_shard_min_workspace_source_bytes > 0
+        && req.source_bytes >= config.cold_shard_min_workspace_source_bytes;
+    let reg_hit = config.cold_shard_min_registry_source_bytes > 0
+        && req.source_bytes >= config.cold_shard_min_registry_source_bytes;
+    ws_hit || reg_hit
+}
+
+pub(crate) fn effective_requested_parallel_frontend_threads(
+    config: &CoordinatorConfig,
+    req: &ExecuteRequest,
+) -> u32 {
+    let coord = if (2..=crate::config::MAX_PARALLEL_FRONTEND_THREADS)
+        .contains(&config.parallel_frontend_threads)
+    {
+        config.parallel_frontend_threads
+    } else {
+        0
+    };
+    let client = if (2..=crate::config::MAX_PARALLEL_FRONTEND_THREADS)
+        .contains(&req.parallel_frontend_threads)
+    {
+        req.parallel_frontend_threads
+    } else {
+        0
+    };
+    match (coord, client) {
+        (0, 0) => 0,
+        (c, 0) => c,
+        (0, cl) => cl,
+        (c, cl) => c.min(cl),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_parallel_frontend_slots(
+    config: &CoordinatorConfig,
+    worker: &mut WorkerSessionEntry,
+    req: &ExecuteRequest,
+    job_id: &str,
+    available_free: usize,
+    allow_parallel_frontend: bool,
+    bitcode_arch_opt: Option<&str>,
+) -> u32 {
+    let desired = effective_requested_parallel_frontend_threads(config, req);
+    let cpu_cap = if worker.cpu_cores > 0 {
+        worker.cpu_cores
+    } else {
+        u32::MAX
+    };
+    if allow_parallel_frontend
+        && desired >= 2
+        && available_free >= 2
+        && should_try_bitcode_sharding(config, req)
+        && worker_supports_parallel_frontend(worker, req, bitcode_arch_opt)
+    {
+        let k = desired
+            .min(u32::try_from(available_free).unwrap_or(u32::MAX))
+            .min(cpu_cap)
+            .min(crate::config::MAX_PARALLEL_FRONTEND_THREADS);
+        if k >= 2 {
+            worker
+                .reserved_extra_slots
+                .insert(job_id.to_string(), (k - 1) as usize);
+            k
+        } else {
+            0
+        }
+    } else {
+        0
+    }
 }
 
 #[derive(Debug)]
@@ -676,6 +763,7 @@ impl CoordinatorState {
                 glibc_version: reg.glibc_version,
                 active_jobs: HashSet::new(),
                 active_bitcode_tasks: HashSet::new(),
+                reserved_extra_slots: HashMap::new(),
                 last_speed_score: initial_speed,
                 last_rtt_ms,
                 auto_install_toolchains: reg.auto_install_toolchains,
@@ -880,7 +968,7 @@ impl CoordinatorState {
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
     ) -> AssignDecision {
-        self.try_assign_job_for_waiter(req, exclude_worker_id, None)
+        self.try_assign_job_for_waiter(req, exclude_worker_id, None, true)
     }
 
     pub fn try_assign_job_for_waiter(
@@ -888,6 +976,7 @@ impl CoordinatorState {
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
         waiter_guard: Option<&QueueWaiterGuard>,
+        allow_parallel_frontend: bool,
     ) -> AssignDecision {
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return AssignDecision::NoEligibleWorker {
@@ -971,6 +1060,21 @@ impl CoordinatorState {
             let job_id = Uuid::new_v4().to_string();
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+            let available_free = remaining_free
+                .as_ref()
+                .and_then(|fc| fc.get(&chosen_id).copied())
+                .unwrap_or_else(|| {
+                    (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker))
+                });
+            let parallel_frontend_threads = reserve_parallel_frontend_slots(
+                &self.config,
+                worker,
+                req,
+                &job_id,
+                available_free,
+                allow_parallel_frontend,
+                None,
+            );
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let speed_score = effective_worker_speed(worker.last_speed_score);
@@ -996,6 +1100,7 @@ impl CoordinatorState {
                 supports_conditional_overlapped_upload,
                 worker_tx,
                 event_rx,
+                parallel_frontend_threads,
             });
         }
 
@@ -1357,6 +1462,17 @@ impl CoordinatorState {
         let job_id = Uuid::new_v4().to_string();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+        let available_free =
+            (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
+        let parallel_frontend_threads = reserve_parallel_frontend_slots(
+            &self.config,
+            worker,
+            req,
+            &job_id,
+            available_free,
+            true,
+            Some(target_arch),
+        );
         worker.active_jobs.insert(job_id.clone());
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
@@ -1381,6 +1497,7 @@ impl CoordinatorState {
             supports_conditional_overlapped_upload,
             worker_tx,
             event_rx,
+            parallel_frontend_threads,
         })
     }
 
@@ -1396,13 +1513,26 @@ impl CoordinatorState {
 
     pub fn deliver_bitcode_cgu_emit(&self, session_id: u64, emit: BitcodeCguEmit) {
         let emit_tx = {
-            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let valid_session = inner
-                .in_flight_jobs
-                .get(&emit.parent_job_id)
-                .is_some_and(|j| j.session_id == session_id);
-            if !valid_session {
+            let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(job) = inner.in_flight_jobs.get(&emit.parent_job_id) else {
                 return;
+            };
+            if job.session_id != session_id {
+                return;
+            }
+            let worker_id = job.worker_id.clone();
+            let released_slots = if let Some(worker) = inner.workers.get_mut(&worker_id)
+                && worker.session_id == session_id
+            {
+                worker
+                    .reserved_extra_slots
+                    .remove(&emit.parent_job_id)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if released_slots > 0 {
+                wake_eligible_waiters_locked(&mut inner);
             }
             inner.bitcode_emit_txs.get(&emit.parent_job_id).cloned()
         };
@@ -1559,27 +1689,40 @@ impl CoordinatorState {
     pub fn emit_pipelined_metadata(&self, session_id: u64, pm: JobPipelinedMetadata) {
         let event_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let RegistryInner {
-                workers,
-                in_flight_jobs,
-                ..
-            } = &mut *inner;
-            let Some(job) = in_flight_jobs.get_mut(&pm.job_id) else {
+            let (released_slots, event_tx) = {
+                let RegistryInner {
+                    workers,
+                    in_flight_jobs,
+                    ..
+                } = &mut *inner;
+                let Some(job) = in_flight_jobs.get_mut(&pm.job_id) else {
+                    return;
+                };
+                if job.session_id != session_id {
+                    return;
+                }
+                let released_slots = if let Some(worker) = workers.get_mut(&job.worker_id)
+                    && worker.session_id == session_id
+                {
+                    worker.last_heartbeat = Instant::now();
+                    worker.reserved_extra_slots.remove(&pm.job_id).unwrap_or(0)
+                } else {
+                    0
+                };
+                if job.pipelined_sent >= MAX_PIPELINED_EVENTS_PER_JOB {
+                    (released_slots, None)
+                } else {
+                    job.pipelined_sent += 1;
+                    (released_slots, Some(job.event_tx.clone()))
+                }
+            };
+            if released_slots > 0 {
+                wake_eligible_waiters_locked(&mut inner);
+            }
+            let Some(event_tx) = event_tx else {
                 return;
             };
-            if job.session_id != session_id {
-                return;
-            }
-            if let Some(worker) = workers.get_mut(&job.worker_id)
-                && worker.session_id == session_id
-            {
-                worker.last_heartbeat = Instant::now();
-            }
-            if job.pipelined_sent >= MAX_PIPELINED_EVENTS_PER_JOB {
-                return;
-            }
-            job.pipelined_sent += 1;
-            job.event_tx.clone()
+            event_tx
         };
         let _ = event_tx.send(JobEvent::PipelinedMetadata(pm));
     }
@@ -1598,6 +1741,7 @@ impl CoordinatorState {
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
+                worker.reserved_extra_slots.remove(job_id);
                 worker.last_heartbeat = Instant::now();
             }
             wake_eligible_waiters_locked(&mut inner);
@@ -1617,6 +1761,7 @@ impl CoordinatorState {
                 && worker.session_id == job.session_id
             {
                 worker.active_jobs.remove(job_id);
+                worker.reserved_extra_slots.remove(job_id);
                 Some(worker.tx.clone())
             } else {
                 None
@@ -2086,6 +2231,60 @@ fn reserve_waiter_slot(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn toolchain_matches_spec(
+    tc: &ToolchainInfo,
+    rustc_release: &str,
+    rustc_commit_hash: &str,
+    host_triple: &str,
+    llvm_version: &str,
+    target_triple: &str,
+    parsed_link_mode: crate::proto::LinkMode,
+    requires_host_abi: bool,
+    require_cgu_sharding: bool,
+    require_bitcode_target_arch: Option<&str>,
+) -> bool {
+    tc.commit_hash != "unknown"
+        && tc.rustc_release == rustc_release
+        && tc.commit_hash == rustc_commit_hash
+        && (!requires_host_abi || tc.host_triple == host_triple)
+        && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
+            || tc.host_triple == target_triple)
+        && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
+            || tc.supports_sysroot_lld_linking)
+        && tc.llvm_version == llvm_version
+        && tc.target_triples.iter().any(|t| t == target_triple)
+        && (!require_cgu_sharding || tc.cgu_sharding_supported)
+        && require_bitcode_target_arch.is_none_or(|arch| {
+            tc.bitcode_sharding_supported && tc.llvm_targets.iter().any(|t| t == arch)
+        })
+}
+
+fn worker_supports_parallel_frontend(
+    worker: &WorkerSessionEntry,
+    req: &ExecuteRequest,
+    require_bitcode_target_arch: Option<&str>,
+) -> bool {
+    let Ok(parsed_link_mode) = crate::proto::LinkMode::try_from(req.link_mode) else {
+        return false;
+    };
+    let requires_host_abi = request_requires_host_abi(req);
+    worker.toolchains.iter().any(|tc| {
+        toolchain_matches_spec(
+            tc,
+            &req.rustc_release,
+            &req.rustc_commit_hash,
+            &req.host_triple,
+            &req.llvm_version,
+            &req.target_triple,
+            parsed_link_mode,
+            requires_host_abi,
+            false,
+            require_bitcode_target_arch,
+        ) && tc.parallel_frontend_supported
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker_matches_spec(
     worker: &WorkerSessionEntry,
     rustc_release: &str,
@@ -2140,20 +2339,18 @@ fn worker_matches_spec(
         Err(_) => return false,
     };
     worker.toolchains.iter().any(|tc| {
-        tc.commit_hash != "unknown"
-            && tc.rustc_release == rustc_release
-            && tc.commit_hash == rustc_commit_hash
-            && (!requires_host_abi || tc.host_triple == host_triple)
-            && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
-                || tc.host_triple == target_triple)
-            && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
-                || tc.supports_sysroot_lld_linking)
-            && tc.llvm_version == llvm_version
-            && tc.target_triples.iter().any(|t| t == target_triple)
-            && (!require_cgu_sharding || tc.cgu_sharding_supported)
-            && require_bitcode_target_arch.is_none_or(|arch| {
-                tc.bitcode_sharding_supported && tc.llvm_targets.iter().any(|t| t == arch)
-            })
+        toolchain_matches_spec(
+            tc,
+            rustc_release,
+            rustc_commit_hash,
+            host_triple,
+            llvm_version,
+            target_triple,
+            parsed_link_mode,
+            requires_host_abi,
+            require_cgu_sharding,
+            require_bitcode_target_arch,
+        )
     })
 }
 
@@ -2892,7 +3089,7 @@ mod tests {
         let (s_legacy2, _rx_legacy2) =
             register_test_worker_caps(&state, "w-legacy-2", 2, true, false, false);
         assert!(matches!(
-            state.try_assign_job_for_waiter(&tree_req, None, Some(&waiter)),
+            state.try_assign_job_for_waiter(&tree_req, None, Some(&waiter), true),
             AssignDecision::Busy
         ));
         state.unregister_worker_session("w-legacy-2", s_legacy2);
@@ -2902,7 +3099,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), notified)
             .await
             .expect("tree_req waiter must wake when w-bundle finishes");
-        let j_bundle2 = match state.try_assign_job_for_waiter(&tree_req, None, Some(&waiter)) {
+        let j_bundle2 = match state.try_assign_job_for_waiter(&tree_req, None, Some(&waiter), true) {
             AssignDecision::Assigned(a) => {
                 assert_eq!(a.worker_id, "w-bundle");
                 a.job_id
@@ -3243,7 +3440,7 @@ mod tests {
             }
             other => panic!("expected req_low assigned to w-a-slow, got {other:?}"),
         };
-        let j_hi = match state.try_assign_job_for_waiter(&req_hi, None, Some(&waiter_hi)) {
+        let j_hi = match state.try_assign_job_for_waiter(&req_hi, None, Some(&waiter_hi), true) {
             AssignDecision::Assigned(a) => {
                 assert_eq!(a.worker_id, "w-z-fast");
                 a.job_id
@@ -3732,5 +3929,220 @@ mod tests {
             "invalid cas_advertise_url must disable direct fetch hints"
         );
         assert_eq!(state.cluster_status(None).unwrap().workers.len(), 1);
+    }
+
+    #[test]
+    fn should_try_bitcode_sharding_cold_heuristics_and_measured_precedence() {
+        let mut cfg = CoordinatorConfig::default();
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 0;
+        req.is_workspace_crate = true;
+        req.source_bytes = 64 * 1024 - 1;
+        assert!(!should_try_bitcode_sharding(&cfg, &req));
+
+        req.source_bytes = 64 * 1024;
+        assert!(should_try_bitcode_sharding(&cfg, &req));
+
+        req.is_workspace_crate = false;
+        req.source_bytes = 512 * 1024 - 1;
+        assert!(!should_try_bitcode_sharding(&cfg, &req));
+
+        req.source_bytes = 512 * 1024;
+        assert!(should_try_bitcode_sharding(&cfg, &req));
+
+        // Measured duration takes precedence over cold source_bytes heuristic.
+        req.is_workspace_crate = true;
+        req.source_bytes = 1024 * 1024;
+        req.estimated_duration_ms = 500;
+        assert!(!should_try_bitcode_sharding(&cfg, &req));
+        req.estimated_duration_ms = 2000;
+        assert!(should_try_bitcode_sharding(&cfg, &req));
+
+        // Threshold 0 disables the corresponding cold arm.
+        req.estimated_duration_ms = 0;
+        req.source_bytes = 128 * 1024;
+        cfg.cold_shard_min_workspace_source_bytes = 0;
+        assert!(!should_try_bitcode_sharding(&cfg, &req));
+        req.source_bytes = 1024 * 1024;
+        cfg.cold_shard_min_registry_source_bytes = 0;
+        assert!(!should_try_bitcode_sharding(&cfg, &req));
+
+        // cgu_shard_min_duration_ms == 0 always enables sharding.
+        cfg.cgu_shard_min_duration_ms = 0;
+        req.source_bytes = 0;
+        req.is_workspace_crate = false;
+        assert!(should_try_bitcode_sharding(&cfg, &req));
+    }
+
+    #[tokio::test]
+    async fn parallel_frontend_reserves_extra_slots_and_releases_on_pipelined_metadata_and_bitcode_emit() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.parallel_frontend_threads = 6;
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let mut tc = sharding_toolchain(true);
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["aarch64".to_string()];
+        tc.parallel_frontend_supported = true;
+
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        // cpu_cores=4, max_concurrent_jobs=6 -> k clamped by cpu_cores to 4 (reserves 3 extra slots).
+        state.register_worker(
+            sid,
+            WorkerRegister {
+                worker_id: "w-pf".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 6,
+                toolchains: vec![tc.clone()],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 10.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+            },
+            tx,
+            sd_tx,
+        );
+
+        let mut heavy_req = sharding_request();
+        heavy_req.estimated_duration_ms = 0;
+        heavy_req.is_workspace_crate = true;
+        heavy_req.source_bytes = 128 * 1024;
+        heavy_req.parallel_frontend_threads = 8;
+
+        // Higher-priority queued waiter reserves 1 slot, leaving 5 free slots (then cpu_cap=4).
+        let waiter = state.register_queue_waiter(&sharding_request(), None);
+        let j1 = match state.try_assign_job(&heavy_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.parallel_frontend_threads, 4);
+                a.job_id
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers["w-pf"];
+            assert_eq!(worker_active_load(w), 4);
+            assert_eq!(w.reserved_extra_slots.get(&j1).copied(), Some(3));
+        }
+
+        // Next heavy job sees 2 free slots (6 - 4 = 2), minus 1 reserved for higher-priority waiter = 1 free!
+        // With available_free == 1 < 2, parallel_frontend_threads must be 0.
+        let j2 = match state.try_assign_job(&heavy_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.parallel_frontend_threads, 0);
+                a.job_id
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(worker_active_load(&inner.workers["w-pf"]), 5);
+        }
+
+        // Now release j1's 3 extra slots early via emit_pipelined_metadata -> wakes waiter!
+        let notified = waiter.notified_owned();
+        state.emit_pipelined_metadata(
+            sid,
+            JobPipelinedMetadata {
+                job_id: j1.clone(),
+                metadata: None,
+                json_artifact_line: Vec::new(),
+                inline_blob: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("emit_pipelined_metadata must wake queued waiter when releasing reserved slots");
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers["w-pf"];
+            assert!(!w.reserved_extra_slots.contains_key(&j1));
+            assert_eq!(worker_active_load(w), 2);
+        }
+        drop(waiter);
+        state.finish_job(sid, &j1, JobEvent::Failed("done".to_string()));
+        state.finish_job(sid, &j2, JobEvent::Failed("done".to_string()));
+
+        // Also test bitcode Shard 0 reservation + early release on deliver_bitcode_cgu_emit, plus cancel_job.
+        let sid2 = state.alloc_session_id();
+        let (tx2, _rx2) = mpsc::channel(32);
+        let (sd_tx2, _sd_rx2) = oneshot::channel();
+        state.register_worker(
+            sid2,
+            WorkerRegister {
+                worker_id: "w-cgu".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![tc],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 5.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+            },
+            tx2,
+            sd_tx2,
+        );
+
+        let shard0 = state
+            .try_assign_bitcode_shard0(&heavy_req)
+            .expect("bitcode shard0 should assign");
+        let shard0_id = shard0.job_id.clone();
+        let shard0_worker = shard0.worker_id.clone();
+        let shard0_sid = shard0.session_id;
+        assert_eq!(shard0.parallel_frontend_threads, 4);
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(worker_active_load(&inner.workers[&shard0_worker]), 4);
+        }
+        let _emit_rx = state.register_bitcode_parent(shard0_id.clone());
+        state.deliver_bitcode_cgu_emit(
+            shard0_sid,
+            BitcodeCguEmit {
+                parent_job_id: shard0_id.clone(),
+                cgu_id: "cgu0".to_string(),
+                bc_digest: "0".repeat(64),
+                bc_raw_size: 10,
+                bc_zstd_inline: Vec::new(),
+            },
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers[&shard0_worker];
+            assert!(!w.reserved_extra_slots.contains_key(&shard0_id));
+            assert_eq!(worker_active_load(w), 1);
+        }
+        state.cleanup_bitcode_parent_and_tasks(&shard0_id, "cleanup");
+        state.finish_job(shard0_sid, &shard0_id, JobEvent::Failed("cleanup".to_string()));
+
+        // Verify cancel_job removes reserved_extra_slots as well.
+        let j3 = match state.try_assign_job(&heavy_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.parallel_frontend_threads, 4);
+                a.job_id
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        state.cancel_job(&j3, "cancel test").await;
+        {
+            let inner = state.inner.lock().unwrap();
+            for w in inner.workers.values() {
+                assert!(w.reserved_extra_slots.is_empty());
+                assert_eq!(worker_active_load(w), 0);
+            }
+        }
     }
 }

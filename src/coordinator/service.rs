@@ -2254,6 +2254,7 @@ enum ShardedAttemptOutcome {
     FallbackUnsharded {
         reason: String,
         failed_worker_id: Option<String>,
+        disable_parallel_frontend: bool,
     },
     ClientDisconnected,
 }
@@ -2355,6 +2356,7 @@ async fn handle_w0_terminal_event(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: Some(w0_worker_id.to_string()),
+                            disable_parallel_frontend: false,
                         };
                     }
                     Err(err) => {
@@ -2364,6 +2366,7 @@ async fn handle_w0_terminal_event(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: Some(w0_worker_id.to_string()),
+                            disable_parallel_frontend: false,
                         };
                     }
                 }
@@ -2378,6 +2381,7 @@ async fn handle_w0_terminal_event(
                     return ShardedAttemptOutcome::FallbackUnsharded {
                         reason: "assembler job outputs missing from CAS".to_string(),
                         failed_worker_id: Some(w0_worker_id.to_string()),
+                        disable_parallel_frontend: false,
                     };
                 }
             };
@@ -2439,6 +2443,7 @@ async fn handle_w0_terminal_event(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(w0_worker_id.to_string()),
+                disable_parallel_frontend: false,
             }
         }
         None => {
@@ -2447,6 +2452,7 @@ async fn handle_w0_terminal_event(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(w0_worker_id.to_string()),
+                disable_parallel_frontend: false,
             }
         }
         Some(other) => {
@@ -2456,6 +2462,7 @@ async fn handle_w0_terminal_event(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(w0_worker_id.to_string()),
+                disable_parallel_frontend: false,
             }
         }
     }
@@ -2508,6 +2515,7 @@ async fn run_bitcode_sharded_attempt(
         supports_conditional_overlapped_upload: shard0_supports_conditional_overlapped_upload,
         worker_tx: shard0_tx,
         event_rx: mut shard0_event_rx,
+        parallel_frontend_threads: shard0_parallel_frontend_threads,
     } = shard0;
 
     if !send_accepted_event(tx, parent_job_id.clone(), false, true).await {
@@ -2538,7 +2546,7 @@ async fn run_bitcode_sharded_attempt(
                 shard0_supports_conditional_overlapped_upload,
                 state.config.max_cached_binary_bytes,
             ),
-            parallel_frontend_threads: 0,
+            parallel_frontend_threads: shard0_parallel_frontend_threads,
         })),
     };
     let send_res = tokio::select! {
@@ -2562,6 +2570,7 @@ async fn run_bitcode_sharded_attempt(
             return ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(shard0_worker_id),
+                disable_parallel_frontend: false,
             };
         }
         Err(_) => {
@@ -2574,6 +2583,7 @@ async fn run_bitcode_sharded_attempt(
             return ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(shard0_worker_id),
+                disable_parallel_frontend: false,
             };
         }
     }
@@ -2764,6 +2774,19 @@ async fn run_bitcode_sharded_attempt(
                         broker_tasks.abort_all();
                         drop(cleanup_guard);
 
+                        if result.exit_code == 101 && shard0_parallel_frontend_threads >= 2 {
+                            tracing::warn!(
+                                worker_id = %shard0_worker_id,
+                                threads = shard0_parallel_frontend_threads,
+                                "bitcode shard0 exited with code 101 under -Z threads; falling back unsharded without -Z threads"
+                            );
+                            return ShardedAttemptOutcome::FallbackUnsharded {
+                                reason: "bitcode shard0 exited with code 101 under -Z threads; retrying unsharded without -Z threads".to_string(),
+                                failed_worker_id: None,
+                                disable_parallel_frontend: true,
+                            };
+                        }
+
                         if result.exit_code != 0 {
                             let _ = send_completed_event(
                                 tx,
@@ -2794,6 +2817,7 @@ async fn run_bitcode_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(shard0_worker_id),
+                                        disable_parallel_frontend: false,
                                     };
                                 }
                                 Err(err) => {
@@ -2804,6 +2828,7 @@ async fn run_bitcode_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(shard0_worker_id),
+                                        disable_parallel_frontend: false,
                                     };
                                 }
                             }
@@ -2829,6 +2854,7 @@ async fn run_bitcode_sharded_attempt(
                                     reason: "bitcode shard0 job outputs missing from CAS"
                                         .to_string(),
                                     failed_worker_id: Some(shard0_worker_id),
+                                    disable_parallel_frontend: false,
                                 };
                             }
                         };
@@ -2920,6 +2946,7 @@ async fn run_bitcode_sharded_attempt(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: Some(shard0_worker_id),
+                            disable_parallel_frontend: false,
                         };
                     }
                 }
@@ -2991,6 +3018,7 @@ async fn run_sharded_attempt(
             return ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id: Some(failed_wid),
+                disable_parallel_frontend: false,
             };
         }
     }
@@ -3021,6 +3049,7 @@ async fn run_sharded_attempt(
         return ShardedAttemptOutcome::FallbackUnsharded {
             reason,
             failed_worker_id: None,
+            disable_parallel_frontend: false,
         };
     };
 
@@ -3048,6 +3077,7 @@ async fn run_sharded_attempt(
                         return ShardedAttemptOutcome::FallbackUnsharded {
                             reason,
                             failed_worker_id: None,
+                            disable_parallel_frontend: false,
                         };
                     }
                     Ok((shard_idx, remote_ev)) => {
@@ -3058,6 +3088,7 @@ async fn run_sharded_attempt(
                             return ShardedAttemptOutcome::FallbackUnsharded {
                                 reason,
                                 failed_worker_id: None,
+                                disable_parallel_frontend: false,
                             };
                         };
                         match remote_ev {
@@ -3072,6 +3103,7 @@ async fn run_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(remote_worker_id),
+                                        disable_parallel_frontend: false,
                                     };
                                 }
 
@@ -3083,6 +3115,7 @@ async fn run_sharded_attempt(
                                         return ShardedAttemptOutcome::FallbackUnsharded {
                                             reason,
                                             failed_worker_id: Some(remote_worker_id),
+                                            disable_parallel_frontend: false,
                                         };
                                     }
                                 };
@@ -3108,6 +3141,7 @@ async fn run_sharded_attempt(
                                             return ShardedAttemptOutcome::FallbackUnsharded {
                                                 reason,
                                                 failed_worker_id: Some(remote_worker_id),
+                                                disable_parallel_frontend: false,
                                             };
                                         }
                                         Err(err) => {
@@ -3119,6 +3153,7 @@ async fn run_sharded_attempt(
                                             return ShardedAttemptOutcome::FallbackUnsharded {
                                                 reason,
                                                 failed_worker_id: Some(remote_worker_id),
+                                                disable_parallel_frontend: false,
                                             };
                                         }
                                     }
@@ -3137,6 +3172,7 @@ async fn run_sharded_attempt(
                                         return ShardedAttemptOutcome::FallbackUnsharded {
                                             reason,
                                             failed_worker_id: Some(remote_worker_id),
+                                            disable_parallel_frontend: false,
                                         };
                                     }
                                 }
@@ -3204,6 +3240,7 @@ async fn run_sharded_attempt(
                                     return ShardedAttemptOutcome::FallbackUnsharded {
                                         reason,
                                         failed_worker_id: Some(w0_worker_id),
+                                        disable_parallel_frontend: false,
                                     };
                                 }
                             }
@@ -3247,6 +3284,7 @@ async fn run_sharded_attempt(
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
                                     failed_worker_id: Some(remote_worker_id),
+                                    disable_parallel_frontend: false,
                                 };
                             }
                             None => {
@@ -3258,6 +3296,7 @@ async fn run_sharded_attempt(
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
                                     failed_worker_id: Some(remote_worker_id),
+                                    disable_parallel_frontend: false,
                                 };
                             }
                             Some(other) => {
@@ -3270,6 +3309,7 @@ async fn run_sharded_attempt(
                                 return ShardedAttemptOutcome::FallbackUnsharded {
                                     reason,
                                     failed_worker_id: Some(remote_worker_id),
+                                    disable_parallel_frontend: false,
                                 };
                             }
                         }
@@ -3407,11 +3447,11 @@ async fn run_execute_task(
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
     let mut attempted_sharded = false;
+    let mut disable_parallel_frontend_from_sharded = false;
 
     if state.config.enable_bitcode_sharding
         && bitcode_sharding.eligible
-        && (state.config.cgu_shard_min_duration_ms == 0
-            || req.estimated_duration_ms >= state.config.cgu_shard_min_duration_ms)
+        && crate::coordinator::state::should_try_bitcode_sharding(&state.config, &req)
         && let Some(shard0) = state.try_assign_bitcode_shard0(&req)
     {
         match run_bitcode_sharded_attempt(
@@ -3428,10 +3468,12 @@ async fn run_execute_task(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id,
+                disable_parallel_frontend,
             } => {
                 tracing::warn!(%action_key, ?failed_worker_id, %reason, "bitcode sharded attempt failed; falling back to single unsharded attempt");
                 last_failure_reason = Some(reason);
                 exclude_worker_id = failed_worker_id;
+                disable_parallel_frontend_from_sharded |= disable_parallel_frontend;
                 attempted_sharded = true;
             }
         }
@@ -3459,6 +3501,7 @@ async fn run_execute_task(
             ShardedAttemptOutcome::FallbackUnsharded {
                 reason,
                 failed_worker_id,
+                disable_parallel_frontend,
             } => {
                 tracing::warn!(
                     %action_key,
@@ -3468,6 +3511,7 @@ async fn run_execute_task(
                 );
                 last_failure_reason = Some(reason);
                 exclude_worker_id = failed_worker_id;
+                disable_parallel_frontend_from_sharded |= disable_parallel_frontend;
                 attempted_sharded = true;
             }
         }
@@ -3475,8 +3519,11 @@ async fn run_execute_task(
 
     let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
     let start_attempt = if attempted_sharded { 1 } else { 0 };
+    let mut allow_parallel_frontend = !disable_parallel_frontend_from_sharded;
+    let mut retried_parallel_frontend_ice = false;
+    let mut attempt = start_attempt;
 
-    'attempt: for attempt in start_attempt..2 {
+    'attempt: loop {
         let effective_queue_wait_ms = if req.prefer_remote_queue && req.local_idle_slots == 0 {
             state.config.bwob_queue_wait_ms.max(state.config.queue_wait_ms)
         } else {
@@ -3496,6 +3543,7 @@ async fn run_execute_task(
                 &req,
                 exclude_worker_id.as_deref(),
                 waiter.as_ref(),
+                allow_parallel_frontend,
             ) {
                 AssignDecision::Assigned(job) => {
                     drop(waiter);
@@ -3611,6 +3659,7 @@ async fn run_execute_task(
             supports_conditional_overlapped_upload,
             worker_tx,
             mut event_rx,
+            parallel_frontend_threads: assigned_parallel_frontend_threads,
         } = assigned;
 
         let assign_msg = CoordinatorToWorker {
@@ -3625,7 +3674,7 @@ async fn run_execute_task(
                     supports_conditional_overlapped_upload,
                     state.config.max_cached_binary_bytes,
                 ),
-                parallel_frontend_threads: 0,
+                parallel_frontend_threads: assigned_parallel_frontend_threads,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -3635,6 +3684,7 @@ async fn run_execute_task(
             if attempt == 0 {
                 exclude_worker_id = Some(worker_id);
                 last_failure_reason = Some("worker channel closed".to_string());
+                attempt += 1;
                 continue 'attempt;
             }
             let _ = send_execute_event(
@@ -3811,6 +3861,7 @@ async fn run_execute_task(
                                         last_failure_reason = Some(format!(
                                             "worker inline output verification failed: {err}"
                                         ));
+                                        attempt += 1;
                                         continue 'attempt;
                                     }
                                     let _ = send_execute_event(
@@ -3828,6 +3879,7 @@ async fn run_execute_task(
                                         exclude_worker_id = Some(worker_id);
                                         last_failure_reason =
                                             Some(format!("inline output ingest task failed: {err}"));
+                                        attempt += 1;
                                         continue 'attempt;
                                     }
                                     let _ = send_execute_event(
@@ -3907,6 +3959,7 @@ async fn run_execute_task(
                                     exclude_worker_id = Some(worker_id);
                                     last_failure_reason =
                                         Some("job outputs missing from CAS".to_string());
+                                    attempt += 1;
                                     continue 'attempt;
                                 }
                                 let _ = send_execute_event(
@@ -3920,6 +3973,24 @@ async fn run_execute_task(
                             }
                         }
                     } else {
+                        if result.exit_code == 101
+                            && assigned_parallel_frontend_threads >= 2
+                            && !pipelined_emitted
+                            && !retried_parallel_frontend_ice
+                        {
+                            tracing::warn!(
+                                %action_key,
+                                %worker_id,
+                                threads = assigned_parallel_frontend_threads,
+                                "nightly -Z threads job exited with code 101 (ICE) before pipelining; retrying once without -Z threads"
+                            );
+                            retried_parallel_frontend_ice = true;
+                            allow_parallel_frontend = false;
+                            // Do NOT clear exclude_worker_id: if attempt 0 failed on another worker,
+                            // keep that worker excluded; if attempt 0 itself ICE'd, exclude_worker_id is
+                            // already None so 1-worker clusters still retry on the same worker.
+                            continue 'attempt;
+                        }
                         let exec_speed = state
                             .worker_speed_score(&worker_id)
                             .unwrap_or(assigned_speed_score);
@@ -3947,6 +4018,7 @@ async fn run_execute_task(
                         );
                         exclude_worker_id = Some(worker_id);
                         last_failure_reason = Some(reason);
+                        attempt += 1;
                         continue 'attempt;
                     }
                     let _ =
@@ -3978,6 +4050,7 @@ async fn run_execute_task(
                         );
                         exclude_worker_id = Some(worker_id);
                         last_failure_reason = Some(reason);
+                        attempt += 1;
                         continue 'attempt;
                     }
                     let _ =
@@ -3995,6 +4068,7 @@ async fn run_execute_task(
                         );
                         exclude_worker_id = Some(worker_id);
                         last_failure_reason = Some(reason);
+                        attempt += 1;
                         continue 'attempt;
                     }
                     let _ =
@@ -12016,5 +12090,326 @@ mod tests {
 
         srv0.abort();
         drop(state0);
+    }
+
+    async fn recv_assign_job(rx: &mut tonic::Streaming<CoordinatorToWorker>) -> AssignJob {
+        match tokio::time::timeout(Duration::from_secs(2), rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_frontend_ice_101_retries_once_without_z_threads_before_pipelining() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = false;
+            cfg.coordinator.parallel_frontend_threads = 4;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let mut tc = sample_toolchain();
+        tc.parallel_frontend_supported = true;
+        let (w_tx, mut w_rx) =
+            connect_mock_worker_opts(coord.channel.clone(), "w-ice", 4, 10.0, false, vec![tc], None)
+                .await;
+
+        let mut req = sample_execute_request(Vec::new(), None);
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        req.parallel_frontend_threads = 4;
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let assign1 = recv_assign_job(&mut w_rx).await;
+        assert_eq!(assign1.parallel_frontend_threads, 4);
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign1.job_id,
+                result: Some(ActionResult {
+                    exit_code: 101,
+                    stdout: Vec::new(),
+                    stderr: b"error: internal compiler error".to_vec(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                }),
+                inline_outputs: Vec::new(),
+                duration_ms: 10,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let assign2 = recv_assign_job(&mut w_rx).await;
+        assert_eq!(assign2.parallel_frontend_threads, 0);
+
+        let rlib_bytes = b"retried-rlib".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign2.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libfoo.rlib".to_string(),
+                        digest: rlib_digest.clone(),
+                        size_bytes: rlib_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    linked_glibc: None,
+                }),
+                inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
+                duration_ms: 20,
+            })),
+        })
+        .await
+        .unwrap();
+
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_frontend_ice_101_does_not_retry_after_pipelined_metadata() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = false;
+            cfg.coordinator.parallel_frontend_threads = 4;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let mut tc = sample_toolchain();
+        tc.parallel_frontend_supported = true;
+        let (w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-pipe-ice",
+            4,
+            10.0,
+            false,
+            vec![tc],
+            None,
+        )
+        .await;
+
+        let mut req = sample_execute_request(Vec::new(), None);
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        req.parallel_frontend_threads = 4;
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let assign1 = recv_assign_job(&mut w_rx).await;
+        assert_eq!(assign1.parallel_frontend_threads, 4);
+
+        let rmeta_bytes = b"pipelined-rmeta".to_vec();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign1.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "libfoo.rmeta".to_string(),
+                        digest: rmeta_digest.clone(),
+                        size_bytes: rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: Vec::new(),
+                    inline_blob: Some(encode_inline_blob(rmeta_digest, rmeta_bytes)),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+
+        // Wait until PipelinedMetadata is observed on client stream before completing with 101.
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if matches!(msg.event, Some(execute_event::Event::PipelinedMetadata(_))) {
+                break;
+            }
+        }
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign1.job_id,
+                result: Some(ActionResult {
+                    exit_code: 101,
+                    stdout: Vec::new(),
+                    stderr: b"ice after metadata".to_vec(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                }),
+                inline_outputs: Vec::new(),
+                duration_ms: 15,
+            })),
+        })
+        .await
+        .unwrap();
+
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 101),
+            other => panic!("expected Completed(101), got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), w_rx.message())
+                .await
+                .is_err(),
+            "coordinator must not retry after pipelined metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn bitcode_shard0_ice_101_cancels_cgus_and_falls_back_unsharded_without_z_threads() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.enable_bitcode_sharding = true;
+            cfg.coordinator.parallel_frontend_threads = 4;
+        })
+        .await;
+        let mut client = exec_client(coord.channel.clone());
+
+        let (mut s0_tc, mut arm_tc, mut req) = sample_virtual_sysroot_bitcode_fixture(&coord);
+        s0_tc.parallel_frontend_supported = true;
+        arm_tc.parallel_frontend_supported = true;
+        req.estimated_duration_ms = 0;
+        req.is_workspace_crate = true;
+        req.source_bytes = 128 * 1024;
+        req.parallel_frontend_threads = 4;
+        let glibc = req.client_glibc;
+
+        let (x86_tx, mut x86_rx) = connect_mock_bitcode_virtual_sysroot_worker(
+            coord.channel.clone(),
+            "w-x86-ice",
+            20.0,
+            true,
+            vec![s0_tc],
+            glibc,
+        )
+        .await;
+        let (_arm_tx, mut arm_rx) = connect_mock_bitcode_virtual_sysroot_worker(
+            coord.channel.clone(),
+            "w-arm-cgu",
+            15.0,
+            false,
+            vec![arm_tc],
+            None,
+        )
+        .await;
+
+        let mut stream = client.execute(req).await.unwrap().into_inner();
+        let assign1 = recv_assign_job(&mut x86_rx).await;
+        assert!(assign1.bitcode_shard_spec.is_some());
+        assert_eq!(assign1.parallel_frontend_threads, 4);
+        let parent_job_id = assign1.job_id.clone();
+
+        // Emit one CGU so w-arm-cgu receives a BitcodeCguTask before Shard 0 ICEs.
+        let bc_bytes = b"BC\xc0\xde".to_vec();
+        let bc_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &bc_bytes, Duration::from_secs(60))
+            .unwrap();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::BitcodeCguEmit(
+                    crate::proto::BitcodeCguEmit {
+                        parent_job_id: parent_job_id.clone(),
+                        cgu_id: "cgu0".to_string(),
+                        bc_digest,
+                        bc_raw_size: bc_bytes.len() as u64,
+                        bc_zstd_inline: Vec::new(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let cgu_task_id = match tokio::time::timeout(Duration::from_secs(2), arm_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => task.task_id,
+            other => panic!("expected BitcodeCguTask, got {other:?}"),
+        };
+
+        // Shard 0 exits with 101 under -Z threads.
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: parent_job_id,
+                    result: Some(ActionResult {
+                        exit_code: 101,
+                        stdout: Vec::new(),
+                        stderr: b"shard0 ICE".to_vec(),
+                        outputs: Vec::new(),
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 20,
+                })),
+            })
+            .await
+            .unwrap();
+
+        // In-flight CGU task must be cancelled.
+        match tokio::time::timeout(Duration::from_secs(2), arm_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::CancelJob(c)) => assert_eq!(c.job_id, cgu_task_id),
+            other => panic!("expected CancelJob for CGU task, got {other:?}"),
+        }
+
+        // Fallback unsharded AssignJob must have parallel_frontend_threads == 0.
+        let assign2 = recv_assign_job(&mut x86_rx).await;
+        assert!(assign2.bitcode_shard_spec.is_none());
+        assert_eq!(assign2.parallel_frontend_threads, 0);
+
+        let bin_bytes = b"\x7fELF-unsharded-ok".to_vec();
+        let bin_digest = blake3::hash(&bin_bytes).to_hex().to_string();
+        x86_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: assign2.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: bin_digest.clone(),
+                            size_bytes: bin_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
+                    duration_ms: 30,
+                })),
+            })
+            .await
+            .unwrap();
+
+        match recv_terminal_event(&mut stream).await {
+            execute_event::Event::Completed(res) => assert_eq!(res.exit_code, 0),
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 }

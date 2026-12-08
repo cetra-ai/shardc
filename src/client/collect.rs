@@ -49,6 +49,7 @@ pub struct CollectedCargoInputs {
     pub client_src_root: PathBuf,
     pub rel_rs_canonical: String,
     pub has_so_inputs: bool,
+    pub source_bytes: u64,
 }
 
 struct PendingRegularFile {
@@ -787,16 +788,15 @@ pub fn collect_cargo_inputs_with_options(
     let mut stub_input_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut tree_bundle_specs: HashMap<String, TreeBundleSpec> = HashMap::new();
     let mut source_bytes: u64 = 0;
-    let mut src_file_bytes: u64 = 0;
     let bundle_dirs = use_tree_bundles && manifest_dir.is_some();
 
-    let (client_src_root, rel_rs_canonical) = if let Some(mdir) = manifest_dir {
+    let (client_src_root, rel_rs_canonical, src_file_bytes) = if let Some(mdir) = manifest_dir {
         let mdir_norm = lexical_normalize(mdir);
         let rel_rs = classified.input_rs_abs.strip_prefix(&mdir_norm).ok()?;
         let rel_rs_canonical = all_normal_components(rel_rs)?;
         let excluded_member_dirs = workspace_excluded_member_dirs(&mdir_norm);
 
-        if bundle_dirs {
+        let src_bytes = if bundle_dirs {
             let exclusions = build_manifest_tree_exclusions(
                 &mdir_norm,
                 classified,
@@ -813,7 +813,7 @@ pub fn collect_cargo_inputs_with_options(
             if !packed.saw_tracked_path {
                 return None;
             }
-            src_file_bytes = packed.total_file_bytes;
+            let total_src_bytes = packed.total_file_bytes;
             let byte_len = packed.bytes.len() as u64;
             blob_bytes
                 .entry(packed.digest.clone())
@@ -833,6 +833,7 @@ pub fn collect_cargo_inputs_with_options(
                 digest: packed.digest,
                 symlink_target: String::new(),
             });
+            total_src_bytes
         } else {
             let saw_input_rs = walk_source_tree(
                 &mdir_norm,
@@ -857,8 +858,9 @@ pub fn collect_cargo_inputs_with_options(
             if !saw_input_rs {
                 return None;
             }
-        }
-        (mdir_norm, rel_rs_canonical)
+            source_bytes
+        };
+        (mdir_norm, rel_rs_canonical, src_bytes)
     } else {
         let meta = fs::metadata(&classified.input_rs_abs).ok()?;
         if !meta.is_file() {
@@ -894,7 +896,7 @@ pub fn collect_cargo_inputs_with_options(
             digest,
             symlink_target: String::new(),
         });
-        (client_src_root, filename.to_string())
+        (client_src_root, filename.to_string(), source_bytes)
     };
 
     if let Some(odir) = out_dir_env_norm.as_deref() {
@@ -1053,6 +1055,7 @@ pub fn collect_cargo_inputs_with_options(
         client_src_root,
         rel_rs_canonical,
         has_so_inputs: resolved_deps.has_so_inputs,
+        source_bytes: src_file_bytes,
     })
 }
 
@@ -1119,16 +1122,15 @@ pub async fn collect_cargo_inputs_with_daemon_options(
     let mut stub_input_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut tree_bundle_specs: HashMap<String, TreeBundleSpec> = HashMap::new();
     let mut source_bytes: u64 = 0;
-    let mut src_file_bytes: u64 = 0;
     let bundle_dirs = use_tree_bundles && manifest_dir.is_some();
 
-    let (client_src_root, rel_rs_canonical) = if let Some(mdir) = manifest_dir {
+    let (client_src_root, rel_rs_canonical, src_file_bytes) = if let Some(mdir) = manifest_dir {
         let mdir_norm = lexical_normalize(mdir);
         let rel_rs = classified.input_rs_abs.strip_prefix(&mdir_norm).ok()?;
         let rel_rs_canonical = all_normal_components(rel_rs)?;
         let excluded_member_dirs = workspace_excluded_member_dirs(&mdir_norm);
 
-        if bundle_dirs {
+        let src_bytes = if bundle_dirs {
             let exclusions = build_manifest_tree_exclusions(
                 &mdir_norm,
                 classified,
@@ -1147,7 +1149,7 @@ pub async fn collect_cargo_inputs_with_daemon_options(
             if !packed.saw_tracked_path {
                 return None;
             }
-            src_file_bytes = packed.total_file_bytes;
+            let total_src_bytes = packed.total_file_bytes;
             tree_bundle_specs
                 .entry(packed.digest.clone())
                 .or_insert(TreeBundleSpec {
@@ -1163,6 +1165,7 @@ pub async fn collect_cargo_inputs_with_daemon_options(
                 digest: packed.digest,
                 symlink_target: String::new(),
             });
+            total_src_bytes
         } else {
             let saw_input_rs = walk_source_tree_pending(
                 &mdir_norm,
@@ -1186,8 +1189,9 @@ pub async fn collect_cargo_inputs_with_daemon_options(
             if !saw_input_rs {
                 return None;
             }
-        }
-        (mdir_norm, rel_rs_canonical)
+            source_bytes
+        };
+        (mdir_norm, rel_rs_canonical, src_bytes)
     } else {
         let meta = fs::metadata(&classified.input_rs_abs).ok()?;
         if !meta.is_file() {
@@ -1212,7 +1216,7 @@ pub async fn collect_cargo_inputs_with_daemon_options(
             canonical_path: format!("src/{filename}"),
             is_executable,
         });
-        (client_src_root, filename.to_string())
+        (client_src_root, filename.to_string(), source_bytes)
     };
 
     if let Some(odir) = out_dir_env_norm.as_deref() {
@@ -1375,6 +1379,7 @@ pub async fn collect_cargo_inputs_with_daemon_options(
         client_src_root,
         rel_rs_canonical,
         has_so_inputs: resolved_deps.has_so_inputs,
+        source_bytes: src_file_bytes,
     })
 }
 
@@ -1648,6 +1653,79 @@ pub fn detect_crates_io_hint(
         crate_version: crate_version.clone(),
         package_sha256,
     })
+}
+
+fn path_has_registry_or_git_cache_layout(path: &Path, has_cargo_ok: bool) -> bool {
+    let normals: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if has_cargo_ok
+        && normals
+            .windows(4)
+            .any(|w| w[0] == "registry" && w[1] == "src" && !w[2].is_empty() && !w[3].is_empty())
+    {
+        return true;
+    }
+    normals
+        .windows(3)
+        .any(|w| w[0] == ".cargo" && w[1] == "git" && w[2] == "checkouts")
+}
+
+/// Returns `true` when `manifest_dir` belongs to a local workspace/path crate rather than a
+/// Cargo registry or git checkout cache (or standalone `rustc` invocation without `CARGO_MANIFEST_DIR`).
+pub fn detect_is_workspace_crate(
+    manifest_dir: Option<&Path>,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    let Some(mdir) = manifest_dir else {
+        return false;
+    };
+    let mdir_norm = lexical_normalize(mdir);
+    let mdir_canon = fs::canonicalize(mdir).ok();
+
+    let cargo_home = client_env
+        .get("CARGO_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            client_env
+                .get("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+        });
+
+    if let Some(ch) = cargo_home {
+        for sub in [
+            ch.join("registry").join("src"),
+            ch.join("git").join("checkouts"),
+        ] {
+            if mdir_norm.starts_with(lexical_normalize(&sub)) {
+                return false;
+            }
+            if let (Some(mc), Ok(sc)) = (mdir_canon.as_ref(), fs::canonicalize(&sub))
+                && mc.starts_with(sc)
+            {
+                return false;
+            }
+        }
+    }
+
+    let has_cargo_ok =
+        fs::symlink_metadata(mdir.join(".cargo-ok")).is_ok_and(|m| m.file_type().is_file());
+    if path_has_registry_or_git_cache_layout(&mdir_norm, has_cargo_ok) {
+        return false;
+    }
+    if let Some(mc) = mdir_canon.as_ref()
+        && path_has_registry_or_git_cache_layout(mc, has_cargo_ok)
+    {
+        return false;
+    }
+
+    true
 }
 
 #[cfg(test)]
@@ -3077,5 +3155,121 @@ exclude = ["crates"]
             .filter(|p| p.starts_with("native/"))
             .collect();
         assert_eq!(native_paths, vec!["native/0/custom.o"]);
+    }
+
+    #[test]
+    fn source_bytes_consistent_across_bundle_nonbundle_and_excludes_out_dir() {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("out_dir");
+        let target_dir = tmp.path().join("target");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let lib_src = "pub fn hello() -> u32 { 42 }\n";
+        let mod_src = "pub const X: usize = 123456;\n";
+        fs::write(pkg.join("src/lib.rs"), lib_src).unwrap();
+        fs::write(pkg.join("src/extra.rs"), mod_src).unwrap();
+        // Large OUT_DIR file must NOT be counted in source_bytes.
+        fs::write(out_dir.join("generated.rs"), vec![b'a'; 8192]).unwrap();
+
+        let expected_src_bytes = (lib_src.len() + mod_src.len()) as u64;
+        let args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            target_dir.to_string_lossy().into_owned(),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        let nonbundled = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+            },
+        )
+        .expect("non-bundle collection should succeed");
+        assert_eq!(nonbundled.source_bytes, expected_src_bytes);
+
+        let bundled = collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: true,
+                out_dir_hygiene: true,
+            },
+        )
+        .expect("bundle collection should succeed");
+        assert_eq!(bundled.source_bytes, expected_src_bytes);
+    }
+
+    #[test]
+    fn detect_is_workspace_crate_classifies_workspace_registry_git_and_standalone() {
+        let tmp = TempDir::new().unwrap();
+        let ws_pkg = tmp.path().join("my-workspace/crates/foo");
+        let real_cargo = tmp.path().join("real-cargo");
+        let reg_crate = real_cargo.join("registry/src/private-reg-123/serde-1.0.0");
+        let git_crate = real_cargo.join("git/checkouts/tokio-abc/deadbeef");
+        let link_cargo = tmp.path().join("cargo-link");
+        let dot_cargo_git = tmp.path().join("home/.cargo/git/checkouts/repo-1/rev");
+
+        fs::create_dir_all(&ws_pkg).unwrap();
+        fs::create_dir_all(&reg_crate).unwrap();
+        fs::create_dir_all(&git_crate).unwrap();
+        fs::create_dir_all(&dot_cargo_git).unwrap();
+        fs::write(reg_crate.join(".cargo-ok"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_cargo, &link_cargo).unwrap();
+
+        let empty_env = HashMap::new();
+        assert!(!detect_is_workspace_crate(None, &empty_env));
+        assert!(detect_is_workspace_crate(Some(&ws_pkg), &empty_env));
+        assert!(!detect_is_workspace_crate(Some(&reg_crate), &empty_env));
+        assert!(!detect_is_workspace_crate(Some(&dot_cargo_git), &empty_env));
+
+        let mut env_cargo_home = HashMap::new();
+        env_cargo_home.insert(
+            "CARGO_HOME".to_string(),
+            real_cargo.to_string_lossy().into_owned(),
+        );
+        assert!(detect_is_workspace_crate(Some(&ws_pkg), &env_cargo_home));
+        assert!(!detect_is_workspace_crate(Some(&reg_crate), &env_cargo_home));
+        assert!(!detect_is_workspace_crate(Some(&git_crate), &env_cargo_home));
+
+        #[cfg(unix)]
+        {
+            let mut env_symlink_home = HashMap::new();
+            env_symlink_home.insert(
+                "CARGO_HOME".to_string(),
+                link_cargo.to_string_lossy().into_owned(),
+            );
+            assert!(!detect_is_workspace_crate(
+                Some(&reg_crate),
+                &env_symlink_home
+            ));
+            assert!(!detect_is_workspace_crate(
+                Some(&git_crate),
+                &env_symlink_home
+            ));
+        }
     }
 }
