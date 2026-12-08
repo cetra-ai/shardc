@@ -12,7 +12,7 @@ use crate::client::daemon::DaemonClient;
 use crate::config::Config;
 use crate::proto::ClusterStatus;
 
-const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(300);
+const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {

@@ -619,8 +619,10 @@ impl Drop for SpeculativeNotifyOnDrop {
     }
 }
 
-const CLUSTER_HOSTS_CACHE_TTL: Duration = Duration::from_secs(5);
-const CLUSTER_HOSTS_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const CLUSTER_HOSTS_CACHE_TTL: Duration = Duration::from_secs(15);
+const CLUSTER_HOSTS_STALE_GRACE: Duration = Duration::from_secs(60);
+const CLUSTER_HOSTS_PROBE_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
+const CLUSTER_HOSTS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClusterCapabilities {
@@ -660,6 +662,7 @@ impl ClusterCapabilities {
 #[derive(Debug, Clone)]
 struct ClusterHostSnapshot {
     fetched_at: Instant,
+    retry_after: Option<Instant>,
     host_triples: HashSet<String>,
     has_unprobed_auto_install: bool,
     min_worker_rtt_ms: u64,
@@ -686,6 +689,7 @@ impl ClusterHostSnapshot {
         }
         Self {
             fetched_at: Instant::now(),
+            retry_after: None,
             host_triples,
             has_unprobed_auto_install,
             min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
@@ -975,6 +979,7 @@ struct DaemonState {
     hash_cache: Arc<FileHashCache>,
     probe_cache: ProbeCache,
     channels: Mutex<HashMap<String, (u64, Channel)>>,
+    control_channels: Mutex<HashMap<String, (u64, Channel)>>,
     next_channel_gen: AtomicU64,
     active_conns: AtomicUsize,
     last_activity: std::sync::Mutex<Instant>,
@@ -986,6 +991,7 @@ struct DaemonState {
     speculative_notify: Arc<Notify>,
     known_remote_digests: std::sync::Mutex<HashMap<String, HashSet<String>>>,
     cluster_host_snapshots: std::sync::Mutex<HashMap<String, ClusterHostSnapshot>>,
+    cluster_status_in_flight: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     crate_times: Arc<CrateTimeStore>,
     in_flight_uploads: InFlightUploadMap,
     upload_sem: Arc<Semaphore>,
@@ -1099,6 +1105,53 @@ impl DaemonState {
             (channel_gen, channel.clone())
         });
         Ok((*channel_gen, ch.clone()))
+    }
+
+    /// Dedicated lightweight HTTP/2 channel for tiny control-plane RPCs (such as
+    /// `GetClusterStatus`) so bulk CAS uploads/downloads on `channels` cannot
+    /// head-of-line block cluster capability probes over slow/congested links.
+    async fn get_or_connect_control_channel(
+        &self,
+        coordinator_url: &str,
+    ) -> anyhow::Result<(u64, Channel)> {
+        {
+            let guard = self.control_channels.lock().await;
+            if let Some((channel_gen, ch)) = guard.get(coordinator_url) {
+                return Ok((*channel_gen, ch.clone()));
+            }
+        }
+
+        let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
+            .connect_timeout(CHANNEL_CONNECT_TIMEOUT)
+            .tcp_nodelay(true);
+        let channel = endpoint
+            .connect()
+            .await
+            .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+
+        let mut guard = self.control_channels.lock().await;
+        let (channel_gen, ch) = guard.entry(coordinator_url.to_string()).or_insert_with(|| {
+            let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
+            (channel_gen, channel.clone())
+        });
+        Ok((*channel_gen, ch.clone()))
+    }
+
+    async fn evict_control_channel(&self, coordinator_url: &str, expected_gen: u64) {
+        let evicted = {
+            let mut guard = self.control_channels.lock().await;
+            if let Some((channel_gen, _)) = guard.get(coordinator_url)
+                && *channel_gen == expected_gen
+            {
+                guard.remove(coordinator_url);
+                true
+            } else {
+                false
+            }
+        };
+        if evicted && let Ok(mut guard) = self.cluster_host_snapshots.lock() {
+            guard.remove(coordinator_url);
+        }
     }
 
     async fn evict_channel(&self, coordinator_url: &str, expected_gen: u64) {
@@ -1354,35 +1407,105 @@ impl DaemonState {
         }
     }
 
-    fn record_cluster_status(&self, coordinator_url: &str, status: &ClusterStatus) {
-        if let Ok(mut guard) = self.cluster_host_snapshots.lock() {
-            guard.insert(
-                coordinator_url.to_string(),
-                ClusterHostSnapshot::from_status(status),
-            );
-        }
-    }
-
-    fn cached_has_matching_host_worker(
+    fn record_cluster_status(
         &self,
         coordinator_url: &str,
-        host_triple: &str,
-    ) -> Option<bool> {
+        status: &ClusterStatus,
+    ) -> ClusterHostSnapshot {
+        let snap = ClusterHostSnapshot::from_status(status);
+        if let Ok(mut guard) = self.cluster_host_snapshots.lock() {
+            guard.insert(coordinator_url.to_string(), snap.clone());
+        }
+        snap
+    }
+
+    fn cached_usable_cluster_snapshot(&self, coordinator_url: &str) -> Option<ClusterHostSnapshot> {
+        let now = Instant::now();
         self.cluster_host_snapshots.lock().ok().and_then(|guard| {
             guard
                 .get(coordinator_url)
-                .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
-                .map(|snap| snap.matches(host_triple))
+                .filter(|snap| {
+                    let age = snap.fetched_at.elapsed();
+                    age < CLUSTER_HOSTS_CACHE_TTL
+                        || (age < CLUSTER_HOSTS_STALE_GRACE
+                            && snap.retry_after.is_some_and(|until| now < until))
+                })
+                .cloned()
         })
     }
 
-    fn cached_cluster_capabilities(&self, coordinator_url: &str) -> Option<ClusterCapabilities> {
-        self.cluster_host_snapshots.lock().ok().and_then(|guard| {
-            guard
-                .get(coordinator_url)
-                .filter(|snap| snap.fetched_at.elapsed() < CLUSTER_HOSTS_CACHE_TTL)
-                .map(|snap| snap.capabilities)
-        })
+    async fn resolve_cluster_host_snapshot(
+        &self,
+        coordinator_url: &str,
+    ) -> Option<ClusterHostSnapshot> {
+        self.resolve_cluster_host_snapshot_with_timeout(
+            coordinator_url,
+            CLUSTER_HOSTS_PROBE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn resolve_cluster_host_snapshot_with_timeout(
+        &self,
+        coordinator_url: &str,
+        probe_timeout: Duration,
+    ) -> Option<ClusterHostSnapshot> {
+        if let Some(snap) = self.cached_usable_cluster_snapshot(coordinator_url) {
+            return Some(snap);
+        }
+
+        let coord_lock = {
+            let mut map = self
+                .cluster_status_in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            Arc::clone(
+                map.entry(coordinator_url.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _singleflight = coord_lock.lock().await;
+
+        if let Some(snap) = self.cached_usable_cluster_snapshot(coordinator_url) {
+            return Some(snap);
+        }
+
+        match fetch_cluster_status_for_probe(self, coordinator_url, probe_timeout).await {
+            ClusterStatusProbeOutcome::Ok(status) => {
+                Some(self.record_cluster_status(coordinator_url, &status))
+            }
+            ClusterStatusProbeOutcome::TimedOut => {
+                let stale = self
+                    .cluster_host_snapshots
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| {
+                        let snap = guard.get_mut(coordinator_url)?;
+                        if snap.fetched_at.elapsed() < CLUSTER_HOSTS_STALE_GRACE {
+                            snap.retry_after =
+                                Some(Instant::now() + CLUSTER_HOSTS_PROBE_RETRY_COOLDOWN);
+                            Some(snap.clone())
+                        } else {
+                            None
+                        }
+                    });
+                tracing::debug!(
+                    %coordinator_url,
+                    timeout_ms = probe_timeout.as_millis() as u64,
+                    serving_stale = stale.is_some(),
+                    "cluster status probe timed out"
+                );
+                stale
+            }
+            ClusterStatusProbeOutcome::Error(err) => {
+                tracing::debug!(
+                    %coordinator_url,
+                    error = %err,
+                    "cluster status probe RPC failed"
+                );
+                None
+            }
+        }
     }
 
     async fn get_or_build_base_sysroot_data(
@@ -1678,6 +1801,7 @@ pub async fn run_daemon_with_shutdown(
         hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
         probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
         channels: Mutex::new(HashMap::new()),
+        control_channels: Mutex::new(HashMap::new()),
         next_channel_gen: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
         last_activity: std::sync::Mutex::new(Instant::now()),
@@ -1689,6 +1813,7 @@ pub async fn run_daemon_with_shutdown(
         speculative_notify: Arc::new(Notify::new()),
         known_remote_digests: std::sync::Mutex::new(HashMap::new()),
         cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+        cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
         in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
@@ -2365,7 +2490,9 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             timeout_ms,
         } => {
             let fut = async {
-                let (channel_gen, channel) = state.get_or_connect_channel(&coordinator_url).await?;
+                let (channel_gen, channel) = state
+                    .get_or_connect_control_channel(&coordinator_url)
+                    .await?;
                 let mut client = ExecutionServiceClient::new(channel)
                     .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                     .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -2376,7 +2503,9 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     Ok(resp) => Ok::<_, anyhow::Error>(resp.into_inner()),
                     Err(status) => {
                         if is_transport_status(&status) {
-                            state.evict_channel(&coordinator_url, channel_gen).await;
+                            state
+                                .evict_control_channel(&coordinator_url, channel_gen)
+                                .await;
                         }
                         Err(status.into())
                     }
@@ -2386,7 +2515,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             let prost_bytes =
                 match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
                     Ok(Ok(status)) => {
-                        state.record_cluster_status(&coordinator_url, &status);
+                        let _ = state.record_cluster_status(&coordinator_url, &status);
                         Some(status.encode_to_vec())
                     }
                     Ok(Err(err)) => {
@@ -2418,20 +2547,10 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             coordinator_url,
             host_triple,
         } => {
-            let has_worker = if let Some(cached) =
-                state.cached_has_matching_host_worker(&coordinator_url, &host_triple)
-            {
-                cached
-            } else if let Some(status) =
-                fetch_cluster_status_for_probe(&state, &coordinator_url).await
-            {
-                let snap = ClusterHostSnapshot::from_status(&status);
-                let matched = snap.matches(&host_triple);
-                state.record_cluster_status(&coordinator_url, &status);
-                matched
-            } else {
-                false
-            };
+            let has_worker = state
+                .resolve_cluster_host_snapshot(&coordinator_url)
+                .await
+                .is_some_and(|snap| snap.matches(&host_triple));
             write_json_frame(
                 &mut write_half,
                 &DaemonResponse::MatchingHostWorker { has_worker },
@@ -2440,18 +2559,11 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
         }
 
         DaemonRequest::HasTreeBundleWorker { coordinator_url } => {
-            let caps =
-                if let Some(cached) = state.cached_cluster_capabilities(&coordinator_url) {
-                    cached
-                } else if let Some(status) =
-                    fetch_cluster_status_for_probe(&state, &coordinator_url).await
-                {
-                    let caps = ClusterCapabilities::from_status(&status);
-                    state.record_cluster_status(&coordinator_url, &status);
-                    caps
-                } else {
-                    ClusterCapabilities::default()
-                };
+            let caps = state
+                .resolve_cluster_host_snapshot(&coordinator_url)
+                .await
+                .map(|snap| snap.capabilities)
+                .unwrap_or_default();
             write_json_frame(
                 &mut write_half,
                 &DaemonResponse::TreeBundleWorker {
@@ -2621,12 +2733,21 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
     Ok(())
 }
 
+enum ClusterStatusProbeOutcome {
+    Ok(ClusterStatus),
+    TimedOut,
+    Error(anyhow::Error),
+}
+
 async fn fetch_cluster_status_for_probe(
     state: &DaemonState,
     coordinator_url: &str,
-) -> Option<ClusterStatus> {
+    probe_timeout: Duration,
+) -> ClusterStatusProbeOutcome {
     let fut = async {
-        let (channel_gen, channel) = state.get_or_connect_channel(coordinator_url).await?;
+        let (channel_gen, channel) = state
+            .get_or_connect_control_channel(coordinator_url)
+            .await?;
         let mut client = ExecutionServiceClient::new(channel)
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -2637,16 +2758,19 @@ async fn fetch_cluster_status_for_probe(
             Ok(resp) => Ok::<_, anyhow::Error>(resp.into_inner()),
             Err(status) => {
                 if is_transport_status(&status) {
-                    state.evict_channel(coordinator_url, channel_gen).await;
+                    state
+                        .evict_control_channel(coordinator_url, channel_gen)
+                        .await;
                 }
                 Err(status.into())
             }
         }
     };
-    tokio::time::timeout(CLUSTER_HOSTS_PROBE_TIMEOUT, fut)
-        .await
-        .ok()
-        .and_then(Result::ok)
+    match tokio::time::timeout(probe_timeout, fut).await {
+        Ok(Ok(status)) => ClusterStatusProbeOutcome::Ok(status),
+        Ok(Err(err)) => ClusterStatusProbeOutcome::Error(err),
+        Err(_elapsed) => ClusterStatusProbeOutcome::TimedOut,
+    }
 }
 
 enum RemotePipelineOutcome {
@@ -6389,6 +6513,7 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             last_activity: std::sync::Mutex::new(Instant::now()),
@@ -6400,6 +6525,7 @@ esac
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+            cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
@@ -6474,6 +6600,7 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             last_activity: std::sync::Mutex::new(Instant::now()),
@@ -6485,6 +6612,7 @@ esac
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+            cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
@@ -6633,6 +6761,7 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             last_activity: std::sync::Mutex::new(Instant::now()),
@@ -6644,6 +6773,7 @@ esac
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+            cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
@@ -7256,6 +7386,7 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
             last_activity: std::sync::Mutex::new(Instant::now()),
@@ -7267,6 +7398,7 @@ esac
             speculative_notify: Arc::new(Notify::new()),
             known_remote_digests: std::sync::Mutex::new(HashMap::new()),
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
+            cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
@@ -12694,5 +12826,219 @@ esac
         assert_eq!(resolved.len(), 2);
 
         accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cluster_status_probe_singleflight_stale_grace_invalidation_and_transport_eviction() {
+        use std::sync::atomic::AtomicU64;
+        use tonic::transport::Server;
+
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            ClusterStatus, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+            GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest, GlibcVersion,
+            ToolchainInfo, WorkerSummary,
+        };
+
+        #[derive(Clone)]
+        struct ProbeMockExec {
+            calls: Arc<AtomicUsize>,
+            delay_ms: Arc<AtomicU64>,
+            fail_unavailable: Arc<AtomicBool>,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for ProbeMockExec {
+            type ExecuteStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+            type ExecuteShardsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _req: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_shards(
+                &self,
+                _req: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_cluster_status(
+                &self,
+                _req: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let delay = self.delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                if self.fail_unavailable.load(Ordering::SeqCst) {
+                    return Err(tonic::Status::unavailable("simulated transport drop"));
+                }
+                Ok(tonic::Response::new(ClusterStatus {
+                    workers: vec![WorkerSummary {
+                        worker_id: "w-x86".to_string(),
+                        cpu_cores: 16,
+                        max_concurrent_jobs: 16,
+                        active_jobs: 0,
+                        toolchains: vec![ToolchainInfo {
+                            rustc_release: "1.99.1".to_string(),
+                            commit_hash: "abc".to_string(),
+                            commit_date: "2026-01-01".to_string(),
+                            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                            llvm_version: "19.1".to_string(),
+                            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                            cgu_sharding_supported: false,
+                            supports_sysroot_lld_linking: true,
+                        }],
+                        glibc_version: Some(GlibcVersion {
+                            major: 2,
+                            minor: 39,
+                        }),
+                        speed_score: 6.0,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 1.0,
+                        supports_tree_bundles: true,
+                        supports_native_linking: true,
+                    }],
+                    cluster_cores: 16,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: true,
+                }))
+            }
+
+            async fn get_action_result(
+                &self,
+                _req: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let coord_url = format!("http://{addr}");
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let delay_ms = Arc::new(AtomicU64::new(40));
+        let fail_unavailable = Arc::new(AtomicBool::new(false));
+        let svc = ProbeMockExec {
+            calls: Arc::clone(&calls),
+            delay_ms: Arc::clone(&delay_ms),
+            fail_unavailable: Arc::clone(&fail_unavailable),
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(ExecutionServiceServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+
+        // 1. Singleflight: 8 concurrent callers on an empty cache trigger exactly 1 RPC.
+        let mut futs = Vec::new();
+        for _ in 0..8 {
+            let st = Arc::clone(&state);
+            let url = coord_url.clone();
+            futs.push(tokio::spawn(async move {
+                st.resolve_cluster_host_snapshot_with_timeout(&url, Duration::from_secs(2))
+                    .await
+            }));
+        }
+        for f in futs {
+            let snap = f.await.unwrap().expect("initial probe must succeed");
+            assert!(snap.matches("x86_64-unknown-linux-gnu"));
+            assert!(snap.capabilities.has_tree_bundle_worker);
+            assert!(snap.capabilities.has_sysroot_lld_worker);
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent probes must coalesce via singleflight"
+        );
+
+        // 2. Stale-on-timeout grace: age snapshot past TTL (within STALE_GRACE) and force timeout.
+        {
+            let mut guard = state.cluster_host_snapshots.lock().unwrap();
+            let snap = guard.get_mut(&coord_url).unwrap();
+            snap.fetched_at = Instant::now() - CLUSTER_HOSTS_CACHE_TTL - Duration::from_secs(5);
+        }
+        delay_ms.store(250, Ordering::SeqCst);
+        let stale_snap = state
+            .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_millis(50))
+            .await
+            .expect("transient timeout must serve stale snapshot within grace window");
+        assert!(stale_snap.matches("x86_64-unknown-linux-gnu"));
+        assert!(stale_snap.capabilities.has_tree_bundle_worker);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent immediate call during retry_after cooldown serves stale without another RPC.
+        let cooled_snap = state
+            .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_millis(50))
+            .await
+            .expect("cooldown call must serve stale snapshot immediately");
+        assert!(cooled_snap.matches("x86_64-unknown-linux-gnu"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "retry_after cooldown must prevent back-to-back timeout storms"
+        );
+
+        // 3. Explicit invalidation clears snapshot; timeout afterwards must NOT resurrect stale data.
+        state.invalidate_cluster_status(&coord_url);
+        let after_inval = state
+            .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_millis(50))
+            .await;
+        assert!(
+            after_inval.is_none(),
+            "invalidated snapshot must not be served on timeout"
+        );
+
+        // 4. Re-populate snapshot, expire TTL, then simulate transport error (Unavailable):
+        //    must evict snapshot and return None instead of stale data.
+        delay_ms.store(0, Ordering::SeqCst);
+        assert!(
+            state
+                .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_secs(2))
+                .await
+                .is_some()
+        );
+        {
+            let mut guard = state.cluster_host_snapshots.lock().unwrap();
+            let snap = guard.get_mut(&coord_url).unwrap();
+            snap.fetched_at = Instant::now() - CLUSTER_HOSTS_CACHE_TTL - Duration::from_secs(5);
+            snap.retry_after = None;
+        }
+        fail_unavailable.store(true, Ordering::SeqCst);
+        let after_err = state
+            .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_secs(2))
+            .await;
+        assert!(
+            after_err.is_none(),
+            "transport error must evict control channel and clear stale snapshot"
+        );
+        assert!(
+            !state
+                .cluster_host_snapshots
+                .lock()
+                .unwrap()
+                .contains_key(&coord_url)
+        );
+
+        server_task.abort();
     }
 }
