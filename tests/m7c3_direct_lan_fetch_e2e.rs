@@ -22,9 +22,11 @@ use many_rusts::proto::{
     BlobChunk, CANONICAL_PREFIX, ClusterStatus, CoordinatorToWorker, DirectBlobHint,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, InputFile, InputKind, JobCompleted,
-    LinkMode, MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, PrepareActionRequest,
-    PrepareActionResponse, ReleaseSessionLeaseRequest,
+    GetActionResultResponse, GetCObjectResultRequest, GetCObjectResultResponse,
+    GetClusterStatusRequest, InputFile, InputKind, JobCompleted, LinkMode,
+    MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, PrepareActionRequest,
+    PrepareActionResponse, PutCObjectResultRequest, PutCObjectResultResponse,
+    ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     ToolchainInfo, UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, WorkerRegister,
     WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
@@ -632,6 +634,24 @@ impl ExecutionService for ProxyExecutionService {
         request: Request<PrepareActionRequest>,
     ) -> Result<Response<PrepareActionResponse>, Status> {
         self.client().prepare_action(request.into_inner()).await
+    }
+
+    async fn get_c_object_result(
+        &self,
+        request: Request<GetCObjectResultRequest>,
+    ) -> Result<Response<GetCObjectResultResponse>, Status> {
+        self.client()
+            .get_c_object_result(request.into_inner())
+            .await
+    }
+
+    async fn put_c_object_result(
+        &self,
+        request: Request<PutCObjectResultRequest>,
+    ) -> Result<Response<PutCObjectResultResponse>, Status> {
+        self.client()
+            .put_c_object_result(request.into_inner())
+            .await
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;

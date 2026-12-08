@@ -350,12 +350,43 @@ message ExecuteShardsEvent {
   }
 }
 
+message CObjectResult {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  OutputFile object_file = 4;
+}
+
+message GetCObjectResultRequest {
+  string cache_key = 1;
+  string session_id = 2;
+}
+
+message GetCObjectResultResponse {
+  bool hit = 1;
+  optional CObjectResult result = 2;
+  optional InlineBlob inline_object = 3;
+}
+
+message PutCObjectResultRequest {
+  string cache_key = 1;
+  CObjectResult result = 2;
+  optional InlineBlob inline_object = 3;
+  string session_id = 4;
+}
+
+message PutCObjectResultResponse {
+  bool stored = 1;
+}
+
 service ExecutionService {
   rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
   rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
   rpc PrepareAction(PrepareActionRequest) returns (PrepareActionResponse);
   rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
   rpc ExecuteShards(ExecuteShardsRequest) returns (stream ExecuteShardsEvent);
+  rpc GetCObjectResult(GetCObjectResultRequest) returns (GetCObjectResultResponse);
+  rpc PutCObjectResult(PutCObjectResultRequest) returns (PutCObjectResultResponse);
 }
 
 // --- Worker Service (Worker -> Coordinator outbound bidi stream) ---

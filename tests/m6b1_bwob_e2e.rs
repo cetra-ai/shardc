@@ -19,9 +19,10 @@ use many_rusts::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
     ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
-    GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest,
-    MAX_GRPC_MESSAGE_BYTES, PrepareActionRequest, PrepareActionResponse, UploadBlobResponse,
-    execute_event,
+    GetActionResultRequest, GetActionResultResponse, GetCObjectResultRequest,
+    GetCObjectResultResponse, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES,
+    PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
+    PutCObjectResultResponse, UploadBlobResponse, execute_event,
 };
 use many_rusts::stub::{STUB_FILE_LEN, StubMetadata, read_stub_file};
 use many_rusts::worker::run_worker_with_shutdown;
@@ -621,6 +622,24 @@ impl ExecutionService for ProxyExecutionService {
             inlined.push(blob.digest.clone());
         }
         Ok(resp)
+    }
+
+    async fn get_c_object_result(
+        &self,
+        request: Request<GetCObjectResultRequest>,
+    ) -> Result<Response<GetCObjectResultResponse>, Status> {
+        self.client()
+            .get_c_object_result(request.into_inner())
+            .await
+    }
+
+    async fn put_c_object_result(
+        &self,
+        request: Request<PutCObjectResultRequest>,
+    ) -> Result<Response<PutCObjectResultResponse>, Status> {
+        self.client()
+            .put_c_object_result(request.into_inner())
+            .await
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;

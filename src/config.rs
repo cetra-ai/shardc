@@ -15,6 +15,8 @@ pub struct Config {
 pub const DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
@@ -49,6 +51,7 @@ pub struct ClientConfig {
     pub parallel_frontend_threads: u32,
     pub wan_rtt_threshold_ms: u64,
     pub wan_zstd_level: u32,
+    pub cache_c_compiles: bool,
 }
 
 impl Default for ClientConfig {
@@ -82,6 +85,7 @@ impl Default for ClientConfig {
             parallel_frontend_threads: 0,
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
+            cache_c_compiles: true,
         }
     }
 }
@@ -113,6 +117,8 @@ pub struct CoordinatorConfig {
     pub cold_shard_min_workspace_source_bytes: u64,
     pub cold_shard_min_registry_source_bytes: u64,
     pub parallel_frontend_threads: u32,
+    pub max_cached_c_object_bytes: u64,
+    pub allow_client_c_cache_writes: bool,
 }
 
 impl Default for CoordinatorConfig {
@@ -139,6 +145,8 @@ impl Default for CoordinatorConfig {
             cold_shard_min_workspace_source_bytes: DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES,
             cold_shard_min_registry_source_bytes: DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES,
             parallel_frontend_threads: 0,
+            max_cached_c_object_bytes: DEFAULT_MAX_CACHED_C_OBJECT_BYTES,
+            allow_client_c_cache_writes: true,
         }
     }
 }
@@ -323,6 +331,18 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES") {
+            config.coordinator.max_cached_c_object_bytes = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES") {
+            config.coordinator.allow_client_c_cache_writes = parse_env_bool(
+                "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES",
+                &val,
+            )?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
             config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
         }
@@ -414,6 +434,10 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL") {
             config.client.wan_zstd_level =
                 parse_env_int("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES") {
+            config.client.cache_c_compiles =
+                parse_env_bool("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", &val)?;
         }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -1919,5 +1943,76 @@ max_cached_binary_bytes = 67108864
         })
         .unwrap_err();
         assert!(err.to_string().contains("client.wan_zstd_level"));
+    }
+
+    #[test]
+    fn config_m8c1_c_cache_defaults_toml_and_env() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.cache_c_compiles);
+        assert_eq!(
+            default_cfg.coordinator.max_cached_c_object_bytes,
+            DEFAULT_MAX_CACHED_C_OBJECT_BYTES
+        );
+        assert_eq!(DEFAULT_MAX_CACHED_C_OBJECT_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_C_OBJECT_STDIO_BYTES, 64 * 1024);
+        assert!(default_cfg.coordinator.allow_client_c_cache_writes);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"
+[client]
+cache_c_compiles = false
+
+[coordinator]
+max_cached_c_object_bytes = 33554432
+allow_client_c_cache_writes = false
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(!toml_cfg.client.cache_c_compiles);
+        assert_eq!(toml_cfg.coordinator.max_cached_c_object_bytes, 33_554_432);
+        assert!(!toml_cfg.coordinator.allow_client_c_cache_writes);
+
+        let env_zero = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_CLIENT_CACHE_C_COMPILES" => Some("true".to_string()),
+            "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("0".to_string()),
+            "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_zero.client.cache_c_compiles);
+        assert_eq!(env_zero.coordinator.max_cached_c_object_bytes, 0);
+        assert!(env_zero.coordinator.allow_client_c_cache_writes);
+
+        let env_false = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_CLIENT_CACHE_C_COMPILES" => Some("0".to_string()),
+            "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("16777216".to_string()),
+            "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_false.client.cache_c_compiles);
+        assert_eq!(env_false.coordinator.max_cached_c_object_bytes, 16_777_216);
+        assert!(!env_false.coordinator.allow_client_c_cache_writes);
+
+        for invalid_bool in ["MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES"] {
+            assert!(
+                Config::load_with_env(None, &|k| if k == invalid_bool {
+                    Some("invalid".to_string())
+                } else {
+                    None
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("-1".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

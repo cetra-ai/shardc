@@ -9494,6 +9494,24 @@ esac
             Err(tonic::Status::unimplemented("PrepareAction not implemented"))
         }
 
+        async fn get_c_object_result(
+            &self,
+            _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "GetCObjectResult not implemented",
+            ))
+        }
+
+        async fn put_c_object_result(
+            &self,
+            _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+        ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "PutCObjectResult not implemented",
+            ))
+        }
+
         type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
             Result<crate::proto::ExecuteEvent, tonic::Status>,
         >;
@@ -10005,6 +10023,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
@@ -11284,6 +11320,24 @@ esac
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -11475,6 +11529,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream =
@@ -11710,6 +11782,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream =
@@ -12070,6 +12160,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream =
@@ -12919,6 +13027,24 @@ esac
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -13267,6 +13393,24 @@ esac
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -13474,6 +13618,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream =
@@ -13713,6 +13875,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream =
@@ -14220,6 +14400,24 @@ esac
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -14542,6 +14740,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream =
@@ -14970,6 +15186,24 @@ esac
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
             async fn execute(
                 &self,
@@ -15250,6 +15484,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
             async fn execute(
@@ -15655,6 +15907,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
         }
 
@@ -16069,6 +16339,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
@@ -17069,6 +17357,24 @@ esac
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream =
                 tokio_stream::wrappers::ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
@@ -17758,6 +18064,24 @@ esac
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
 
             async fn execute(
@@ -18204,6 +18528,24 @@ esac
                 _request: tonic::Request<crate::proto::PrepareActionRequest>,
             ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("PrepareAction not implemented"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
@@ -18669,6 +19011,24 @@ esac
                         }
                     }
                 }
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
             }
 
             type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;

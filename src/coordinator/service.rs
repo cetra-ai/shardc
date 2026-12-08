@@ -23,7 +23,7 @@ use crate::cas::{
     encode_inline_blob, hot_chunks_from_inline_blob, inline_blob_from_hot_chunks,
     resolve_download_zstd_level, spawn_stream_encode_file_chunks_with_level,
 };
-use crate::config::Config;
+use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::coordinator::state::{
     AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
     CoordinatorState, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
@@ -34,15 +34,17 @@ use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceS
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
-    BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, CratesIoHint, DeliverShardObjects,
-    DirectBlobHint, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
-    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
+    CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, CratesIoHint,
+    DeliverShardObjects, DirectBlobHint, DownloadBlobRequest, ExecuteEvent, ExecuteRequest,
+    ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
+    GetActionResultRequest, GetActionResultResponse, GetCObjectResultRequest,
+    GetCObjectResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
     LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
-    PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
-    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
+    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, ShardCguArtifact, ShardObjectsEvent,
     ShardRole, ShardSpec, ShardsAccepted, UploadBlobLiveAck, UploadBlobLiveStage,
     UploadBlobResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
@@ -1883,6 +1885,240 @@ impl ExecutionService for ExecutionServiceImpl {
             ac_lookup_ms,
             find_missing_ms,
         }))
+    }
+
+    async fn get_c_object_result(
+        &self,
+        request: Request<GetCObjectResultRequest>,
+    ) -> Result<Response<GetCObjectResultResponse>, Status> {
+        let req = request.into_inner();
+        CasStore::validate_digest(&req.cache_key).map_err(cas_err_to_status)?;
+
+        let miss = || {
+            Response::new(GetCObjectResultResponse {
+                hit: false,
+                result: None,
+                inline_object: None,
+            })
+        };
+
+        if self.state.config.max_cached_c_object_bytes == 0 {
+            return Ok(miss());
+        }
+
+        let Some(result) = self
+            .state
+            .action_cache
+            .get_c_object(&req.cache_key)
+            .map_err(|e| Status::internal(e.to_string()))?
+        else {
+            return Ok(miss());
+        };
+
+        let Some(obj) = result.object_file.as_ref() else {
+            let _ = self.state.action_cache.delete_c_object(&req.cache_key);
+            return Ok(miss());
+        };
+
+        if result.exit_code != 0
+            || result.stdout.len() > MAX_C_OBJECT_STDIO_BYTES
+            || result.stderr.len() > MAX_C_OBJECT_STDIO_BYTES
+            || obj.is_executable
+            || !is_safe_filename(&obj.rel_path)
+            || CasStore::validate_digest(&obj.digest).is_err()
+        {
+            let _ = self.state.action_cache.delete_c_object(&req.cache_key);
+            return Ok(miss());
+        }
+
+        if obj.size_bytes > self.state.config.max_cached_c_object_bytes {
+            return Ok(miss());
+        }
+
+        let pin_guard = match self
+            .state
+            .cas
+            .pin_with_size(&CasBlobKey::new(obj.digest.clone(), false), CAS_PIN_GRACE)
+        {
+            Ok((guard, actual_size)) if actual_size == obj.size_bytes => guard,
+            Ok(_) | Err(CasError::NotFound(_)) => {
+                let _ = self.state.action_cache.delete_c_object(&req.cache_key);
+                return Ok(miss());
+            }
+            Err(err) => return Err(cas_err_to_status(err)),
+        };
+
+        if !req.session_id.is_empty() {
+            self.state
+                .pin_digests_for_session(&req.session_id, std::iter::once(obj.digest.as_str()));
+        }
+
+        let inline_object = if obj.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+            let cas = Arc::clone(&self.state.cas);
+            let hot_cache = Arc::clone(&self.state.hot_cache);
+            let obj_clone = obj.clone();
+            tokio::task::spawn_blocking(move || {
+                collect_inline_outputs_blocking(
+                    cas,
+                    hot_cache,
+                    std::slice::from_ref(&obj_clone),
+                    HashMap::new(),
+                    &HashSet::new(),
+                    false,
+                )
+                .into_iter()
+                .next()
+            })
+            .await
+            .unwrap_or(None)
+        } else {
+            None
+        };
+
+        drop(pin_guard);
+        Ok(Response::new(GetCObjectResultResponse {
+            hit: true,
+            result: Some(result),
+            inline_object,
+        }))
+    }
+
+    async fn put_c_object_result(
+        &self,
+        request: Request<PutCObjectResultRequest>,
+    ) -> Result<Response<PutCObjectResultResponse>, Status> {
+        let req = request.into_inner();
+        CasStore::validate_digest(&req.cache_key).map_err(cas_err_to_status)?;
+
+        if !self.state.config.allow_client_c_cache_writes
+            || self.state.config.max_cached_c_object_bytes == 0
+        {
+            return Ok(Response::new(PutCObjectResultResponse { stored: false }));
+        }
+
+        let result = req
+            .result
+            .ok_or_else(|| Status::invalid_argument("missing result"))?;
+
+        if result.exit_code != 0 {
+            return Err(Status::invalid_argument(format!(
+                "non-zero exit_code {} cannot be cached",
+                result.exit_code
+            )));
+        }
+        if result.stdout.len() > MAX_C_OBJECT_STDIO_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "stdout size {} exceeds MAX_C_OBJECT_STDIO_BYTES ({MAX_C_OBJECT_STDIO_BYTES})",
+                result.stdout.len()
+            )));
+        }
+        if result.stderr.len() > MAX_C_OBJECT_STDIO_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "stderr size {} exceeds MAX_C_OBJECT_STDIO_BYTES ({MAX_C_OBJECT_STDIO_BYTES})",
+                result.stderr.len()
+            )));
+        }
+
+        let obj = result
+            .object_file
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing object_file"))?;
+
+        CasStore::validate_digest(&obj.digest).map_err(cas_err_to_status)?;
+        if obj.is_executable {
+            return Err(Status::invalid_argument(
+                "object_file must not be executable",
+            ));
+        }
+        if !is_safe_filename(&obj.rel_path) {
+            return Err(Status::invalid_argument(format!(
+                "unsafe object_file rel_path {:?}",
+                obj.rel_path
+            )));
+        }
+        if obj.size_bytes > self.state.config.max_cached_c_object_bytes {
+            return Err(Status::invalid_argument(format!(
+                "object_file size {} exceeds max_cached_c_object_bytes ({})",
+                obj.size_bytes, self.state.config.max_cached_c_object_bytes
+            )));
+        }
+
+        if let Some(inline) = req.inline_object {
+            if inline.digest != obj.digest {
+                return Err(Status::invalid_argument(
+                    "inline_object digest does not match object_file digest",
+                ));
+            }
+            if obj.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+                return Err(Status::invalid_argument(format!(
+                    "inline_object size {} exceeds MAX_INLINE_OUTPUT_FILE_BYTES ({MAX_INLINE_OUTPUT_FILE_BYTES})",
+                    obj.size_bytes
+                )));
+            }
+            let declared_len = if inline.is_zstd {
+                inline.raw_len
+            } else {
+                inline.data.len() as u64
+            };
+            if declared_len != obj.size_bytes {
+                return Err(Status::invalid_argument(format!(
+                    "inline_object declared length {declared_len} does not match object_file size_bytes {}",
+                    obj.size_bytes
+                )));
+            }
+
+            let cas = Arc::clone(&self.state.cas);
+            let expected_digest = obj.digest.clone();
+            let expected_size = obj.size_bytes;
+            tokio::task::spawn_blocking(move || -> Result<(), Status> {
+                let (_digest, bytes) =
+                    decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES)
+                        .map_err(cas_err_to_status)?;
+                if bytes.len() as u64 != expected_size {
+                    return Err(Status::invalid_argument(format!(
+                        "decoded inline_object length {} does not match object_file size_bytes {expected_size}",
+                        bytes.len()
+                    )));
+                }
+                cas.put_bytes(Some(&expected_digest), false, &bytes, CAS_PIN_GRACE)
+                    .map_err(cas_err_to_status)?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| Status::internal(format!("inline object store task failed: {e}")))??;
+        }
+
+        let pin_guard = match self
+            .state
+            .cas
+            .pin_with_size(&CasBlobKey::new(obj.digest.clone(), false), CAS_PIN_GRACE)
+        {
+            Ok((guard, actual_size)) if actual_size == obj.size_bytes => guard,
+            Ok(_) => {
+                return Err(Status::invalid_argument(
+                    "object size_bytes mismatch with CAS",
+                ));
+            }
+            Err(CasError::NotFound(_)) => {
+                return Err(Status::failed_precondition(
+                    "object blob missing from CAS",
+                ));
+            }
+            Err(err) => return Err(cas_err_to_status(err)),
+        };
+
+        self.state
+            .action_cache
+            .put_c_object(&req.cache_key, &result)
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        if !req.session_id.is_empty() {
+            self.state
+                .pin_digests_for_session(&req.session_id, std::iter::once(obj.digest.as_str()));
+        }
+
+        drop(pin_guard);
+        Ok(Response::new(PutCObjectResultResponse { stored: true }))
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;
@@ -4437,7 +4673,8 @@ mod tests {
     use crate::proto::execution_service_client::ExecutionServiceClient;
     use crate::proto::worker_service_client::WorkerServiceClient;
     use crate::proto::{
-        ActionResult, BitcodeCguDone, EMPTY_BLAKE3_HEX, InputFile, JobCompleted, JobExecutionError,
+        ActionResult, BitcodeCguDone, CObjectResult, EMPTY_BLAKE3_HEX, InputFile, JobCompleted,
+        JobExecutionError,
         JobLinkFallback, JobPipelinedMetadata, PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains,
         WorkerHeartbeat, WorkerRegister,
     };
@@ -12897,5 +13134,468 @@ mod tests {
         assert_eq!(stats_after_second.misses, stats_before_second.misses);
         assert_eq!(wire2, wire1);
         assert_eq!(decoded2, payload);
+    }
+
+    #[tokio::test]
+    async fn c_object_cache_roundtrip_inline_and_cas_validation_and_isolation() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.max_cached_c_object_bytes = 512 * 1024;
+        })
+        .await;
+        let mut cas = cas_client(coord.channel.clone());
+        let mut exec = exec_client(coord.channel.clone());
+
+        let session_id = "sess-c-cache".to_string();
+        cas.renew_session_lease(RenewSessionLeaseRequest {
+            session_id: session_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        // 1a. Small uncompressed inline PutCObjectResult (< 1024 B, is_zstd: false, raw_len: 0)
+        let small_bytes = b"ELF-small-object-payload".to_vec();
+        let small_digest = blake3::hash(&small_bytes).to_hex().to_string();
+        let small_key = blake3::hash(b"c-key-small").to_hex().to_string();
+        let small_inline = encode_inline_blob(small_digest.clone(), small_bytes.clone());
+        assert!(!small_inline.is_zstd);
+        assert_eq!(small_inline.raw_len, 0);
+
+        let put_small = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: small_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: b"out".to_vec(),
+                    stderr: b"warn: unused".to_vec(),
+                    object_file: Some(OutputFile {
+                        rel_path: "small.o".to_string(),
+                        digest: small_digest.clone(),
+                        size_bytes: small_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                }),
+                inline_object: Some(small_inline),
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(put_small.stored);
+
+        let get_small = exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: small_key.clone(),
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(get_small.hit);
+        let got_small_res = get_small.result.unwrap();
+        assert_eq!(got_small_res.exit_code, 0);
+        assert_eq!(got_small_res.stdout, b"out");
+        assert_eq!(got_small_res.stderr, b"warn: unused");
+        assert_eq!(
+            got_small_res.object_file.as_ref().unwrap().digest,
+            small_digest
+        );
+        let got_small_inline = get_small.inline_object.unwrap();
+        let (_d, decoded_small) =
+            decode_inline_blob(got_small_inline, MAX_INLINE_OUTPUT_FILE_BYTES).unwrap();
+        assert_eq!(decoded_small, small_bytes);
+
+        // 1b. Compressed inline PutCObjectResult (4 KiB compressible, is_zstd: true)
+        let comp_bytes = vec![0x42u8; 4096];
+        let comp_digest = blake3::hash(&comp_bytes).to_hex().to_string();
+        let comp_key = blake3::hash(b"c-key-comp").to_hex().to_string();
+        let comp_inline = encode_inline_blob(comp_digest.clone(), comp_bytes.clone());
+        assert!(comp_inline.is_zstd);
+        assert_eq!(comp_inline.raw_len, comp_bytes.len() as u64);
+
+        let put_comp = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: comp_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        rel_path: "comp.o".to_string(),
+                        digest: comp_digest.clone(),
+                        size_bytes: comp_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                }),
+                inline_object: Some(comp_inline),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(put_comp.stored);
+
+        let get_comp = exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: comp_key.clone(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(get_comp.hit);
+        let (_d, decoded_comp) = decode_inline_blob(
+            get_comp.inline_object.unwrap(),
+            MAX_INLINE_OUTPUT_FILE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(decoded_comp, comp_bytes);
+
+        // Isolation: Rust GetActionResult does NOT see C entries, and Rust AC metrics stay untouched.
+        assert_eq!(coord.state.action_cache.entry_count().unwrap(), 0);
+        assert_eq!(coord.state.action_cache.c_entry_count().unwrap(), 2);
+        let rust_lookup = exec
+            .get_action_result(GetActionResultRequest {
+                action_key: small_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: None,
+                bitcode_action_key: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!rust_lookup.hit);
+        let status = coord.state.cluster_status(None).unwrap();
+        assert_eq!(status.action_cache_entries, 0);
+        assert_eq!(status.action_cache_hits, 0);
+        // Only the explicit GetActionResult miss above should have incremented action_cache_misses.
+        assert_eq!(status.action_cache_misses, 1);
+
+        // 2. Large CAS-backed PutCObjectResult (> 256 KiB pre-uploaded to CAS)
+        let large_bytes = vec![0x5Au8; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+        let large_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &large_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let large_key = blake3::hash(b"c-key-large").to_hex().to_string();
+
+        let put_large = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: large_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        rel_path: "large.o".to_string(),
+                        digest: large_digest.clone(),
+                        size_bytes: large_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                }),
+                inline_object: None,
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(put_large.stored);
+
+        let get_large = exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: large_key.clone(),
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(get_large.hit);
+        assert!(get_large.inline_object.is_none());
+        assert_eq!(
+            get_large.result.unwrap().object_file.unwrap().digest,
+            large_digest
+        );
+        // Both small_bytes and large_bytes are pinned under the session lease.
+        assert_eq!(
+            coord.state.session_lease_pinned_bytes(),
+            (small_bytes.len() + large_bytes.len()) as u64
+        );
+
+        // 3. Validation rejections
+        let valid_key = blake3::hash(b"c-key-valid").to_hex().to_string();
+        let valid_obj = OutputFile {
+            rel_path: "valid.o".to_string(),
+            digest: small_digest.clone(),
+            size_bytes: small_bytes.len() as u64,
+            is_executable: false,
+        };
+
+        // Invalid cache_key digest (Get & Put)
+        let err = exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: "not-a-digest".to_string(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: "not-a-digest".to_string(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(valid_obj.clone()),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Invalid object_file digest
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        digest: "bad".to_string(),
+                        ..valid_obj.clone()
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // is_executable == true
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        is_executable: true,
+                        ..valid_obj.clone()
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // exit_code != 0
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(valid_obj.clone()),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // stdout > 64 KiB
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: vec![b'a'; MAX_C_OBJECT_STDIO_BYTES + 1],
+                    stderr: Vec::new(),
+                    object_file: Some(valid_obj.clone()),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // size_bytes > max_cached_c_object_bytes (512 KiB)
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        size_bytes: 512 * 1024 + 1,
+                        ..valid_obj.clone()
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Missing CAS blob -> FailedPrecondition
+        let missing_digest = blake3::hash(b"missing-cas-blob").to_hex().to_string();
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        digest: missing_digest,
+                        size_bytes: 123,
+                        ..valid_obj.clone()
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+
+        // CAS size mismatch -> InvalidArgument
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        size_bytes: small_bytes.len() as u64 + 1,
+                        ..valid_obj.clone()
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Unsafe rel_path ("../foo.o") -> InvalidArgument
+        let err = exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: valid_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        rel_path: "../foo.o".to_string(),
+                        ..valid_obj
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // 4a. allow_client_c_cache_writes == false returns stored: false without writing
+        let no_write_coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.allow_client_c_cache_writes = false;
+        })
+        .await;
+        let mut no_write_exec = exec_client(no_write_coord.channel.clone());
+        let no_write_resp = no_write_exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: small_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        rel_path: "small.o".to_string(),
+                        digest: small_digest.clone(),
+                        size_bytes: small_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                }),
+                inline_object: Some(encode_inline_blob(
+                    small_digest.clone(),
+                    small_bytes.clone(),
+                )),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!no_write_resp.stored);
+        assert_eq!(no_write_coord.state.action_cache.c_entry_count().unwrap(), 0);
+
+        // 4b. max_cached_c_object_bytes == 0 disables both writes and hits (even for pre-populated rows)
+        let disabled_coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.max_cached_c_object_bytes = 0;
+        })
+        .await;
+        disabled_coord
+            .state
+            .cas
+            .put_bytes(Some(&small_digest), false, &small_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let pre_res = CObjectResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            object_file: Some(OutputFile {
+                rel_path: "small.o".to_string(),
+                digest: small_digest.clone(),
+                size_bytes: small_bytes.len() as u64,
+                is_executable: false,
+            }),
+        };
+        disabled_coord
+            .state
+            .action_cache
+            .put_c_object(&small_key, &pre_res)
+            .unwrap();
+        let mut disabled_exec = exec_client(disabled_coord.channel.clone());
+        let disabled_put = disabled_exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: comp_key,
+                result: Some(pre_res),
+                inline_object: Some(encode_inline_blob(small_digest, small_bytes)),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!disabled_put.stored);
+        assert_eq!(disabled_coord.state.action_cache.c_entry_count().unwrap(), 1);
+        let disabled_get = disabled_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: small_key,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!disabled_get.hit);
+        assert!(disabled_get.result.is_none());
+        assert!(disabled_get.inline_object.is_none());
     }
 }

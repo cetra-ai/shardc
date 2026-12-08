@@ -24,9 +24,10 @@ use many_rusts::proto::{
     ActionResult, BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
     BlobChunk, ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest,
     ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
-    GetActionResultRequest, GetActionResultResponse, GetClusterStatusRequest, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, PrepareActionRequest,
-    PrepareActionResponse, ReleaseSessionLeaseRequest,
+    GetActionResultRequest, GetActionResultResponse, GetCObjectResultRequest,
+    GetCObjectResultResponse, GetClusterStatusRequest, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    OutputFile, PROTOCOL_VERSION, PrepareActionRequest, PrepareActionResponse,
+    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     UploadBlobResponse, execute_event,
 };
@@ -1063,6 +1064,24 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
         ) -> Result<tonic::Response<PrepareActionResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(
                 "PrepareAction not implemented",
+            ))
+        }
+
+        async fn get_c_object_result(
+            &self,
+            _request: tonic::Request<GetCObjectResultRequest>,
+        ) -> Result<tonic::Response<GetCObjectResultResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "GetCObjectResult not implemented",
+            ))
+        }
+
+        async fn put_c_object_result(
+            &self,
+            _request: tonic::Request<PutCObjectResultRequest>,
+        ) -> Result<tonic::Response<PutCObjectResultResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "PutCObjectResult not implemented",
             ))
         }
 

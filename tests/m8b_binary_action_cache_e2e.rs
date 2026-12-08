@@ -29,9 +29,10 @@ use many_rusts::proto::{
     BitcodeCguDone, BitcodeCguTask, BlobChunk, ClusterStatus, CoordinatorToWorker,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, LinkMode,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, PrepareActionRequest,
-    PrepareActionResponse, ReleaseSessionLeaseRequest,
+    GetActionResultResponse, GetCObjectResultRequest, GetCObjectResultResponse,
+    GetClusterStatusRequest, GlibcVersion, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, PrepareActionRequest, PrepareActionResponse,
+    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     ToolchainInfo, UploadBlobLiveAck, UploadBlobResponse, WorkerHeartbeat, WorkerRegister,
     WorkerSummary, WorkerToCoordinator, coordinator_to_worker, execute_event,
@@ -1241,6 +1242,24 @@ impl ExecutionService for ProxyExecutionService {
             inlined.push(blob.digest.clone());
         }
         Ok(resp)
+    }
+
+    async fn get_c_object_result(
+        &self,
+        request: Request<GetCObjectResultRequest>,
+    ) -> Result<Response<GetCObjectResultResponse>, Status> {
+        self.client()
+            .get_c_object_result(request.into_inner())
+            .await
+    }
+
+    async fn put_c_object_result(
+        &self,
+        request: Request<PutCObjectResultRequest>,
+    ) -> Result<Response<PutCObjectResultResponse>, Status> {
+        self.client()
+            .put_c_object_result(request.into_inner())
+            .await
     }
 
     type ExecuteStream = ReceiverStream<Result<ExecuteEvent, Status>>;

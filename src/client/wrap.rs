@@ -7741,6 +7741,24 @@ mod tests {
                 ))
             }
 
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "GetCObjectResult not implemented",
+                ))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<crate::proto::PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "PutCObjectResult not implemented",
+                ))
+            }
+
             type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
                 Result<crate::proto::ExecuteEvent, tonic::Status>,
             >;
