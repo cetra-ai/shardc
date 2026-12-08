@@ -38,6 +38,7 @@ fn run() -> anyhow::Result<i32> {
         invocation,
         Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
+            | Invocation::CcWrapper { .. }
             | Invocation::Command(Cli {
                 command: Command::Wrap { .. } | Command::Cargo { .. },
                 ..
@@ -58,6 +59,12 @@ fn run() -> anyhow::Result<i32> {
         Invocation::Rustdoc { args } => {
             let config = Config::load(None)?;
             rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
+        }
+        Invocation::CcWrapper { is_cxx, args } => {
+            let config = Config::load(None)?;
+            rt.block_on(many_rusts::client::cc_wrap::run_cc_wrapper(
+                &config, is_cxx, &args, &cwd,
+            ))
         }
         Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
         Invocation::Command(cli) => {

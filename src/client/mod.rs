@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod cargo_cmd;
+pub mod cc_wrap;
 pub mod classify;
 pub mod collect;
 pub mod dag;

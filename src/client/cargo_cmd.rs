@@ -262,6 +262,41 @@ pub async fn resolve_cargo_bwob_target_dir(
     }
 }
 
+fn install_wrapper_symlink(
+    bin_dir: &Path,
+    target_exe: &Path,
+    name: &str,
+) -> anyhow::Result<PathBuf> {
+    let link_path = bin_dir.join(name);
+    if std::fs::read_link(&link_path).ok().as_deref() == Some(target_exe) {
+        return Ok(link_path);
+    }
+
+    let tmp_path = bin_dir.join(format!(
+        ".{name}.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::os::unix::fs::symlink(target_exe, &tmp_path).with_context(|| {
+        format!(
+            "failed to create temporary {name} wrapper symlink {} -> {}",
+            tmp_path.display(),
+            target_exe.display()
+        )
+    })?;
+    if let Err(err) = std::fs::rename(&tmp_path, &link_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to install {name} wrapper symlink {} -> {}",
+                link_path.display(),
+                target_exe.display()
+            )
+        });
+    }
+    Ok(link_path)
+}
+
 /// Atomically creates or updates `<bin_dir>/many-rusts-rustdoc` pointing to `self_exe`
 /// (creating `bin_dir` if needed; using a unique temporary symlink in `bin_dir` +
 /// `fs::rename` so concurrent `many-rusts cargo` processes never race with `EEXIST`).
@@ -272,34 +307,78 @@ pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow
             bin_dir.display()
         )
     })?;
-    let link_path = bin_dir.join("many-rusts-rustdoc");
-    if std::fs::read_link(&link_path).ok().as_deref() == Some(self_exe) {
-        return Ok(link_path);
-    }
+    install_wrapper_symlink(bin_dir, self_exe, "many-rusts-rustdoc")
+}
 
-    let tmp_path = bin_dir.join(format!(
-        ".many-rusts-rustdoc.tmp.{}.{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    std::os::unix::fs::symlink(self_exe, &tmp_path).with_context(|| {
+/// Atomically creates or updates `<bin_dir>/many-rusts-cc` and `<bin_dir>/many-rusts-cxx`
+/// pointing to canonical `self_exe`.
+pub fn ensure_cc_wrapper_symlinks(
+    bin_dir: &Path,
+    self_exe: &Path,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(bin_dir).with_context(|| {
         format!(
-            "failed to create temporary rustdoc wrapper symlink {} -> {}",
-            tmp_path.display(),
-            self_exe.display()
+            "failed to create client bin directory {}",
+            bin_dir.display()
         )
     })?;
-    if let Err(err) = std::fs::rename(&tmp_path, &link_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "failed to install rustdoc wrapper symlink {} -> {}",
-                link_path.display(),
-                self_exe.display()
-            )
-        });
+    let canon_bin_dir =
+        std::fs::canonicalize(bin_dir).unwrap_or_else(|_| lexical_normalize(bin_dir));
+    let canon_self_exe =
+        std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
+    let cc_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "many-rusts-cc")?;
+    let cxx_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "many-rusts-cxx")?;
+    Ok((cc_link, cxx_link))
+}
+
+/// Returns `true` when none of the five Cargo/`cc-rs` compiler env var spellings for
+/// the given family (`CC` or `CXX`) and `host_triple` is already set and non-empty.
+pub fn should_inject_cc_wrapper_for_family(
+    is_cxx: bool,
+    host_triple: &str,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let prefix = if is_cxx { "CXX" } else { "CC" };
+    let host_key = format!("HOST_{prefix}");
+    let target_key = format!("TARGET_{prefix}");
+    let hyphen_key = format!("{prefix}_{host_triple}");
+    let underscore_key = format!("{prefix}_{}", host_triple.replace('-', "_"));
+    let is_unset = |key: &str| env_lookup(key).is_none_or(|v| v.is_empty());
+    is_unset(prefix)
+        && is_unset(&host_key)
+        && is_unset(&target_key)
+        && is_unset(&hyphen_key)
+        && is_unset(&underscore_key)
+}
+
+async fn probe_host_triple_via_rustc(rustc_bin: &str, cwd: &Path) -> Option<String> {
+    let mut probe_cmd = tokio::process::Command::new(rustc_bin);
+    probe_cmd
+        .arg("-vV")
+        .current_dir(cwd)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(CLUSTER_STATUS_TIMEOUT, probe_cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    Ok(link_path)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(triple) = line.strip_prefix("host:") {
+            let trimmed = triple.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` if `candidate` refers to our `many-rusts-rustdoc` wrapper symlink or
@@ -516,7 +595,14 @@ pub async fn run_cargo(
     let should_amplify_jobs =
         !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none();
 
-    if let Ok(dc) = DaemonClient::connect_or_spawn(config).await {
+    let effective_no_cache = cli_no_cache || config.client.no_cache;
+    let cc_cache_eligible = config.client.cache_c_compiles
+        && !config.client.disable
+        && !effective_no_cache
+        && !config.client.coordinator_url.trim().is_empty()
+        && !is_non_project_cargo_invocation(cargo_args);
+
+    let mut host_triple = if let Ok(dc) = DaemonClient::connect_or_spawn(config).await {
         let host_triple = if should_amplify_jobs {
             let (probe_res, status_res) = tokio::join!(
                 dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
@@ -578,6 +664,37 @@ pub async fn run_cargo(
                 dc.prewarm_sysroot(&config.client.coordinator_url, &target_triple),
             )
             .await;
+        }
+        host_triple
+    } else {
+        None
+    }
+    .filter(|s| !s.is_empty());
+
+    if cc_cache_eligible && host_triple.is_none() {
+        host_triple = probe_host_triple_via_rustc(&rustc_bin, cwd).await;
+    }
+
+    if cc_cache_eligible && let Some(ref triple) = host_triple {
+        match ensure_cc_wrapper_symlinks(&config.client_bin_dir(), &exe) {
+            Ok((cc_link, cxx_link)) => {
+                let triple_underscores = triple.replace('-', "_");
+                let env_lookup = |k: &str| client_env.get(k).cloned();
+                if should_inject_cc_wrapper_for_family(false, triple, &env_lookup) {
+                    cmd.env("HOST_CC", &cc_link);
+                    cmd.env(format!("CC_{triple_underscores}"), &cc_link);
+                }
+                if should_inject_cc_wrapper_for_family(true, triple, &env_lookup) {
+                    cmd.env("HOST_CXX", &cxx_link);
+                    cmd.env(format!("CXX_{triple_underscores}"), &cxx_link);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to install many-rusts-cc/cxx wrapper symlinks; leaving CC/CXX unchanged"
+                );
+            }
         }
     }
 
@@ -1053,5 +1170,91 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ensure_cc_wrapper_symlinks_and_env_gating_respects_all_user_cc_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("client/bin");
+        let exe_v1 = tmp.path().join("many-rusts-v1");
+        let exe_v2 = tmp.path().join("many-rusts-v2");
+        std::fs::write(&exe_v1, b"v1").unwrap();
+        std::fs::write(&exe_v2, b"v2").unwrap();
+
+        let canon_v1 = std::fs::canonicalize(&exe_v1).unwrap();
+        let canon_v2 = std::fs::canonicalize(&exe_v2).unwrap();
+
+        let (cc_link, cxx_link) = ensure_cc_wrapper_symlinks(&bin_dir, &exe_v1).unwrap();
+        let canon_bin = std::fs::canonicalize(&bin_dir).unwrap();
+        assert_eq!(cc_link, canon_bin.join("many-rusts-cc"));
+        assert_eq!(cxx_link, canon_bin.join("many-rusts-cxx"));
+        assert_eq!(std::fs::read_link(&cc_link).unwrap(), canon_v1);
+        assert_eq!(std::fs::read_link(&cxx_link).unwrap(), canon_v1);
+
+        // Updates cleanly when self_exe changes, with no leftover temp files.
+        let (cc_link_v2, cxx_link_v2) = ensure_cc_wrapper_symlinks(&bin_dir, &exe_v2).unwrap();
+        assert_eq!(cc_link_v2, cc_link);
+        assert_eq!(cxx_link_v2, cxx_link);
+        assert_eq!(std::fs::read_link(&cc_link).unwrap(), canon_v2);
+        assert_eq!(std::fs::read_link(&cxx_link).unwrap(), canon_v2);
+
+        let mut entries: Vec<_> = std::fs::read_dir(&bin_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec!["many-rusts-cc".to_string(), "many-rusts-cxx".to_string()]
+        );
+
+        // Env gating checks all 5 spellings per family.
+        let host = "x86_64-unknown-linux-gnu";
+        let empty = HashMap::<String, String>::new();
+        assert!(should_inject_cc_wrapper_for_family(false, host, &|k| empty.get(k).cloned()));
+        assert!(should_inject_cc_wrapper_for_family(true, host, &|k| empty.get(k).cloned()));
+
+        // Empty-string value is treated as unset.
+        let mut blank_cc = HashMap::new();
+        blank_cc.insert("CC".to_string(), String::new());
+        assert!(should_inject_cc_wrapper_for_family(false, host, &|k| blank_cc.get(k).cloned()));
+
+        for key in [
+            "CC",
+            "HOST_CC",
+            "TARGET_CC",
+            "CC_x86_64-unknown-linux-gnu",
+            "CC_x86_64_unknown_linux_gnu",
+        ] {
+            let mut env = HashMap::new();
+            env.insert(key.to_string(), "/custom/cc".to_string());
+            assert!(
+                !should_inject_cc_wrapper_for_family(false, host, &|k| env.get(k).cloned()),
+                "expected {key} to block CC injection"
+            );
+            assert!(
+                should_inject_cc_wrapper_for_family(true, host, &|k| env.get(k).cloned()),
+                "CC spelling {key} should not block CXX injection"
+            );
+        }
+
+        for key in [
+            "CXX",
+            "HOST_CXX",
+            "TARGET_CXX",
+            "CXX_x86_64-unknown-linux-gnu",
+            "CXX_x86_64_unknown_linux_gnu",
+        ] {
+            let mut env = HashMap::new();
+            env.insert(key.to_string(), "/custom/cxx".to_string());
+            assert!(
+                !should_inject_cc_wrapper_for_family(true, host, &|k| env.get(k).cloned()),
+                "expected {key} to block CXX injection"
+            );
+            assert!(
+                should_inject_cc_wrapper_for_family(false, host, &|k| env.get(k).cloned()),
+                "CXX spelling {key} should not block CC injection"
+            );
+        }
     }
 }
