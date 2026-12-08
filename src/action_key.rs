@@ -82,6 +82,31 @@ pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool {
     args_are_proc_macro(&req.normalized_args)
 }
 
+/// Returns `true` when an execution request must bypass the Action Cache.
+pub fn should_skip_action_cache(req: &ExecuteRequest) -> bool {
+    if req.no_cache {
+        return true;
+    }
+    let Ok(mode) = crate::proto::LinkMode::try_from(req.link_mode) else {
+        return true;
+    };
+    if mode != crate::proto::LinkMode::None && !request_is_proc_macro(req) {
+        return true;
+    }
+    if mode == crate::proto::LinkMode::WorkerNativeLibc && req.max_worker_glibc.is_none() {
+        return true;
+    }
+    false
+}
+
+/// Overlapped live upload (`M7c-2`) is strictly restricted to uncached, materialized
+/// outputs (`!req.omit_output_blobs`): cached actions must commit to CAS before AC write,
+/// and BwoB stub actions (`omit_output_blobs = true`) are not downloaded by the client and
+/// could race downstream dependent crates' `FindMissingBlobs` if not yet committed.
+pub fn should_allow_overlapped_upload(req: &ExecuteRequest) -> bool {
+    should_skip_action_cache(req) && !req.omit_output_blobs
+}
+
 /// Returns `true` when any `deps/` manifest input is a host-loaded dynamic library
 /// (`.so` or `.dylib`, e.g. a proc-macro), requiring `worker.host_triple == req.host_triple`.
 pub fn request_requires_host_abi(req: &ExecuteRequest) -> bool {
@@ -1430,5 +1455,51 @@ mod tests {
         assert_ne!(bc_key, primary_key);
         assert_ne!(bc_key, m5a2_key);
         assert_eq!(compute_bitcode_sharded_action_key(&opt0), None);
+    }
+
+    #[test]
+    fn should_allow_overlapped_upload_gates_on_uncached_and_non_bwob() {
+        // 1. ClientVirtualSysroot non-proc-macro binary (omit_output_blobs = false) -> true.
+        let mut client_link_bin = sample_request();
+        client_link_bin.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        client_link_bin.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "src/main.rs".to_string(),
+        ];
+        client_link_bin.omit_output_blobs = false;
+        assert!(should_skip_action_cache(&client_link_bin));
+        assert!(should_allow_overlapped_upload(&client_link_bin));
+
+        // 2. no_cache = true non-BwoB build -> true.
+        let mut no_cache_rlib = sample_request();
+        no_cache_rlib.no_cache = true;
+        no_cache_rlib.omit_output_blobs = false;
+        assert!(should_skip_action_cache(&no_cache_rlib));
+        assert!(should_allow_overlapped_upload(&no_cache_rlib));
+
+        // 3. Cached .rlib -> false.
+        let cached_rlib = sample_request();
+        assert!(!should_skip_action_cache(&cached_rlib));
+        assert!(!should_allow_overlapped_upload(&cached_rlib));
+
+        // 4. Cached proc-macro (even with ClientVirtualSysroot link_mode) -> false.
+        let mut cached_proc_macro = sample_request();
+        cached_proc_macro.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        cached_proc_macro.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        cached_proc_macro.omit_output_blobs = false;
+        assert!(!should_skip_action_cache(&cached_proc_macro));
+        assert!(!should_allow_overlapped_upload(&cached_proc_macro));
+
+        // 5. no_cache = true with omit_output_blobs = true (BwoB stub action) -> false.
+        let mut no_cache_bwob = sample_request();
+        no_cache_bwob.no_cache = true;
+        no_cache_bwob.omit_output_blobs = true;
+        assert!(should_skip_action_cache(&no_cache_bwob));
+        assert!(!should_allow_overlapped_upload(&no_cache_bwob));
     }
 }

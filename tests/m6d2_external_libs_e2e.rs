@@ -525,6 +525,19 @@ impl CasService for ProxyCasService {
         self.client().upload_blob(ReceiverStream::new(rx)).await
     }
 
+    type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+        Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+    >;
+
+    async fn upload_blob_live(
+        &self,
+        _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+    ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "UploadBlobLive not implemented",
+        ))
+    }
+
     type DownloadBlobStream = ReceiverStream<Result<BlobChunk, Status>>;
 
     async fn download_blob(

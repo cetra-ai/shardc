@@ -11,7 +11,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::action_key::{analyze_cgu_sharding, compute_sharded_action_key};
+use crate::action_key::{
+    analyze_cgu_sharding, compute_sharded_action_key, should_skip_action_cache,
+};
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, decode_inline_blob,
     decompress_chunk, encode_inline_blob, hot_chunks_from_inline_blob,
@@ -237,22 +239,6 @@ async fn send_accepted_event(
     .is_ok()
 }
 
-fn should_skip_action_cache(req: &ExecuteRequest) -> bool {
-    if req.no_cache {
-        return true;
-    }
-    let Ok(mode) = LinkMode::try_from(req.link_mode) else {
-        return true;
-    };
-    if mode != LinkMode::None && !crate::action_key::request_is_proc_macro(req) {
-        return true;
-    }
-    if mode == LinkMode::WorkerNativeLibc && req.max_worker_glibc.is_none() {
-        return true;
-    }
-    false
-}
-
 async fn try_lookup_single_key(
     state: &CoordinatorState,
     key: &str,
@@ -466,6 +452,15 @@ impl CasService for CasServiceImpl {
         self.state
             .pin_digests_for_session(&session_id, [resp.digest.as_str()]);
         Ok(Response::new(resp))
+    }
+
+    type UploadBlobLiveStream = ReceiverStream<Result<crate::proto::UploadBlobLiveAck, Status>>;
+
+    async fn upload_blob_live(
+        &self,
+        _request: Request<Streaming<BlobChunk>>,
+    ) -> Result<Response<Self::UploadBlobLiveStream>, Status> {
+        Err(Status::unimplemented("UploadBlobLive not implemented"))
     }
 
     type DownloadBlobStream = ReceiverStream<Result<BlobChunk, Status>>;

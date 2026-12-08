@@ -8771,6 +8771,19 @@ esac
             Err(tonic::Status::unimplemented("upload_blob not needed in mock"))
         }
 
+        type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+        >;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "UploadBlobLive not implemented",
+            ))
+        }
+
         type DownloadBlobStream = tokio_stream::wrappers::ReceiverStream<
             Result<crate::proto::BlobChunk, tonic::Status>,
         >;
@@ -9304,6 +9317,19 @@ esac
                 Err(tonic::Status::unimplemented("not used"))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream = tokio_stream::wrappers::ReceiverStream<
                 Result<crate::proto::BlobChunk, tonic::Status>,
             >;
@@ -9545,6 +9571,19 @@ esac
                     digest: self.expected_digest.clone(),
                     committed_bytes,
                 }))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
 
             type DownloadBlobStream =
@@ -9963,6 +10002,19 @@ esac
                 }))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
@@ -10308,6 +10360,19 @@ esac
                     digest: String::new(),
                     committed_bytes: 0,
                 }))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
 
             type DownloadBlobStream =
@@ -10711,6 +10776,19 @@ esac
                 }))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
@@ -11021,6 +11099,19 @@ esac
                 _request: tonic::Request<tonic::Streaming<BlobChunk>>,
             ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
 
             type DownloadBlobStream =
@@ -11397,6 +11488,19 @@ esac
                 _request: tonic::Request<tonic::Streaming<BlobChunk>>,
             ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
 
             type DownloadBlobStream =
@@ -11825,6 +11929,19 @@ esac
                 }))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
@@ -12155,6 +12272,19 @@ esac
                     digest,
                     committed_bytes: total,
                 }))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
 
             type DownloadBlobStream =
@@ -13425,6 +13555,19 @@ esac
                 }))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
@@ -13836,6 +13979,19 @@ esac
                 }))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             async fn batch_upload_blobs(
                 &self,
                 _request: tonic::Request<tonic::Streaming<BlobChunk>>,
@@ -14105,6 +14261,17 @@ esac
                     digest: String::new(),
                     committed_bytes: 0,
                 }))
+            }
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
             async fn batch_upload_blobs(
                 &self,
@@ -14852,6 +15019,19 @@ esac
                 }))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             async fn batch_upload_blobs(
                 &self,
                 _request: tonic::Request<tonic::Streaming<BlobChunk>>,
@@ -15189,6 +15369,19 @@ esac
                 Err(tonic::Status::unimplemented("unused"))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
@@ -15404,6 +15597,19 @@ esac
                 }))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
@@ -15606,6 +15812,19 @@ esac
                 Err(tonic::Status::unimplemented("unused"))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
@@ -15804,6 +16023,19 @@ esac
                 _request: tonic::Request<tonic::Streaming<BlobChunk>>,
             ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
 
             type DownloadBlobStream =
@@ -16072,6 +16304,19 @@ esac
                 _request: tonic::Request<tonic::Streaming<BlobChunk>>,
             ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
             }
 
             type DownloadBlobStream =

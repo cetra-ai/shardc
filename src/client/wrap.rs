@@ -7752,6 +7752,19 @@ mod tests {
                 Err(tonic::Status::unimplemented("not used"))
             }
 
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                ))
+            }
+
             type DownloadBlobStream =
                 tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
 

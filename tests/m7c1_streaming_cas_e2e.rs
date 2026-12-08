@@ -748,6 +748,19 @@ async fn m7c1_e2e_legacy_coordinator_download_blob_fallback_hydrates_large_stub(
             Err(tonic::Status::unimplemented("unused"))
         }
 
+        type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+            Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+        >;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "UploadBlobLive not implemented",
+            ))
+        }
+
         type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
 
         async fn download_blob(
@@ -950,6 +963,19 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
             _request: tonic::Request<tonic::Streaming<BlobChunk>>,
         ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
+        }
+
+        type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+            Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+        >;
+
+        async fn upload_blob_live(
+            &self,
+            _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented(
+                "UploadBlobLive not implemented",
+            ))
         }
 
         type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;

@@ -149,6 +149,10 @@ impl std::fmt::Debug for CasWriter {
 }
 
 impl CasWriter {
+    pub fn tmp_path(&self) -> &Path {
+        &self.tmp_path
+    }
+
     pub fn write_chunk(&mut self, raw: &[u8]) -> Result<(), CasError> {
         if raw.is_empty() {
             return Ok(());

@@ -103,6 +103,18 @@ message UploadBlobResponse {
   uint64 committed_bytes = 2;
 }
 
+enum UploadBlobLiveStage {
+  UPLOAD_BLOB_LIVE_STAGE_UNSPECIFIED = 0;
+  UPLOAD_BLOB_LIVE_STAGE_REGISTERED = 1;
+  UPLOAD_BLOB_LIVE_STAGE_COMMITTED = 2;
+}
+
+message UploadBlobLiveAck {
+  UploadBlobLiveStage stage = 1;
+  string digest = 2;
+  uint64 committed_bytes = 3; // populated on COMMITTED
+}
+
 message DownloadBlobRequest {
   string digest = 1;
 }
@@ -139,6 +151,7 @@ message ReleaseSessionLeaseResponse {}
 service CasService {
   rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
   rpc UploadBlob(stream BlobChunk) returns (UploadBlobResponse);
+  rpc UploadBlobLive(stream BlobChunk) returns (stream UploadBlobLiveAck);
   rpc DownloadBlob(DownloadBlobRequest) returns (stream BlobChunk);
   rpc BatchUploadBlobs(stream BlobChunk) returns (BatchUploadBlobsResponse);
   rpc BatchDownloadBlobs(BatchDownloadBlobsRequest) returns (stream BatchDownloadBlobEvent);
