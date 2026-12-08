@@ -46,7 +46,7 @@ use crate::proto::{
     ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ShardObjectsEvent,
     batch_download_blob_event, execute_event, execute_shards_event,
 };
-use crate::stub::{StubMetadata, hydrate_stub_atomic, is_stub_eligible_output};
+use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
 use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
@@ -1140,7 +1140,6 @@ struct CasChannelPool {
 }
 
 impl CasChannelPool {
-    #[cfg(test)] // Remove `#[cfg(test)]` in Phase 7c1b.3 when `hydrate_stubs_direct` calls it
     fn from_single_channel(channel_gen: u64, channel: Channel) -> Self {
         Self {
             channel_gen,
@@ -2859,9 +2858,12 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 return Ok(());
             }
 
+            let staged_tracker = SharedStagedTracker::new();
+            let _staged_guard = StagedFilesGuard {
+                tracker: staged_tracker.clone(),
+            };
             let hydrate_fut = async {
                 let cas_pool = state.get_or_connect_cas_pool(&coordinator_url).await?;
-                let cas_client = cas_pool.next_client();
                 let batch_unsupported = {
                     let map = state
                         .batch_cas_unsupported
@@ -2869,7 +2871,15 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                         .unwrap_or_else(|p| p.into_inner());
                     map.get(&coordinator_url).copied() == Some(cas_pool.channel_gen)
                 };
-                match hydrate_targets_via_cas(&cas_client, batch_unsupported, &targets).await {
+                match hydrate_targets_via_cas(
+                    &cas_pool,
+                    batch_unsupported,
+                    &state.staging_dir,
+                    Some(&staged_tracker),
+                    &targets,
+                )
+                .await
+                {
                     Ok((outcome, newly_unsupported)) => {
                         if newly_unsupported {
                             let mut map = state
@@ -5846,44 +5856,38 @@ async fn download_action_outputs_staged(
     })
 }
 
-async fn finish_and_hydrate_blob(
+fn hydrate_targets_from_staged_file(
     digest: &str,
-    expected_size: u64,
-    buf: Vec<u8>,
-    group_targets: Vec<HydrateTarget>,
-) -> Result<(usize, u64), OutputDownloadError> {
-    if buf.len() as u64 != expected_size {
-        return Err(OutputDownloadError::Other(anyhow::anyhow!(
-            "hydrated blob {digest} size mismatch: expected {expected_size}, got {}",
-            buf.len()
-        )));
-    }
-    let expected_digest = digest.to_string();
-    tokio::task::spawn_blocking(move || {
-        let actual_digest = blake3::hash(&buf).to_hex();
-        if actual_digest.as_str() != expected_digest {
-            anyhow::bail!(
-                "hydrated blob BLAKE3 mismatch: expected {expected_digest}, got {actual_digest}"
-            );
-        }
+    staged_path: &Path,
+    group_targets: &[HydrateTarget],
+) -> anyhow::Result<(usize, u64)> {
+    let res = (|| -> anyhow::Result<(usize, u64)> {
         let mut count = 0usize;
         let mut bytes_total = 0u64;
-        for target in group_targets {
-            if hydrate_stub_atomic(&target.path, &target.stub, &buf)? {
+        for (idx, target) in group_targets.iter().enumerate() {
+            let consume_staged = idx + 1 == group_targets.len();
+            if hydrate_stub_from_file(
+                &target.path,
+                &target.stub,
+                staged_path,
+                digest,
+                consume_staged,
+            )? {
                 count += 1;
                 bytes_total = bytes_total.saturating_add(target.stub.size_bytes);
             }
         }
-        Ok::<_, anyhow::Error>((count, bytes_total))
-    })
-    .await
-    .map_err(|e| OutputDownloadError::Other(anyhow::anyhow!("hydrate blocking task failed: {e}")))?
-    .map_err(OutputDownloadError::Other)
+        Ok((count, bytes_total))
+    })();
+    let _ = std::fs::remove_file(staged_path);
+    res
 }
 
 async fn hydrate_targets_via_cas(
-    cas_client: &CasServiceClient<Channel>,
+    cas_pool: &CasChannelPool,
     batch_unsupported: bool,
+    staging_dir: &Path,
+    tracker: Option<&SharedStagedTracker>,
     targets: &[HydrateTarget],
 ) -> Result<(HydrateOutcome, bool), OutputDownloadError> {
     if targets.is_empty() {
@@ -5922,7 +5926,7 @@ async fn hydrate_targets_via_cas(
     let mut use_fallback = batch_unsupported;
 
     if !use_fallback {
-        let mut client = cas_client.clone();
+        let mut client = cas_pool.next_client();
         match client
             .batch_download_blobs(BatchDownloadBlobsRequest { digests })
             .await
@@ -5934,167 +5938,244 @@ async fn hydrate_targets_via_cas(
                         struct ActiveBlob {
                             digest: String,
                             expected_size: u64,
-                            buf: Vec<u8>,
+                            received_bytes: u64,
+                            msg_tx: mpsc::Sender<DownloadWriterMsg>,
+                            writer_handle: tokio::task::JoinHandle<anyhow::Result<PathBuf>>,
                             targets: Vec<HydrateTarget>,
                         }
 
                         let mut active: Option<ActiveBlob> = None;
                         let mut next_event = Some(first_ev);
 
-                        loop {
-                            let ev = match next_event.take() {
-                                Some(ev) => ev,
-                                None => match stream.message().await {
-                                    Ok(Some(ev)) => ev,
-                                    Ok(None) => break,
-                                    Err(status) => {
-                                        if is_transport_status(&status) {
-                                            return Err(OutputDownloadError::Transport(status));
+                        let stream_res: Result<(), OutputDownloadError> = async {
+                            loop {
+                                let ev = match next_event.take() {
+                                    Some(ev) => ev,
+                                    None => match stream.message().await {
+                                        Ok(Some(ev)) => ev,
+                                        Ok(None) => break,
+                                        Err(status) => {
+                                            if is_transport_status(&status) {
+                                                return Err(OutputDownloadError::Transport(status));
+                                            }
+                                            return Err(OutputDownloadError::Other(status.into()));
                                         }
-                                        return Err(OutputDownloadError::Other(status.into()));
-                                    }
-                                },
-                            };
+                                    },
+                                };
 
-                            match ev.event {
-                                Some(batch_download_blob_event::Event::NotFoundDigest(d)) => {
-                                    if active.is_some() {
-                                        return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                            "BatchDownloadBlobs received NotFoundDigest({d}) mid-blob"
-                                        )));
-                                    }
-                                    CasStore::validate_digest(&d)
-                                        .map_err(|e| OutputDownloadError::Other(e.into()))?;
-                                    if remaining.remove(&d).is_none() {
-                                        return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                            "BatchDownloadBlobs unexpected or duplicate NotFoundDigest({d})"
-                                        )));
-                                    }
-                                    missing_digests.push(d);
-                                }
-                                Some(batch_download_blob_event::Event::Chunk(chunk)) => {
-                                    if chunk.offset == 0 {
+                                match ev.event {
+                                    Some(batch_download_blob_event::Event::NotFoundDigest(d)) => {
                                         if active.is_some() {
                                             return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs received offset 0 chunk for {} before previous blob completed",
-                                                chunk.digest
+                                                "BatchDownloadBlobs received NotFoundDigest({d}) mid-blob"
                                             )));
                                         }
-                                        let Some(group_targets) = remaining.remove(&chunk.digest) else {
+                                        CasStore::validate_digest(&d)
+                                            .map_err(|e| OutputDownloadError::Other(e.into()))?;
+                                        if remaining.remove(&d).is_none() {
                                             return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs unexpected or duplicate chunk digest: {}",
-                                                chunk.digest
+                                                "BatchDownloadBlobs unexpected or duplicate NotFoundDigest({d})"
                                             )));
-                                        };
-                                        let expected_size = group_targets[0].stub.size_bytes;
-                                        if chunk.total_size != expected_size {
-                                            return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs chunk 0 total_size mismatch for {}: expected {}, got {}",
-                                                chunk.digest,
+                                        }
+                                        missing_digests.push(d);
+                                    }
+                                    Some(batch_download_blob_event::Event::Chunk(chunk)) => {
+                                        if chunk.offset == 0 {
+                                            if active.is_some() {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs received offset 0 chunk for {} before previous blob completed",
+                                                    chunk.digest
+                                                )));
+                                            }
+                                            let Some(group_targets) = remaining.remove(&chunk.digest) else {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs unexpected or duplicate chunk digest: {}",
+                                                    chunk.digest
+                                                )));
+                                            };
+                                            let expected_size = group_targets[0].stub.size_bytes;
+                                            if chunk.total_size != expected_size {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs chunk 0 total_size mismatch for {}: expected {}, got {}",
+                                                    chunk.digest,
+                                                    expected_size,
+                                                    chunk.total_size
+                                                )));
+                                            }
+                                            if expected_size > 0 && chunk.raw_len == 0 {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs zero-progress chunk 0 for non-empty blob {}",
+                                                    chunk.digest
+                                                )));
+                                            }
+                                            let (msg_tx, writer_handle) = spawn_staging_file_writer(
+                                                staging_dir.to_path_buf(),
+                                                chunk.digest.clone(),
                                                 expected_size,
-                                                chunk.total_size
-                                            )));
+                                                tracker.cloned(),
+                                            );
+                                            active = Some(ActiveBlob {
+                                                digest: chunk.digest,
+                                                expected_size,
+                                                received_bytes: 0,
+                                                msg_tx,
+                                                writer_handle,
+                                                targets: group_targets,
+                                            });
+                                        } else {
+                                            let Some(ref blob) = active else {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs non-zero offset {} chunk without active blob",
+                                                    chunk.offset
+                                                )));
+                                            };
+                                            if !chunk.digest.is_empty() && chunk.digest != blob.digest {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs continuation digest mismatch: expected {}, got {}",
+                                                    blob.digest,
+                                                    chunk.digest
+                                                )));
+                                            }
+                                            if chunk.total_size != 0
+                                                && chunk.total_size != blob.expected_size
+                                            {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs continuation total_size mismatch for {}: expected {}, got {}",
+                                                    blob.digest,
+                                                    blob.expected_size,
+                                                    chunk.total_size
+                                                )));
+                                            }
+                                            if chunk.raw_len == 0 {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs zero-length continuation chunk for {}",
+                                                    blob.digest
+                                                )));
+                                            }
+                                            if chunk.offset != blob.received_bytes {
+                                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "BatchDownloadBlobs non-contiguous offset for {}: expected {}, got {}",
+                                                    blob.digest,
+                                                    blob.received_bytes,
+                                                    chunk.offset
+                                                )));
+                                            }
                                         }
-                                        if expected_size > 0 && chunk.raw_len == 0 {
+
+                                        let blob = active.as_mut().expect("active initialized above");
+                                        let raw_len = usize::try_from(chunk.raw_len).map_err(|_| {
+                                            OutputDownloadError::Other(anyhow::anyhow!(
+                                                "BatchDownloadBlobs chunk raw_len overflow"
+                                            ))
+                                        })?;
+                                        if raw_len > CHUNK_SIZE_BYTES {
                                             return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs zero-progress chunk 0 for non-empty blob {}",
-                                                chunk.digest
-                                            )));
-                                        }
-                                        let cap = usize::try_from(expected_size)
-                                            .unwrap_or(usize::MAX)
-                                            .min(16 * 1024 * 1024);
-                                        active = Some(ActiveBlob {
-                                            digest: chunk.digest,
-                                            expected_size,
-                                            buf: Vec::with_capacity(cap),
-                                            targets: group_targets,
-                                        });
-                                    } else {
-                                        let Some(ref blob) = active else {
-                                            return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs non-zero offset {} chunk without active blob",
-                                                chunk.offset
-                                            )));
-                                        };
-                                        if !chunk.digest.is_empty() && chunk.digest != blob.digest {
-                                            return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs continuation digest mismatch: expected {}, got {}",
-                                                blob.digest,
-                                                chunk.digest
-                                            )));
-                                        }
-                                        if chunk.total_size != 0
-                                            && chunk.total_size != blob.expected_size
-                                        {
-                                            return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs continuation total_size mismatch for {}: expected {}, got {}",
-                                                blob.digest,
-                                                blob.expected_size,
-                                                chunk.total_size
-                                            )));
-                                        }
-                                        if chunk.raw_len == 0 {
-                                            return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs zero-length continuation chunk for {}",
+                                                "BatchDownloadBlobs chunk raw_len {raw_len} exceeds CHUNK_SIZE_BYTES ({CHUNK_SIZE_BYTES}) for {}",
                                                 blob.digest
                                             )));
                                         }
-                                        if chunk.offset != blob.buf.len() as u64 {
+                                        let next_received =
+                                            blob.received_bytes.checked_add(raw_len as u64);
+                                        if next_received.is_none_or(|n| n > blob.expected_size) {
                                             return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                                "BatchDownloadBlobs non-contiguous offset for {}: expected {}, got {}",
-                                                blob.digest,
-                                                blob.buf.len(),
-                                                chunk.offset
+                                                "BatchDownloadBlobs chunk exceeded declared total_size {} for {}",
+                                                blob.expected_size,
+                                                blob.digest
                                             )));
                                         }
-                                    }
 
-                                    let blob = active.as_mut().expect("active initialized above");
-                                    let raw_len = usize::try_from(chunk.raw_len).map_err(|_| {
-                                        OutputDownloadError::Other(anyhow::anyhow!(
-                                            "BatchDownloadBlobs chunk raw_len overflow"
-                                        ))
-                                    })?;
-                                    let raw = decompress_chunk(&chunk.zstd_data, raw_len)
-                                        .map_err(|e| OutputDownloadError::Other(e.into()))?;
-                                    let next_len =
-                                        (blob.buf.len() as u64).checked_add(raw.len() as u64);
-                                    if next_len.is_none_or(|n| n > blob.expected_size) {
+                                        if blob
+                                            .msg_tx
+                                            .send(DownloadWriterMsg::Chunk {
+                                                zstd_data: chunk.zstd_data,
+                                                raw_len,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            let ActiveBlob {
+                                                msg_tx,
+                                                writer_handle,
+                                                ..
+                                            } = active.take().expect("active initialized above");
+                                            drop(msg_tx);
+                                            return match writer_handle.await {
+                                                Ok(Err(e)) => Err(OutputDownloadError::Other(e)),
+                                                Err(je) => Err(OutputDownloadError::Other(
+                                                    anyhow::anyhow!(
+                                                        "staging writer task failed: {je}"
+                                                    ),
+                                                )),
+                                                Ok(Ok(_)) => Err(OutputDownloadError::Other(
+                                                    anyhow::anyhow!("staging writer exited early"),
+                                                )),
+                                            };
+                                        }
+                                        blob.received_bytes = next_received.expect("checked above");
+
+                                        if blob.received_bytes == blob.expected_size {
+                                            let ActiveBlob {
+                                                digest,
+                                                targets,
+                                                msg_tx,
+                                                writer_handle,
+                                                ..
+                                            } = active.take().expect("active present");
+                                            let _ = msg_tx.send(DownloadWriterMsg::Eof).await;
+                                            drop(msg_tx);
+                                            let staged_path = writer_handle
+                                                .await
+                                                .map_err(|je| {
+                                                    OutputDownloadError::Other(anyhow::anyhow!(
+                                                        "staging writer task failed: {je}"
+                                                    ))
+                                                })?
+                                                .map_err(OutputDownloadError::Other)?;
+                                            let (count, bytes) = tokio::task::spawn_blocking(move || {
+                                                hydrate_targets_from_staged_file(
+                                                    &digest,
+                                                    &staged_path,
+                                                    &targets,
+                                                )
+                                            })
+                                            .await
+                                            .map_err(|e| {
+                                                OutputDownloadError::Other(anyhow::anyhow!(
+                                                    "hydrate blocking task failed: {e}"
+                                                ))
+                                            })?
+                                            .map_err(OutputDownloadError::Other)?;
+                                            hydrated_count += count;
+                                            hydrated_bytes = hydrated_bytes.saturating_add(bytes);
+                                        }
+                                    }
+                                    None => {
                                         return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                            "BatchDownloadBlobs chunk exceeded declared total_size {} for {}",
-                                            blob.expected_size,
-                                            blob.digest
+                                            "BatchDownloadBlobs event missing payload"
                                         )));
                                     }
-                                    blob.buf.extend_from_slice(&raw);
-
-                                    if blob.buf.len() as u64 == blob.expected_size {
-                                        let finished = active.take().expect("active present");
-                                        let (count, bytes) = finish_and_hydrate_blob(
-                                            &finished.digest,
-                                            finished.expected_size,
-                                            finished.buf,
-                                            finished.targets,
-                                        )
-                                        .await?;
-                                        hydrated_count += count;
-                                        hydrated_bytes = hydrated_bytes.saturating_add(bytes);
-                                    }
-                                }
-                                None => {
-                                    return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                        "BatchDownloadBlobs event missing payload"
-                                    )));
                                 }
                             }
+                            Ok(())
                         }
+                        .await;
 
-                        if active.is_some() {
-                            return Err(OutputDownloadError::Other(anyhow::anyhow!(
-                                "BatchDownloadBlobs stream ended mid-blob"
-                            )));
+                        if let Some(ActiveBlob {
+                            msg_tx,
+                            writer_handle,
+                            ..
+                        }) = active.take()
+                        {
+                            drop(msg_tx);
+                            let _ = writer_handle.await;
+                            if stream_res.is_ok() {
+                                return Err(OutputDownloadError::Other(anyhow::anyhow!(
+                                    "BatchDownloadBlobs stream ended mid-blob"
+                                )));
+                            }
                         }
+                        stream_res?;
+
                         if !remaining.is_empty() {
                             return Err(OutputDownloadError::Other(anyhow::anyhow!(
                                 "BatchDownloadBlobs stream ended without delivering {} requested digest(s)",
@@ -6158,18 +6239,31 @@ async fn hydrate_targets_via_cas(
                     }
                 }
             }
-            let client = cas_client.clone();
+            let client = cas_pool.next_client();
             let expected_size = group_targets[0].stub.size_bytes;
+            let staging_dir_c = staging_dir.to_path_buf();
+            let tracker_c = tracker.cloned();
             join_set.spawn(async move {
-                match download_verified_blob(&client, &digest, expected_size).await {
-                    Ok(buf) => {
-                        let (count, bytes) = finish_and_hydrate_blob(
-                            &digest,
-                            expected_size,
-                            buf,
-                            group_targets,
-                        )
-                        .await?;
+                match download_verified_blob_to_file(
+                    &client,
+                    &digest,
+                    expected_size,
+                    &staging_dir_c,
+                    tracker_c.as_ref(),
+                )
+                .await
+                {
+                    Ok(staged_path) => {
+                        let (count, bytes) = tokio::task::spawn_blocking(move || {
+                            hydrate_targets_from_staged_file(&digest, &staged_path, &group_targets)
+                        })
+                        .await
+                        .map_err(|e| {
+                            OutputDownloadError::Other(anyhow::anyhow!(
+                                "hydrate blocking task failed: {e}"
+                            ))
+                        })?
+                        .map_err(OutputDownloadError::Other)?;
                         Ok(FallbackHydrateOutcome::Hydrated { count, bytes })
                     }
                     Err(OutputDownloadError::NotFound(d)) => Ok(FallbackHydrateOutcome::NotFound(d)),
@@ -6833,10 +6927,10 @@ impl DaemonClient {
             .connect()
             .await
             .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
-        let cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        match hydrate_targets_via_cas(&cas_client, false, targets).await {
+        let cas_pool = CasChannelPool::from_single_channel(0, channel);
+        let staging_tmp =
+            tempfile::tempdir().context("failed to create direct hydrate staging dir")?;
+        match hydrate_targets_via_cas(&cas_pool, false, staging_tmp.path(), None, targets).await {
             Ok((outcome, _)) => Ok(outcome),
             Err(OutputDownloadError::Transport(status)) => Err(status.into()),
             Err(OutputDownloadError::NotFound(digest)) => Ok(HydrateOutcome::MissingBlobs {
@@ -15923,6 +16017,367 @@ esac
         }
 
         accept_task.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hydrate_targets_via_cas_streams_batch_and_fallback_with_zero_leaked_staging_files() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, ReleaseSessionLeaseResponse, RenewSessionLeaseResponse,
+            UploadBlobResponse,
+        };
+        use crate::stub::{StubArtifactKind, write_stub_atomic};
+        use std::sync::atomic::AtomicU8;
+        use std::time::{Duration as StdDuration, SystemTime};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        const MODE_NORMAL: u8 = 0;
+        const MODE_CORRUPT_CHUNK: u8 = 1;
+        const MODE_MID_BLOB_EOF: u8 = 2;
+
+        #[derive(Clone)]
+        struct StreamingHydrateMockCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            mode: Arc<AtomicU8>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for StreamingHydrateMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                let digests = request.into_inner().digests;
+                let mode = self.mode.load(Ordering::Acquire);
+                let blobs = Arc::clone(&self.blobs);
+                let (tx, rx) = mpsc::channel(16);
+                tokio::spawn(async move {
+                    for digest in digests {
+                        let Some(bytes) = blobs.get(&digest) else {
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(
+                                        batch_download_blob_event::Event::NotFoundDigest(digest),
+                                    ),
+                                }))
+                                .await;
+                            continue;
+                        };
+                        let mut chunks = encode_blob_chunks(&digest, bytes).unwrap();
+                        if mode == MODE_CORRUPT_CHUNK {
+                            if let Some(first) = chunks.first_mut() {
+                                first.zstd_data = vec![0xff, 0x00, 0xaa, 0x55];
+                            }
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(batch_download_blob_event::Event::Chunk(
+                                        chunks.remove(0),
+                                    )),
+                                }))
+                                .await;
+                            break;
+                        }
+                        if mode == MODE_MID_BLOB_EOF {
+                            if let Some(first) = chunks.into_iter().next() {
+                                let _ = tx
+                                    .send(Ok(BatchDownloadBlobEvent {
+                                        event: Some(batch_download_blob_event::Event::Chunk(first)),
+                                    }))
+                                    .await;
+                            }
+                            break;
+                        }
+                        for c in chunks {
+                            let _ = tx
+                                .send(Ok(BatchDownloadBlobEvent {
+                                    event: Some(batch_download_blob_event::Event::Chunk(c)),
+                                }))
+                                .await;
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let big_len = CHUNK_SIZE_BYTES + 256 * 1024;
+        let big_bytes: Vec<u8> = (0..big_len).map(|i| (i % 251) as u8).collect();
+        let big_digest = blake3::hash(&big_bytes).to_hex().to_string();
+
+        let shared_bytes = b"shared-streaming-hydration-proc-macro-bytes".to_vec();
+        let shared_digest = blake3::hash(&shared_bytes).to_hex().to_string();
+
+        let mut blob_map = HashMap::new();
+        blob_map.insert(big_digest.clone(), big_bytes.clone());
+        blob_map.insert(shared_digest.clone(), shared_bytes.clone());
+
+        let mode = Arc::new(AtomicU8::new(MODE_NORMAL));
+        let mock_cas = StreamingHydrateMockCas {
+            blobs: Arc::new(blob_map),
+            mode: Arc::clone(&mode),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool = CasChannelPool::from_single_channel(1, channel);
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        let tracker = SharedStagedTracker::new();
+        let _guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        let t_base = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        let t1 = t_base + StdDuration::from_secs(11);
+        let t2 = t_base + StdDuration::from_secs(22);
+        let t3 = t_base + StdDuration::from_secs(33);
+
+        let big_meta = StubMetadata {
+            digest: big_digest.clone(),
+            size_bytes: big_bytes.len() as u64,
+            is_executable: false,
+            artifact_kind: StubArtifactKind::Rlib,
+            linked_glibc: None,
+        };
+        let shared_meta = StubMetadata {
+            digest: shared_digest.clone(),
+            size_bytes: shared_bytes.len() as u64,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::So,
+            linked_glibc: None,
+        };
+
+        let make_stub = |name: &str, meta: &StubMetadata, mtime: SystemTime| {
+            let p = dir.path().join(name);
+            write_stub_atomic(&p, meta).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+            p
+        };
+
+        let assert_no_staging_files = |staging: &Path| {
+            let entries: Vec<_> = std::fs::read_dir(staging)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(STAGING_FILE_PREFIX))
+                })
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "expected zero staging files remaining, found {entries:?}"
+            );
+        };
+
+        // 1. BatchDownloadBlobs happy path across >1 MiB stub and two stubs sharing one digest.
+        let p_big_batch = make_stub("batch_big.rlib", &big_meta, t1);
+        let p_s1_batch = make_stub("batch_s1.so", &shared_meta, t2);
+        let p_s2_batch = make_stub("batch_s2.so", &shared_meta, t3);
+        let batch_targets = vec![
+            HydrateTarget {
+                path: p_big_batch.clone(),
+                stub: big_meta.clone(),
+            },
+            HydrateTarget {
+                path: p_s1_batch.clone(),
+                stub: shared_meta.clone(),
+            },
+            HydrateTarget {
+                path: p_s2_batch.clone(),
+                stub: shared_meta.clone(),
+            },
+        ];
+        let (batch_outcome, batch_unsup) = hydrate_targets_via_cas(
+            &cas_pool,
+            false,
+            &staging_dir,
+            Some(&tracker),
+            &batch_targets,
+        )
+        .await
+        .unwrap();
+        assert!(!batch_unsup);
+        assert_eq!(
+            batch_outcome,
+            HydrateOutcome::Ok {
+                hydrated_count: 3,
+                hydrated_bytes: (big_bytes.len() + shared_bytes.len() * 2) as u64,
+            }
+        );
+        assert_eq!(std::fs::read(&p_big_batch).unwrap(), big_bytes);
+        assert_eq!(std::fs::read(&p_s1_batch).unwrap(), shared_bytes);
+        assert_eq!(std::fs::read(&p_s2_batch).unwrap(), shared_bytes);
+        assert_eq!(std::fs::metadata(&p_big_batch).unwrap().modified().unwrap(), t1);
+        assert_eq!(std::fs::metadata(&p_s1_batch).unwrap().modified().unwrap(), t2);
+        assert_eq!(std::fs::metadata(&p_s2_batch).unwrap().modified().unwrap(), t3);
+        assert_no_staging_files(&staging_dir);
+
+        // 2. DownloadBlob fallback path (batch_unsupported = true).
+        let p_big_fb = make_stub("fb_big.rlib", &big_meta, t1);
+        let p_s1_fb = make_stub("fb_s1.so", &shared_meta, t2);
+        let p_s2_fb = make_stub("fb_s2.so", &shared_meta, t3);
+        let fb_targets = vec![
+            HydrateTarget {
+                path: p_big_fb.clone(),
+                stub: big_meta.clone(),
+            },
+            HydrateTarget {
+                path: p_s1_fb.clone(),
+                stub: shared_meta.clone(),
+            },
+            HydrateTarget {
+                path: p_s2_fb.clone(),
+                stub: shared_meta.clone(),
+            },
+        ];
+        let (fb_outcome, fb_unsup) = hydrate_targets_via_cas(
+            &cas_pool,
+            true,
+            &staging_dir,
+            Some(&tracker),
+            &fb_targets,
+        )
+        .await
+        .unwrap();
+        assert!(!fb_unsup);
+        assert_eq!(
+            fb_outcome,
+            HydrateOutcome::Ok {
+                hydrated_count: 3,
+                hydrated_bytes: (big_bytes.len() + shared_bytes.len() * 2) as u64,
+            }
+        );
+        assert_eq!(std::fs::read(&p_big_fb).unwrap(), big_bytes);
+        assert_eq!(std::fs::read(&p_s1_fb).unwrap(), shared_bytes);
+        assert_eq!(std::fs::read(&p_s2_fb).unwrap(), shared_bytes);
+        assert_eq!(std::fs::metadata(&p_big_fb).unwrap().modified().unwrap(), t1);
+        assert_eq!(std::fs::metadata(&p_s1_fb).unwrap().modified().unwrap(), t2);
+        assert_eq!(std::fs::metadata(&p_s2_fb).unwrap().modified().unwrap(), t3);
+        assert_no_staging_files(&staging_dir);
+
+        // 3. Corrupt chunk on BatchDownloadBlobs surfaces writer error and leaks zero staging files.
+        mode.store(MODE_CORRUPT_CHUNK, Ordering::Release);
+        let p_corrupt = make_stub("corrupt_big.rlib", &big_meta, t1);
+        let corrupt_res = hydrate_targets_via_cas(
+            &cas_pool,
+            false,
+            &staging_dir,
+            Some(&tracker),
+            &[HydrateTarget {
+                path: p_corrupt,
+                stub: big_meta.clone(),
+            }],
+        )
+        .await;
+        assert!(matches!(corrupt_res, Err(OutputDownloadError::Other(_))));
+        assert_no_staging_files(&staging_dir);
+
+        // 4. Mid-blob EOF on BatchDownloadBlobs surfaces error and leaks zero staging files.
+        mode.store(MODE_MID_BLOB_EOF, Ordering::Release);
+        let p_eof = make_stub("eof_big.rlib", &big_meta, t1);
+        let eof_res = hydrate_targets_via_cas(
+            &cas_pool,
+            false,
+            &staging_dir,
+            Some(&tracker),
+            &[HydrateTarget {
+                path: p_eof,
+                stub: big_meta,
+            }],
+        )
+        .await;
+        match eof_res {
+            Err(OutputDownloadError::Other(err)) => {
+                assert!(
+                    err.to_string().contains("mid-blob"),
+                    "unexpected error message: {err:#}"
+                );
+            }
+            other => panic!("expected mid-blob OutputDownloadError::Other, got {other:?}"),
+        }
+        assert_no_staging_files(&staging_dir);
+
         server_task.abort();
     }
 }

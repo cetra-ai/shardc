@@ -207,6 +207,59 @@ pub fn write_stub_atomic(dest: &Path, meta: &StubMetadata) -> anyhow::Result<()>
     Ok(())
 }
 
+fn read_matching_stub_mtime(
+    stub_path: &Path,
+    expected_digest: &str,
+) -> anyhow::Result<Option<std::time::SystemTime>> {
+    let stub_meta = fs::symlink_metadata(stub_path)?;
+    if !stub_meta.file_type().is_file() {
+        anyhow::bail!(
+            "cannot hydrate non-regular file at {}",
+            stub_path.display()
+        );
+    }
+    if stub_meta.len() != STUB_FILE_LEN as u64 {
+        return Ok(None);
+    }
+
+    let file = fs::File::open(stub_path)?;
+    let orig_mtime = file.metadata()?.modified()?;
+    let Some(buf) = read_bounded_stub_candidate(file)? else {
+        return Ok(None);
+    };
+    let Ok(on_disk) = decode_stub(&buf) else {
+        return Ok(None);
+    };
+    if on_disk.digest != expected_digest {
+        anyhow::bail!(
+            "on-disk stub digest mismatch at {}: expected {}, found {}",
+            stub_path.display(),
+            expected_digest,
+            on_disk.digest
+        );
+    }
+    Ok(Some(orig_mtime))
+}
+
+fn copy_staged_file_to_stub(
+    staged_path: &Path,
+    stub_path: &Path,
+    mode: u32,
+    orig_mtime: std::time::SystemTime,
+) -> anyhow::Result<()> {
+    let mut src = fs::File::open(staged_path)?;
+    let parent = normalized_parent(stub_path);
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut src, &mut tmp)?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    tmp.as_file()
+        .set_times(FileTimes::new().set_modified(orig_mtime))?;
+    tmp.persist(stub_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Lock-free, atomic in-place hydration of `stub_path` with `real_bytes`, preserving the
 /// stub's original `mtime` and applying `0o755` / `0o644` permissions from `expected`.
 ///
@@ -247,33 +300,9 @@ pub fn hydrate_stub_atomic(
         );
     }
 
-    let stub_meta = fs::symlink_metadata(stub_path)?;
-    if !stub_meta.file_type().is_file() {
-        anyhow::bail!(
-            "cannot hydrate non-regular file at {}",
-            stub_path.display()
-        );
-    }
-    if stub_meta.len() != STUB_FILE_LEN as u64 {
-        return Ok(false);
-    }
-
-    let file = fs::File::open(stub_path)?;
-    let orig_mtime = file.metadata()?.modified()?;
-    let Some(buf) = read_bounded_stub_candidate(file)? else {
+    let Some(orig_mtime) = read_matching_stub_mtime(stub_path, &expected.digest)? else {
         return Ok(false);
     };
-    let Ok(on_disk) = decode_stub(&buf) else {
-        return Ok(false);
-    };
-    if on_disk.digest != expected.digest {
-        anyhow::bail!(
-            "on-disk stub digest mismatch at {}: expected {}, found {}",
-            stub_path.display(),
-            expected.digest,
-            on_disk.digest
-        );
-    }
 
     let parent = normalized_parent(stub_path);
     let mut tmp = NamedTempFile::new_in(parent)?;
@@ -285,6 +314,72 @@ pub fn hydrate_stub_atomic(
     tmp.as_file()
         .set_times(FileTimes::new().set_modified(orig_mtime))?;
     tmp.persist(stub_path).map_err(|e| e.error)?;
+
+    Ok(true)
+}
+
+/// Atomically replaces an on-disk BwoB stub at `stub_path` using an already-downloaded,
+/// digest-verified staged file at `staged_path` without loading the blob into RAM.
+///
+/// Returns `Ok(false)` without consuming `staged_path` if `stub_path` was already hydrated.
+/// When `consume_staged` is `true`, prefers `fs::rename(staged_path, stub_path)` (setting
+/// permissions + preserving `orig_mtime` first) and falls back to streaming copy + unlink on
+/// `EXDEV`. When `consume_staged` is `false` (multiple stubs share the same digest), streams
+/// via `std::io::copy` into a `NamedTempFile` in `stub_path`'s parent directory and leaves
+/// `staged_path` intact.
+pub fn hydrate_stub_from_file(
+    stub_path: &Path,
+    expected: &StubMetadata,
+    staged_path: &Path,
+    verified_digest: &str,
+    consume_staged: bool,
+) -> anyhow::Result<bool> {
+    if verified_digest != expected.digest {
+        anyhow::bail!(
+            "staged BLAKE3 digest mismatch for {}: expected {}, got {}",
+            stub_path.display(),
+            expected.digest,
+            verified_digest
+        );
+    }
+    let staged_meta = fs::symlink_metadata(staged_path)?;
+    if !staged_meta.file_type().is_file() {
+        anyhow::bail!(
+            "staged hydration source is not a regular file: {}",
+            staged_path.display()
+        );
+    }
+    if staged_meta.len() != expected.size_bytes {
+        anyhow::bail!(
+            "hydrated byte length mismatch for {}: expected {}, got {}",
+            stub_path.display(),
+            expected.size_bytes,
+            staged_meta.len()
+        );
+    }
+
+    let Some(orig_mtime) = read_matching_stub_mtime(stub_path, &expected.digest)? else {
+        return Ok(false);
+    };
+
+    let mode = if expected.is_executable { 0o755 } else { 0o644 };
+    if consume_staged {
+        let staged_file = fs::OpenOptions::new().write(true).open(staged_path)?;
+        staged_file.set_permissions(fs::Permissions::from_mode(mode))?;
+        staged_file.set_times(FileTimes::new().set_modified(orig_mtime))?;
+        drop(staged_file);
+
+        match fs::rename(staged_path, stub_path) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                copy_staged_file_to_stub(staged_path, stub_path, mode, orig_mtime)?;
+                let _ = fs::remove_file(staged_path);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        copy_staged_file_to_stub(staged_path, stub_path, mode, orig_mtime)?;
+    }
 
     Ok(true)
 }
@@ -565,5 +660,94 @@ mod tests {
         // Missing file returns Err (NotFound)
         let missing = dir.path().join("missing.rlib");
         assert!(read_stub_file(&missing).is_err());
+    }
+
+    #[test]
+    fn hydrate_stub_from_file_consumes_and_preserves_mtime_and_shared_copy() {
+        let dir = TempDir::new().unwrap();
+        let real_bytes = b"shared executable proc-macro payload bytes".to_vec();
+        let digest = sample_digest(&real_bytes);
+        let meta = StubMetadata {
+            digest: digest.clone(),
+            size_bytes: real_bytes.len() as u64,
+            is_executable: true,
+            artifact_kind: StubArtifactKind::So,
+            linked_glibc: Some((2, 35)),
+        };
+
+        let stub_shared = dir.path().join("deps/libshared.so");
+        let stub_consumed = dir.path().join("deps/libconsumed.so");
+        write_stub_atomic(&stub_shared, &meta).unwrap();
+        write_stub_atomic(&stub_consumed, &meta).unwrap();
+
+        let t1 = SystemTime::now() - Duration::from_secs(120);
+        let t2 = SystemTime::now() - Duration::from_secs(240);
+        for (p, t) in [(&stub_shared, t1), (&stub_consumed, t2)] {
+            let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_times(FileTimes::new().set_modified(t)).unwrap();
+        }
+        let exact_t1 = fs::metadata(&stub_shared).unwrap().modified().unwrap();
+        let exact_t2 = fs::metadata(&stub_consumed).unwrap().modified().unwrap();
+
+        let staged_path = dir.path().join(".mr-stage-test-shared");
+        fs::write(&staged_path, &real_bytes).unwrap();
+
+        // 1. consume_staged = false copies into stub_shared and retains staged_path.
+        let hydrated_first =
+            hydrate_stub_from_file(&stub_shared, &meta, &staged_path, &digest, false).unwrap();
+        assert!(hydrated_first);
+        assert!(staged_path.exists());
+        assert_eq!(fs::read(&stub_shared).unwrap(), real_bytes);
+        assert_eq!(
+            fs::metadata(&stub_shared).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&stub_shared).unwrap().modified().unwrap(),
+            exact_t1
+        );
+
+        // 2. Already-hydrated stub returns Ok(false) without consuming staged_path (even with consume_staged = true).
+        let already =
+            hydrate_stub_from_file(&stub_shared, &meta, &staged_path, &digest, true).unwrap();
+        assert!(!already);
+        assert!(staged_path.exists());
+
+        // 3. consume_staged = true renames staged_path into stub_consumed, preserving 0o755 and mtime.
+        let hydrated_second =
+            hydrate_stub_from_file(&stub_consumed, &meta, &staged_path, &digest, true).unwrap();
+        assert!(hydrated_second);
+        assert!(!staged_path.exists());
+        assert_eq!(fs::read(&stub_consumed).unwrap(), real_bytes);
+        assert_eq!(
+            fs::metadata(&stub_consumed).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&stub_consumed).unwrap().modified().unwrap(),
+            exact_t2
+        );
+
+        // 4. Digest and length mismatch errors leave stub and staged file untouched.
+        let stub_err = dir.path().join("deps/liberr.so");
+        write_stub_atomic(&stub_err, &meta).unwrap();
+        let raw_stub_before = fs::read(&stub_err).unwrap();
+
+        let staged_valid = dir.path().join(".mr-stage-test-valid");
+        fs::write(&staged_valid, &real_bytes).unwrap();
+        let wrong_digest = sample_digest(b"different");
+        assert!(
+            hydrate_stub_from_file(&stub_err, &meta, &staged_valid, &wrong_digest, true).is_err()
+        );
+        assert!(staged_valid.exists());
+        assert_eq!(fs::read(&stub_err).unwrap(), raw_stub_before);
+
+        let staged_short = dir.path().join(".mr-stage-test-short");
+        fs::write(&staged_short, b"short").unwrap();
+        assert!(
+            hydrate_stub_from_file(&stub_err, &meta, &staged_short, &digest, true).is_err()
+        );
+        assert!(staged_short.exists());
+        assert_eq!(fs::read(&stub_err).unwrap(), raw_stub_before);
     }
 }
