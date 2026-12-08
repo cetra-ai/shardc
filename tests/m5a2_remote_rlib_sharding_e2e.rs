@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use many_rusts::action_key::{compute_action_key, compute_sharded_action_key};
 use many_rusts::cas::{decode_inline_blob, decompress_chunk};
-use many_rusts::client::cache::CrateTimeEntry;
+use many_rusts::client::cache::{CRATE_TIME_STORE_VERSION, CrateTimeEntry, PersistedCrateTimesV2};
 use many_rusts::client::classify::{CrateTimeKind, crate_time_key};
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::config::Config;
@@ -1532,12 +1532,16 @@ async fn e2e_m5a2_cargo_nightly_release_workspace_sharded_build_and_crate_times(
     seed.insert(
         heavy_key.clone(),
         CrateTimeEntry {
-            ewma_ms: 4500.0,
+            unit_ewma_ms: 100_000.0,
             samples: 1,
             last_updated_unix_secs: now_unix_secs(),
         },
     );
-    fs::write(&crate_times_path, serde_json::to_vec(&seed).unwrap()).unwrap();
+    let seed_doc = PersistedCrateTimesV2 {
+        version: CRATE_TIME_STORE_VERSION,
+        entries: seed,
+    };
+    fs::write(&crate_times_path, serde_json::to_vec(&seed_doc).unwrap()).unwrap();
 
     let mut daemon_guard = spawn_daemon_and_wait(
         &env,
@@ -1620,13 +1624,15 @@ async fn e2e_m5a2_cargo_nightly_release_workspace_sharded_build_and_crate_times(
         );
     }
 
-    let persisted: BTreeMap<String, CrateTimeEntry> =
+    let persisted: PersistedCrateTimesV2 =
         serde_json::from_slice(&fs::read(&crate_times_path).unwrap()).unwrap();
+    assert_eq!(persisted.version, CRATE_TIME_STORE_VERSION);
     let entry = persisted
+        .entries
         .get(&heavy_key)
         .unwrap_or_else(|| panic!("missing {heavy_key} in crate_times.json: {persisted:?}"));
     assert_eq!(
-        entry.ewma_ms, 4500.0,
+        entry.unit_ewma_ms, 100_000.0,
         "sharded completion must NOT overwrite pre-seeded CrateTimeStore baseline"
     );
     assert_eq!(

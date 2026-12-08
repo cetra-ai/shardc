@@ -659,6 +659,26 @@ impl ClusterCapabilities {
     }
 }
 
+fn glibc_at_least(
+    worker: Option<&crate::proto::GlibcVersion>,
+    min_required: Option<&crate::proto::GlibcVersion>,
+) -> bool {
+    match (worker, min_required) {
+        (Some(w), Some(m)) => (w.major, w.minor) >= (m.major, m.minor),
+        _ => false,
+    }
+}
+
+fn glibc_at_most(
+    worker: Option<&crate::proto::GlibcVersion>,
+    max_allowed: Option<&crate::proto::GlibcVersion>,
+) -> bool {
+    match (worker, max_allowed) {
+        (Some(w), Some(m)) => (w.major, w.minor) <= (m.major, m.minor),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ClusterHostSnapshot {
     fetched_at: Instant,
@@ -667,6 +687,7 @@ struct ClusterHostSnapshot {
     has_unprobed_auto_install: bool,
     min_worker_rtt_ms: u64,
     capabilities: ClusterCapabilities,
+    workers: Vec<crate::proto::WorkerSummary>,
 }
 
 impl ClusterHostSnapshot {
@@ -694,11 +715,92 @@ impl ClusterHostSnapshot {
             has_unprobed_auto_install,
             min_worker_rtt_ms: min_rtt.map_or(0, |v| v.round() as u64),
             capabilities: ClusterCapabilities::from_status(status),
+            workers: status.workers.clone(),
         }
     }
 
     fn matches(&self, host_triple: &str) -> bool {
         self.has_unprobed_auto_install || self.host_triples.contains(host_triple)
+    }
+
+    fn best_eligible_worker_speed(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        require_cgu_sharding: bool,
+    ) -> Option<f64> {
+        if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
+            return None;
+        }
+        let parsed_link_mode = crate::proto::LinkMode::try_from(req.link_mode).ok()?;
+        if parsed_link_mode == crate::proto::LinkMode::WorkerNativeLibc
+            && req.target_triple != req.host_triple
+        {
+            return None;
+        }
+        let needs_glibc = crate::action_key::request_needs_glibc(req);
+        let requires_host_abi = crate::action_key::request_requires_host_abi(req);
+        let requires_tree_bundles = crate::action_key::request_has_tree_bundles(req);
+        let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
+
+        self.workers
+            .iter()
+            .filter(|w| {
+                if w.max_concurrent_jobs == 0 {
+                    return false;
+                }
+                if exclude_worker_id.is_some_and(|ex| w.worker_id == ex) {
+                    return false;
+                }
+                if require_cgu_sharding && w.cpu_cores == 0 {
+                    return false;
+                }
+                if requires_tree_bundles && !w.supports_tree_bundles {
+                    return false;
+                }
+                if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc) {
+                    return false;
+                }
+                match parsed_link_mode {
+                    crate::proto::LinkMode::None => {}
+                    crate::proto::LinkMode::WorkerNativeLibc => {
+                        if !w.supports_native_linking
+                            || !glibc_at_most(
+                                w.glibc_version.as_ref(),
+                                req.max_worker_glibc.as_ref(),
+                            )
+                        {
+                            return false;
+                        }
+                    }
+                    crate::proto::LinkMode::ClientVirtualSysroot => {
+                        if !w.supports_tree_bundles {
+                            return false;
+                        }
+                    }
+                }
+                w.toolchains.iter().any(|tc| {
+                    tc.commit_hash != "unknown"
+                        && tc.rustc_release == req.rustc_release
+                        && tc.commit_hash == req.rustc_commit_hash
+                        && (!requires_host_abi || tc.host_triple == req.host_triple)
+                        && (parsed_link_mode != crate::proto::LinkMode::WorkerNativeLibc
+                            || tc.host_triple == req.target_triple)
+                        && (parsed_link_mode != crate::proto::LinkMode::ClientVirtualSysroot
+                            || tc.supports_sysroot_lld_linking)
+                        && tc.llvm_version == req.llvm_version
+                        && tc.target_triples.iter().any(|t| t == &req.target_triple)
+                        && (!require_cgu_sharding || tc.cgu_sharding_supported)
+                })
+            })
+            .map(|w| {
+                if w.speed_score.is_finite() && w.speed_score > 0.0 {
+                    w.speed_score
+                } else {
+                    1.0
+                }
+            })
+            .reduce(f64::max)
     }
 }
 
@@ -1622,6 +1724,20 @@ impl DaemonState {
             .unwrap_or(0)
     }
 
+    fn cached_best_eligible_worker_speed(
+        &self,
+        coordinator_url: &str,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        require_cgu_sharding: bool,
+    ) -> f64 {
+        self.cached_usable_cluster_snapshot(coordinator_url)
+            .and_then(|snap| {
+                snap.best_eligible_worker_speed(req, exclude_worker_id, require_cgu_sharding)
+            })
+            .unwrap_or(1.0)
+    }
+
     fn is_remote_digest_known(&self, coordinator_url: &str, digest: &str) -> bool {
         if digest.is_empty() {
             return false;
@@ -2171,9 +2287,11 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     return Ok(());
                 }
             };
+            let best_speed =
+                state.cached_best_eligible_worker_speed(&coordinator_url, &exec_req, None, false);
             let estimated_duration_ms = crate_time_key
                 .as_deref()
-                .and_then(|k| state.crate_times.estimate_ms(k))
+                .and_then(|k| state.crate_times.estimate_wall_ms(k, best_speed))
                 .unwrap_or(0);
             let min_worker_rtt_ms = state.cached_min_worker_rtt_ms(&coordinator_url);
             exec_req.estimated_duration_ms = estimated_duration_ms;
@@ -2308,6 +2426,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     from_action_cache,
                     remote_duration_ms,
                     was_sharded,
+                    executed_speed_score,
                 }) => {
                     if !from_action_cache
                         && !was_sharded
@@ -2315,7 +2434,11 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                         && remote_duration_ms >= CRATE_TIME_MIN_SAMPLE_MS
                         && let Some(ref key) = crate_time_key
                     {
-                        state.crate_times.record(key, remote_duration_ms);
+                        state.crate_times.record_normalized(
+                            key,
+                            remote_duration_ms,
+                            executed_speed_score,
+                        );
                     }
                     let output_blob_count = u32::try_from(output_blobs.len())
                         .context("output blob count exceeds u32::MAX")?;
@@ -2382,9 +2505,15 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     return Ok(());
                 }
             };
+            let best_speed = state.cached_best_eligible_worker_speed(
+                &coordinator_url,
+                &exec_req,
+                exclude_worker_id.as_deref(),
+                true,
+            );
             let estimated_duration_ms = crate_time_key
                 .as_deref()
-                .and_then(|k| state.crate_times.estimate_ms(k))
+                .and_then(|k| state.crate_times.estimate_wall_ms(k, best_speed))
                 .unwrap_or(0);
             exec_req.estimated_duration_ms = estimated_duration_ms;
             exec_req.local_speed_score = state.local_speed_score;
@@ -2505,7 +2634,9 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
         }
 
         DaemonRequest::RecordCrateTime { key, duration_ms } => {
-            state.crate_times.record(&key, duration_ms);
+            state
+                .crate_times
+                .record_normalized(&key, duration_ms, state.local_speed_score);
             write_json_frame(&mut write_half, &DaemonResponse::CrateTimeRecorded).await?;
         }
 
@@ -2805,6 +2936,7 @@ enum RemotePipelineOutcome {
         from_action_cache: bool,
         remote_duration_ms: u64,
         was_sharded: bool,
+        executed_speed_score: f64,
     },
     Fallback {
         reason: String,
@@ -3244,6 +3376,7 @@ async fn execute_remote_pipeline(
                                     from_action_cache: true,
                                     remote_duration_ms: 0,
                                     was_sharded: false,
+                                    executed_speed_score: 0.0,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -3623,6 +3756,7 @@ async fn execute_remote_pipeline(
                                     from_action_cache: false,
                                     remote_duration_ms: ev.remote_duration_ms,
                                     was_sharded: ev.was_sharded,
+                                    executed_speed_score: ev.executed_speed_score,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -3661,6 +3795,7 @@ async fn execute_remote_pipeline(
                             from_action_cache: false,
                             remote_duration_ms: ev.remote_duration_ms,
                             was_sharded: ev.was_sharded,
+                            executed_speed_score: ev.executed_speed_score,
                         };
                     }
                 }
@@ -7218,11 +7353,158 @@ esac
         );
     }
 
+    #[tokio::test]
+    async fn cluster_host_snapshot_best_eligible_worker_speed_respects_abi_and_exclusions() {
+        use crate::proto::{GlibcVersion, InputFile, ToolchainInfo, WorkerSummary};
+
+        let mut req_pure = make_client_test_request("1.101.0-nightly", true);
+        req_pure.client_glibc = Some(GlibcVersion {
+            major: 2,
+            minor: 35,
+        });
+
+        let arm_tc = ToolchainInfo {
+            rustc_release: req_pure.rustc_release.clone(),
+            commit_hash: req_pure.rustc_commit_hash.clone(),
+            commit_date: req_pure.rustc_commit_date.clone(),
+            host_triple: "aarch64-unknown-linux-gnu".to_string(),
+            llvm_version: req_pure.llvm_version.clone(),
+            target_triples: vec![
+                "aarch64-unknown-linux-gnu".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            ],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+        };
+        let x86_tc = ToolchainInfo {
+            rustc_release: req_pure.rustc_release.clone(),
+            commit_hash: req_pure.rustc_commit_hash.clone(),
+            commit_date: req_pure.rustc_commit_date.clone(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: req_pure.llvm_version.clone(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+        };
+
+        let status = ClusterStatus {
+            workers: vec![
+                WorkerSummary {
+                    worker_id: "arm64".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![arm_tc],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 39,
+                    }),
+                    speed_score: 9.4,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                },
+                WorkerSummary {
+                    worker_id: "x86".to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    active_jobs: 0,
+                    toolchains: vec![x86_tc],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 39,
+                    }),
+                    speed_score: 5.9,
+                    auto_install_toolchains: false,
+                    last_heartbeat_ms_ago: 0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                },
+            ],
+            cluster_cores: 16,
+            total_active_jobs: 0,
+            cas_blob_count: 0,
+            cas_total_bytes: 0,
+            action_cache_entries: 0,
+            action_cache_hits: 0,
+            action_cache_misses: 0,
+            supports_crates_io_fetch: false,
+        };
+        let snap = ClusterHostSnapshot::from_status(&status);
+
+        // Pure-Rust x86_64 request (requires_host_abi = false) picks 9.4.
+        assert_eq!(snap.best_eligible_worker_speed(&req_pure, None, false), Some(9.4));
+
+        // exclude_worker_id = Some("arm64") picks 5.9.
+        assert_eq!(
+            snap.best_eligible_worker_speed(&req_pure, Some("arm64"), false),
+            Some(5.9)
+        );
+
+        // require_cgu_sharding = true skips arm64 (cgu_sharding_supported = false), picks 5.9.
+        assert_eq!(
+            snap.best_eligible_worker_speed(&req_pure, None, true),
+            Some(5.9)
+        );
+
+        // Proc-macro consumer (deps/0/libpm.so) requires host ABI + compatible glibc -> picks 5.9.
+        let mut req_pm = req_pure.clone();
+        req_pm.input_manifest.push(InputFile {
+            canonical_path: "deps/0/libpm.so".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: "a".repeat(64),
+            symlink_target: String::new(),
+        });
+        assert_eq!(snap.best_eligible_worker_speed(&req_pm, None, false), Some(5.9));
+
+        // Missing client_glibc on request or glibc_version on worker is fail-closed (None).
+        let mut req_pm_no_glibc = req_pm.clone();
+        req_pm_no_glibc.client_glibc = None;
+        assert_eq!(
+            snap.best_eligible_worker_speed(&req_pm_no_glibc, None, false),
+            None
+        );
+
+        let mut status_no_glibc = status.clone();
+        status_no_glibc.workers[1].glibc_version = None;
+        let snap_no_glibc = ClusterHostSnapshot::from_status(&status_no_glibc);
+        assert_eq!(
+            snap_no_glibc.best_eligible_worker_speed(&req_pm, None, false),
+            None
+        );
+
+        // When no worker matches, returns None and DaemonState falls back to 1.0.
+        let mut req_unknown_target = req_pure;
+        req_unknown_target.target_triple = "riscv64gc-unknown-linux-gnu".to_string();
+        assert_eq!(
+            snap.best_eligible_worker_speed(&req_unknown_target, None, false),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        state.record_cluster_status("http://127.0.0.1:50051", &status);
+        assert_eq!(
+            state.cached_best_eligible_worker_speed(
+                "http://127.0.0.1:50051",
+                &req_unknown_target,
+                None,
+                false,
+            ),
+            1.0
+        );
+    }
+
     #[derive(Clone)]
     struct MockCoordExec {
         is_sharded: Arc<std::sync::atomic::AtomicBool>,
         was_sharded: Arc<std::sync::atomic::AtomicBool>,
         remote_duration_ms: u64,
+        executed_speed_score: Arc<AtomicU64>,
         recorded_get_action_results: Arc<std::sync::Mutex<Vec<GetActionResultRequest>>>,
         complete_gate: Option<Arc<Notify>>,
     }
@@ -7263,6 +7545,7 @@ esac
             let is_sharded = self.is_sharded.load(Ordering::Acquire);
             let was_sharded = self.was_sharded.load(Ordering::Acquire);
             let remote_duration_ms = self.remote_duration_ms;
+            let executed_speed_score = f64::from_bits(self.executed_speed_score.load(Ordering::Acquire));
             let complete_gate = self.complete_gate.clone();
             tokio::spawn(async move {
                 let _ = tx
@@ -7295,7 +7578,7 @@ esac
                         remote_duration_ms,
                         is_sharded,
                         was_sharded,
-                        executed_speed_score: 0.0,
+                        executed_speed_score,
                     }))
                     .await;
             });
@@ -7492,16 +7775,18 @@ esac
         let dir = tempfile::tempdir().unwrap();
         let state = make_daemon_state_for_test(dir.path());
         let key = "heavy_lib|3|x86_64-unknown-linux-gnu|build";
-        state.crate_times.record(key, 4500);
-        assert_eq!(state.crate_times.estimate_ms(key), Some(4500));
+        state.crate_times.record_normalized(key, 4500, 1.0);
+        assert_eq!(state.crate_times.estimate_unit_ms(key), Some(4500.0));
 
         let is_sharded = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let was_sharded = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let executed_speed_score = Arc::new(AtomicU64::new(0.0_f64.to_bits()));
         let complete_gate = Arc::new(Notify::new());
         let (coord_url, server_handle) = spawn_mock_coordinator(MockCoordExec {
             is_sharded: Arc::clone(&is_sharded),
             was_sharded: Arc::clone(&was_sharded),
             remote_duration_ms: 1200,
+            executed_speed_score: Arc::clone(&executed_speed_score),
             recorded_get_action_results: Arc::new(std::sync::Mutex::new(Vec::new())),
             complete_gate: Some(Arc::clone(&complete_gate)),
         })
@@ -7556,12 +7841,13 @@ esac
             .unwrap();
         assert!(matches!(outcome, RemoteDaemonOutcome::Completed { .. }));
         assert!(ev_task.await.unwrap());
-        assert_eq!(state.crate_times.estimate_ms(key), Some(4500));
+        assert_eq!(state.crate_times.estimate_unit_ms(key), Some(4500.0));
 
-        // 2. Unsharded run completes with was_sharded = false:
-        //    CrateTimeStore updates normally (EWMA of 4500 and 1200 with alpha=0.35 -> 3345).
+        // 2. Unsharded run completes with was_sharded = false and executed_speed_score = 2.0:
+        //    Normalized sample = 1200 * 2.0 = 2400; EWMA(4500, 2400, 0.35) = 3765.0 unit-ms.
         is_sharded.store(false, Ordering::Release);
         was_sharded.store(false, Ordering::Release);
+        executed_speed_score.store(2.0_f64.to_bits(), Ordering::Release);
         let outcome2 = client
             .execute_remote_streaming(
                 &coord_url,
@@ -7576,7 +7862,27 @@ esac
             .await
             .unwrap();
         assert!(matches!(outcome2, RemoteDaemonOutcome::Completed { .. }));
-        assert_eq!(state.crate_times.estimate_ms(key), Some(3345));
+        assert_eq!(state.crate_times.estimate_unit_ms(key), Some(3765.0));
+
+        // 3. Unsharded run with executed_speed_score = 0.0 falls back to 1.0:
+        //    Normalized sample = 1200 * 1.0 = 1200; EWMA(3765, 1200, 0.35) = 2867.25 unit-ms.
+        executed_speed_score.store(0.0_f64.to_bits(), Ordering::Release);
+        let outcome3 = client
+            .execute_remote_streaming(
+                &coord_url,
+                &req,
+                &HashMap::new(),
+                &empty_specs,
+                &empty_stubs,
+                false,
+                Some(key),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome3, RemoteDaemonOutcome::Completed { .. }));
+        assert_eq!(state.crate_times.estimate_unit_ms(key), Some(2867.25));
+        assert_eq!(state.crate_times.estimate_wall_ms(key, 1.0), Some(2867));
 
         accept_task.abort();
         server_handle.abort();
@@ -7594,6 +7900,7 @@ esac
             is_sharded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             was_sharded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             remote_duration_ms: 500,
+            executed_speed_score: Arc::new(AtomicU64::new(0.0_f64.to_bits())),
             recorded_get_action_results: Arc::clone(&recorded),
             complete_gate: None,
         })
