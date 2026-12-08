@@ -25,6 +25,7 @@ use crate::client::cache::{
 };
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
+use crate::client::trace::RemoteTraceStats;
 use crate::config::Config;
 use crate::jobserver::{EpochJobserver, JobserverLease};
 use crate::proto::cas_service_client::CasServiceClient;
@@ -265,7 +266,9 @@ pub enum ClientShardsEvent {
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
     },
-    Done,
+    Done {
+        stats: RemoteTraceStats,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -274,6 +277,10 @@ pub enum RemoteDaemonOutcomeWire {
         result: SerializedActionResult,
         output_blob_count: u32,
         from_action_cache: bool,
+        #[serde(default)]
+        was_sharded: bool,
+        #[serde(default)]
+        stats: RemoteTraceStats,
     },
     Fallback {
         reason: String,
@@ -281,9 +288,13 @@ pub enum RemoteDaemonOutcomeWire {
         retry_without_tree_bundles: bool,
         #[serde(default)]
         missing_native_libs: Vec<String>,
+        #[serde(default)]
+        stats: RemoteTraceStats,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
+        #[serde(default)]
+        stats: RemoteTraceStats,
     },
 }
 
@@ -331,7 +342,10 @@ pub enum DaemonResponse {
     ExecuteShardsMissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
     },
-    ExecuteShardsDone,
+    ExecuteShardsDone {
+        #[serde(default)]
+        stats: RemoteTraceStats,
+    },
     HydrateStubsResult {
         outcome: HydrateOutcome,
     },
@@ -389,14 +403,18 @@ pub enum RemoteDaemonOutcome {
         result: ActionResult,
         output_blobs: HashMap<String, Vec<u8>>,
         from_action_cache: bool,
+        was_sharded: bool,
+        stats: RemoteTraceStats,
     },
     Fallback {
         reason: String,
         retry_without_tree_bundles: bool,
         missing_native_libs: Vec<String>,
+        stats: RemoteTraceStats,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
+        stats: RemoteTraceStats,
     },
 }
 
@@ -2329,7 +2347,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
 
             enum SelectOutcome {
                 Cancelled,
-                Finished(RemotePipelineOutcome),
+                Finished(Box<RemotePipelineOutcome>),
             }
 
             let (event_tx, mut event_rx) = mpsc::channel::<ExecuteRemoteStreamEvent>(8);
@@ -2351,7 +2369,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 tokio::select! {
                     biased;
                     () = wait_for_uds_eof(&mut read_half) => break SelectOutcome::Cancelled,
-                    res = &mut pipeline_fut => break SelectOutcome::Finished(res),
+                    res = &mut pipeline_fut => break SelectOutcome::Finished(Box::new(res)),
                     msg = event_rx.recv(), if !event_closed => match msg {
                         Some(ExecuteRemoteStreamEvent::PipelinedMetadata(pm)) => {
                             let resp = DaemonResponse::ExecuteRemotePipelinedMetadata {
@@ -2415,19 +2433,23 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 }
             };
 
-            match selected {
+            let outcome = match selected {
                 SelectOutcome::Cancelled => {
                     tracing::debug!(%action_key, "UDS disconnected during ExecuteRemote; gRPC stream cancelled");
                     return Ok(());
                 }
-                SelectOutcome::Finished(RemotePipelineOutcome::Completed {
+                SelectOutcome::Finished(outcome) => *outcome,
+            };
+            match outcome {
+                RemotePipelineOutcome::Completed {
                     result,
                     output_blobs,
                     from_action_cache,
                     remote_duration_ms,
                     was_sharded,
                     executed_speed_score,
-                }) => {
+                    stats,
+                } => {
                     if !from_action_cache
                         && !was_sharded
                         && result.exit_code == 0
@@ -2449,6 +2471,8 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                             },
                             output_blob_count,
                             from_action_cache,
+                            was_sharded,
+                            stats,
                         },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
@@ -2456,23 +2480,31 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                         write_binary_blobs(&mut write_half, &output_blobs).await?;
                     }
                 }
-                SelectOutcome::Finished(RemotePipelineOutcome::Fallback {
+                RemotePipelineOutcome::Fallback {
                     reason,
                     retry_without_tree_bundles,
                     missing_native_libs,
-                }) => {
+                    stats,
+                } => {
                     let resp = DaemonResponse::ExecuteRemoteResult {
                         outcome: RemoteDaemonOutcomeWire::Fallback {
                             reason,
                             retry_without_tree_bundles,
                             missing_native_libs,
+                            stats,
                         },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
                 }
-                SelectOutcome::Finished(RemotePipelineOutcome::MissingStubs { missing_stubs }) => {
+                RemotePipelineOutcome::MissingStubs {
+                    missing_stubs,
+                    stats,
+                } => {
                     let resp = DaemonResponse::ExecuteRemoteResult {
-                        outcome: RemoteDaemonOutcomeWire::MissingStubs { missing_stubs },
+                        outcome: RemoteDaemonOutcomeWire::MissingStubs {
+                            missing_stubs,
+                            stats,
+                        },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
                 }
@@ -2929,6 +2961,7 @@ async fn fetch_cluster_status_for_probe(
     }
 }
 
+#[derive(Debug)]
 enum RemotePipelineOutcome {
     Completed {
         result: ActionResult,
@@ -2937,14 +2970,17 @@ enum RemotePipelineOutcome {
         remote_duration_ms: u64,
         was_sharded: bool,
         executed_speed_score: f64,
+        stats: RemoteTraceStats,
     },
     Fallback {
         reason: String,
         retry_without_tree_bundles: bool,
         missing_native_libs: Vec<String>,
+        stats: RemoteTraceStats,
     },
     MissingStubs {
         missing_stubs: Vec<(String, PathBuf)>,
+        stats: RemoteTraceStats,
     },
 }
 
@@ -3211,6 +3247,7 @@ async fn execute_remote_pipeline(
     mut local_claim: Option<LocalSlotClaim>,
     event_tx: Option<mpsc::Sender<ExecuteRemoteStreamEvent>>,
 ) -> RemotePipelineOutcome {
+    let mut stats = RemoteTraceStats::default();
     let has_tree_bundles = request_has_tree_bundles(&req);
     let (channel_gen, channel) = match state.get_or_connect_channel(coordinator_url).await {
         Ok(ch) => ch,
@@ -3219,6 +3256,7 @@ async fn execute_remote_pipeline(
                 reason: format!("coordinator connect failed: {err:#}"),
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
+                stats,
             };
         }
     };
@@ -3249,6 +3287,7 @@ async fn execute_remote_pipeline(
                 reason,
                 retry_without_tree_bundles: false,
                 missing_native_libs: Vec::new(),
+                stats,
             };
         }
     };
@@ -3279,6 +3318,7 @@ async fn execute_remote_pipeline(
                     reason,
                     retry_without_tree_bundles: false,
                     missing_native_libs: Vec::new(),
+                    stats,
                 };
             }
             Err(err) => {
@@ -3286,6 +3326,7 @@ async fn execute_remote_pipeline(
                     reason: format!("classify_inline_inputs task failed: {err}"),
                     retry_without_tree_bundles: false,
                     missing_native_libs: Vec::new(),
+                    stats,
                 };
             }
         }
@@ -3306,6 +3347,7 @@ async fn execute_remote_pipeline(
                         reason,
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
                 Err(err) => {
@@ -3313,6 +3355,7 @@ async fn execute_remote_pipeline(
                         reason: format!("read_inline_inputs task failed: {err}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
             }
@@ -3353,18 +3396,28 @@ async fn execute_remote_pipeline(
                                     ),
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
+                                    stats,
                                 };
                             }
                         };
-                        match download_action_outputs(
+                        let dl_started = Instant::now();
+                        let dl_res = download_action_outputs(
                             &cas_client,
                             &result,
                             preloaded,
                             req.omit_output_blobs,
                         )
-                        .await
-                        {
-                            Ok(output_blobs) => {
+                        .await;
+                        stats.download_ms = stats
+                            .download_ms
+                            .saturating_add(dl_started.elapsed().as_millis() as u64);
+                        match dl_res {
+                            Ok((output_blobs, bwob_bytes_avoided)) => {
+                                stats.bytes_downloaded =
+                                    output_blobs.values().map(|v| v.len() as u64).sum();
+                                stats.bwob_bytes_avoided = bwob_bytes_avoided;
+                                stats.output_files = result.outputs.len() as u32;
+                                stats.from_action_cache = true;
                                 state.mark_remote_digests_known(
                                     coordinator_url,
                                     result.outputs.iter().map(|o| o.digest.clone()),
@@ -3377,6 +3430,7 @@ async fn execute_remote_pipeline(
                                     remote_duration_ms: 0,
                                     was_sharded: false,
                                     executed_speed_score: 0.0,
+                                    stats,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -3397,6 +3451,7 @@ async fn execute_remote_pipeline(
                                     ),
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
+                                    stats,
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
@@ -3406,6 +3461,7 @@ async fn execute_remote_pipeline(
                                     ),
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
+                                    stats,
                                 };
                             }
                         }
@@ -3419,6 +3475,7 @@ async fn execute_remote_pipeline(
                         reason: format!("GetActionResult failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
             }
@@ -3438,6 +3495,7 @@ async fn execute_remote_pipeline(
                         reason,
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
                 Err(err) => {
@@ -3445,6 +3503,7 @@ async fn execute_remote_pipeline(
                         reason: format!("read_inline_inputs task failed: {err}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
             }
@@ -3457,14 +3516,18 @@ async fn execute_remote_pipeline(
             .filter(|h| non_inlined_set.contains(h.bundle_digest.as_str()))
             .cloned()
             .collect();
-        let missing = match cas_client
+        let find_started = Instant::now();
+        let find_res = cas_client
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: non_inlined_digests.clone(),
                 crates_io_hints: find_hints,
                 session_id: session_id.clone(),
             })
-            .await
-        {
+            .await;
+        stats.find_missing_ms = stats
+            .find_missing_ms
+            .saturating_add(find_started.elapsed().as_millis() as u64);
+        let missing = match find_res {
             Ok(resp) => resp.into_inner().missing_digests,
             Err(status) => {
                 if is_transport_status(&status) {
@@ -3474,6 +3537,7 @@ async fn execute_remote_pipeline(
                     reason: format!("FindMissingBlobs failed: {status}"),
                     retry_without_tree_bundles: false,
                     missing_native_libs: Vec::new(),
+                    stats,
                 };
             }
         };
@@ -3486,7 +3550,10 @@ async fn execute_remote_pipeline(
             stub_input_paths,
         );
         if !missing_stubs.is_empty() {
-            return RemotePipelineOutcome::MissingStubs { missing_stubs };
+            return RemotePipelineOutcome::MissingStubs {
+                missing_stubs,
+                stats,
+            };
         }
 
         let missing_set: HashSet<&str> = missing.iter().map(String::as_str).collect();
@@ -3500,7 +3567,8 @@ async fn execute_remote_pipeline(
                 .cloned(),
         );
 
-        if let Err(err) = upload_missing_blobs_from_paths(
+        let upload_started = Instant::now();
+        let upload_res = upload_missing_blobs_from_paths(
             state,
             coordinator_url,
             channel_gen,
@@ -3510,15 +3578,22 @@ async fn execute_remote_pipeline(
             &missing,
             &session_id,
         )
-        .await
-        {
-            match err {
+        .await;
+        stats.upload_ms = stats
+            .upload_ms
+            .saturating_add(upload_started.elapsed().as_millis() as u64);
+        match upload_res {
+            Ok(uploaded) => {
+                stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(uploaded);
+            }
+            Err(err) => match err {
                 UploadError::Transport(status) => {
                     state.evict_channel(coordinator_url, channel_gen).await;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("UploadBlob failed: {status}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
                 UploadError::Other(reason) => {
@@ -3526,15 +3601,26 @@ async fn execute_remote_pipeline(
                         reason,
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
-            }
+            },
         }
         state.mark_remote_digests_known(coordinator_url, missing.iter().cloned());
     }
 
     // Step 4: Up to 2 attempts of streaming Execute.
     for attempt in 0..2 {
+        let inline_bytes: u64 = req
+            .inline_inputs
+            .iter()
+            .map(|b| b.data.len() as u64)
+            .sum();
+        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
+        let exec_submit_started = Instant::now();
+        let mut saw_accepted = false;
+        let mut exec_accepted_at: Option<Instant> = None;
+
         let mut stream = match exec_client.execute(req.clone()).await {
             Ok(resp) => resp.into_inner(),
             Err(status) => {
@@ -3548,6 +3634,7 @@ async fn execute_remote_pipeline(
                     reason: format!("Execute RPC failed: {status}"),
                     retry_without_tree_bundles,
                     missing_native_libs: Vec::new(),
+                    stats,
                 };
             }
         };
@@ -3569,6 +3656,7 @@ async fn execute_remote_pipeline(
                         reason: format!("Execute stream error: {status}"),
                         retry_without_tree_bundles,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
             };
@@ -3595,6 +3683,13 @@ async fn execute_remote_pipeline(
 
             match ev.event {
                 Some(execute_event::Event::AcceptedJobId(_)) => {
+                    if !saw_accepted {
+                        saw_accepted = true;
+                        stats.queue_wait_ms = stats
+                            .queue_wait_ms
+                            .saturating_add(exec_submit_started.elapsed().as_millis() as u64);
+                        exec_accepted_at = Some(Instant::now());
+                    }
                     local_claim.take();
                     if let Some(ref tx) = event_tx {
                         if ev.is_sharded {
@@ -3646,13 +3741,17 @@ async fn execute_remote_pipeline(
                             {
                                 Some(bytes)
                             } else {
-                                match download_verified_blob(
+                                let pm_dl_started = Instant::now();
+                                let pm_dl_res = download_verified_blob(
                                     &cas_client,
                                     &meta.digest,
                                     meta.size_bytes,
                                 )
-                                .await
-                                {
+                                .await;
+                                stats.download_ms = stats
+                                    .download_ms
+                                    .saturating_add(pm_dl_started.elapsed().as_millis() as u64);
+                                match pm_dl_res {
                                     Ok(bytes) => Some(bytes),
                                     Err(err) => {
                                         tracing::warn!(
@@ -3706,13 +3805,29 @@ async fn execute_remote_pipeline(
                         stub_input_paths,
                     );
                     if !missing_stubs.is_empty() {
-                        return RemotePipelineOutcome::MissingStubs { missing_stubs };
+                        return RemotePipelineOutcome::MissingStubs {
+                            missing_stubs,
+                            stats,
+                        };
                     }
                     retry_missing = Some(missing.digests);
                     break;
                 }
                 Some(execute_event::Event::Completed(result)) => {
                     local_claim.take();
+                    let is_ac_hit = !req.no_cache
+                        && !saw_accepted
+                        && !ev.was_sharded
+                        && ev.remote_duration_ms == 0
+                        && result.exit_code == 0;
+                    stats.was_sharded = ev.was_sharded;
+                    stats.remote_exec_ms = if ev.remote_duration_ms > 0 {
+                        ev.remote_duration_ms
+                    } else if !is_ac_hit {
+                        exec_accepted_at.map_or(0, |t| t.elapsed().as_millis() as u64)
+                    } else {
+                        0
+                    };
                     if result.exit_code == 0 {
                         if !linked_glibc_compatible_for_request(&req, &result) {
                             return RemotePipelineOutcome::Fallback {
@@ -3720,6 +3835,7 @@ async fn execute_remote_pipeline(
                                     .into(),
                                 retry_without_tree_bundles: false,
                                 missing_native_libs: Vec::new(),
+                                stats,
                             };
                         }
                         let mut preloaded = match verify_inline_blobs(ev.inline_blobs) {
@@ -3731,21 +3847,31 @@ async fn execute_remote_pipeline(
                                     ),
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
+                                    stats,
                                 };
                             }
                         };
                         for (digest, data) in pipelined_blobs {
                             preloaded.entry(digest).or_insert(data);
                         }
-                        match download_action_outputs(
+                        let dl_started = Instant::now();
+                        let dl_res = download_action_outputs(
                             &cas_client,
                             &result,
                             preloaded,
                             req.omit_output_blobs,
                         )
-                        .await
-                        {
-                            Ok(output_blobs) => {
+                        .await;
+                        stats.download_ms = stats
+                            .download_ms
+                            .saturating_add(dl_started.elapsed().as_millis() as u64);
+                        match dl_res {
+                            Ok((output_blobs, bwob_bytes_avoided)) => {
+                                stats.from_action_cache = is_ac_hit;
+                                stats.bytes_downloaded =
+                                    output_blobs.values().map(|v| v.len() as u64).sum();
+                                stats.bwob_bytes_avoided = bwob_bytes_avoided;
+                                stats.output_files = result.outputs.len() as u32;
                                 state.mark_remote_digests_known(
                                     coordinator_url,
                                     result.outputs.iter().map(|o| o.digest.clone()),
@@ -3753,10 +3879,11 @@ async fn execute_remote_pipeline(
                                 return RemotePipelineOutcome::Completed {
                                     result,
                                     output_blobs,
-                                    from_action_cache: false,
+                                    from_action_cache: is_ac_hit,
                                     remote_duration_ms: ev.remote_duration_ms,
                                     was_sharded: ev.was_sharded,
                                     executed_speed_score: ev.executed_speed_score,
+                                    stats,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -3768,6 +3895,7 @@ async fn execute_remote_pipeline(
                                     reason: format!("executed output {digest} missing from CAS"),
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
+                                    stats,
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
@@ -3776,6 +3904,7 @@ async fn execute_remote_pipeline(
                                     reason: format!("executed output download failed: {status}"),
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
+                                    stats,
                                 };
                             }
                             Err(OutputDownloadError::Other(err)) => {
@@ -3785,6 +3914,7 @@ async fn execute_remote_pipeline(
                                     ),
                                     retry_without_tree_bundles: false,
                                     missing_native_libs: Vec::new(),
+                                    stats,
                                 };
                             }
                         }
@@ -3796,6 +3926,7 @@ async fn execute_remote_pipeline(
                             remote_duration_ms: ev.remote_duration_ms,
                             was_sharded: ev.was_sharded,
                             executed_speed_score: ev.executed_speed_score,
+                            stats,
                         };
                     }
                 }
@@ -3807,6 +3938,7 @@ async fn execute_remote_pipeline(
                         reason: format!("coordinator advised TryLocal: {reason}"),
                         retry_without_tree_bundles: false,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
                 Some(execute_event::Event::UnavailableReason(reason)) => {
@@ -3817,6 +3949,7 @@ async fn execute_remote_pipeline(
                         reason: format!("coordinator unavailable: {reason}"),
                         retry_without_tree_bundles,
                         missing_native_libs: Vec::new(),
+                        stats,
                     };
                 }
                 Some(execute_event::Event::LinkFallback(fb)) => {
@@ -3825,6 +3958,7 @@ async fn execute_remote_pipeline(
                         reason: format!("remote link fallback: {}", fb.reason),
                         retry_without_tree_bundles: false,
                         missing_native_libs: fb.missing_native_libs,
+                        stats,
                     };
                 }
                 None => {}
@@ -3834,7 +3968,8 @@ async fn execute_remote_pipeline(
         if let Some(ref missing_digests) = retry_missing
             && attempt == 0
         {
-            if let Err(err) = upload_missing_blobs_from_paths(
+            let upload_started = Instant::now();
+            let upload_res = upload_missing_blobs_from_paths(
                 state,
                 coordinator_url,
                 channel_gen,
@@ -3844,15 +3979,22 @@ async fn execute_remote_pipeline(
                 missing_digests,
                 &session_id,
             )
-            .await
-            {
-                match err {
+            .await;
+            stats.upload_ms = stats
+                .upload_ms
+                .saturating_add(upload_started.elapsed().as_millis() as u64);
+            match upload_res {
+                Ok(uploaded) => {
+                    stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(uploaded);
+                }
+                Err(err) => match err {
                     UploadError::Transport(status) => {
                         state.evict_channel(coordinator_url, channel_gen).await;
                         return RemotePipelineOutcome::Fallback {
                             reason: format!("retry UploadBlob failed: {status}"),
                             retry_without_tree_bundles: false,
                             missing_native_libs: Vec::new(),
+                            stats,
                         };
                     }
                     UploadError::Other(reason) => {
@@ -3860,9 +4002,10 @@ async fn execute_remote_pipeline(
                             reason,
                             retry_without_tree_bundles: false,
                             missing_native_libs: Vec::new(),
+                            stats,
                         };
                     }
-                }
+                },
             }
             state.mark_remote_digests_known(coordinator_url, missing_digests.iter().cloned());
             if !req.inline_inputs.is_empty() {
@@ -3880,6 +4023,7 @@ async fn execute_remote_pipeline(
             reason: "Execute stream ended without completion".to_string(),
             retry_without_tree_bundles: false,
             missing_native_libs: Vec::new(),
+            stats,
         };
     }
 
@@ -3887,6 +4031,7 @@ async fn execute_remote_pipeline(
         reason: "Execute failed after retry".to_string(),
         retry_without_tree_bundles: false,
         missing_native_libs: Vec::new(),
+        stats,
     }
 }
 
@@ -4022,7 +4167,21 @@ async fn run_execute_shards_uds(
         })
         .collect();
 
+    let mut stats = RemoteTraceStats {
+        was_sharded: true,
+        ..Default::default()
+    };
+
     for attempt in 0..2 {
+        let inline_bytes: u64 = exec_req
+            .inline_inputs
+            .iter()
+            .map(|b| b.data.len() as u64)
+            .sum();
+        stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(inline_bytes);
+        let exec_submit_started = Instant::now();
+        let mut accepted_at: Option<Instant> = None;
+
         let shard_req = ExecuteShardsRequest {
             base_request: Some(exec_req.clone()),
             exclude_worker_id: exclude_worker_id.clone(),
@@ -4096,6 +4255,12 @@ async fn run_execute_shards_uds(
                     break;
                 }
                 Some(execute_shards_event::Event::ShardsAccepted(acc)) => {
+                    if accepted_at.is_none() {
+                        stats.queue_wait_ms = stats
+                            .queue_wait_ms
+                            .saturating_add(exec_submit_started.elapsed().as_millis() as u64);
+                        accepted_at = Some(Instant::now());
+                    }
                     if !inline_inputs_marked && !exec_req.inline_inputs.is_empty() {
                         state.mark_remote_digests_known(
                             coordinator_url,
@@ -4147,7 +4312,8 @@ async fn run_execute_shards_uds(
                         }
                     }
 
-                    let blobs = match download_action_outputs(
+                    let dl_started = Instant::now();
+                    let dl_res = download_action_outputs(
                         &cas_client,
                         &ActionResult {
                             exit_code: 0,
@@ -4159,9 +4325,12 @@ async fn run_execute_shards_uds(
                         preloaded,
                         false,
                     )
-                    .await
-                    {
-                        Ok(b) => b,
+                    .await;
+                    stats.download_ms = stats
+                        .download_ms
+                        .saturating_add(dl_started.elapsed().as_millis() as u64);
+                    let blobs = match dl_res {
+                        Ok((b, _bwob_avoided)) => b,
                         Err(OutputDownloadError::NotFound(digest)) => {
                             state.forget_remote_digests(
                                 coordinator_url,
@@ -4196,8 +4365,11 @@ async fn run_execute_shards_uds(
                         }
                     };
 
+                    let shard_bytes: u64 = blobs.values().map(|v| v.len() as u64).sum();
+                    stats.bytes_downloaded = stats.bytes_downloaded.saturating_add(shard_bytes);
                     let blob_count = u32::try_from(blobs.len())
                         .context("shard output blob count exceeds u32::MAX")?;
+                    stats.output_files = stats.output_files.saturating_add(blob_count);
                     let prost_bytes = obj_ev.encode_to_vec();
                     write_json_frame(
                         write_half,
@@ -4236,7 +4408,8 @@ async fn run_execute_shards_uds(
         if let Some(ref missing_digests) = retry_missing
             && attempt == 0
         {
-            if let Err(err) = upload_missing_blobs_from_paths(
+            let upload_started = Instant::now();
+            let upload_res = upload_missing_blobs_from_paths(
                 state,
                 coordinator_url,
                 channel_gen,
@@ -4246,17 +4419,25 @@ async fn run_execute_shards_uds(
                 missing_digests,
                 &session_id,
             )
-            .await
-            {
-                let reason = match err {
-                    UploadError::Transport(status) => {
-                        state.evict_channel(coordinator_url, channel_gen).await;
-                        format!("ExecuteShards retry UploadBlob failed: {status}")
-                    }
-                    UploadError::Other(msg) => msg,
-                };
-                send_shards_unavailable(write_half, reason, false).await?;
-                return Ok(());
+            .await;
+            stats.upload_ms = stats
+                .upload_ms
+                .saturating_add(upload_started.elapsed().as_millis() as u64);
+            match upload_res {
+                Ok(uploaded) => {
+                    stats.bytes_uploaded = stats.bytes_uploaded.saturating_add(uploaded);
+                }
+                Err(err) => {
+                    let reason = match err {
+                        UploadError::Transport(status) => {
+                            state.evict_channel(coordinator_url, channel_gen).await;
+                            format!("ExecuteShards retry UploadBlob failed: {status}")
+                        }
+                        UploadError::Other(msg) => msg,
+                    };
+                    send_shards_unavailable(write_half, reason, false).await?;
+                    return Ok(());
+                }
             }
             state.mark_remote_digests_known(coordinator_url, missing_digests.iter().cloned());
             if !exec_req.inline_inputs.is_empty() {
@@ -4280,7 +4461,10 @@ async fn run_execute_shards_uds(
             return Ok(());
         }
 
-        write_json_frame(write_half, &DaemonResponse::ExecuteShardsDone).await?;
+        if let Some(t) = accepted_at {
+            stats.remote_exec_ms = (t.elapsed().as_millis() as u64).saturating_sub(stats.download_ms);
+        }
+        write_json_frame(write_half, &DaemonResponse::ExecuteShardsDone { stats }).await?;
         return Ok(());
     }
 
@@ -4361,9 +4545,9 @@ async fn upload_missing_blobs_from_paths(
     tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
     missing_digests: &[String],
     session_id: &str,
-) -> Result<(), UploadError> {
+) -> Result<u64, UploadError> {
     if missing_digests.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     let mut seen = HashSet::with_capacity(missing_digests.len());
@@ -4459,6 +4643,7 @@ async fn upload_missing_blobs_from_paths(
     }
 
     if !owned.is_empty() {
+        let uploaded_bytes = Arc::new(AtomicU64::new(0));
         let mut all_receivers: Vec<(String, UploadOutcomeRx)> =
             Vec::with_capacity(waiters.len() + owned.len());
         all_receivers.extend(waiters);
@@ -4487,6 +4672,7 @@ async fn upload_missing_blobs_from_paths(
             let upload_sem = Arc::clone(&state.upload_sem);
             let tree_cache = Arc::clone(&state.tree_cache);
             let batch_cas_unsupported = Arc::clone(&state.batch_cas_unsupported);
+            let uploaded_bytes = Arc::clone(&uploaded_bytes);
             let coord_url = coordinator_url.to_string();
             let sid = session_id.to_string();
             let mut client = cas_client.clone();
@@ -4513,9 +4699,10 @@ async fn upload_missing_blobs_from_paths(
                     for (digest, source) in prep_inputs {
                         let res = resolve_input_bytes_blocking(&digest, &source, &tree_cache)
                             .and_then(|bytes| {
-                                encode_blob_chunks(&digest, &bytes).map_err(|e| {
-                                    format!("failed to encode chunks for {digest}: {e}")
-                                })
+                                let byte_len = bytes.len() as u64;
+                                encode_blob_chunks(&digest, &bytes)
+                                    .map(|chunks| (chunks, byte_len))
+                                    .map_err(|e| format!("failed to encode chunks for {digest}: {e}"))
                             });
                         out.push(res);
                     }
@@ -4535,17 +4722,17 @@ async fn upload_missing_blobs_from_paths(
                     }
                 };
 
-                let mut valid_blobs: Vec<(String, Vec<BlobChunk>, InFlightUploadGuard)> =
+                let mut valid_blobs: Vec<(String, Vec<BlobChunk>, u64, InFlightUploadGuard)> =
                     Vec::with_capacity(guards.len());
                 for ((digest, guard), res) in guards.into_iter().zip(encoded_vec) {
                     match res {
-                        Ok(mut chunks) => {
+                        Ok((mut chunks, byte_len)) => {
                             if !sid.is_empty()
                                 && let Some(first) = chunks.first_mut()
                             {
                                 first.session_id = sid.clone();
                             }
-                            valid_blobs.push((digest, chunks, guard));
+                            valid_blobs.push((digest, chunks, byte_len, guard));
                         }
                         Err(msg) => guard.complete(Err(UploadOutcome::Other(msg))),
                     }
@@ -4565,14 +4752,19 @@ async fn upload_missing_blobs_from_paths(
                 if use_batch {
                     let all_chunks: Vec<BlobChunk> = valid_blobs
                         .iter()
-                        .flat_map(|(_, chunks, _)| chunks.iter().cloned())
+                        .flat_map(|(_, chunks, _, _)| chunks.iter().cloned())
                         .collect();
                     match client
                         .batch_upload_blobs(tokio_stream::iter(all_chunks))
                         .await
                     {
                         Ok(_) => {
-                            for (_, _, guard) in valid_blobs {
+                            let batch_bytes: u64 = valid_blobs
+                                .iter()
+                                .map(|(_, _, byte_len, _)| *byte_len)
+                                .fold(0u64, |acc, n| acc.saturating_add(n));
+                            uploaded_bytes.fetch_add(batch_bytes, Ordering::Release);
+                            for (_, _, _, guard) in valid_blobs {
                                 guard.complete(Ok(()));
                             }
                             return;
@@ -4589,7 +4781,7 @@ async fn upload_missing_blobs_from_paths(
                             } else {
                                 UploadOutcome::Other(format!("BatchUploadBlobs failed: {status}"))
                             };
-                            for (_, _, guard) in valid_blobs {
+                            for (_, _, _, guard) in valid_blobs {
                                 guard.complete(Err(outcome.clone()));
                             }
                             return;
@@ -4597,9 +4789,12 @@ async fn upload_missing_blobs_from_paths(
                     }
                 }
 
-                for (digest, chunks, guard) in valid_blobs {
+                for (digest, chunks, byte_len, guard) in valid_blobs {
                     let outcome = match client.upload_blob(tokio_stream::iter(chunks)).await {
-                        Ok(_) => Ok(()),
+                        Ok(_) => {
+                            uploaded_bytes.fetch_add(byte_len, Ordering::Release);
+                            Ok(())
+                        }
                         Err(status) => {
                             if is_transport_status(&status) {
                                 Err(UploadOutcome::Transport(status.to_string()))
@@ -4618,13 +4813,13 @@ async fn upload_missing_blobs_from_paths(
         for (digest, rx) in all_receivers {
             wait_upload_rx(&digest, rx).await?;
         }
-        return Ok(());
+        return Ok(uploaded_bytes.load(Ordering::Acquire));
     }
 
     for (digest, rx) in waiters {
         wait_upload_rx(&digest, rx).await?;
     }
-    Ok(())
+    Ok(0)
 }
 
 async fn download_action_outputs(
@@ -4632,11 +4827,16 @@ async fn download_action_outputs(
     result: &ActionResult,
     mut preloaded: HashMap<String, Vec<u8>>,
     omit_stub_eligible: bool,
-) -> Result<HashMap<String, Vec<u8>>, OutputDownloadError> {
+) -> Result<(HashMap<String, Vec<u8>>, u64), OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
+    let mut skipped_digests: HashSet<&str> = HashSet::new();
+    let mut bwob_bytes_avoided: u64 = 0;
     for output in &result.outputs {
         if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+            if skipped_digests.insert(output.digest.as_str()) {
+                bwob_bytes_avoided = bwob_bytes_avoided.saturating_add(output.size_bytes);
+            }
             continue;
         }
         if let Some(&existing_size) = expected_sizes.get(&output.digest) {
@@ -4694,7 +4894,7 @@ async fn download_action_outputs(
         })??;
         output_blobs.insert(d, data);
     }
-    Ok(output_blobs)
+    Ok((output_blobs, bwob_bytes_avoided))
 }
 
 async fn download_verified_blob(
@@ -5244,7 +5444,7 @@ impl ClientShardsStream {
             DaemonResponse::ExecuteShardsMissingStubs { missing_stubs } => {
                 Ok(ClientShardsEvent::MissingStubs { missing_stubs })
             }
-            DaemonResponse::ExecuteShardsDone => Ok(ClientShardsEvent::Done),
+            DaemonResponse::ExecuteShardsDone { stats } => Ok(ClientShardsEvent::Done { stats }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response for ExecuteShards: {other:?}"),
         }
@@ -5669,6 +5869,8 @@ impl DaemonClient {
                         result,
                         output_blob_count,
                         from_action_cache,
+                        was_sharded,
+                        stats,
                     } => {
                         let action_result = ActionResult::decode(result.prost_bytes.as_slice())
                             .context("failed to decode ActionResult from daemon")?;
@@ -5681,21 +5883,31 @@ impl DaemonClient {
                             result: action_result,
                             output_blobs,
                             from_action_cache,
+                            was_sharded,
+                            stats,
                         });
                     }
                     RemoteDaemonOutcomeWire::Fallback {
                         reason,
                         retry_without_tree_bundles,
                         missing_native_libs,
+                        stats,
                     } => {
                         return Ok(RemoteDaemonOutcome::Fallback {
                             reason,
                             retry_without_tree_bundles,
                             missing_native_libs,
+                            stats,
                         });
                     }
-                    RemoteDaemonOutcomeWire::MissingStubs { missing_stubs } => {
-                        return Ok(RemoteDaemonOutcome::MissingStubs { missing_stubs });
+                    RemoteDaemonOutcomeWire::MissingStubs {
+                        missing_stubs,
+                        stats,
+                    } => {
+                        return Ok(RemoteDaemonOutcome::MissingStubs {
+                            missing_stubs,
+                            stats,
+                        });
                     }
                 },
                 DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
@@ -6610,15 +6822,17 @@ esac
             outputs: outputs.clone(),
             linked_glibc: None,
         };
-        let downloaded = download_action_outputs(&cas_client, &result, HashMap::new(), false)
-            .await
-            .map_err(|e| match e {
-                OutputDownloadError::NotFound(d) => anyhow::anyhow!("not found: {d}"),
-                OutputDownloadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
-                OutputDownloadError::Other(err) => err,
-            })
-            .unwrap();
+        let (downloaded, bwob_avoided) =
+            download_action_outputs(&cas_client, &result, HashMap::new(), false)
+                .await
+                .map_err(|e| match e {
+                    OutputDownloadError::NotFound(d) => anyhow::anyhow!("not found: {d}"),
+                    OutputDownloadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+                    OutputDownloadError::Other(err) => err,
+                })
+                .unwrap();
         assert_eq!(downloaded, expected);
+        assert_eq!(bwob_avoided, 0);
 
         // Duplicate digest size mismatch fails fast with OutputDownloadError::Other.
         let mut bad_size_outputs = outputs.clone();
@@ -7182,7 +7396,7 @@ esac
                 }
             }
             RemotePipelineOutcome::Fallback { reason, .. } => panic!("run 1 fallback: {reason}"),
-            RemotePipelineOutcome::MissingStubs { missing_stubs } => {
+            RemotePipelineOutcome::MissingStubs { missing_stubs, .. } => {
                 panic!("run 1 missing stubs: {missing_stubs:?}")
             }
         }
@@ -7213,7 +7427,7 @@ esac
         match out2 {
             RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
             RemotePipelineOutcome::Fallback { reason, .. } => panic!("run 2 fallback: {reason}"),
-            RemotePipelineOutcome::MissingStubs { missing_stubs } => {
+            RemotePipelineOutcome::MissingStubs { missing_stubs, .. } => {
                 panic!("run 2 missing stubs: {missing_stubs:?}")
             }
         }
@@ -7253,7 +7467,7 @@ esac
         match out3 {
             RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
             RemotePipelineOutcome::Fallback { reason, .. } => panic!("run 3 fallback: {reason}"),
-            RemotePipelineOutcome::MissingStubs { missing_stubs } => {
+            RemotePipelineOutcome::MissingStubs { missing_stubs, .. } => {
                 panic!("run 3 missing stubs: {missing_stubs:?}")
             }
         }
@@ -9330,7 +9544,7 @@ esac
         match outcome {
             RemotePipelineOutcome::Completed { result, .. } => assert_eq!(result.exit_code, 0),
             RemotePipelineOutcome::Fallback { reason, .. } => panic!("unexpected fallback: {reason}"),
-            RemotePipelineOutcome::MissingStubs { missing_stubs } => {
+            RemotePipelineOutcome::MissingStubs { missing_stubs, .. } => {
                 panic!("unexpected missing stubs: {missing_stubs:?}")
             }
         }
@@ -9814,7 +10028,7 @@ esac
             .await
             .unwrap();
         match outcome_b {
-            RemoteDaemonOutcome::MissingStubs { missing_stubs } => {
+            RemoteDaemonOutcome::MissingStubs { missing_stubs, .. } => {
                 assert_eq!(missing_stubs, vec![(stub_digest, stub_path)]);
             }
             other => panic!("expected MissingStubs, got {other:?}"),
@@ -12875,6 +13089,7 @@ esac
                 reason: "missing native lib".to_string(),
                 retry_without_tree_bundles: false,
                 missing_native_libs: vec!["ssl".to_string(), ":libcrypto.so.3".to_string()],
+                stats: RemoteTraceStats::default(),
             },
         };
         let json = serde_json::to_vec(&wire).unwrap();
@@ -12886,6 +13101,7 @@ esac
                         reason,
                         retry_without_tree_bundles,
                         missing_native_libs,
+                        ..
                     },
             } => {
                 assert_eq!(reason, "missing native lib");
@@ -12905,6 +13121,7 @@ esac
                         reason,
                         retry_without_tree_bundles,
                         missing_native_libs,
+                        ..
                     },
             } => {
                 assert_eq!(reason, "legacy");
@@ -13064,6 +13281,7 @@ esac
                 reason,
                 retry_without_tree_bundles,
                 missing_native_libs,
+                ..
             } => {
                 assert!(reason.contains("cannot find -lextreact"));
                 assert!(!retry_without_tree_bundles);
@@ -13498,6 +13716,484 @@ esac
                 .unwrap()
                 .contains_key(&coord_url)
         );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn remote_daemon_outcome_wire_legacy_json_defaults_stats() {
+        let completed_legacy = br#"{"ExecuteRemoteResult":{"outcome":{"Completed":{"result":{"prost_bytes":[]},"output_blob_count":0,"from_action_cache":true}}}}"#;
+        match serde_json::from_slice::<DaemonResponse>(completed_legacy).unwrap() {
+            DaemonResponse::ExecuteRemoteResult {
+                outcome:
+                    RemoteDaemonOutcomeWire::Completed {
+                        output_blob_count,
+                        from_action_cache,
+                        was_sharded,
+                        stats,
+                        ..
+                    },
+            } => {
+                assert_eq!(output_blob_count, 0);
+                assert!(from_action_cache);
+                assert!(!was_sharded);
+                assert_eq!(stats, RemoteTraceStats::default());
+            }
+            other => panic!("unexpected completed legacy response: {other:?}"),
+        }
+
+        let fallback_legacy = br#"{"ExecuteRemoteResult":{"outcome":{"Fallback":{"reason":"old","retry_without_tree_bundles":false}}}}"#;
+        match serde_json::from_slice::<DaemonResponse>(fallback_legacy).unwrap() {
+            DaemonResponse::ExecuteRemoteResult {
+                outcome:
+                    RemoteDaemonOutcomeWire::Fallback {
+                        reason,
+                        stats,
+                        ..
+                    },
+            } => {
+                assert_eq!(reason, "old");
+                assert_eq!(stats, RemoteTraceStats::default());
+            }
+            other => panic!("unexpected fallback legacy response: {other:?}"),
+        }
+
+        let stubs_legacy = br#"{"ExecuteRemoteResult":{"outcome":{"MissingStubs":{"missing_stubs":[["abc","/tmp/liba.rlib"]]}}}}"#;
+        match serde_json::from_slice::<DaemonResponse>(stubs_legacy).unwrap() {
+            DaemonResponse::ExecuteRemoteResult {
+                outcome:
+                    RemoteDaemonOutcomeWire::MissingStubs {
+                        missing_stubs,
+                        stats,
+                    },
+            } => {
+                assert_eq!(missing_stubs.len(), 1);
+                assert_eq!(stats, RemoteTraceStats::default());
+            }
+            other => panic!("unexpected missing_stubs legacy response: {other:?}"),
+        }
+
+        let shards_done_empty_stats = br#"{"ExecuteShardsDone":{}}"#;
+        match serde_json::from_slice::<DaemonResponse>(shards_done_empty_stats).unwrap() {
+            DaemonResponse::ExecuteShardsDone { stats } => {
+                assert_eq!(stats, RemoteTraceStats::default());
+            }
+            other => panic!("unexpected ExecuteShardsDone response: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_remote_pipeline_populates_trace_stats_on_miss_hit_and_bwob() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            ExecuteEvent, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsResponse,
+            GetActionResultResponse, InputFile, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::server::TcpIncoming;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        // Large enough (> MAX_INLINE_INPUT_FILE_BYTES) to exercise FindMissingBlobs + UploadBlob.
+        let src_bytes = vec![b'a'; MAX_INLINE_INPUT_FILE_BYTES + 64];
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+        let src_path = dir.path().join("lib.rs");
+        std::fs::write(&src_path, &src_bytes).unwrap();
+
+        let dep_bytes = b"libfoo.d: src/lib.rs\n".to_vec();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+        cas_blobs
+            .lock()
+            .unwrap()
+            .insert(dep_digest.clone(), dep_bytes.clone());
+
+        let rlib_bytes = vec![b'r'; 2048];
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let rmeta_bytes = vec![b'm'; 512];
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+
+        let action_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "out/libfoo.d".to_string(),
+                    digest: dep_digest.clone(),
+                    size_bytes: dep_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "out/libfoo.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "out/libfoo.rmeta".to_string(),
+                    digest: rmeta_digest.clone(),
+                    size_bytes: rmeta_bytes.len() as u64,
+                    is_executable: false,
+                },
+                // Duplicate skipped digest must not be double-counted in bwob_bytes_avoided.
+                OutputFile {
+                    rel_path: "out/libfoo_dup.rmeta".to_string(),
+                    digest: rmeta_digest.clone(),
+                    size_bytes: rmeta_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+        };
+
+        struct TraceMockCas {
+            blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for TraceMockCas {
+            async fn find_missing_blobs(
+                &self,
+                request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                let req = request.into_inner();
+                let map = self.blobs.lock().unwrap();
+                let missing = req
+                    .digests
+                    .into_iter()
+                    .filter(|d| !map.contains_key(d))
+                    .collect();
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: missing,
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                    }
+                    let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    bytes.extend_from_slice(&raw);
+                }
+                let committed = bytes.len() as u64;
+                self.blobs.lock().unwrap().insert(digest.clone(), bytes);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: committed,
+                }))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("use upload_blob"))
+            }
+
+            type DownloadBlobStream = ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let req = request.into_inner();
+                let data = self
+                    .blobs
+                    .lock()
+                    .unwrap()
+                    .get(&req.digest)
+                    .cloned()
+                    .ok_or_else(|| tonic::Status::not_found(req.digest.clone()))?;
+                let chunks = encode_blob_chunks(&req.digest, &data)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        let _ = tx.send(Ok(chunk)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            type BatchDownloadBlobsStream =
+                ReceiverStream<Result<BatchDownloadBlobEvent, tonic::Status>>;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum MockExecMode {
+            Miss,
+            GarHit,
+            ExecuteStreamAcHit,
+        }
+
+        struct TraceMockExec {
+            mode: Arc<std::sync::Mutex<MockExecMode>>,
+            result: ActionResult,
+        }
+
+        #[tonic::async_trait]
+        impl ExecutionService for TraceMockExec {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Ok(tonic::Response::new(ClusterStatus::default()))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<GetActionResultResponse>, tonic::Status> {
+                let mode = *self.mode.lock().unwrap();
+                match mode {
+                    MockExecMode::GarHit => Ok(tonic::Response::new(GetActionResultResponse {
+                        hit: true,
+                        result: Some(self.result.clone()),
+                        inline_blobs: Vec::new(),
+                    })),
+                    MockExecMode::Miss | MockExecMode::ExecuteStreamAcHit => {
+                        Ok(tonic::Response::new(GetActionResultResponse {
+                            hit: false,
+                            result: None,
+                            inline_blobs: Vec::new(),
+                        }))
+                    }
+                }
+            }
+
+            type ExecuteStream = ReceiverStream<Result<ExecuteEvent, tonic::Status>>;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                let mode = *self.mode.lock().unwrap();
+                let res = self.result.clone();
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    match mode {
+                        MockExecMode::Miss => {
+                            let _ = tx
+                                .send(Ok(ExecuteEvent {
+                                    event: Some(execute_event::Event::AcceptedJobId(
+                                        "job-1".to_string(),
+                                    )),
+                                    inline_blobs: Vec::new(),
+                                    slow_spillover: false,
+                                    remote_duration_ms: 0,
+                                    is_sharded: false,
+                                    was_sharded: false,
+                                    executed_speed_score: 0.0,
+                                }))
+                                .await;
+                            let _ = tx
+                                .send(Ok(ExecuteEvent {
+                                    event: Some(execute_event::Event::Completed(res)),
+                                    inline_blobs: Vec::new(),
+                                    slow_spillover: false,
+                                    remote_duration_ms: 42,
+                                    is_sharded: false,
+                                    was_sharded: false,
+                                    executed_speed_score: 1.0,
+                                }))
+                                .await;
+                        }
+                        MockExecMode::ExecuteStreamAcHit => {
+                            let _ = tx
+                                .send(Ok(ExecuteEvent {
+                                    event: Some(execute_event::Event::Completed(res)),
+                                    inline_blobs: Vec::new(),
+                                    slow_spillover: false,
+                                    remote_duration_ms: 0,
+                                    is_sharded: false,
+                                    was_sharded: false,
+                                    executed_speed_score: 0.0,
+                                }))
+                                .await;
+                        }
+                        MockExecMode::GarHit => panic!("execute should not be called on GAR hit"),
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            type ExecuteShardsStream = ReceiverStream<Result<ExecuteShardsEvent, tonic::Status>>;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let mode = Arc::new(std::sync::Mutex::new(MockExecMode::Miss));
+        let mock_cas = TraceMockCas {
+            blobs: Arc::clone(&cas_blobs),
+        };
+        let mock_exec = TraceMockExec {
+            mode: Arc::clone(&mode),
+            result: action_result.clone(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .add_service(ExecutionServiceServer::new(mock_exec))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let state = make_daemon_state_for_test(dir.path());
+        let mut req = make_client_test_request("1.88.0", false);
+        req.omit_output_blobs = true;
+        req.input_manifest = vec![InputFile {
+            canonical_path: "src/lib.rs".to_string(),
+            kind: InputKind::Regular as i32,
+            is_executable: false,
+            digest: src_digest.clone(),
+            symlink_target: String::new(),
+        }];
+        let mut input_paths = HashMap::new();
+        input_paths.insert(src_digest, src_path);
+        let empty_specs = HashMap::new();
+        let empty_stubs = HashMap::new();
+        let action_key = compute_action_key(&req);
+        let expected_bwob_avoided = (rlib_bytes.len() + rmeta_bytes.len()) as u64;
+
+        // 1. Remote miss with non-inline upload + BwoB skipped outputs.
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req.clone(),
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed {
+                from_action_cache,
+                stats,
+                ..
+            } => {
+                assert!(!from_action_cache);
+                assert!(!stats.from_action_cache);
+                assert_eq!(stats.bytes_uploaded, src_bytes.len() as u64);
+                assert_eq!(stats.bytes_downloaded, dep_bytes.len() as u64);
+                assert_eq!(stats.bwob_bytes_avoided, expected_bwob_avoided);
+                assert_eq!(stats.output_files, 4);
+                assert_eq!(stats.remote_exec_ms, 42);
+                assert!(!stats.was_sharded);
+            }
+            other => panic!("expected Completed on miss, got {other:?}"),
+        }
+
+        // 2. GetActionResult cache hit with BwoB skipped outputs (fresh daemon state so
+        //    the large input is not skipped as known and Step 2 GetActionResult runs).
+        *mode.lock().unwrap() = MockExecMode::GarHit;
+        let state_gar = make_daemon_state_for_test(dir.path());
+        match execute_remote_pipeline(
+            &state_gar,
+            &coord_url,
+            req.clone(),
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed {
+                from_action_cache,
+                stats,
+                ..
+            } => {
+                assert!(from_action_cache);
+                assert!(stats.from_action_cache);
+                assert_eq!(stats.bytes_uploaded, 0);
+                assert_eq!(stats.bytes_downloaded, dep_bytes.len() as u64);
+                assert_eq!(stats.bwob_bytes_avoided, expected_bwob_avoided);
+                assert_eq!(stats.output_files, 4);
+                assert_eq!(stats.remote_exec_ms, 0);
+            }
+            other => panic!("expected Completed on GAR hit, got {other:?}"),
+        }
+
+        // 3. Execute-stream action cache hit (no AcceptedJobId, remote_duration_ms == 0).
+        *mode.lock().unwrap() = MockExecMode::ExecuteStreamAcHit;
+        match execute_remote_pipeline(
+            &state,
+            &coord_url,
+            req,
+            &action_key,
+            &input_paths,
+            &empty_specs,
+            &empty_stubs,
+            None,
+            None,
+        )
+        .await
+        {
+            RemotePipelineOutcome::Completed {
+                from_action_cache,
+                stats,
+                ..
+            } => {
+                assert!(from_action_cache);
+                assert!(stats.from_action_cache);
+                assert_eq!(stats.bytes_uploaded, 0);
+                assert_eq!(stats.bytes_downloaded, dep_bytes.len() as u64);
+                assert_eq!(stats.bwob_bytes_avoided, expected_bwob_avoided);
+                assert_eq!(stats.remote_exec_ms, 0);
+            }
+            other => panic!("expected Completed on Execute-stream AC hit, got {other:?}"),
+        }
 
         server_task.abort();
     }
