@@ -34,6 +34,8 @@ pub struct ClientConfig {
     pub bwob_local_overflow: bool,
     pub bwob_max_local_hydrate_bytes: u64,
     pub bwob_max_external_static_bytes: u64,
+    pub out_dir_hygiene: bool,
+    pub deterministic_build_scripts: bool,
 }
 
 impl Default for ClientConfig {
@@ -56,6 +58,8 @@ impl Default for ClientConfig {
             bwob_local_overflow: true,
             bwob_max_local_hydrate_bytes: 4 * 1024 * 1024,
             bwob_max_external_static_bytes: DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES,
+            out_dir_hygiene: true,
+            deterministic_build_scripts: true,
         }
     }
 }
@@ -306,7 +310,25 @@ impl Config {
         if let Some(sock) = env("MANY_RUSTS_DAEMON_SOCKET").filter(|s| !s.is_empty()) {
             config.client.daemon_socket = Some(PathBuf::from(sock));
         }
+        if let Some(val) = env("MANY_RUSTS_MAX_SOURCE_BYTES") {
+            config.client.max_source_bytes =
+                parse_env_int("MANY_RUSTS_MAX_SOURCE_BYTES", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_OUT_DIR_HYGIENE") {
+            config.client.out_dir_hygiene =
+                parse_env_bool("MANY_RUSTS_OUT_DIR_HYGIENE", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS") {
+            config.client.deterministic_build_scripts =
+                parse_env_bool("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS", &val)?;
+        }
 
+        anyhow::ensure!(
+            config.client.max_source_bytes <= crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+            "client.max_source_bytes ({}) exceeds tree-bundle worker extraction limit ({})",
+            config.client.max_source_bytes,
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES
+        );
         anyhow::ensure!(
             (2..=8).contains(&config.coordinator.cgu_max_shards),
             "coordinator.cgu_max_shards must be in 2..=8, got {}",
@@ -1183,6 +1205,154 @@ session_lease_max_fraction = 0.25
                 })
                 .is_err(),
                 "expected error for MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_m7a_out_dir_hygiene_and_deterministic_build_scripts_defaults_toml_and_env() {
+        let cfg = Config::default();
+        assert!(cfg.client.out_dir_hygiene);
+        assert!(cfg.client.deterministic_build_scripts);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            tmp,
+            r#"
+[client]
+out_dir_hygiene = false
+deterministic_build_scripts = false
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(!toml_cfg.client.out_dir_hygiene);
+        assert!(!toml_cfg.client.deterministic_build_scripts);
+
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_OUT_DIR_HYGIENE", "1");
+        vars.insert("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS", "true");
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(env_cfg.client.out_dir_hygiene);
+        assert!(env_cfg.client.deterministic_build_scripts);
+
+        // Empty string parses as false via parse_env_bool.
+        let empty_cfg = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_OUT_DIR_HYGIENE" => Some(String::new()),
+            "MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!empty_cfg.client.out_dir_hygiene);
+        assert!(!empty_cfg.client.deterministic_build_scripts);
+
+        // Invalid bool values return Err.
+        for key in [
+            "MANY_RUSTS_OUT_DIR_HYGIENE",
+            "MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS",
+        ] {
+            for bad in ["maybe", "2"] {
+                assert!(
+                    Config::load_with_env(None, &|k| {
+                        if k == key {
+                            Some(bad.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .is_err(),
+                    "expected error for {key}={bad:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn config_max_source_bytes_env_override_and_extract_limit_validation() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.client.max_source_bytes, 64 * 1024 * 1024);
+
+        // Env overrides default (64 MiB).
+        let env_over_default = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("134217728".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_over_default.client.max_source_bytes, 134_217_728);
+
+        // Env overrides TOML value.
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp, "[client]\nmax_source_bytes = 1048576\n").unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.client.max_source_bytes, 1_048_576);
+
+        let env_over_toml = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("2097152".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_over_toml.client.max_source_bytes, 2_097_152);
+
+        // 0 is allowed if explicitly configured.
+        let zero_cfg = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(zero_cfg.client.max_source_bytes, 0);
+
+        // Exact boundary 268435456 (256 MiB = MAX_TREE_BUNDLE_EXTRACT_BYTES) succeeds via TOML and env.
+        assert_eq!(
+            crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES,
+            268_435_456
+        );
+        let mut tmp_limit = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp_limit, "[client]\nmax_source_bytes = 268435456\n").unwrap();
+        let toml_at_limit = Config::load_with_env(Some(tmp_limit.path()), &|_| None).unwrap();
+        assert_eq!(toml_at_limit.client.max_source_bytes, 268_435_456);
+
+        let env_at_limit = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("268435456".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_at_limit.client.max_source_bytes, 268_435_456);
+
+        // 268435457 (MAX_TREE_BUNDLE_EXTRACT_BYTES + 1) fails via both TOML and env.
+        let mut tmp_over = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp_over, "[client]\nmax_source_bytes = 268435457\n").unwrap();
+        let toml_over_err = Config::load_with_env(Some(tmp_over.path()), &|_| None).unwrap_err();
+        assert!(
+            toml_over_err
+                .to_string()
+                .contains("exceeds tree-bundle worker extraction limit"),
+            "unexpected error: {toml_over_err:#}"
+        );
+
+        let env_over_err = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("268435457".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            env_over_err
+                .to_string()
+                .contains("exceeds tree-bundle worker extraction limit"),
+            "unexpected error: {env_over_err:#}"
+        );
+
+        // Invalid integers fail via env.
+        for bad in ["abc", "-1", ""] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_MAX_SOURCE_BYTES" => Some(bad.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected error for MANY_RUSTS_MAX_SOURCE_BYTES={bad:?}"
             );
         }
     }
