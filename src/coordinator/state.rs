@@ -14,12 +14,17 @@ use crate::action_key::{request_has_tree_bundles, request_needs_glibc, request_r
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig};
 use crate::coordinator::crates_io::CratesIoFetcher;
+use crate::direct_fetch::{
+    DIRECT_FETCH_TOKEN_TTL_SECS, DirectFetchSecret, current_unix_secs, generate_session_secret,
+    mint_direct_fetch_token, validate_direct_cas_url,
+};
 use crate::proto::{
     ActionResult, BitcodeCguDone, BitcodeCguEmit, BlobChunk, CancelJob, ClusterStatus,
-    CoordinatorToWorker, ExecuteRequest, GlibcVersion, InlineBlob, JobPipelinedMetadata,
-    ShardCompileError, ShardCompleted, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
-    WorkerSummary, coordinator_to_worker,
+    CoordinatorToWorker, DirectBlobHint, ExecuteRequest, GlibcVersion, InlineBlob,
+    JobPipelinedMetadata, OutputFile, ShardCompileError, ShardCompleted, ToolchainInfo,
+    WorkerHeartbeat, WorkerRegister, WorkerSummary, coordinator_to_worker,
 };
+use crate::stub::is_stub_eligible_output;
 
 const AUTO_INSTALL_COOLDOWN: Duration = Duration::from_secs(300);
 const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
@@ -315,6 +320,7 @@ pub enum JobEvent {
 pub struct AssignedJob {
     pub job_id: String,
     pub worker_id: String,
+    pub session_id: u64,
     pub speed_score: f64,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
@@ -333,6 +339,7 @@ pub struct AssignedShard {
     pub shard_index: u32,
     pub job_id: String,
     pub worker_id: String,
+    pub session_id: u64,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
 }
@@ -375,6 +382,8 @@ struct WorkerSessionEntry {
     auto_install_toolchains: bool,
     supports_tree_bundles: bool,
     supports_native_linking: bool,
+    cas_advertise_url: Option<String>,
+    direct_fetch_hmac_secret: Option<DirectFetchSecret>,
     last_heartbeat: Instant,
     tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -618,7 +627,7 @@ impl CoordinatorState {
         reg: WorkerRegister,
         tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
         shutdown_tx: oneshot::Sender<()>,
-    ) {
+    ) -> Option<DirectFetchSecret> {
         let initial_speed = if reg.speed_score.is_finite() && reg.speed_score > 0.0 {
             reg.speed_score
         } else {
@@ -629,6 +638,28 @@ impl CoordinatorState {
         } else {
             0.0
         };
+        let (cas_advertise_url, direct_fetch_hmac_secret) = if reg.cas_advertise_url.is_empty() {
+            (None, None)
+        } else {
+            match validate_direct_cas_url(&reg.cas_advertise_url) {
+                Ok(canonical_url) => {
+                    let secret = generate_session_secret();
+                    (Some(canonical_url), Some(secret))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %reg.worker_id,
+                        session_id,
+                        cas_advertise_url = %reg.cas_advertise_url,
+                        error = %err,
+                        "invalid worker cas_advertise_url; disabling direct fetch for session"
+                    );
+                    (None, None)
+                }
+            }
+        };
+        let returned_secret = direct_fetch_hmac_secret.clone();
+
         let (orphaned_senders, orphaned_bitcode, old_shutdown_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
             inner
@@ -648,6 +679,8 @@ impl CoordinatorState {
                 auto_install_toolchains: reg.auto_install_toolchains,
                 supports_tree_bundles: reg.supports_tree_bundles,
                 supports_native_linking: reg.supports_native_linking,
+                cas_advertise_url,
+                direct_fetch_hmac_secret,
                 last_heartbeat: Instant::now(),
                 tx,
                 shutdown_tx: Some(shutdown_tx),
@@ -668,6 +701,64 @@ impl CoordinatorState {
             let _ = old_tx.send(());
         }
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker session replaced");
+        returned_secret
+    }
+
+    pub fn mint_direct_blob_hints(
+        &self,
+        worker_id: &str,
+        session_id: u64,
+        outputs: &[OutputFile],
+        skip_digests: &HashSet<String>,
+        omit_stub_eligible: bool,
+    ) -> Vec<DirectBlobHint> {
+        if outputs.is_empty() {
+            return Vec::new();
+        }
+        let (url, secret_bytes) = {
+            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let Some(worker) = inner.workers.get(worker_id) else {
+                return Vec::new();
+            };
+            if worker.session_id != session_id {
+                return Vec::new();
+            }
+            let (Some(url), Some(secret)) = (
+                worker.cas_advertise_url.as_ref(),
+                worker.direct_fetch_hmac_secret.as_ref(),
+            ) else {
+                return Vec::new();
+            };
+            (url.clone(), *secret.as_bytes())
+        };
+
+        let expires_at = current_unix_secs().saturating_add(DIRECT_FETCH_TOKEN_TTL_SECS);
+        let mut seen = HashSet::with_capacity(outputs.len());
+        let mut hints = Vec::new();
+        for output in outputs {
+            if omit_stub_eligible && is_stub_eligible_output(&output.rel_path) {
+                continue;
+            }
+            if skip_digests.contains(&output.digest) {
+                continue;
+            }
+            if !seen.insert(output.digest.clone()) {
+                continue;
+            }
+            let token = mint_direct_fetch_token(
+                &secret_bytes,
+                worker_id,
+                &output.digest,
+                expires_at,
+            );
+            hints.push(DirectBlobHint {
+                digest: output.digest.clone(),
+                url: url.clone(),
+                token,
+                expires_at_unix_secs: expires_at,
+            });
+        }
+        hints
     }
 
     pub fn unregister_worker_session(&self, worker_id: &str, session_id: u64) {
@@ -895,6 +986,7 @@ impl CoordinatorState {
             return AssignDecision::Assigned(AssignedJob {
                 job_id,
                 worker_id,
+                session_id,
                 speed_score,
                 worker_tx,
                 event_rx,
@@ -1073,6 +1165,7 @@ impl CoordinatorState {
                 shard_index: idx as u32,
                 job_id,
                 worker_id,
+                session_id,
                 worker_tx,
                 event_rx,
             });
@@ -1170,6 +1263,7 @@ impl CoordinatorState {
                 shard_index,
                 job_id,
                 worker_id,
+                session_id,
                 worker_tx,
                 event_rx,
             });
@@ -1274,6 +1368,7 @@ impl CoordinatorState {
         Some(AssignedJob {
             job_id,
             worker_id,
+            session_id,
             speed_score,
             worker_tx,
             event_rx,
@@ -3410,5 +3505,145 @@ mod tests {
 
         // Cleanup shard0 job.
         state.finish_job(s_x86, &shard0.job_id, JobEvent::Failed("done".to_string()));
+    }
+
+    #[test]
+    fn register_worker_rotates_direct_fetch_secret_validates_url_and_mints_session_scoped_hints() {
+        use crate::direct_fetch::{current_unix_secs, verify_direct_fetch_token};
+
+        let (_dir, state) = test_state();
+        let make_reg = |url: &str| WorkerRegister {
+            worker_id: "w-direct".to_string(),
+            cpu_cores: 4,
+            max_concurrent_jobs: 4,
+            toolchains: vec![sharding_toolchain(false)],
+            glibc_version: None,
+            auto_install_toolchains: false,
+            speed_score: 10.0,
+            rtt_ms: 0.0,
+            supports_tree_bundles: false,
+            supports_native_linking: false,
+            cas_advertise_url: url.to_string(),
+        };
+
+        // 1. Valid advertise URL mints a 32-byte secret and session-scoped verifiable hints.
+        let s1 = state.alloc_session_id();
+        let (tx1, _rx1) = mpsc::channel(8);
+        let (sd_tx1, _sd_rx1) = oneshot::channel();
+        let secret1 = state
+            .register_worker(s1, make_reg("http://192.168.1.50:9900/"), tx1, sd_tx1)
+            .expect("valid cas_advertise_url must mint secret");
+        assert_eq!(secret1.as_bytes().len(), 32);
+
+        let d_stub = "a".repeat(64);
+        let d_skip = "b".repeat(64);
+        let d_keep = "c".repeat(64);
+        let outputs = vec![
+            OutputFile {
+                rel_path: "libfoo.rlib".to_string(),
+                digest: d_stub.clone(),
+                size_bytes: 1024,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "libfoo.d".to_string(),
+                digest: d_skip.clone(),
+                size_bytes: 2048,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "bin_app".to_string(),
+                digest: d_keep.clone(),
+                size_bytes: 4096,
+                is_executable: true,
+            },
+            // Duplicate digest of d_stub under a non-stub path: must still get a hint because
+            // stub skipping happens before inserting into `seen`.
+            OutputFile {
+                rel_path: "libfoo_copy.a".to_string(),
+                digest: d_stub.clone(),
+                size_bytes: 1024,
+                is_executable: false,
+            },
+            // Duplicate digest of d_keep: deduped.
+            OutputFile {
+                rel_path: "bin_app_dup".to_string(),
+                digest: d_keep.clone(),
+                size_bytes: 4096,
+                is_executable: true,
+            },
+        ];
+        let mut skip = HashSet::new();
+        skip.insert(d_skip);
+
+        let hints = state.mint_direct_blob_hints("w-direct", s1, &outputs, &skip, true);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0].digest, d_keep);
+        assert_eq!(hints[0].url, "http://192.168.1.50:9900");
+        assert!(verify_direct_fetch_token(
+            secret1.as_bytes(),
+            "w-direct",
+            &d_keep,
+            &hints[0].token,
+            current_unix_secs(),
+        ));
+        assert_eq!(hints[1].digest, d_stub);
+        assert!(verify_direct_fetch_token(
+            secret1.as_bytes(),
+            "w-direct",
+            &d_stub,
+            &hints[1].token,
+            current_unix_secs(),
+        ));
+
+        // 2. Re-registration rotates the secret and invalidates stale session_id hint minting.
+        let s2 = state.alloc_session_id();
+        let (tx2, _rx2) = mpsc::channel(8);
+        let (sd_tx2, _sd_rx2) = oneshot::channel();
+        let secret2 = state
+            .register_worker(s2, make_reg("https://10.0.0.2:8443"), tx2, sd_tx2)
+            .expect("re-register with valid URL must mint rotated secret");
+        assert_ne!(secret1.as_bytes(), secret2.as_bytes());
+        assert!(
+            state
+                .mint_direct_blob_hints("w-direct", s1, &outputs, &HashSet::new(), false)
+                .is_empty(),
+            "stale session_id must not mint hints"
+        );
+        let hints2 = state.mint_direct_blob_hints("w-direct", s2, &outputs, &HashSet::new(), false);
+        assert!(!hints2.is_empty());
+        assert!(verify_direct_fetch_token(
+            secret2.as_bytes(),
+            "w-direct",
+            &hints2[0].digest,
+            &hints2[0].token,
+            current_unix_secs(),
+        ));
+        assert!(!verify_direct_fetch_token(
+            secret1.as_bytes(),
+            "w-direct",
+            &hints2[0].digest,
+            &hints2[0].token,
+            current_unix_secs(),
+        ));
+
+        // 3. Invalid SSRF URL disables direct fetch without failing registration.
+        let s3 = state.alloc_session_id();
+        let (tx3, _rx3) = mpsc::channel(8);
+        let (sd_tx3, _sd_rx3) = oneshot::channel();
+        let secret3 = state.register_worker(
+            s3,
+            make_reg("http://user:pass@127.0.0.1:9900/bad"),
+            tx3,
+            sd_tx3,
+        );
+        assert!(secret3.is_none());
+        assert!(
+            state
+                .mint_direct_blob_hints("w-direct", s3, &outputs, &HashSet::new(), false)
+                .is_empty(),
+            "invalid cas_advertise_url must disable direct fetch hints"
+        );
+        assert_eq!(state.cluster_status(None).unwrap().workers.len(), 1);
     }
 }

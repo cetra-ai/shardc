@@ -34,7 +34,7 @@ use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, DeliverShardObjects,
-    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+    DirectBlobHint, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
@@ -240,6 +240,7 @@ async fn send_completed_event(
     remote_duration_ms: u64,
     was_sharded: bool,
     executed_speed_score: f64,
+    direct_blob_hints: Vec<DirectBlobHint>,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -249,7 +250,7 @@ async fn send_completed_event(
         is_sharded: false,
         was_sharded,
         executed_speed_score,
-        direct_blob_hints: Vec::new(),
+        direct_blob_hints,
     }))
     .await
     .is_ok()
@@ -2228,6 +2229,7 @@ async fn handle_w0_terminal_event(
     inject_lto_off: bool,
     w0_job_id: &str,
     w0_worker_id: &str,
+    w0_session_id: u64,
     pending_remote_shards: &mut HashMap<u32, (String, String)>,
     w0_ev: Option<JobEvent>,
 ) -> ShardedAttemptOutcome {
@@ -2240,8 +2242,16 @@ async fn handle_w0_terminal_event(
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
             if result.exit_code != 0 {
-                let _ =
-                    send_completed_event(tx, result, Vec::new(), duration_ms, true, 0.0).await;
+                let _ = send_completed_event(
+                    tx,
+                    result,
+                    Vec::new(),
+                    duration_ms,
+                    true,
+                    0.0,
+                    Vec::new(),
+                )
+                .await;
                 return ShardedAttemptOutcome::Done;
             }
 
@@ -2318,8 +2328,25 @@ async fn handle_w0_terminal_event(
             .await
             .unwrap_or_default();
 
-            let _ =
-                send_completed_event(tx, result, out_inlines, duration_ms, true, 0.0).await;
+            let skip_digests: HashSet<String> =
+                out_inlines.iter().map(|b| b.digest.clone()).collect();
+            let direct_blob_hints = state.mint_direct_blob_hints(
+                w0_worker_id,
+                w0_session_id,
+                &result.outputs,
+                &skip_digests,
+                omit_output_blobs,
+            );
+            let _ = send_completed_event(
+                tx,
+                result,
+                out_inlines,
+                duration_ms,
+                true,
+                0.0,
+                direct_blob_hints,
+            )
+            .await;
             ShardedAttemptOutcome::Done
         }
         Some(JobEvent::Failed(reason)) => {
@@ -2391,6 +2418,7 @@ async fn run_bitcode_sharded_attempt(
     let AssignedJob {
         job_id: parent_job_id,
         worker_id: shard0_worker_id,
+        session_id: shard0_session_id,
         speed_score: _,
         worker_tx: shard0_tx,
         event_rx: mut shard0_event_rx,
@@ -2652,6 +2680,7 @@ async fn run_bitcode_sharded_attempt(
                                 duration_ms,
                                 true,
                                 0.0,
+                                Vec::new(),
                             )
                             .await;
                             return ShardedAttemptOutcome::Done;
@@ -2732,6 +2761,17 @@ async fn run_bitcode_sharded_attempt(
                         .await
                         .unwrap_or_default();
 
+                        let skip_digests: HashSet<String> = out_inline_blobs
+                            .iter()
+                            .map(|b| b.digest.clone())
+                            .collect();
+                        let direct_blob_hints = state.mint_direct_blob_hints(
+                            &shard0_worker_id,
+                            shard0_session_id,
+                            &result.outputs,
+                            &skip_digests,
+                            omit_output_blobs,
+                        );
                         let _ = send_completed_event(
                             tx,
                             result,
@@ -2739,6 +2779,7 @@ async fn run_bitcode_sharded_attempt(
                             duration_ms,
                             true,
                             0.0,
+                            direct_blob_hints,
                         )
                         .await;
                         return ShardedAttemptOutcome::Done;
@@ -2868,6 +2909,7 @@ async fn run_sharded_attempt(
         shard_index: _,
         job_id: w0_job_id,
         worker_id: w0_worker_id,
+        session_id: w0_session_id,
         worker_tx: w0_tx,
         event_rx: mut w0_rx,
     } = w0;
@@ -3027,6 +3069,7 @@ async fn run_sharded_attempt(
                                             inject_lto_off,
                                             &w0_job_id,
                                             &w0_worker_id,
+                                            w0_session_id,
                                             &mut pending_remote_shards,
                                             w0_ev,
                                         )
@@ -3074,6 +3117,7 @@ async fn run_sharded_attempt(
                                     0,
                                     true,
                                     0.0,
+                                    Vec::new(),
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -3125,6 +3169,7 @@ async fn run_sharded_attempt(
                     inject_lto_off,
                     &w0_job_id,
                     &w0_worker_id,
+                    w0_session_id,
                     &mut pending_remote_shards,
                     w0_ev,
                 )
@@ -3166,7 +3211,16 @@ async fn run_execute_task(
                     &req.session_id,
                     cached.outputs.iter().map(|o| o.digest.as_str()),
                 );
-                let _ = send_completed_event(&tx, cached, inline_blobs, 0, false, 0.0).await;
+                let _ = send_completed_event(
+                    &tx,
+                    cached,
+                    inline_blobs,
+                    0,
+                    false,
+                    0.0,
+                    Vec::new(),
+                )
+                .await;
                 return;
             }
             Ok(None) => {}
@@ -3428,6 +3482,7 @@ async fn run_execute_task(
         let AssignedJob {
             job_id,
             worker_id,
+            session_id: worker_session_id,
             speed_score: assigned_speed_score,
             worker_tx,
             mut event_rx,
@@ -3674,6 +3729,7 @@ async fn run_execute_task(
                                 let hot_cache = Arc::clone(&state.hot_cache);
                                 let outputs = result.outputs.clone();
                                 let omit_output_blobs = req.omit_output_blobs;
+                                let mut skip_digests = pipelined_inlined_digests.clone();
                                 let out_inline_blobs = tokio::task::spawn_blocking(move || {
                                     collect_inline_outputs_blocking(
                                         cas,
@@ -3686,6 +3742,14 @@ async fn run_execute_task(
                                 })
                                 .await
                                 .unwrap_or_default();
+                                skip_digests.extend(out_inline_blobs.iter().map(|b| b.digest.clone()));
+                                let direct_blob_hints = state.mint_direct_blob_hints(
+                                    &worker_id,
+                                    worker_session_id,
+                                    &result.outputs,
+                                    &skip_digests,
+                                    omit_output_blobs,
+                                );
                                 let exec_speed = state
                                     .worker_speed_score(&worker_id)
                                     .unwrap_or(assigned_speed_score);
@@ -3696,6 +3760,7 @@ async fn run_execute_task(
                                     duration_ms,
                                     false,
                                     exec_speed,
+                                    direct_blob_hints,
                                 )
                                 .await;
                                 return;
@@ -3729,6 +3794,7 @@ async fn run_execute_task(
                             duration_ms,
                             false,
                             exec_speed,
+                            Vec::new(),
                         )
                         .await;
                         return;
@@ -3834,15 +3900,17 @@ impl WorkerService for WorkerServiceImpl {
         let worker_id = reg.worker_id.clone();
         let (tx, rx) = mpsc::channel(256);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-        self.state
-            .register_worker(session_id, reg, tx.clone(), shutdown_tx);
+        let direct_fetch_secret =
+            self.state
+                .register_worker(session_id, reg, tx.clone(), shutdown_tx);
 
         let heartbeat_interval_ms = self.state.config.heartbeat_interval_secs.saturating_mul(1000);
         let registered = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::Registered(WorkerRegistered {
                 worker_id: worker_id.clone(),
                 heartbeat_interval_ms,
-                direct_fetch_hmac_secret: Vec::new(),
+                direct_fetch_hmac_secret: direct_fetch_secret
+                    .map_or_else(Vec::new, |s| s.as_bytes().to_vec()),
             })),
         };
         if tx.send(Ok(registered)).await.is_err() {
@@ -10595,5 +10663,151 @@ mod tests {
             other => panic!("expected CancelJob on bitcode CGU worker, got {other:?}"),
         };
         assert_eq!(cancel_cgu.job_id, task2.task_id);
+    }
+
+    #[tokio::test]
+    async fn coordinator_execute_emits_direct_blob_hints_only_on_worker_exec_never_on_ac_hit() {
+        use crate::direct_fetch::{current_unix_secs, verify_direct_fetch_token};
+
+        let coord = spawn_test_coordinator().await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // Connect a worker with a valid cas_advertise_url and inspect WorkerRegistered secret.
+        let mut w_client = worker_client(coord.channel.clone());
+        let (w_tx, w_in_rx) = mpsc::channel(32);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-direct".to_string(),
+                cpu_cores: 2,
+                max_concurrent_jobs: 2,
+                toolchains: vec![sample_toolchain()],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 5.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                cas_advertise_url: "http://192.168.10.20:9900/".to_string(),
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_rx = w_client
+            .worker_session(ReceiverStream::new(w_in_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let secret_bytes: [u8; 32] = match w_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::Registered(reg)) => {
+                assert_eq!(reg.worker_id, "w-direct");
+                reg.direct_fetch_hmac_secret
+                    .try_into()
+                    .expect("WorkerRegistered must include 32-byte direct_fetch_hmac_secret")
+            }
+            other => panic!("expected WorkerRegistered, got {other:?}"),
+        };
+
+        let req = make_rs_request(&coord, b"pub fn direct_hint_test() {}", false);
+        let mut s_miss = exec.execute(req.clone()).await.unwrap().into_inner();
+        let job_id = match tokio::time::timeout(Duration::from_secs(2), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on cache miss, got {other:?}"),
+        };
+
+        // Store one large non-inlined output and one small inlined output in coordinator CAS.
+        let large_bytes = vec![0xABu8; MAX_INLINE_OUTPUT_FILE_BYTES + 1024];
+        let large_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &large_bytes, Duration::from_secs(60))
+            .unwrap();
+        let small_bytes = b"small-inline-rmeta".to_vec();
+        let small_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &small_bytes, Duration::from_secs(60))
+            .unwrap();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libfoo.rlib".to_string(),
+                            digest: large_digest.clone(),
+                            size_bytes: large_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libfoo.rmeta".to_string(),
+                            digest: small_digest.clone(),
+                            size_bytes: small_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                    linked_glibc: None,
+                }),
+                duration_ms: 55,
+                inline_outputs: Vec::new(),
+            })),
+        })
+        .await
+        .unwrap();
+
+        let mut miss_event = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), s_miss.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                miss_event = Some(ev);
+                break;
+            }
+        }
+        let miss_event = miss_event.expect("missing Completed event on cache miss");
+        assert_eq!(miss_event.inline_blobs.len(), 1);
+        assert_eq!(miss_event.inline_blobs[0].digest, small_digest);
+        assert_eq!(miss_event.direct_blob_hints.len(), 1);
+        let hint = &miss_event.direct_blob_hints[0];
+        assert_eq!(hint.digest, large_digest);
+        assert_eq!(hint.url, "http://192.168.10.20:9900");
+        assert!(verify_direct_fetch_token(
+            &secret_bytes,
+            "w-direct",
+            &large_digest,
+            &hint.token,
+            current_unix_secs(),
+        ));
+
+        // Second execution hits Action Cache: must emit zero DirectBlobHints.
+        let mut s_hit = exec.execute(req).await.unwrap().into_inner();
+        let mut hit_event = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), s_hit.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                hit_event = Some(ev);
+                break;
+            }
+        }
+        let hit_event = hit_event.expect("missing Completed event on AC hit");
+        assert_eq!(hit_event.remote_duration_ms, 0);
+        assert!(
+            hit_event.direct_blob_hints.is_empty(),
+            "Action Cache hit must never emit direct_blob_hints"
+        );
     }
 }
