@@ -13,6 +13,7 @@ pub struct Config {
 }
 
 pub const DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -37,6 +38,7 @@ pub struct ClientConfig {
     pub out_dir_hygiene: bool,
     pub deterministic_build_scripts: bool,
     pub trace_file: Option<PathBuf>,
+    pub cas_pool_size: usize,
 }
 
 impl Default for ClientConfig {
@@ -62,6 +64,7 @@ impl Default for ClientConfig {
             out_dir_hygiene: true,
             deterministic_build_scripts: true,
             trace_file: None,
+            cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
         }
     }
 }
@@ -327,6 +330,10 @@ impl Config {
         if let Some(tf) = env("MANY_RUSTS_TRACE_FILE").filter(|s| !s.is_empty()) {
             config.client.trace_file = Some(PathBuf::from(tf));
         }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE") {
+            config.client.cas_pool_size =
+                parse_env_int("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", &val)?;
+        }
         if config
             .client
             .trace_file
@@ -355,6 +362,11 @@ impl Config {
             config.coordinator.session_lease_max_fraction.is_finite()
                 && (0.0..=1.0).contains(&config.coordinator.session_lease_max_fraction),
             "coordinator.session_lease_max_fraction must be within [0.0, 1.0]"
+        );
+        anyhow::ensure!(
+            (1..=16).contains(&config.client.cas_pool_size),
+            "client.cas_pool_size must be in 1..=16, got {}",
+            config.client.cas_pool_size
         );
 
         Ok(config)
@@ -1408,5 +1420,61 @@ deterministic_build_scripts = false
             empty_env_cfg.client.trace_file,
             Some(PathBuf::from("out/trace.jsonl"))
         );
+    }
+
+    #[test]
+    fn config_client_cas_pool_size_bounds_and_env() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.client.cas_pool_size, DEFAULT_CLIENT_CAS_POOL_SIZE);
+        assert_eq!(default_cfg.client.cas_pool_size, 4);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp, "[client]\ncas_pool_size = 8\n").unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(toml_cfg.client.cas_pool_size, 8);
+
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some("12".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_cfg.client.cas_pool_size, 12);
+
+        for boundary in ["1", "16"] {
+            let cfg = Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some(boundary.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(cfg.client.cas_pool_size, boundary.parse::<usize>().unwrap());
+        }
+
+        for bad in [0usize, 17] {
+            let mut bad_toml = tempfile::NamedTempFile::new().unwrap();
+            writeln!(bad_toml, "[client]\ncas_pool_size = {bad}\n").unwrap();
+            assert!(
+                Config::load_with_env(Some(bad_toml.path()), &|_| None).is_err(),
+                "expected TOML rejection for cas_pool_size={bad}"
+            );
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some(bad.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected env rejection for MANY_RUSTS_CLIENT_CAS_POOL_SIZE={bad}"
+            );
+        }
+
+        for bad_str in ["abc", "-1", ""] {
+            assert!(
+                Config::load_with_env(None, &|k| match k {
+                    "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some(bad_str.to_string()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected parse error for MANY_RUSTS_CLIENT_CAS_POOL_SIZE={bad_str:?}"
+            );
+        }
     }
 }

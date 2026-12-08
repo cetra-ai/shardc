@@ -14,11 +14,15 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
-use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks, encode_inline_blob};
+use crate::cas::{
+    ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES, CasError, CasStore, decode_inline_blob,
+    decompress_chunk, encode_blob_chunks, encode_inline_blob, spawn_stream_encode_file_chunks,
+};
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
     ProbeCache, prune_expired_dag_files,
@@ -1119,11 +1123,45 @@ struct CoordinatorSessionLease {
     last_renewed: Instant,
 }
 
+struct CasChannelPool {
+    channel_gen: u64,
+    channels: Vec<Channel>,
+    next_idx: AtomicUsize,
+}
+
+impl CasChannelPool {
+    #[cfg(test)] // Remove `#[cfg(test)]` in Phase 7c1b.3 when `hydrate_stubs_direct` calls it
+    fn from_single_channel(channel_gen: u64, channel: Channel) -> Self {
+        Self {
+            channel_gen,
+            channels: vec![channel],
+            next_idx: AtomicUsize::new(0),
+        }
+    }
+
+    fn next_client(&self) -> CasServiceClient<Channel> {
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.channels.len();
+        CasServiceClient::new(self.channels[idx].clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
     probe_cache: ProbeCache,
     channels: Mutex<HashMap<String, (u64, Channel)>>,
+    cas_channels: Mutex<HashMap<String, Arc<CasChannelPool>>>,
+    cas_pool_size: usize,
     control_channels: Mutex<HashMap<String, (u64, Channel)>>,
     next_channel_gen: AtomicU64,
     active_conns: AtomicUsize,
@@ -1252,6 +1290,69 @@ impl DaemonState {
         Ok((*channel_gen, ch.clone()))
     }
 
+    async fn get_or_connect_cas_pool(
+        &self,
+        coordinator_url: &str,
+    ) -> anyhow::Result<Arc<CasChannelPool>> {
+        {
+            let guard = self.cas_channels.lock().await;
+            if let Some(pool) = guard.get(coordinator_url) {
+                return Ok(Arc::clone(pool));
+            }
+        }
+
+        let pool_size = self.cas_pool_size.max(1);
+        let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
+            .connect_timeout(CHANNEL_CONNECT_TIMEOUT)
+            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
+            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+            .tcp_nodelay(true);
+        let mut channels = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let channel = endpoint
+                .connect()
+                .await
+                .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+            channels.push(channel);
+        }
+
+        let mut guard = self.cas_channels.lock().await;
+        let pool = guard
+            .entry(coordinator_url.to_string())
+            .or_insert_with(|| {
+                let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
+                Arc::new(CasChannelPool {
+                    channel_gen,
+                    channels,
+                    next_idx: AtomicUsize::new(0),
+                })
+            });
+        Ok(Arc::clone(pool))
+    }
+
+    async fn evict_cas_pool(&self, coordinator_url: &str, expected_gen: u64) {
+        let evicted = {
+            let mut guard = self.cas_channels.lock().await;
+            if guard
+                .get(coordinator_url)
+                .is_some_and(|pool| pool.channel_gen == expected_gen)
+            {
+                guard.remove(coordinator_url);
+                true
+            } else {
+                false
+            }
+        };
+        if evicted {
+            self.clear_remote_digests(coordinator_url);
+            if let Ok(mut guard) = self.batch_cas_unsupported.lock()
+                && guard.get(coordinator_url).copied() == Some(expected_gen)
+            {
+                guard.remove(coordinator_url);
+            }
+        }
+    }
+
     /// Dedicated lightweight HTTP/2 channel for tiny control-plane RPCs (such as
     /// `GetClusterStatus`) so bulk CAS uploads/downloads on `channels` cannot
     /// head-of-line block cluster capability probes over slow/congested links.
@@ -1333,6 +1434,7 @@ impl DaemonState {
             {
                 guard.remove(coordinator_url);
             }
+            self.cas_channels.lock().await.remove(coordinator_url);
         }
     }
 
@@ -1960,6 +2062,8 @@ pub async fn run_daemon_with_shutdown(
         hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
         probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
         channels: Mutex::new(HashMap::new()),
+        cas_channels: Mutex::new(HashMap::new()),
+        cas_pool_size: config.client.cas_pool_size,
         control_channels: Mutex::new(HashMap::new()),
         next_channel_gen: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
@@ -2594,16 +2698,14 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             }
 
             let hydrate_fut = async {
-                let (channel_gen, channel) = state.get_or_connect_channel(&coordinator_url).await?;
-                let cas_client = CasServiceClient::new(channel)
-                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-                    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+                let cas_pool = state.get_or_connect_cas_pool(&coordinator_url).await?;
+                let cas_client = cas_pool.next_client();
                 let batch_unsupported = {
                     let map = state
                         .batch_cas_unsupported
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    map.get(&coordinator_url).copied() == Some(channel_gen)
+                    map.get(&coordinator_url).copied() == Some(cas_pool.channel_gen)
                 };
                 match hydrate_targets_via_cas(&cas_client, batch_unsupported, &targets).await {
                     Ok((outcome, newly_unsupported)) => {
@@ -2612,7 +2714,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                                 .batch_cas_unsupported
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner());
-                            map.insert(coordinator_url.clone(), channel_gen);
+                            map.insert(coordinator_url.clone(), cas_pool.channel_gen);
                         }
                         if let HydrateOutcome::MissingBlobs { ref missing_digests } = outcome {
                             state.forget_remote_digests(&coordinator_url, missing_digests);
@@ -2620,7 +2722,9 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                         Ok(outcome)
                     }
                     Err(OutputDownloadError::Transport(status)) => {
-                        state.evict_channel(&coordinator_url, channel_gen).await;
+                        state
+                            .evict_cas_pool(&coordinator_url, cas_pool.channel_gen)
+                            .await;
                         Err(anyhow::Error::from(status))
                     }
                     Err(OutputDownloadError::NotFound(digest)) => {
@@ -3261,7 +3365,7 @@ async fn execute_remote_pipeline(
         }
     };
 
-    let mut cas_client = CasServiceClient::new(channel.clone())
+    let lease_cas_client = CasServiceClient::new(channel.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
     let mut exec_client = ExecutionServiceClient::new(channel)
@@ -3269,9 +3373,21 @@ async fn execute_remote_pipeline(
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
     let session_id = state
-        .ensure_session_lease(coordinator_url, channel_gen, &cas_client)
+        .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
         .await;
     req.session_id = session_id.clone();
+
+    let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+        Ok(pool) => pool,
+        Err(err) => {
+            return RemotePipelineOutcome::Fallback {
+                reason: format!("coordinator CAS pool connect failed: {err:#}"),
+                retry_without_tree_bundles: false,
+                missing_native_libs: Vec::new(),
+                stats,
+            };
+        }
+    };
 
     let unique_entries = match collect_unique_input_sources(
         state,
@@ -3402,7 +3518,7 @@ async fn execute_remote_pipeline(
                         };
                         let dl_started = Instant::now();
                         let dl_res = download_action_outputs(
-                            &cas_client,
+                            &cas_pool,
                             &result,
                             preloaded,
                             req.omit_output_blobs,
@@ -3444,7 +3560,9 @@ async fn execute_remote_pipeline(
                                 );
                             }
                             Err(OutputDownloadError::Transport(status)) => {
-                                state.evict_channel(coordinator_url, channel_gen).await;
+                                state
+                                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                                    .await;
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!(
                                         "action cache output download failed: {status}"
@@ -3517,7 +3635,8 @@ async fn execute_remote_pipeline(
             .cloned()
             .collect();
         let find_started = Instant::now();
-        let find_res = cas_client
+        let find_res = cas_pool
+            .next_client()
             .find_missing_blobs(FindMissingBlobsRequest {
                 digests: non_inlined_digests.clone(),
                 crates_io_hints: find_hints,
@@ -3531,7 +3650,9 @@ async fn execute_remote_pipeline(
             Ok(resp) => resp.into_inner().missing_digests,
             Err(status) => {
                 if is_transport_status(&status) {
-                    state.evict_channel(coordinator_url, channel_gen).await;
+                    state
+                        .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                        .await;
                 }
                 return RemotePipelineOutcome::Fallback {
                     reason: format!("FindMissingBlobs failed: {status}"),
@@ -3571,8 +3692,7 @@ async fn execute_remote_pipeline(
         let upload_res = upload_missing_blobs_from_paths(
             state,
             coordinator_url,
-            channel_gen,
-            &cas_client,
+            &cas_pool,
             input_blob_paths,
             tree_bundle_specs,
             &missing,
@@ -3588,7 +3708,9 @@ async fn execute_remote_pipeline(
             }
             Err(err) => match err {
                 UploadError::Transport(status) => {
-                    state.evict_channel(coordinator_url, channel_gen).await;
+                    state
+                        .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                        .await;
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("UploadBlob failed: {status}"),
                         retry_without_tree_bundles: false,
@@ -3743,7 +3865,7 @@ async fn execute_remote_pipeline(
                             } else {
                                 let pm_dl_started = Instant::now();
                                 let pm_dl_res = download_verified_blob(
-                                    &cas_client,
+                                    &cas_pool.next_client(),
                                     &meta.digest,
                                     meta.size_bytes,
                                 )
@@ -3856,7 +3978,7 @@ async fn execute_remote_pipeline(
                         }
                         let dl_started = Instant::now();
                         let dl_res = download_action_outputs(
-                            &cas_client,
+                            &cas_pool,
                             &result,
                             preloaded,
                             req.omit_output_blobs,
@@ -3899,7 +4021,9 @@ async fn execute_remote_pipeline(
                                 };
                             }
                             Err(OutputDownloadError::Transport(status)) => {
-                                state.evict_channel(coordinator_url, channel_gen).await;
+                                state
+                                    .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                                    .await;
                                 return RemotePipelineOutcome::Fallback {
                                     reason: format!("executed output download failed: {status}"),
                                     retry_without_tree_bundles: false,
@@ -3972,8 +4096,7 @@ async fn execute_remote_pipeline(
             let upload_res = upload_missing_blobs_from_paths(
                 state,
                 coordinator_url,
-                channel_gen,
-                &cas_client,
+                &cas_pool,
                 input_blob_paths,
                 tree_bundle_specs,
                 missing_digests,
@@ -3989,7 +4112,9 @@ async fn execute_remote_pipeline(
                 }
                 Err(err) => match err {
                     UploadError::Transport(status) => {
-                        state.evict_channel(coordinator_url, channel_gen).await;
+                        state
+                            .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                            .await;
                         return RemotePipelineOutcome::Fallback {
                             reason: format!("retry UploadBlob failed: {status}"),
                             retry_without_tree_bundles: false,
@@ -4147,7 +4272,7 @@ async fn run_execute_shards_uds(
         }
     };
 
-    let cas_client = CasServiceClient::new(channel.clone())
+    let lease_cas_client = CasServiceClient::new(channel.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
     let mut exec_client = ExecutionServiceClient::new(channel)
@@ -4155,9 +4280,22 @@ async fn run_execute_shards_uds(
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
     let session_id = state
-        .ensure_session_lease(coordinator_url, channel_gen, &cas_client)
+        .ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client)
         .await;
     exec_req.session_id = session_id.clone();
+
+    let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
+        Ok(pool) => pool,
+        Err(err) => {
+            send_shards_unavailable(
+                write_half,
+                format!("coordinator CAS pool connect failed: {err:#}"),
+                false,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
 
     let proto_overrides: Vec<RemapOverride> = remap_overrides
         .into_iter()
@@ -4314,7 +4452,7 @@ async fn run_execute_shards_uds(
 
                     let dl_started = Instant::now();
                     let dl_res = download_action_outputs(
-                        &cas_client,
+                        &cas_pool,
                         &ActionResult {
                             exit_code: 0,
                             stdout: Vec::new(),
@@ -4345,7 +4483,9 @@ async fn run_execute_shards_uds(
                             return Ok(());
                         }
                         Err(OutputDownloadError::Transport(status)) => {
-                            state.evict_channel(coordinator_url, channel_gen).await;
+                            state
+                                .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                                .await;
                             send_shards_unavailable(
                                 write_half,
                                 format!("shard output download failed: {status}"),
@@ -4412,8 +4552,7 @@ async fn run_execute_shards_uds(
             let upload_res = upload_missing_blobs_from_paths(
                 state,
                 coordinator_url,
-                channel_gen,
-                &cas_client,
+                &cas_pool,
                 input_blob_paths,
                 tree_bundle_specs,
                 missing_digests,
@@ -4430,7 +4569,9 @@ async fn run_execute_shards_uds(
                 Err(err) => {
                     let reason = match err {
                         UploadError::Transport(status) => {
-                            state.evict_channel(coordinator_url, channel_gen).await;
+                            state
+                                .evict_cas_pool(coordinator_url, cas_pool.channel_gen)
+                                .await;
                             format!("ExecuteShards retry UploadBlob failed: {status}")
                         }
                         UploadError::Other(msg) => msg,
@@ -4539,8 +4680,7 @@ async fn wait_upload_rx(
 async fn upload_missing_blobs_from_paths(
     state: &DaemonState,
     coordinator_url: &str,
-    channel_gen: u64,
-    cas_client: &CasServiceClient<Channel>,
+    cas_pool: &CasChannelPool,
     input_blob_paths: &HashMap<String, PathBuf>,
     tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
     missing_digests: &[String],
@@ -4648,26 +4788,110 @@ async fn upload_missing_blobs_from_paths(
             Vec::with_capacity(waiters.len() + owned.len());
         all_receivers.extend(waiters);
 
+        let mut streaming_files: Vec<(String, PathBuf, u64, InFlightUploadGuard)> = Vec::new();
         let mut batches: Vec<Vec<(String, InputSource, InFlightUploadGuard)>> = Vec::new();
         let mut current_batch: Vec<(String, InputSource, InFlightUploadGuard)> = Vec::new();
         let mut current_bytes: u64 = 0;
 
         for item in owned {
             all_receivers.push((item.digest.clone(), item.rx));
-            if !current_batch.is_empty()
-                && (current_batch.len() >= MAX_BATCH_UPLOAD_BLOBS
-                    || current_bytes.saturating_add(item.est_bytes) > MAX_BATCH_UPLOAD_BYTES)
-            {
-                batches.push(std::mem::take(&mut current_batch));
-                current_bytes = 0;
+            match item.source {
+                InputSource::File(path) if item.est_bytes > ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES => {
+                    streaming_files.push((item.digest, path, item.est_bytes, item.guard));
+                }
+                source => {
+                    if !current_batch.is_empty()
+                        && (current_batch.len() >= MAX_BATCH_UPLOAD_BLOBS
+                            || current_bytes.saturating_add(item.est_bytes)
+                                > MAX_BATCH_UPLOAD_BYTES)
+                    {
+                        batches.push(std::mem::take(&mut current_batch));
+                        current_bytes = 0;
+                    }
+                    current_bytes = current_bytes.saturating_add(item.est_bytes);
+                    current_batch.push((item.digest, source, item.guard));
+                }
             }
-            current_bytes = current_bytes.saturating_add(item.est_bytes);
-            current_batch.push((item.digest, item.source, item.guard));
         }
         if !current_batch.is_empty() {
             batches.push(current_batch);
         }
 
+        for (digest, path, est_bytes, guard) in streaming_files {
+            let upload_sem = Arc::clone(&state.upload_sem);
+            let uploaded_bytes = Arc::clone(&uploaded_bytes);
+            let sid = session_id.to_string();
+            let mut client = cas_pool.next_client();
+
+            tokio::spawn(async move {
+                let Ok(_permit) = upload_sem.acquire_owned().await else {
+                    guard.complete(Err(UploadOutcome::Other(
+                        "daemon CAS upload semaphore closed".to_string(),
+                    )));
+                    return;
+                };
+
+                let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+                let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
+                let enc_err: Arc<std::sync::Mutex<Option<String>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
+                    digest.clone(),
+                    path,
+                    est_bytes,
+                    sid,
+                    None,
+                    res_tx,
+                ));
+                let enc_err_c = Arc::clone(&enc_err);
+                let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
+                    while let Some(res) = res_rx.recv().await {
+                        match res {
+                            Ok(chunk) => {
+                                if chunk_tx.send(chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    drop(chunk_tx);
+                }));
+
+                let rpc_res = client.upload_blob(ReceiverStream::new(chunk_rx)).await;
+                if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                    guard.complete(Err(UploadOutcome::Other(format!(
+                        "stream encode failed for {digest}: {err}"
+                    ))));
+                    return;
+                }
+                if let Err(status) = rpc_res {
+                    let outcome = if is_transport_status(&status) {
+                        UploadOutcome::Transport(status.to_string())
+                    } else {
+                        UploadOutcome::Other(format!("UploadBlob failed for {digest}: {status}"))
+                    };
+                    guard.complete(Err(outcome));
+                    return;
+                }
+                let _ = (&mut bridge_guard.0).await;
+                let _ = (&mut enc_guard.0).await;
+                if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                    guard.complete(Err(UploadOutcome::Other(format!(
+                        "stream encode failed for {digest}: {err}"
+                    ))));
+                    return;
+                }
+                uploaded_bytes.fetch_add(est_bytes, Ordering::Release);
+                guard.complete(Ok(()));
+            });
+        }
+
+        let pool_gen = cas_pool.channel_gen;
         for batch in batches {
             let upload_sem = Arc::clone(&state.upload_sem);
             let tree_cache = Arc::clone(&state.tree_cache);
@@ -4675,7 +4899,7 @@ async fn upload_missing_blobs_from_paths(
             let uploaded_bytes = Arc::clone(&uploaded_bytes);
             let coord_url = coordinator_url.to_string();
             let sid = session_id.to_string();
-            let mut client = cas_client.clone();
+            let mut client = cas_pool.next_client();
 
             tokio::spawn(async move {
                 let Ok(_permit) = upload_sem.acquire_owned().await else {
@@ -4746,7 +4970,7 @@ async fn upload_missing_blobs_from_paths(
                     let map = batch_cas_unsupported
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    map.get(&coord_url).copied() != Some(channel_gen)
+                    map.get(&coord_url).copied() != Some(pool_gen)
                 };
 
                 if use_batch {
@@ -4773,7 +4997,7 @@ async fn upload_missing_blobs_from_paths(
                             let mut map = batch_cas_unsupported
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner());
-                            map.insert(coord_url.clone(), channel_gen);
+                            map.insert(coord_url.clone(), pool_gen);
                         }
                         Err(status) => {
                             let outcome = if is_transport_status(&status) {
@@ -4823,7 +5047,7 @@ async fn upload_missing_blobs_from_paths(
 }
 
 async fn download_action_outputs(
-    cas_client: &CasServiceClient<Channel>,
+    cas_pool: &CasChannelPool,
     result: &ActionResult,
     mut preloaded: HashMap<String, Vec<u8>>,
     omit_stub_eligible: bool,
@@ -4881,7 +5105,7 @@ async fn download_action_outputs(
                 })??;
             output_blobs.insert(d, data);
         }
-        let client = cas_client.clone();
+        let client = cas_pool.next_client();
         join_set.spawn(async move {
             let data = download_verified_blob(&client, &digest, expected_size).await?;
             Ok((digest, data))
@@ -5487,6 +5711,7 @@ impl DaemonClient {
         let idle_secs = config.client.daemon_idle_timeout_secs.to_string();
         let data_dir = config.data_dir.clone();
         let max_local_jobs = config.client.max_local_jobs;
+        let cas_pool_size = config.client.cas_pool_size;
 
         Self::connect_or_spawn_with(socket_path, move |sock| async move {
             let exe = std::env::current_exe().context("failed to locate current executable")?;
@@ -5508,6 +5733,7 @@ impl DaemonClient {
             if let Some(mj) = max_local_jobs {
                 cmd.env("MANY_RUSTS_MAX_LOCAL_JOBS", mj.to_string());
             }
+            cmd.env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", cas_pool_size.to_string());
             // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon into
             // its own session so terminal signals sent to a foreground job do not kill it.
             unsafe {
@@ -6326,6 +6552,7 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_CLIENT_CAS_POOL_SIZE;
     use std::os::unix::fs::PermissionsExt;
     use tokio::sync::Barrier;
 
@@ -6736,9 +6963,7 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let cas_pool = CasChannelPool::from_single_channel(1, channel);
 
         // 1. Concurrent multi-blob upload (> MAX_CONCURRENT_CAS_TRANSFERS) with duplicate digest.
         let mut blob_paths = HashMap::new();
@@ -6763,8 +6988,7 @@ esac
         upload_missing_blobs_from_paths(
             &daemon_state,
             &coord_url,
-            1,
-            &cas_client,
+            &cas_pool,
             &blob_paths,
             &empty_specs,
             &missing_digests,
@@ -6788,8 +7012,7 @@ esac
         let toctou_res = upload_missing_blobs_from_paths(
             &daemon_state,
             &coord_url,
-            1,
-            &cas_client,
+            &cas_pool,
             &blob_paths,
             &empty_specs,
             &[first_digest],
@@ -6823,7 +7046,7 @@ esac
             linked_glibc: None,
         };
         let (downloaded, bwob_avoided) =
-            download_action_outputs(&cas_client, &result, HashMap::new(), false)
+            download_action_outputs(&cas_pool, &result, HashMap::new(), false)
                 .await
                 .map_err(|e| match e {
                     OutputDownloadError::NotFound(d) => anyhow::anyhow!("not found: {d}"),
@@ -6838,7 +7061,7 @@ esac
         let mut bad_size_outputs = outputs.clone();
         bad_size_outputs.last_mut().unwrap().size_bytes += 1;
         let bad_size_res = download_action_outputs(
-            &cas_client,
+            &cas_pool,
             &ActionResult {
                 exit_code: 0,
                 stdout: Vec::new(),
@@ -6855,7 +7078,7 @@ esac
         // Missing digest classifies as OutputDownloadError::NotFound.
         let missing_digest = blake3::hash(b"missing-output").to_hex().to_string();
         let not_found_res = download_action_outputs(
-            &cas_client,
+            &cas_pool,
             &ActionResult {
                 exit_code: 0,
                 stdout: Vec::new(),
@@ -6887,6 +7110,8 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            cas_channels: Mutex::new(HashMap::new()),
+            cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -6974,6 +7199,8 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            cas_channels: Mutex::new(HashMap::new()),
+            cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -7135,6 +7362,8 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            cas_channels: Mutex::new(HashMap::new()),
+            cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -7910,6 +8139,8 @@ esac
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             channels: Mutex::new(HashMap::new()),
+            cas_channels: Mutex::new(HashMap::new()),
+            cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
             control_channels: Mutex::new(HashMap::new()),
             next_channel_gen: AtomicU64::new(1),
             active_conns: AtomicUsize::new(0),
@@ -8682,9 +8913,7 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let cas_pool = Arc::new(CasChannelPool::from_single_channel(1, channel));
 
         let mut input_blob_paths = HashMap::new();
         input_blob_paths.insert(digest.clone(), blob_path);
@@ -8694,7 +8923,7 @@ esac
         for _ in 0..8 {
             let st = Arc::clone(&state);
             let url = coord_url.clone();
-            let client = cas_client.clone();
+            let pool = Arc::clone(&cas_pool);
             let paths = input_blob_paths.clone();
             let m = missing.clone();
             tasks.spawn(async move {
@@ -8702,8 +8931,7 @@ esac
                 upload_missing_blobs_from_paths(
                     &st,
                     &url,
-                    1,
-                    &client,
+                    &pool,
                     &paths,
                     &empty_specs,
                     &m,
@@ -9133,11 +9361,10 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let pool_gen1 = Arc::new(CasChannelPool::from_single_channel(1, channel.clone()));
+        let pool_gen2 = Arc::new(CasChannelPool::from_single_channel(2, channel));
 
-        // 1. BatchUploadBlobs uploads 2 small blobs in 1 stream + 1 >32 MiB blob in its own 1-blob batch.
+        // 1. BatchUploadBlobs splits blobs >32 MiB total into multiple batch streams (without streaming >8 MiB).
         let b1 = b"small-blob-1".to_vec();
         let d1 = blake3::hash(&b1).to_hex().to_string();
         let p1 = dir.path().join("b1.bin");
@@ -9148,25 +9375,30 @@ esac
         let p2 = dir.path().join("b2.bin");
         std::fs::write(&p2, &b2).unwrap();
 
-        let big = vec![0u8; 33 * 1024 * 1024];
-        let d_big = blake3::hash(&big).to_hex().to_string();
-        let p_big = dir.path().join("big.bin");
-        std::fs::write(&p_big, &big).unwrap();
-
         let mut paths = HashMap::new();
         paths.insert(d1.clone(), p1);
         paths.insert(d2.clone(), p2);
-        paths.insert(d_big.clone(), p_big);
+
+        let mut batch_digests = vec![d1.clone(), d2.clone()];
+        let mut expected_large = Vec::new();
+        for i in 0..5usize {
+            let chunk = vec![(i + 1) as u8; 7 * 1024 * 1024];
+            let digest = blake3::hash(&chunk).to_hex().to_string();
+            let path = dir.path().join(format!("med_{i}.bin"));
+            std::fs::write(&path, &chunk).unwrap();
+            paths.insert(digest.clone(), path);
+            batch_digests.push(digest.clone());
+            expected_large.push((digest, chunk.len()));
+        }
 
         let empty_specs = HashMap::new();
         upload_missing_blobs_from_paths(
             &state,
             &coord_url,
-            1,
-            &cas_client,
+            &pool_gen1,
             &paths,
             &empty_specs,
-            &[d1.clone(), d2.clone(), d_big.clone()],
+            &batch_digests,
             "",
         )
         .await
@@ -9182,7 +9414,9 @@ esac
             let map = stored_blobs.lock().unwrap();
             assert_eq!(map.get(&d1), Some(&b1));
             assert_eq!(map.get(&d2), Some(&b2));
-            assert_eq!(map.get(&d_big).map(Vec::len), Some(big.len()));
+            for (d, len) in &expected_large {
+                assert_eq!(map.get(d).map(Vec::len), Some(*len));
+            }
         }
 
         // 2. Per-blob TOCTOU isolation: valid blob b3 in same batch succeeds for concurrent waiter
@@ -9201,7 +9435,7 @@ esac
 
         let st_a = Arc::clone(&state);
         let url_a = coord_url.clone();
-        let cli_a = cas_client.clone();
+        let pool_a = Arc::clone(&pool_gen1);
         let paths_a = paths.clone();
         let d_bad_c = d_bad.clone();
         let d3_c = d3.clone();
@@ -9210,8 +9444,7 @@ esac
             upload_missing_blobs_from_paths(
                 &st_a,
                 &url_a,
-                1,
-                &cli_a,
+                &pool_a,
                 &paths_a,
                 &empty,
                 &[d_bad_c, d3_c],
@@ -9222,12 +9455,12 @@ esac
 
         let st_b = Arc::clone(&state);
         let url_b = coord_url.clone();
-        let cli_b = cas_client.clone();
+        let pool_b = Arc::clone(&pool_gen1);
         let paths_b = paths.clone();
         let d3_c2 = d3.clone();
         let job_b = tokio::spawn(async move {
             let empty = HashMap::new();
-            upload_missing_blobs_from_paths(&st_b, &url_b, 1, &cli_b, &paths_b, &empty, &[d3_c2], "")
+            upload_missing_blobs_from_paths(&st_b, &url_b, &pool_b, &paths_b, &empty, &[d3_c2], "")
                 .await
         });
 
@@ -9250,12 +9483,12 @@ esac
         for _ in 0..4 {
             let st = Arc::clone(&state);
             let url = coord_url.clone();
-            let cli = cas_client.clone();
+            let pool = Arc::clone(&pool_gen2);
             let ps = paths.clone();
             let d4_c = d4.clone();
             tasks.spawn(async move {
                 let empty = HashMap::new();
-                upload_missing_blobs_from_paths(&st, &url, 2, &cli, &ps, &empty, &[d4_c], "").await
+                upload_missing_blobs_from_paths(&st, &url, &pool, &ps, &empty, &[d4_c], "").await
             });
         }
         while let Some(res) = tasks.join_next().await {
@@ -9275,8 +9508,7 @@ esac
             upload_missing_blobs_from_paths(
                 &state,
                 &coord_url,
-                2,
-                &cas_client,
+                &pool_gen2,
                 &paths,
                 &empty_specs,
                 std::slice::from_ref(&d5),
@@ -12580,9 +12812,7 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let cas_pool = CasChannelPool::from_single_channel(1, channel);
 
         // 1. Small and large InMemory entries resolve via collect_unique_input_sources, classify
         //    inline vs non-inline, resolve bytes, and upload via upload_missing_blobs_from_paths.
@@ -12664,8 +12894,7 @@ esac
         upload_missing_blobs_from_paths(
             &state,
             &coord_url,
-            1,
-            &cas_client,
+            &cas_pool,
             &empty_paths,
             &empty_specs,
             std::slice::from_ref(&large_digest),
@@ -12980,9 +13209,7 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let cas_pool = CasChannelPool::from_single_channel(1, channel);
 
         let reg_bytes = vec![0x33u8; MAX_INLINE_INPUT_FILE_BYTES + 64];
         let reg_digest = blake3::hash(&reg_bytes).to_hex().to_string();
@@ -13050,8 +13277,7 @@ esac
         upload_missing_blobs_from_paths(
             &state,
             &coord_url,
-            1,
-            &cas_client,
+            &cas_pool,
             &empty_paths,
             &empty_specs,
             &[reg_digest.clone(), bundle_digest.clone()],
@@ -14194,6 +14420,381 @@ esac
             }
             other => panic!("expected Completed on Execute-stream AC hit, got {other:?}"),
         }
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cas_channel_pool_round_robins_and_evicts_independently_of_main_channel() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsResponse, RenewSessionLeaseRequest,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct PoolMockCas;
+
+        #[tonic::async_trait]
+        impl CasService for PoolMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Ok(tonic::Response::new(RenewSessionLeaseResponse { ttl_secs: 60 }))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Ok(tonic::Response::new(
+                    crate::proto::ReleaseSessionLeaseResponse {},
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().cas_pool_size = 3;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(PoolMockCas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let (main_gen, main_ch) = state.get_or_connect_channel(&coord_url).await.unwrap();
+        let lease_client = CasServiceClient::new(main_ch);
+        let session_id = state
+            .ensure_session_lease(&coord_url, main_gen, &lease_client)
+            .await;
+        assert!(!session_id.is_empty());
+
+        let pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        assert_eq!(pool.channels.len(), 3);
+        assert_ne!(pool.channel_gen, main_gen);
+        let pool_cached = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        assert!(Arc::ptr_eq(&pool, &pool_cached));
+
+        // next_client round-robins across all 3 pool channels and executes RPCs cleanly.
+        assert_eq!(pool.next_idx.load(Ordering::Relaxed), 0);
+        for expected_next in 1..=4usize {
+            let mut client = pool.next_client();
+            assert_eq!(pool.next_idx.load(Ordering::Relaxed), expected_next);
+            client
+                .find_missing_blobs(FindMissingBlobsRequest {
+                    digests: Vec::new(),
+                    crates_io_hints: Vec::new(),
+                    session_id: session_id.clone(),
+                })
+                .await
+                .unwrap();
+        }
+
+        // Seed batch_cas_unsupported + known_remote_digests for this coordinator.
+        state.mark_remote_digests_known(&coord_url, std::iter::once("deadbeef".to_string()));
+        state
+            .batch_cas_unsupported
+            .lock()
+            .unwrap()
+            .insert(coord_url.clone(), pool.channel_gen);
+
+        // Wrong generation is a no-op.
+        state
+            .evict_cas_pool(&coord_url, pool.channel_gen + 99)
+            .await;
+        assert!(state.cas_channels.lock().await.contains_key(&coord_url));
+        assert!(state.is_remote_digest_known(&coord_url, "deadbeef"));
+        assert_eq!(
+            state
+                .batch_cas_unsupported
+                .lock()
+                .unwrap()
+                .get(&coord_url)
+                .copied(),
+            Some(pool.channel_gen)
+        );
+
+        // Matching evict_cas_pool clears pool, batch_cas_unsupported, and known_remote_digests
+        // WITHOUT evicting self.channels or invalidating the main session lease.
+        state.evict_cas_pool(&coord_url, pool.channel_gen).await;
+        assert!(!state.cas_channels.lock().await.contains_key(&coord_url));
+        assert!(!state.is_remote_digest_known(&coord_url, "deadbeef"));
+        assert!(!state.batch_cas_unsupported.lock().unwrap().contains_key(&coord_url));
+        assert_eq!(
+            state.channels.lock().await.get(&coord_url).map(|(g, _)| *g),
+            Some(main_gen)
+        );
+        assert_eq!(
+            state
+                .session_leases
+                .lock()
+                .await
+                .get(&coord_url)
+                .map(|l| l.session_id.as_str()),
+            Some(session_id.as_str())
+        );
+
+        // Reconnect pool, then evict main channel -> evict_channel evicts cas_channels too.
+        let pool2 = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        assert_ne!(pool2.channel_gen, pool.channel_gen);
+        state.evict_channel(&coord_url, main_gen).await;
+        assert!(!state.channels.lock().await.contains_key(&coord_url));
+        assert!(!state.cas_channels.lock().await.contains_key(&coord_url));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_missing_blobs_streams_large_file_over_8mib_without_batch_buffering() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            BlobChunk, FindMissingBlobsResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone, Debug)]
+        struct RecordedChunkMeta {
+            digest: String,
+            total_size: u64,
+            offset: u64,
+            raw_len: u32,
+            session_id: String,
+        }
+
+        #[derive(Clone)]
+        struct StreamingUploadMockCas {
+            batch_calls: Arc<AtomicUsize>,
+            upload_calls: Arc<AtomicUsize>,
+            recorded_chunks: Arc<std::sync::Mutex<Vec<RecordedChunkMeta>>>,
+            reconstructed: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for StreamingUploadMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                self.upload_calls.fetch_add(1, Ordering::SeqCst);
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut total = 0u64;
+                let mut buf = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    self.recorded_chunks.lock().unwrap().push(RecordedChunkMeta {
+                        digest: chunk.digest.clone(),
+                        total_size: chunk.total_size,
+                        offset: chunk.offset,
+                        raw_len: chunk.raw_len,
+                        session_id: chunk.session_id.clone(),
+                    });
+                    if digest.is_empty() {
+                        digest = chunk.digest;
+                        total = chunk.total_size;
+                    }
+                    let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                        .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    buf.extend_from_slice(&raw);
+                }
+                self.reconstructed
+                    .lock()
+                    .unwrap()
+                    .insert(digest.clone(), buf);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: total,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                Err(tonic::Status::internal(
+                    "BatchUploadBlobs must not be called for > 8 MiB files",
+                ))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let batch_calls = Arc::new(AtomicUsize::new(0));
+        let upload_calls = Arc::new(AtomicUsize::new(0));
+        let recorded_chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reconstructed = Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let mock_cas = StreamingUploadMockCas {
+            batch_calls: Arc::clone(&batch_calls),
+            upload_calls: Arc::clone(&upload_calls),
+            recorded_chunks: Arc::clone(&recorded_chunks),
+            reconstructed: Arc::clone(&reconstructed),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let payload: Vec<u8> = (0..(9 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+        let file_path = dir.path().join("large_9mib.bin");
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let mut input_paths = HashMap::new();
+        input_paths.insert(digest.clone(), file_path);
+        let empty_specs = HashMap::new();
+
+        let pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        let uploaded_bytes = upload_missing_blobs_from_paths(
+            &state,
+            &coord_url,
+            &pool,
+            &input_paths,
+            &empty_specs,
+            std::slice::from_ref(&digest),
+            "test-session-123",
+        )
+        .await
+        .map_err(|e| match e {
+            UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
+        })
+        .unwrap();
+
+        assert_eq!(uploaded_bytes, payload.len() as u64);
+        assert_eq!(batch_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(upload_calls.load(Ordering::SeqCst), 1);
+
+        let chunks = recorded_chunks.lock().unwrap();
+        assert!(chunks.len() > 1, "9 MiB upload should span multiple chunks");
+        assert_eq!(chunks[0].digest, digest);
+        assert_eq!(chunks[0].total_size, payload.len() as u64);
+        assert_eq!(chunks[0].session_id, "test-session-123");
+        let mut expected_offset = 0u64;
+        for (idx, meta) in chunks.iter().enumerate() {
+            assert_eq!(meta.offset, expected_offset);
+            assert!(meta.raw_len > 0);
+            if idx > 0 {
+                assert!(meta.digest.is_empty());
+                assert_eq!(meta.total_size, 0);
+                assert!(meta.session_id.is_empty());
+            }
+            expected_offset += meta.raw_len as u64;
+        }
+        assert_eq!(expected_offset, payload.len() as u64);
+
+        let stored = reconstructed.lock().unwrap();
+        let bytes = stored.get(&digest).expect("uploaded blob recorded");
+        assert_eq!(bytes.len(), payload.len());
+        assert_eq!(blake3::hash(bytes).to_hex().as_str(), digest.as_str());
 
         server_task.abort();
     }
