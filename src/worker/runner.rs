@@ -20,7 +20,8 @@ use crate::jobserver::EpochJobserver;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BlobChunk, CANONICAL_PREFIX,
+    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BitcodeCguDone, BitcodeCguEmit,
+    BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
     DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
     JobLinkFallback, JobPipelinedMetadata, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
@@ -37,9 +38,9 @@ use crate::worker::codegen_plugin::{
     sysroot_has_rustc_dev,
 };
 use crate::worker::executor::{
-    ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploadEntry,
-    OutputUploadPayload, OutputUploader, PipelinedMetadataEmit, ShardExecutionConfig,
-    ShardExecutionRole,
+    BitcodeShardExecutionConfig, ExecutionContext, ExecutionOutcome, Executor,
+    LocalProcessExecutor, OutputUploadEntry, OutputUploadPayload, OutputUploader,
+    PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole,
 };
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
@@ -372,6 +373,7 @@ enum LiveRegisterOutcome {
 
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
+    cas: Arc<CasStore>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
     allow_overlapped_upload: bool,
 }
@@ -386,6 +388,26 @@ impl OutputUploader for GrpcOutputUploader {
             .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
         client.upload_blob(tokio_stream::iter(chunks)).await?;
         Ok(())
+    }
+
+    async fn download_blob_bytes(
+        &self,
+        digest: &str,
+        expected_size: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        CasStore::validate_digest(digest)?;
+        let key = CasBlobKey::new(digest.to_string(), false);
+        let _pin = ensure_blob_in_cas_singleflight(&self.cas_pool, &self.cas, &key).await?;
+        let cas = Arc::clone(&self.cas);
+        let bytes = tokio::task::spawn_blocking(move || cas.read_bytes(&key))
+            .await
+            .map_err(|e| anyhow::anyhow!("CAS read_bytes task failed for {digest}: {e}"))??;
+        anyhow::ensure!(
+            bytes.len() as u64 == expected_size,
+            "downloaded CAS blob {digest} length {} != expected {expected_size}",
+            bytes.len()
+        );
+        Ok(bytes)
     }
 
     async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
@@ -816,6 +838,37 @@ impl Drop for AssembleMailboxGuard {
             .lock()
             .expect("assemble_mailboxes mutex poisoned")
             .remove(&self.parent_job_id);
+    }
+}
+
+type BitcodeResultMailboxMap =
+    Arc<Mutex<HashMap<String, mpsc::UnboundedSender<BitcodeCguResult>>>>;
+
+struct BitcodeMailboxGuard {
+    mailboxes: BitcodeResultMailboxMap,
+    parent_job_id: String,
+}
+
+impl Drop for BitcodeMailboxGuard {
+    fn drop(&mut self) {
+        self.mailboxes
+            .lock()
+            .expect("bitcode_result_mailboxes mutex poisoned")
+            .remove(&self.parent_job_id);
+    }
+}
+
+struct CancelKeyGuard {
+    active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    key: String,
+}
+
+impl Drop for CancelKeyGuard {
+    fn drop(&mut self) {
+        self.active_cancels
+            .lock()
+            .expect("active_cancels mutex poisoned")
+            .remove(&self.key);
     }
 }
 
@@ -1742,6 +1795,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         let active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let assemble_mailboxes: AssembleMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let bitcode_result_mailboxes: BitcodeResultMailboxMap =
+            Arc::new(Mutex::new(HashMap::new()));
         let bg_uploads = Arc::new(BackgroundUploadSupervisor::new(
             sandbox_mgr.work_dir.join(UPLOAD_STAGING_DIR_NAME),
         ));
@@ -1795,6 +1850,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let job_id = assign.job_id;
                                 let disable_pipelining = assign.disable_pipelining;
                                 let shard_spec = assign.shard_spec;
+                                let bitcode_shard_spec = assign.bitcode_shard_spec;
                                 let Some(req) = assign.request else {
                                     let _ = out_tx.send(WorkerToCoordinator {
                                         msg: Some(worker_to_coordinator::Msg::JobError(
@@ -1827,6 +1883,24 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                     None
                                 };
 
+                                let bitcode_mailbox =
+                                    if bitcode_shard_spec.is_some() && shard_spec.is_none() {
+                                        let (mb_tx, mb_rx) = mpsc::unbounded_channel();
+                                        bitcode_result_mailboxes
+                                            .lock()
+                                            .expect("bitcode_result_mailboxes mutex poisoned")
+                                            .insert(job_id.clone(), mb_tx);
+                                        Some((
+                                            mb_rx,
+                                            BitcodeMailboxGuard {
+                                                mailboxes: Arc::clone(&bitcode_result_mailboxes),
+                                                parent_job_id: job_id.clone(),
+                                            },
+                                        ))
+                                    } else {
+                                        None
+                                    };
+
                                 let (cancel_tx, cancel_rx) = oneshot::channel();
                                 active_cancels
                                     .lock()
@@ -1853,6 +1927,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         disable_pipelining,
                                         shard_spec,
                                         assemble_mailbox,
+                                        bitcode_shard_spec,
+                                        bitcode_mailbox,
                                         cancel_rx,
                                         cas_pool_c,
                                         sandbox_mgr_c,
@@ -2077,19 +2153,45 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 }
                             }
                             Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => {
-                                tracing::debug!(
-                                    task_id = %task.task_id,
-                                    parent_job_id = %task.parent_job_id,
-                                    cgu_id = %task.cgu_id,
-                                    "received BitcodeCguTask (handled in M7e-1b)"
-                                );
+                                let (cancel_tx, cancel_rx) = oneshot::channel();
+                                active_cancels
+                                    .lock()
+                                    .expect("active_cancels mutex poisoned")
+                                    .insert(task.task_id.clone(), cancel_tx);
+                                let cancel_guard = CancelKeyGuard {
+                                    active_cancels: Arc::clone(&active_cancels),
+                                    key: task.task_id.clone(),
+                                };
+                                let toolchains_c = Arc::clone(&toolchains);
+                                let cas_pool_c = Arc::clone(&cas_pool);
+                                let cas_c = Arc::clone(&sandbox_mgr.cas);
+                                let semaphore_c = Arc::clone(&semaphore);
+                                let active_jobs_c = Arc::clone(&active_jobs);
+                                let out_tx_c = out_tx.clone();
+                                job_tasks.spawn(async move {
+                                    run_bitcode_cgu_task(
+                                        task,
+                                        toolchains_c,
+                                        cas_pool_c,
+                                        cas_c,
+                                        semaphore_c,
+                                        active_jobs_c,
+                                        out_tx_c,
+                                        cancel_rx,
+                                        cancel_guard,
+                                    )
+                                    .await;
+                                });
                             }
                             Some(coordinator_to_worker::Msg::BitcodeCguResult(res)) => {
-                                tracing::debug!(
-                                    parent_job_id = %res.parent_job_id,
-                                    cgu_id = %res.cgu_id,
-                                    "received BitcodeCguResult (handled in M7e-1b)"
-                                );
+                                let maybe_tx = bitcode_result_mailboxes
+                                    .lock()
+                                    .expect("bitcode_result_mailboxes mutex poisoned")
+                                    .get(&res.parent_job_id)
+                                    .cloned();
+                                if let Some(tx) = maybe_tx {
+                                    let _ = tx.send(res);
+                                }
                             }
                             Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
@@ -2121,6 +2223,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         assemble_mailboxes
             .lock()
             .expect("assemble_mailboxes mutex poisoned")
+            .clear();
+        bitcode_result_mailboxes
+            .lock()
+            .expect("bitcode_result_mailboxes mutex poisoned")
             .clear();
         while job_tasks.join_next().await.is_some() {}
         bg_uploads.shutdown().await;
@@ -2635,6 +2741,391 @@ async fn run_assemble_mailbox_collector(
     }
 }
 
+struct ValidatedBitcodeShardSpec {
+    codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
+    explicit_codegen_units: u32,
+}
+
+fn validate_bitcode_shard_spec(
+    job_id: &str,
+    spec: BitcodeShardSpec,
+    has_mailbox: bool,
+) -> Result<ValidatedBitcodeShardSpec, String> {
+    if spec.parent_job_id != job_id {
+        return Err(format!(
+            "invalid BitcodeShardSpec: parent_job_id {:?} != job_id {:?}",
+            spec.parent_job_id, job_id
+        ));
+    }
+    if !has_mailbox {
+        return Err("internal error: BitcodeShardSpec missing BitcodeResultMailbox".to_string());
+    }
+    let Some(proto_spec) = spec.codegen_spec.as_ref() else {
+        return Err("invalid BitcodeShardSpec: missing codegen_spec".to_string());
+    };
+    let codegen_spec = crate::worker::bitcode::BitcodeCodeGenSpec::try_from_proto(proto_spec)
+        .map_err(|e| format!("invalid BitcodeShardSpec codegen_spec: {e:#}"))?;
+    Ok(ValidatedBitcodeShardSpec {
+        codegen_spec,
+        explicit_codegen_units: spec.explicit_codegen_units,
+    })
+}
+
+async fn send_bitcode_cgu_done_err(
+    out_tx: &mpsc::Sender<WorkerToCoordinator>,
+    task: &BitcodeCguTask,
+    error: String,
+    start: Instant,
+) {
+    let _ = out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::BitcodeCguDone(BitcodeCguDone {
+                task_id: task.task_id.clone(),
+                parent_job_id: task.parent_job_id.clone(),
+                cgu_id: task.cgu_id.clone(),
+                ok: false,
+                error,
+                obj_digest: String::new(),
+                obj_raw_size: 0,
+                obj_zstd_inline: Vec::new(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            })),
+        })
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bitcode_cgu_task(
+    task: BitcodeCguTask,
+    toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
+    cas_pool: Arc<WorkerCasPool>,
+    cas: Arc<CasStore>,
+    semaphore: Arc<Semaphore>,
+    active_jobs: Arc<AtomicU32>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    mut cancel_rx: oneshot::Receiver<()>,
+    _cancel_guard: CancelKeyGuard,
+) {
+    let start = Instant::now();
+
+    let _permit = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = semaphore.acquire() => match res {
+            Ok(p) => p,
+            Err(_) => {
+                send_bitcode_cgu_done_err(
+                    &out_tx,
+                    &task,
+                    "worker semaphore closed".to_string(),
+                    start,
+                )
+                .await;
+                return;
+            }
+        },
+    };
+    let _active_guard = ActiveJobGuard::new(active_jobs);
+
+    let target_arch = crate::worker::bitcode::target_arch_from_triple(&task.target_triple);
+    let llvm_lib_path = {
+        let guard = toolchains.read().expect("toolchains rwlock poisoned");
+        find_llvm_lib_for_bitcode_task(
+            &guard,
+            &task.rustc_commit_hash,
+            &task.llvm_version,
+            target_arch,
+        )
+    };
+    let Some(llvm_lib_path) = llvm_lib_path else {
+        send_bitcode_cgu_done_err(
+            &out_tx,
+            &task,
+            format!(
+                "no bitcode-capable toolchain for commit={} llvm={} target_arch={}",
+                task.rustc_commit_hash, task.llvm_version, target_arch
+            ),
+            start,
+        )
+        .await;
+        return;
+    };
+
+    let Some(proto_spec) = task.codegen_spec.as_ref() else {
+        send_bitcode_cgu_done_err(
+            &out_tx,
+            &task,
+            "BitcodeCguTask missing codegen_spec".to_string(),
+            start,
+        )
+        .await;
+        return;
+    };
+    let spec = match crate::worker::bitcode::BitcodeCodeGenSpec::try_from_proto(proto_spec) {
+        Ok(s) => s,
+        Err(err) => {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("invalid BitcodeCodeGenSpec: {err:#}"),
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let bc_bytes = if !task.bc_zstd_inline.is_empty() {
+        let raw_len = match usize::try_from(task.bc_raw_size) {
+            Ok(n) => n,
+            Err(_) => {
+                send_bitcode_cgu_done_err(
+                    &out_tx,
+                    &task,
+                    format!("bc_raw_size {} overflows usize", task.bc_raw_size),
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
+        let zstd_data = task.bc_zstd_inline.clone();
+        let decomp_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = tokio::task::spawn_blocking(move || {
+                crate::worker::bitcode::decompress_bitcode_inline(&zstd_data, raw_len)
+            }) => res,
+        };
+        match decomp_res {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                send_bitcode_cgu_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed decompressing inline .bc: {err:#}"),
+                    start,
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                send_bitcode_cgu_done_err(
+                    &out_tx,
+                    &task,
+                    format!("inline .bc decompress task failed: {err}"),
+                    start,
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        if let Err(err) = CasStore::validate_digest(&task.bc_digest) {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("invalid bc_digest {:?}: {err}", task.bc_digest),
+                start,
+            )
+            .await;
+            return;
+        }
+        let key = CasBlobKey::new(task.bc_digest.clone(), false);
+        let pin_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = ensure_blob_in_cas_singleflight(&cas_pool, &cas, &key) => res,
+        };
+        let _pin = match pin_res {
+            Ok(p) => p,
+            Err(err) => {
+                send_bitcode_cgu_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed fetching .bc {} from CAS: {err:#}", task.bc_digest),
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
+        let cas_c = Arc::clone(&cas);
+        let read_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = tokio::task::spawn_blocking(move || cas_c.read_bytes(&key)) => res,
+        };
+        let bytes = match read_res {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                send_bitcode_cgu_done_err(
+                    &out_tx,
+                    &task,
+                    format!("failed reading .bc {} from CAS: {err}", task.bc_digest),
+                    start,
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                send_bitcode_cgu_done_err(
+                    &out_tx,
+                    &task,
+                    format!("CAS .bc read task failed: {err}"),
+                    start,
+                )
+                .await;
+                return;
+            }
+        };
+        if bytes.len() as u64 != task.bc_raw_size {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!(
+                    "CAS .bc {} size {} != expected {}",
+                    task.bc_digest,
+                    bytes.len(),
+                    task.bc_raw_size
+                ),
+                start,
+            )
+            .await;
+            return;
+        }
+        bytes
+    };
+
+    let actual_bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+    if actual_bc_digest != task.bc_digest {
+        send_bitcode_cgu_done_err(
+            &out_tx,
+            &task,
+            format!(
+                ".bc digest mismatch: expected {}, got {actual_bc_digest}",
+                task.bc_digest
+            ),
+            start,
+        )
+        .await;
+        return;
+    }
+
+    let compile_res = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = tokio::task::spawn_blocking(move || {
+            crate::worker::bitcode::compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+        }) => res,
+    };
+    let obj_bytes = match compile_res {
+        Ok(Ok(b)) => b,
+        Ok(Err(err)) => {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("compile_bc_to_obj failed: {err:#}"),
+                start,
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("compile_bc_to_obj task failed: {err}"),
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let obj_raw_size = obj_bytes.len() as u64;
+    let prep_res = tokio::select! {
+        biased;
+        _ = recv_cancel(&mut cancel_rx) => return,
+        res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+            let maybe_inline = crate::worker::bitcode::compress_bitcode_inline(&obj_bytes)?;
+            let (obj_zstd_inline, upload_bytes) = match maybe_inline {
+                Some(zstd) => (zstd, None),
+                None => (Vec::new(), Some(obj_bytes)),
+            };
+            Ok((obj_digest, obj_zstd_inline, upload_bytes))
+        }) => res,
+    };
+    let (obj_digest, obj_zstd_inline, upload_bytes) = match prep_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("failed compressing compiled .o: {err:#}"),
+                start,
+            )
+            .await;
+            return;
+        }
+        Err(err) => {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("compiled .o compress task failed: {err}"),
+                start,
+            )
+            .await;
+            return;
+        }
+    };
+
+    if let Some(raw_obj) = upload_bytes {
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            cas,
+            bg_uploads: None,
+            allow_overlapped_upload: false,
+        };
+        let upload_res = tokio::select! {
+            biased;
+            _ = recv_cancel(&mut cancel_rx) => return,
+            res = uploader.upload_blob(&obj_digest, raw_obj) => res,
+        };
+        if let Err(err) = upload_res {
+            send_bitcode_cgu_done_err(
+                &out_tx,
+                &task,
+                format!("failed uploading compiled .o {obj_digest} to CAS: {err:#}"),
+                start,
+            )
+            .await;
+            return;
+        }
+    }
+
+    if matches!(cancel_rx.try_recv(), Ok(())) {
+        return;
+    }
+
+    let _ = out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::BitcodeCguDone(BitcodeCguDone {
+                task_id: task.task_id,
+                parent_job_id: task.parent_job_id,
+                cgu_id: task.cgu_id,
+                ok: true,
+                error: String::new(),
+                obj_digest,
+                obj_raw_size,
+                obj_zstd_inline,
+                duration_ms: start.elapsed().as_millis() as u64,
+            })),
+        })
+        .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_assigned_job(
     job_id: String,
@@ -2642,6 +3133,8 @@ async fn run_assigned_job(
     disable_pipelining: bool,
     shard_spec: Option<ShardSpec>,
     mut assemble_mailbox: Option<(mpsc::UnboundedReceiver<DeliverShardObjects>, AssembleMailboxGuard)>,
+    bitcode_shard_spec: Option<BitcodeShardSpec>,
+    mut bitcode_mailbox: Option<(mpsc::UnboundedReceiver<BitcodeCguResult>, BitcodeMailboxGuard)>,
     mut cancel_rx: oneshot::Receiver<()>,
     cas_pool: Arc<WorkerCasPool>,
     sandbox_mgr: Arc<SandboxManager>,
@@ -2659,8 +3152,29 @@ async fn run_assigned_job(
     driver_bin: Option<PathBuf>,
     bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
 ) {
+    if shard_spec.is_some() && bitcode_shard_spec.is_some() {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "AssignJob cannot specify both shard_spec and bitcode_shard_spec".to_string(),
+        )
+        .await;
+        return;
+    }
     let validated_shard = match shard_spec {
         Some(spec) => match validate_shard_spec(&job_id, spec, assemble_mailbox.is_some()) {
+            Ok(v) => Some(v),
+            Err(reason) => {
+                remove_cancel(&active_cancels, &job_id);
+                send_job_error(&out_tx, job_id, reason).await;
+                return;
+            }
+        },
+        None => None,
+    };
+    let validated_bitcode = match bitcode_shard_spec {
+        Some(spec) => match validate_bitcode_shard_spec(&job_id, spec, bitcode_mailbox.is_some()) {
             Ok(v) => Some(v),
             Err(reason) => {
                 remove_cancel(&active_cancels, &job_id);
@@ -2691,9 +3205,15 @@ async fn run_assigned_job(
     let _active_guard = ActiveJobGuard::new(active_jobs);
 
     let require_cgu_plugin = validated_shard.is_some();
+    let is_bitcode_shard0 = validated_bitcode.is_some();
     let matched = {
         let guard = toolchains.read().expect("toolchains rwlock poisoned");
-        find_matching_toolchain(&guard, &req, require_cgu_plugin)
+        if is_bitcode_shard0 {
+            let target_arch = crate::worker::bitcode::target_arch_from_triple(&req.target_triple);
+            find_matching_toolchain_for_bitcode_shard0(&guard, &req, target_arch)
+        } else {
+            find_matching_toolchain(&guard, &req, require_cgu_plugin)
+        }
     };
     let Some(matched) = matched else {
         remove_cancel(&active_cancels, &job_id);
@@ -2701,13 +3221,14 @@ async fn run_assigned_job(
             &out_tx,
             job_id,
             format!(
-                "no matching toolchain for {} ({}) host={} target={} llvm={} (cgu_plugin_required={})",
+                "no matching toolchain for {} ({}) host={} target={} llvm={} (cgu_plugin_required={}, bitcode_shard0={})",
                 req.rustc_release,
                 req.rustc_commit_hash,
                 req.host_triple,
                 req.target_triple,
                 req.llvm_version,
-                require_cgu_plugin
+                require_cgu_plugin,
+                is_bitcode_shard0
             ),
         )
         .await;
@@ -2718,6 +3239,7 @@ async fn run_assigned_job(
         host_triple: tc_host_triple,
         cgu_plugin_path,
         lld_bin: matched_lld_bin,
+        llvm_lib_path: matched_llvm_lib_path,
     } = matched;
     let plugin_path = if require_cgu_plugin {
         match cgu_plugin_path {
@@ -2774,8 +3296,9 @@ async fn run_assigned_job(
     }
 
     let link_mode = request_link_mode(&req);
-    let allow_overlapped_upload =
-        crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
+    let allow_overlapped_upload = crate::action_key::should_allow_overlapped_upload(&req)
+        && validated_shard.is_none()
+        && validated_bitcode.is_none();
     let job_id_clone = job_id.clone();
     let manifest = req.input_manifest;
     let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
@@ -2841,10 +3364,11 @@ async fn run_assigned_job(
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader {
         cas_pool: Arc::clone(&cas_pool),
+        cas: Arc::clone(&sandbox_mgr.cas),
         bg_uploads,
         allow_overlapped_upload,
     });
-    let is_sharded = validated_shard.is_some();
+    let is_sharded = validated_shard.is_some() || validated_bitcode.is_some();
     let shard_role_index = validated_shard.as_ref().and_then(|s| match s.role {
         ValidatedShardRole::Shard => Some(s.shard_index),
         ValidatedShardRole::Assemble => None,
@@ -3003,6 +3527,56 @@ async fn run_assigned_job(
         (None, cancel_rx)
     };
 
+    let mut _bc_mb_guard: Option<BitcodeMailboxGuard> = None;
+    let (bitcode_shard, bc_emit_forwarder) = if let Some(bc_spec) = validated_bitcode {
+        let Some(llvm_lib_path) = matched_llvm_lib_path else {
+            lease.release_abnormal();
+            if let Some(handle) = forwarder_task {
+                handle.abort();
+            }
+            remove_cancel(&active_cancels, &job_id);
+            send_job_error(
+                &out_tx,
+                job_id,
+                "matched toolchain missing libLLVM.so for bitcode Shard 0".to_string(),
+            )
+            .await;
+            return;
+        };
+        let (res_rx, mb_guard) = bitcode_mailbox
+            .take()
+            .expect("validated bitcode_mailbox presence");
+        _bc_mb_guard = Some(mb_guard);
+        let (emit_tx, mut emit_rx) = mpsc::unbounded_channel::<BitcodeCguEmit>();
+        let out_tx_c = out_tx.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(emit) = emit_rx.recv().await {
+                if out_tx_c
+                    .send(WorkerToCoordinator {
+                        msg: Some(worker_to_coordinator::Msg::BitcodeCguEmit(emit)),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (
+            Some(BitcodeShardExecutionConfig {
+                parent_job_id: job_id.clone(),
+                llvm_lib_path,
+                codegen_spec: bc_spec.codegen_spec,
+                explicit_codegen_units: bc_spec.explicit_codegen_units,
+                emit_tx,
+                result_rx: res_rx,
+            }),
+            Some(forwarder),
+        )
+    } else {
+        (None, None)
+    };
+
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
     let start = Instant::now();
@@ -3030,12 +3604,19 @@ async fn run_assigned_job(
                 } else {
                     None
                 },
+                bitcode_shard,
             },
             exec_cancel_rx,
             uploader,
         )
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
+
+    if let Some(handle) = bc_emit_forwarder {
+        handle.abort();
+        let _ = handle.await;
+    }
+    drop(_bc_mb_guard);
 
     if let Some(guard) = assemble_tasks.take() {
         guard.abort_and_await().await;
@@ -3208,6 +3789,7 @@ struct MatchedToolchain {
     host_triple: String,
     cgu_plugin_path: Option<PathBuf>,
     lld_bin: Option<PathBuf>,
+    llvm_lib_path: Option<PathBuf>,
 }
 
 fn find_matching_toolchain(
@@ -3215,7 +3797,35 @@ fn find_matching_toolchain(
     req: &ExecuteRequest,
     require_cgu_plugin: bool,
 ) -> Option<MatchedToolchain> {
+    find_matching_toolchain_inner(toolchains, req, require_cgu_plugin, None)
+}
+
+fn find_matching_toolchain_for_bitcode_shard0(
+    toolchains: &[DiscoveredToolchain],
+    req: &ExecuteRequest,
+    target_arch: &str,
+) -> Option<MatchedToolchain> {
+    if target_arch.is_empty()
+        || req.rustc_commit_hash.is_empty()
+        || req.rustc_commit_hash == "unknown"
+        || req.llvm_version.is_empty()
+        || req.llvm_version == "unknown"
+    {
+        return None;
+    }
+    find_matching_toolchain_inner(toolchains, req, false, Some(target_arch))
+}
+
+fn find_matching_toolchain_inner(
+    toolchains: &[DiscoveredToolchain],
+    req: &ExecuteRequest,
+    require_cgu_plugin: bool,
+    require_bitcode_target_arch: Option<&str>,
+) -> Option<MatchedToolchain> {
     if req.rustc_commit_hash == "unknown" {
+        return None;
+    }
+    if require_bitcode_target_arch.is_some_and(str::is_empty) {
         return None;
     }
     let (require_native_host, requires_host_abi, require_lld) =
@@ -3245,6 +3855,14 @@ fn find_matching_toolchain(
             && (!require_lld
                 || (tc.info.supports_sysroot_lld_linking
                     && tc.lld_bin.as_ref().is_some_and(|p| p.is_file())))
+            && match require_bitcode_target_arch {
+                Some(arch) => {
+                    tc.info.bitcode_sharding_supported
+                        && tc.info.llvm_targets.iter().any(|t| t == arch)
+                        && tc.llvm_lib_path.as_ref().is_some_and(|p| p.is_file())
+                }
+                None => true,
+            }
     };
     // Prefer exact host match when present; fall back to cross-host match when !requires_host_abi.
     toolchains
@@ -3262,7 +3880,35 @@ fn find_matching_toolchain(
             host_triple: tc.info.host_triple.clone(),
             cgu_plugin_path: tc.cgu_plugin_path.clone(),
             lld_bin: tc.lld_bin.clone(),
+            llvm_lib_path: tc.llvm_lib_path.clone(),
         })
+}
+
+fn find_llvm_lib_for_bitcode_task(
+    toolchains: &[DiscoveredToolchain],
+    commit_hash: &str,
+    llvm_version: &str,
+    target_arch: &str,
+) -> Option<PathBuf> {
+    if commit_hash.is_empty()
+        || commit_hash == "unknown"
+        || llvm_version.is_empty()
+        || llvm_version == "unknown"
+        || target_arch.is_empty()
+    {
+        return None;
+    }
+    toolchains.iter().find_map(|tc| {
+        if tc.info.bitcode_sharding_supported
+            && tc.info.commit_hash == commit_hash
+            && tc.info.llvm_version == llvm_version
+            && tc.info.llvm_targets.iter().any(|t| t == target_arch)
+        {
+            tc.llvm_lib_path.as_ref().filter(|p| p.is_file()).cloned()
+        } else {
+            None
+        }
+    })
 }
 
 fn ensure_worker_target_arg(
@@ -4676,6 +5322,7 @@ mod tests {
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
             })
         );
 
@@ -4690,6 +5337,7 @@ mod tests {
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
             })
         );
 
@@ -4764,6 +5412,7 @@ mod tests {
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
             })
         );
 
@@ -4807,6 +5456,7 @@ mod tests {
                 host_triple: "aarch64-apple-darwin".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
             })
         );
 
@@ -4970,6 +5620,7 @@ mod tests {
         // deduplicated blobs directly without a FindMissingBlobs round-trip.
         let uploader = GrpcOutputUploader {
             cas_pool: Arc::new(WorkerCasPool::from_single(cas_client.clone())),
+            cas: Arc::clone(&worker_cas),
             bg_uploads: None,
             allow_overlapped_upload: false,
         };
@@ -5216,6 +5867,7 @@ mod tests {
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
             })
         );
 
@@ -5227,6 +5879,7 @@ mod tests {
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: Some(ready_plugin),
                 lld_bin: None,
+                llvm_lib_path: None,
             })
         );
 
@@ -6102,6 +6755,7 @@ mod tests {
                 host_triple: "aarch64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: None,
+                llvm_lib_path: None,
             })
         );
 
@@ -6148,6 +6802,7 @@ mod tests {
                 host_triple: "x86_64-unknown-linux-gnu".to_string(),
                 cgu_plugin_path: None,
                 lld_bin: Some(real_lld),
+                llvm_lib_path: None,
             })
         );
         vsys_toolchains[0].lld_bin = Some(lld_dir.path().join("missing-lld"));
@@ -6256,6 +6911,8 @@ mod tests {
             "job-fb".to_string(),
             req,
             false,
+            None,
+            None,
             None,
             None,
             cancel_rx,
@@ -6437,6 +7094,12 @@ mod tests {
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let uploader = GrpcOutputUploader {
             cas_pool: Arc::new(WorkerCasPool::from_single(client)),
+            cas: CasStore::open(
+                dir.path().join("cas"),
+                crate::cas::CasKeyMode::DigestAndExec,
+                1024 * 1024,
+            )
+            .unwrap(),
             bg_uploads: None,
             allow_overlapped_upload: false,
         };
@@ -6793,6 +7456,12 @@ mod tests {
         let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir.clone()));
         let uploader = GrpcOutputUploader {
             cas_pool,
+            cas: CasStore::open(
+                dir.path().join("cas"),
+                crate::cas::CasKeyMode::DigestAndExec,
+                1024 * 1024,
+            )
+            .unwrap(),
             bg_uploads: Some(Arc::clone(&supervisor)),
             allow_overlapped_upload: true,
         };
@@ -6875,6 +7544,12 @@ mod tests {
         sup_1.set_force_rename(true);
         let up_1 = GrpcOutputUploader {
             cas_pool: Arc::clone(&pool_1),
+            cas: CasStore::open(
+                dir.path().join("cas-1"),
+                crate::cas::CasKeyMode::DigestAndExec,
+                1024 * 1024,
+            )
+            .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_1)),
             allow_overlapped_upload: true,
         };
@@ -6923,6 +7598,12 @@ mod tests {
         sup_2.set_force_rename(true);
         let up_2 = GrpcOutputUploader {
             cas_pool: Arc::clone(&pool_2),
+            cas: CasStore::open(
+                dir.path().join("cas-2"),
+                crate::cas::CasKeyMode::DigestAndExec,
+                1024 * 1024,
+            )
+            .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_2)),
             allow_overlapped_upload: true,
         };
@@ -6973,6 +7654,12 @@ mod tests {
         ));
         let up_3 = GrpcOutputUploader {
             cas_pool: Arc::clone(&pool_3),
+            cas: CasStore::open(
+                dir.path().join("cas-3"),
+                crate::cas::CasKeyMode::DigestAndExec,
+                1024 * 1024,
+            )
+            .unwrap(),
             bg_uploads: Some(Arc::clone(&sup_3)),
             allow_overlapped_upload: true,
         };
@@ -6997,5 +7684,297 @@ mod tests {
         }
         sup_3.shutdown().await;
         server_3.abort();
+    }
+
+    #[test]
+    fn find_llvm_lib_for_bitcode_task_matches_cross_arch_ignoring_host_triple() {
+        let dir = tempfile::tempdir().unwrap();
+        let llvm_lib = dir.path().join("libLLVM.so.20");
+        std::fs::write(&llvm_lib, b"elf").unwrap();
+
+        let tc = DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.99.1".to_string(),
+                commit_hash: "a".repeat(40),
+                commit_date: "2026-01-01".to_string(),
+                host_triple: "aarch64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.0".to_string(),
+                target_triples: vec!["aarch64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: true,
+                llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
+            },
+            rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: Some(llvm_lib.clone()),
+            rustup_toolchain_name: None,
+        };
+        let toolchains = vec![tc];
+
+        assert_eq!(
+            find_llvm_lib_for_bitcode_task(&toolchains, &"a".repeat(40), "20.1.0", "x86_64"),
+            Some(llvm_lib)
+        );
+        assert_eq!(
+            find_llvm_lib_for_bitcode_task(&toolchains, &"b".repeat(40), "20.1.0", "x86_64"),
+            None
+        );
+        assert_eq!(
+            find_llvm_lib_for_bitcode_task(&toolchains, &"a".repeat(40), "21.0.0", "x86_64"),
+            None
+        );
+        assert_eq!(
+            find_llvm_lib_for_bitcode_task(&toolchains, &"a".repeat(40), "20.1.0", "riscv64"),
+            None
+        );
+        assert_eq!(
+            find_llvm_lib_for_bitcode_task(&toolchains, "unknown", "20.1.0", "x86_64"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bitcode_cgu_task_compiles_inline_rejects_bad_inputs_and_handles_cancel() {
+        let discovered = discover_toolchains();
+        let tc = discovered
+            .iter()
+            .find(|tc| {
+                tc.info.bitcode_sharding_supported
+                    && tc.llvm_lib_path.as_ref().is_some_and(|p| p.is_file())
+            })
+            .expect("host must have at least one bitcode-capable rustc toolchain");
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_rs = dir.path().join("lib.rs");
+        std::fs::write(
+            &src_rs,
+            "#[inline(never)] pub fn add(a: i32, b: i32) -> i32 { a.wrapping_add(b) }\n",
+        )
+        .unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let rustc_out = std::process::Command::new(&tc.rustc_bin)
+            .args([
+                "--crate-name",
+                "bc_unit",
+                "--crate-type",
+                "rlib",
+                "--emit=llvm-bc",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "-C",
+                "lto=no",
+                "-C",
+                "embed-bitcode=yes",
+                "--out-dir",
+            ])
+            .arg(&out_dir)
+            .arg(&src_rs)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "rustc emit llvm-bc failed: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+        let bc_path = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bc"))
+            .expect("expected .bc output");
+        let bc_bytes = std::fs::read(&bc_path).unwrap();
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        let bc_raw_size = bc_bytes.len() as u64;
+        let bc_zstd_inline = crate::worker::bitcode::compress_bitcode_inline(&bc_bytes)
+            .unwrap()
+            .expect("small .bc must compress inline");
+
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            crate::cas::CasKeyMode::DigestAndExec,
+            1024 * 1024,
+        )
+        .unwrap();
+        let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(lazy_ch)));
+        let toolchains = Arc::new(RwLock::new(vec![tc.clone()]));
+        let semaphore = Arc::new(Semaphore::new(2));
+        let active_jobs = Arc::new(AtomicU32::new(0));
+        let active_cancels = Arc::new(Mutex::new(HashMap::new()));
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+
+        // (a) Valid inline .bc -> .o compilation with ELF + BLAKE3 parity.
+        let valid_task = BitcodeCguTask {
+            task_id: "task-valid".to_string(),
+            parent_job_id: "parent-1".to_string(),
+            cgu_id: "bc_unit.cgu.0".to_string(),
+            rustc_commit_hash: tc.info.commit_hash.clone(),
+            llvm_version: tc.info.llvm_version.clone(),
+            target_triple: tc.info.host_triple.clone(),
+            codegen_spec: Some(crate::worker::bitcode::BitcodeCodeGenSpec::default().to_proto()),
+            bc_digest: bc_digest.clone(),
+            bc_raw_size,
+            bc_zstd_inline,
+        };
+        let (c_tx, c_rx) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert(valid_task.task_id.clone(), c_tx);
+        let guard = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: valid_task.task_id.clone(),
+        };
+        run_bitcode_cgu_task(
+            valid_task,
+            Arc::clone(&toolchains),
+            Arc::clone(&cas_pool),
+            Arc::clone(&cas),
+            Arc::clone(&semaphore),
+            Arc::clone(&active_jobs),
+            out_tx.clone(),
+            c_rx,
+            guard,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::BitcodeCguDone(done)) => {
+                assert!(done.ok, "expected ok=true, got error: {}", done.error);
+                let obj = crate::worker::bitcode::decompress_bitcode_inline(
+                    &done.obj_zstd_inline,
+                    done.obj_raw_size as usize,
+                )
+                .unwrap();
+                assert!(crate::elf::is_elf_bytes(&obj));
+                assert_eq!(blake3::hash(&obj).to_hex().as_str(), done.obj_digest);
+            }
+            other => panic!("expected BitcodeCguDone, got {other:?}"),
+        }
+        assert!(active_cancels.lock().unwrap().is_empty());
+
+        // (b1) Missing toolchain -> BitcodeCguDone { ok: false }.
+        let missing_tc_task = BitcodeCguTask {
+            task_id: "task-no-tc".to_string(),
+            parent_job_id: "parent-1".to_string(),
+            cgu_id: "bc_unit.cgu.0".to_string(),
+            rustc_commit_hash: "0".repeat(40),
+            llvm_version: tc.info.llvm_version.clone(),
+            target_triple: tc.info.host_triple.clone(),
+            codegen_spec: Some(crate::worker::bitcode::BitcodeCodeGenSpec::default().to_proto()),
+            bc_digest,
+            bc_raw_size,
+            bc_zstd_inline: Vec::new(),
+        };
+        let (c_tx2, c_rx2) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert(missing_tc_task.task_id.clone(), c_tx2);
+        let guard2 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: missing_tc_task.task_id.clone(),
+        };
+        run_bitcode_cgu_task(
+            missing_tc_task,
+            Arc::clone(&toolchains),
+            Arc::clone(&cas_pool),
+            Arc::clone(&cas),
+            Arc::clone(&semaphore),
+            Arc::clone(&active_jobs),
+            out_tx.clone(),
+            c_rx2,
+            guard2,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::BitcodeCguDone(done)) => assert!(!done.ok),
+            other => panic!("expected BitcodeCguDone(ok=false), got {other:?}"),
+        }
+
+        // (b2) Invalid digest -> BitcodeCguDone { ok: false }.
+        let bad_digest_task = BitcodeCguTask {
+            task_id: "task-bad-digest".to_string(),
+            parent_job_id: "parent-1".to_string(),
+            cgu_id: "bc_unit.cgu.0".to_string(),
+            rustc_commit_hash: tc.info.commit_hash.clone(),
+            llvm_version: tc.info.llvm_version.clone(),
+            target_triple: tc.info.host_triple.clone(),
+            codegen_spec: Some(crate::worker::bitcode::BitcodeCodeGenSpec::default().to_proto()),
+            bc_digest: "not-a-valid-digest".to_string(),
+            bc_raw_size: 16,
+            bc_zstd_inline: Vec::new(),
+        };
+        let (c_tx3, c_rx3) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert(bad_digest_task.task_id.clone(), c_tx3);
+        let guard3 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: bad_digest_task.task_id.clone(),
+        };
+        run_bitcode_cgu_task(
+            bad_digest_task,
+            Arc::clone(&toolchains),
+            Arc::clone(&cas_pool),
+            Arc::clone(&cas),
+            Arc::clone(&semaphore),
+            Arc::clone(&active_jobs),
+            out_tx.clone(),
+            c_rx3,
+            guard3,
+        )
+        .await;
+        match out_rx.recv().await.and_then(|m| m.msg) {
+            Some(worker_to_coordinator::Msg::BitcodeCguDone(done)) => assert!(!done.ok),
+            other => panic!("expected BitcodeCguDone(ok=false), got {other:?}"),
+        }
+
+        // (c) Pre-signalled cancel_rx cleans up active_cancels without emitting BitcodeCguDone.
+        let cancel_task = BitcodeCguTask {
+            task_id: "task-cancel".to_string(),
+            parent_job_id: "parent-1".to_string(),
+            cgu_id: "bc_unit.cgu.0".to_string(),
+            rustc_commit_hash: tc.info.commit_hash.clone(),
+            llvm_version: tc.info.llvm_version.clone(),
+            target_triple: tc.info.host_triple.clone(),
+            codegen_spec: Some(crate::worker::bitcode::BitcodeCodeGenSpec::default().to_proto()),
+            bc_digest: "a".repeat(64),
+            bc_raw_size: 16,
+            bc_zstd_inline: Vec::new(),
+        };
+        let (c_tx4, c_rx4) = oneshot::channel();
+        active_cancels
+            .lock()
+            .unwrap()
+            .insert(cancel_task.task_id.clone(), c_tx4);
+        let guard4 = CancelKeyGuard {
+            active_cancels: Arc::clone(&active_cancels),
+            key: cancel_task.task_id.clone(),
+        };
+        if let Some(tx) = active_cancels.lock().unwrap().remove("task-cancel") {
+            let _ = tx.send(());
+        }
+        run_bitcode_cgu_task(
+            cancel_task,
+            toolchains,
+            cas_pool,
+            cas,
+            semaphore,
+            active_jobs,
+            out_tx,
+            c_rx4,
+            guard4,
+        )
+        .await;
+        assert!(active_cancels.lock().unwrap().is_empty());
+        assert!(out_rx.try_recv().is_err());
     }
 }

@@ -1,8 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -71,6 +73,14 @@ pub trait OutputUploader: Send + Sync {
     ) -> anyhow::Result<()> {
         self.upload_blob_entries(entries).await
     }
+
+    async fn download_blob_bytes(
+        &self,
+        _digest: &str,
+        _expected_size: u64,
+    ) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("download_blob_bytes not supported by this OutputUploader")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +138,15 @@ pub struct SysrootLldConfig {
     pub driver_bin: PathBuf,
 }
 
+pub struct BitcodeShardExecutionConfig {
+    pub parent_job_id: String,
+    pub llvm_lib_path: PathBuf,
+    pub codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
+    pub explicit_codegen_units: u32,
+    pub emit_tx: tokio::sync::mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>,
+    pub result_rx: tokio::sync::mpsc::UnboundedReceiver<crate::proto::BitcodeCguResult>,
+}
+
 pub struct ExecutionContext {
     pub job_id: String,
     pub rustc_bin: PathBuf,
@@ -141,6 +160,7 @@ pub struct ExecutionContext {
     pub link_mode: LinkMode,
     pub worker_glibc: Option<GlibcVersion>,
     pub sysroot_lld: Option<SysrootLldConfig>,
+    pub bitcode_shard: Option<BitcodeShardExecutionConfig>,
 }
 
 pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
@@ -589,11 +609,546 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
+pub(crate) fn rewrite_args_for_bitcode_shard0(
+    expanded_args: &[String],
+    explicit_codegen_units: u32,
+) -> (Vec<String>, bool) {
+    let dash_dash_pos = expanded_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(expanded_args.len());
+    let mut prefix = expanded_args[..dash_dash_pos].to_vec();
+    let suffix = &expanded_args[dash_dash_pos..];
+
+    let mut original_requested_llvm_bc = false;
+    let mut last_emit_val_idx: Option<(usize, bool)> = None;
+    let mut i = 0;
+    while i < prefix.len() {
+        if let Some(val) = prefix[i].strip_prefix("--emit=") {
+            if val
+                .split(',')
+                .any(|tok| tok.split('=').next() == Some("llvm-bc"))
+            {
+                original_requested_llvm_bc = true;
+            }
+            last_emit_val_idx = Some((i, true));
+        } else if prefix[i] == "--emit"
+            && let Some(val) = prefix.get(i + 1)
+        {
+            if val
+                .split(',')
+                .any(|tok| tok.split('=').next() == Some("llvm-bc"))
+            {
+                original_requested_llvm_bc = true;
+            }
+            last_emit_val_idx = Some((i + 1, false));
+            i += 1;
+        }
+        i += 1;
+    }
+
+    match last_emit_val_idx {
+        Some((idx, is_eq)) => {
+            if !original_requested_llvm_bc {
+                let is_empty_val = if is_eq {
+                    prefix[idx] == "--emit="
+                } else {
+                    prefix[idx].is_empty()
+                };
+                if is_empty_val {
+                    prefix[idx].push_str("llvm-bc");
+                } else {
+                    prefix[idx].push_str(",llvm-bc");
+                }
+            }
+        }
+        None => {
+            prefix.push("--emit=llvm-bc,link".to_string());
+        }
+    }
+
+    prefix.extend([
+        "-C".to_string(),
+        "linker-plugin-lto".to_string(),
+        "-C".to_string(),
+        "no-prepopulate-passes".to_string(),
+        "-C".to_string(),
+        "lto=no".to_string(),
+        "-C".to_string(),
+        "embed-bitcode=yes".to_string(),
+    ]);
+    if explicit_codegen_units == 0 {
+        prefix.extend(["-C".to_string(), "codegen-units=16".to_string()]);
+    }
+
+    prefix.extend_from_slice(suffix);
+    (prefix, original_requested_llvm_bc)
+}
+
+fn filter_synthetic_llvm_bc_stderr(stderr: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stderr.len());
+    for line in stderr.split_inclusive(|&b| b == b'\n') {
+        if let Ok(line_str) = std::str::from_utf8(line)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(line_str.trim())
+            && val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
+            && val.get("emit").and_then(|v| v.as_str()) == Some("llvm-bc")
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+fn match_rlib_member_to_cgu<'a>(
+    member_name: &str,
+    compiled: &'a HashMap<String, PathBuf>,
+) -> Option<&'a PathBuf> {
+    let stem = member_name.strip_suffix(".o")?;
+    if let Some(p) = compiled.get(stem) {
+        return Some(p);
+    }
+    if let Some(p) = stem.strip_prefix("lib").and_then(|s| compiled.get(s)) {
+        return Some(p);
+    }
+    if let Some((_, suffix)) = stem.split_once('.') {
+        if let Some(p) = compiled.get(suffix) {
+            return Some(p);
+        }
+        let mut unique: Option<&'a PathBuf> = None;
+        for (k, v) in compiled {
+            if k.split_once('.').is_some_and(|(_, ks)| ks == suffix) {
+                if unique.is_some() {
+                    return None;
+                }
+                unique = Some(v);
+            }
+        }
+        if unique.is_some() {
+            return unique;
+        }
+    }
+    None
+}
+
+enum CguBgOutcome {
+    EmitSent,
+    EmitFailed(String),
+    LocalCompiled { cgu_id: String, obj_path: PathBuf },
+    LocalFailed { cgu_id: String, err: String },
+    RemoteSaved { cgu_id: String, obj_path: PathBuf },
+    RemoteFailed { cgu_id: String, err: String },
+}
+
+struct WatcherStopGuard(Arc<AtomicBool>);
+
+impl Drop for WatcherStopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct BitcodeDriverState {
+    bc_cfg: BitcodeShardExecutionConfig,
+    bc_obj_dir: PathBuf,
+    watcher_stop: Arc<AtomicBool>,
+    _watcher_stop_guard: WatcherStopGuard,
+    watcher_handle: Option<tokio::task::JoinHandle<()>>,
+    bc_path_rx: tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+    pending_remote: HashSet<String>,
+    bc_paths_by_cgu: HashMap<String, PathBuf>,
+    compiled_objs: HashMap<String, PathBuf>,
+    bg_tasks: tokio::task::JoinSet<CguBgOutcome>,
+    bc_rx_closed: bool,
+    result_rx_closed: bool,
+}
+
+fn atomic_write_file(dir: &Path, dest: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("failed creating temp file in {}", dir.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("failed writing temp file for {}", dest.display()))?;
+    tmp.persist(dest)
+        .map_err(|e| anyhow::anyhow!("failed persisting {}: {}", dest.display(), e.error))?;
+    Ok(())
+}
+
+fn spawn_local_compile(
+    bg_tasks: &mut tokio::task::JoinSet<CguBgOutcome>,
+    cgu_id: String,
+    bc_path: PathBuf,
+    llvm_lib_path: PathBuf,
+    codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
+    bc_obj_dir: PathBuf,
+) {
+    bg_tasks.spawn(async move {
+        let cgu_id_c = cgu_id.clone();
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            let bc_bytes = std::fs::read(&bc_path)
+                .with_context(|| format!("failed reading {}", bc_path.display()))?;
+            let obj_bytes = crate::worker::bitcode::compile_bc_to_obj(
+                &llvm_lib_path,
+                &bc_bytes,
+                &codegen_spec,
+            )?;
+            let obj_path = bc_obj_dir.join(format!("{cgu_id_c}.o"));
+            atomic_write_file(&bc_obj_dir, &obj_path, &obj_bytes)?;
+            Ok(obj_path)
+        })
+        .await;
+        match res {
+            Ok(Ok(obj_path)) => CguBgOutcome::LocalCompiled { cgu_id, obj_path },
+            Ok(Err(e)) => CguBgOutcome::LocalFailed {
+                cgu_id,
+                err: format!("{e:#}"),
+            },
+            Err(e) => CguBgOutcome::LocalFailed {
+                cgu_id,
+                err: format!("local compile task join error: {e}"),
+            },
+        }
+    });
+}
+
+fn spawn_emit_cgu(
+    bg_tasks: &mut tokio::task::JoinSet<CguBgOutcome>,
+    parent_job_id: String,
+    cgu_id: String,
+    bc_path: PathBuf,
+    emit_tx: tokio::sync::mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>,
+    cas_uploader: Arc<dyn OutputUploader>,
+) {
+    bg_tasks.spawn(async move {
+        let bc_path_c = bc_path.clone();
+        let prep_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let raw = std::fs::read(&bc_path_c)
+                .with_context(|| format!("failed reading {}", bc_path_c.display()))?;
+            anyhow::ensure!(
+                crate::worker::bitcode::is_llvm_bitcode_bytes(&raw),
+                "emitted file {} is not valid LLVM bitcode",
+                bc_path_c.display()
+            );
+            let bc_raw_size = raw.len() as u64;
+            let bc_digest = blake3::hash(&raw).to_hex().to_string();
+            let maybe_inline = crate::worker::bitcode::compress_bitcode_inline(&raw)?;
+            let (bc_zstd_inline, upload_raw) = match maybe_inline {
+                Some(zstd) => (zstd, None),
+                None => (Vec::new(), Some(raw)),
+            };
+            Ok((bc_digest, bc_raw_size, bc_zstd_inline, upload_raw))
+        })
+        .await;
+
+        let (bc_digest, bc_raw_size, bc_zstd_inline, upload_raw) = match prep_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                tracing::debug!(%cgu_id, error = %err, "failed preparing bitcode CGU emit");
+                return CguBgOutcome::EmitFailed(cgu_id);
+            }
+            Err(err) => {
+                tracing::debug!(%cgu_id, error = %err, "bitcode CGU prepare task failed");
+                return CguBgOutcome::EmitFailed(cgu_id);
+            }
+        };
+
+        if let Some(raw) = upload_raw
+            && let Err(err) = cas_uploader.upload_blob(&bc_digest, raw).await
+        {
+            tracing::debug!(%cgu_id, %bc_digest, error = %err, "failed uploading bitcode CGU to CAS");
+            return CguBgOutcome::EmitFailed(cgu_id);
+        }
+
+        let emit = crate::proto::BitcodeCguEmit {
+            parent_job_id,
+            cgu_id: cgu_id.clone(),
+            bc_digest,
+            bc_raw_size,
+            bc_zstd_inline,
+        };
+        if emit_tx.send(emit).is_err() {
+            return CguBgOutcome::EmitFailed(cgu_id);
+        }
+        CguBgOutcome::EmitSent
+    });
+}
+
+fn spawn_remote_obj_save(
+    bg_tasks: &mut tokio::task::JoinSet<CguBgOutcome>,
+    res: crate::proto::BitcodeCguResult,
+    bc_obj_dir: PathBuf,
+    cas_uploader: Arc<dyn OutputUploader>,
+) {
+    bg_tasks.spawn(async move {
+        let cgu_id = res.cgu_id.clone();
+        let obj_bytes = if !res.obj_zstd_inline.is_empty() {
+            let raw_len = match usize::try_from(res.obj_raw_size) {
+                Ok(n) => n,
+                Err(_) => {
+                    return CguBgOutcome::RemoteFailed {
+                        cgu_id,
+                        err: format!("obj_raw_size {} overflows usize", res.obj_raw_size),
+                    };
+                }
+            };
+            let zstd = res.obj_zstd_inline;
+            match tokio::task::spawn_blocking(move || {
+                crate::worker::bitcode::decompress_bitcode_inline(&zstd, raw_len)
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    return CguBgOutcome::RemoteFailed {
+                        cgu_id,
+                        err: format!("decompress remote .o failed: {e:#}"),
+                    };
+                }
+                Err(e) => {
+                    return CguBgOutcome::RemoteFailed {
+                        cgu_id,
+                        err: format!("decompress remote .o task failed: {e}"),
+                    };
+                }
+            }
+        } else {
+            match cas_uploader
+                .download_blob_bytes(&res.obj_digest, res.obj_raw_size)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return CguBgOutcome::RemoteFailed {
+                        cgu_id,
+                        err: format!("download remote .o failed: {e:#}"),
+                    };
+                }
+            }
+        };
+
+        let expected_digest = res.obj_digest;
+        let expected_size = res.obj_raw_size;
+        let cgu_id_c = cgu_id.clone();
+        let verify_write_res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            anyhow::ensure!(
+                obj_bytes.len() as u64 == expected_size,
+                "remote .o length {} != expected {expected_size}",
+                obj_bytes.len()
+            );
+            let actual_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+            anyhow::ensure!(
+                actual_digest == expected_digest,
+                "remote .o digest {actual_digest} != expected {expected_digest}"
+            );
+            anyhow::ensure!(
+                crate::elf::is_elf_bytes(&obj_bytes),
+                "remote .o for {cgu_id_c} is not valid ELF"
+            );
+            let obj_path = bc_obj_dir.join(format!("{cgu_id_c}.o"));
+            atomic_write_file(&bc_obj_dir, &obj_path, &obj_bytes)?;
+            Ok(obj_path)
+        })
+        .await;
+
+        match verify_write_res {
+            Ok(Ok(obj_path)) => CguBgOutcome::RemoteSaved { cgu_id, obj_path },
+            Ok(Err(e)) => CguBgOutcome::RemoteFailed {
+                cgu_id,
+                err: format!("{e:#}"),
+            },
+            Err(e) => CguBgOutcome::RemoteFailed {
+                cgu_id,
+                err: format!("remote .o verify/write task failed: {e}"),
+            },
+        }
+    });
+}
+
+fn handle_bc_path(
+    drv: &mut BitcodeDriverState,
+    bc_path: PathBuf,
+    cas_uploader: &Arc<dyn OutputUploader>,
+) {
+    let Some(cgu_id) = bc_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    if drv.bc_paths_by_cgu.contains_key(&cgu_id) {
+        return;
+    }
+    drv.bc_paths_by_cgu.insert(cgu_id.clone(), bc_path.clone());
+    if drv.result_rx_closed {
+        spawn_local_compile(
+            &mut drv.bg_tasks,
+            cgu_id,
+            bc_path,
+            drv.bc_cfg.llvm_lib_path.clone(),
+            drv.bc_cfg.codegen_spec.clone(),
+            drv.bc_obj_dir.clone(),
+        );
+    } else {
+        drv.pending_remote.insert(cgu_id.clone());
+        spawn_emit_cgu(
+            &mut drv.bg_tasks,
+            drv.bc_cfg.parent_job_id.clone(),
+            cgu_id,
+            bc_path,
+            drv.bc_cfg.emit_tx.clone(),
+            Arc::clone(cas_uploader),
+        );
+    }
+}
+
+fn drain_pending_remote_locally(drv: &mut BitcodeDriverState) {
+    for cgu_id in drv.pending_remote.drain() {
+        if let Some(bc_path) = drv.bc_paths_by_cgu.get(&cgu_id).cloned() {
+            spawn_local_compile(
+                &mut drv.bg_tasks,
+                cgu_id,
+                bc_path,
+                drv.bc_cfg.llvm_lib_path.clone(),
+                drv.bc_cfg.codegen_spec.clone(),
+                drv.bc_obj_dir.clone(),
+            );
+        }
+    }
+}
+
+fn handle_bitcode_cgu_result(
+    drv: &mut BitcodeDriverState,
+    res: crate::proto::BitcodeCguResult,
+    cas_uploader: &Arc<dyn OutputUploader>,
+) {
+    if !drv.pending_remote.remove(&res.cgu_id) {
+        return;
+    }
+    if res.compile_locally {
+        if let Some(bc_path) = drv.bc_paths_by_cgu.get(&res.cgu_id).cloned() {
+            spawn_local_compile(
+                &mut drv.bg_tasks,
+                res.cgu_id,
+                bc_path,
+                drv.bc_cfg.llvm_lib_path.clone(),
+                drv.bc_cfg.codegen_spec.clone(),
+                drv.bc_obj_dir.clone(),
+            );
+        }
+    } else {
+        spawn_remote_obj_save(
+            &mut drv.bg_tasks,
+            res,
+            drv.bc_obj_dir.clone(),
+            Arc::clone(cas_uploader),
+        );
+    }
+}
+
+fn handle_cgu_bg_outcome(
+    drv: &mut BitcodeDriverState,
+    outcome: CguBgOutcome,
+) -> Result<(), ExecutionOutcome> {
+    match outcome {
+        CguBgOutcome::EmitSent => Ok(()),
+        CguBgOutcome::EmitFailed(cgu_id) => {
+            if drv.pending_remote.remove(&cgu_id)
+                && let Some(bc_path) = drv.bc_paths_by_cgu.get(&cgu_id).cloned()
+            {
+                spawn_local_compile(
+                    &mut drv.bg_tasks,
+                    cgu_id,
+                    bc_path,
+                    drv.bc_cfg.llvm_lib_path.clone(),
+                    drv.bc_cfg.codegen_spec.clone(),
+                    drv.bc_obj_dir.clone(),
+                );
+            }
+            Ok(())
+        }
+        CguBgOutcome::RemoteFailed { cgu_id, err } => {
+            tracing::debug!(
+                %cgu_id,
+                %err,
+                "remote bitcode CGU decode/download failed; falling back to local compile"
+            );
+            if let Some(bc_path) = drv.bc_paths_by_cgu.get(&cgu_id).cloned() {
+                spawn_local_compile(
+                    &mut drv.bg_tasks,
+                    cgu_id,
+                    bc_path,
+                    drv.bc_cfg.llvm_lib_path.clone(),
+                    drv.bc_cfg.codegen_spec.clone(),
+                    drv.bc_obj_dir.clone(),
+                );
+            }
+            Ok(())
+        }
+        CguBgOutcome::RemoteSaved { cgu_id, obj_path }
+        | CguBgOutcome::LocalCompiled { cgu_id, obj_path } => {
+            drv.compiled_objs.insert(cgu_id, obj_path);
+            Ok(())
+        }
+        CguBgOutcome::LocalFailed { cgu_id, err } => Err(ExecutionOutcome::ExecutionError(
+            format!("local bitcode compile failed for {cgu_id}: {err}"),
+        )),
+    }
+}
+
+fn reconcile_and_repack_bitcode_rlibs(
+    emit_dir: &Path,
+    bc_obj_dir: &Path,
+    llvm_lib_path: &Path,
+    codegen_spec: &crate::worker::bitcode::BitcodeCodeGenSpec,
+    compiled_objs: &HashMap<String, PathBuf>,
+) -> anyhow::Result<()> {
+    let mut rlib_paths: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(emit_dir).follow_links(false) {
+        let entry = entry.context("failed walking emit_dir for .rlib repack")?;
+        if entry.file_type().is_file()
+            && entry.path().extension().and_then(|e| e.to_str()) == Some("rlib")
+        {
+            rlib_paths.push(entry.path().to_path_buf());
+        }
+    }
+    rlib_paths.sort();
+
+    let mut reconciled_idx = 0usize;
+    for rlib_path in rlib_paths {
+        let members = crate::worker::bitcode::list_rlib_members(&rlib_path)?;
+        let mut replacements: HashMap<String, PathBuf> = HashMap::new();
+        for member in members {
+            if !member.ends_with(".rcgu.o") {
+                continue;
+            }
+            if let Some(obj_path) = match_rlib_member_to_cgu(&member, compiled_objs) {
+                replacements.insert(member, obj_path.clone());
+            } else {
+                let member_bytes =
+                    crate::worker::bitcode::extract_rlib_member(&rlib_path, &member)?;
+                if crate::worker::bitcode::is_llvm_bitcode_bytes(&member_bytes) {
+                    let obj_bytes = crate::worker::bitcode::compile_bc_to_obj(
+                        llvm_lib_path,
+                        &member_bytes,
+                        codegen_spec,
+                    )?;
+                    let obj_path = bc_obj_dir.join(format!("reconciled-{reconciled_idx}.o"));
+                    reconciled_idx += 1;
+                    atomic_write_file(bc_obj_dir, &obj_path, &obj_bytes)?;
+                    replacements.insert(member, obj_path);
+                }
+            }
+        }
+        crate::worker::bitcode::repack_rlib_with_objects(&rlib_path, &replacements)?;
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Executor for LocalProcessExecutor {
     async fn execute(
         &self,
-        ctx: ExecutionContext,
+        mut ctx: ExecutionContext,
         mut cancel: tokio::sync::oneshot::Receiver<()>,
         cas_uploader: Arc<dyn OutputUploader>,
     ) -> ExecutionOutcome {
@@ -606,6 +1161,14 @@ impl Executor for LocalProcessExecutor {
         if matches!(cancel.try_recv(), Ok(())) {
             return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
         }
+
+        let is_bitcode_shard = ctx.bitcode_shard.is_some();
+        if is_bitcode_shard && ctx.shard_execution.is_some() {
+            return ExecutionOutcome::ExecutionError(
+                "bitcode_shard and shard_execution cannot both be set".to_string(),
+            );
+        }
+        let bc_cfg_opt = ctx.bitcode_shard.take();
 
         let (sysroot_lld_env, sysroot_client_glibc, fallback_sentinel_path) =
             if ctx.link_mode == LinkMode::ClientVirtualSysroot {
@@ -660,6 +1223,12 @@ impl Executor for LocalProcessExecutor {
             .iter()
             .map(|arg| arg.replace(CANONICAL_PREFIX, sandbox_root_str))
             .collect();
+        let (expanded_args, original_requested_llvm_bc) = match bc_cfg_opt.as_ref() {
+            Some(bc_cfg) => {
+                rewrite_args_for_bitcode_shard0(&expanded_args, bc_cfg.explicit_codegen_units)
+            }
+            None => (expanded_args, false),
+        };
 
         let override_args = ctx
             .shard_execution
@@ -767,6 +1336,47 @@ impl Executor for LocalProcessExecutor {
             .stderr(Stdio::piped())
             .process_group(0);
 
+        let mut bc_driver = if let Some(bc_cfg) = bc_cfg_opt {
+            let bc_obj_dir = ctx.sandbox.job_dir.join("bc_objs");
+            if let Err(e) = std::fs::create_dir_all(&bc_obj_dir) {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed creating bitcode obj dir {}: {e}",
+                    bc_obj_dir.display()
+                ));
+            }
+            let watcher_stop = Arc::new(AtomicBool::new(false));
+            let watcher_stop_guard = WatcherStopGuard(Arc::clone(&watcher_stop));
+            let (bc_path_tx, bc_path_rx) = tokio::sync::mpsc::unbounded_channel();
+            let watcher_handle = match crate::worker::bitcode::spawn_rcgu_bc_watcher(
+                ctx.sandbox.emit_dir.clone(),
+                Arc::clone(&watcher_stop),
+                bc_path_tx,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed starting bitcode CGU watcher: {e:#}"
+                    ));
+                }
+            };
+            Some(BitcodeDriverState {
+                bc_cfg,
+                bc_obj_dir,
+                watcher_stop,
+                _watcher_stop_guard: watcher_stop_guard,
+                watcher_handle: Some(watcher_handle),
+                bc_path_rx,
+                pending_remote: HashSet::new(),
+                bc_paths_by_cgu: HashMap::new(),
+                compiled_objs: HashMap::new(),
+                bg_tasks: tokio::task::JoinSet::new(),
+                bc_rx_closed: false,
+                result_rx_closed: false,
+            })
+        } else {
+            None
+        };
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -787,6 +1397,7 @@ impl Executor for LocalProcessExecutor {
         });
         let pipelined_tx = if ctx.link_mode == LinkMode::None
             && ctx.shard_execution.is_none()
+            && !is_bitcode_shard
             && should_pipeline_rmeta(&ctx.normalized_args)
         {
             ctx.pipelined_tx
@@ -978,45 +1589,140 @@ impl Executor for LocalProcessExecutor {
         let cancel_fut = recv_cancel(cancel);
         tokio::pin!(cancel_fut);
 
-        let wait_branch = tokio::select! {
-            biased;
-            _ = &mut cancel_fut => WaitBranch::Cancelled,
-            _ = &mut sleep => WaitBranch::TimedOut,
-            res = child.wait() => WaitBranch::Exited(res),
-        };
+        let status = if let Some(ref mut drv) = bc_driver {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        drv.watcher_stop.store(true, Ordering::Release);
+                        drv.bg_tasks.abort_all();
+                        if let Some(pid) = pid {
+                            unsafe {
+                                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                            }
+                        }
+                        let _ = child.wait().await;
+                        pg_guard.disarm_process();
+                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                    }
+                    _ = &mut sleep => {
+                        drv.watcher_stop.store(true, Ordering::Release);
+                        drv.bg_tasks.abort_all();
+                        if let Some(pid) = pid {
+                            unsafe {
+                                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                            }
+                        }
+                        let _ = child.wait().await;
+                        pg_guard.disarm_process();
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "job {} timed out after {:?}",
+                            ctx.job_id, ctx.timeout
+                        ));
+                    }
+                    res = child.wait() => {
+                        pg_guard.disarm_process();
+                        match res {
+                            Ok(status) => break status,
+                            Err(e) => {
+                                drv.watcher_stop.store(true, Ordering::Release);
+                                drv.bg_tasks.abort_all();
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "failed waiting on child process: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    maybe_path = drv.bc_path_rx.recv(), if !drv.bc_rx_closed => {
+                        match maybe_path {
+                            Some(bc_path) => handle_bc_path(drv, bc_path, &cas_uploader),
+                            None => drv.bc_rx_closed = true,
+                        }
+                    }
+                    maybe_res = drv.bc_cfg.result_rx.recv(), if !drv.result_rx_closed => {
+                        match maybe_res {
+                            Some(res) => handle_bitcode_cgu_result(drv, res, &cas_uploader),
+                            None => {
+                                drv.result_rx_closed = true;
+                                drain_pending_remote_locally(drv);
+                            }
+                        }
+                    }
+                    Some(joined) = drv.bg_tasks.join_next(), if !drv.bg_tasks.is_empty() => {
+                        match joined {
+                            Ok(outcome) => {
+                                if let Err(exec_err) = handle_cgu_bg_outcome(drv, outcome) {
+                                    drv.watcher_stop.store(true, Ordering::Release);
+                                    drv.bg_tasks.abort_all();
+                                    if let Some(pid) = pid {
+                                        unsafe {
+                                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                                        }
+                                    }
+                                    let _ = child.wait().await;
+                                    pg_guard.disarm_process();
+                                    return exec_err;
+                                }
+                            }
+                            Err(join_err) => {
+                                drv.watcher_stop.store(true, Ordering::Release);
+                                drv.bg_tasks.abort_all();
+                                if let Some(pid) = pid {
+                                    unsafe {
+                                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                                    }
+                                }
+                                let _ = child.wait().await;
+                                pg_guard.disarm_process();
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "bitcode background task panicked: {join_err}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let wait_branch = tokio::select! {
+                biased;
+                _ = &mut cancel_fut => WaitBranch::Cancelled,
+                _ = &mut sleep => WaitBranch::TimedOut,
+                res = child.wait() => WaitBranch::Exited(res),
+            };
 
-        let status = match wait_branch {
-            WaitBranch::TimedOut => {
-                if let Some(pid) = pid {
-                    unsafe {
-                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            match wait_branch {
+                WaitBranch::TimedOut => {
+                    if let Some(pid) = pid {
+                        unsafe {
+                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                        }
                     }
+                    let _ = child.wait().await;
+                    pg_guard.disarm_process();
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "job {} timed out after {:?}",
+                        ctx.job_id, ctx.timeout
+                    ));
                 }
-                let _ = child.wait().await;
-                pg_guard.disarm_process();
-                return ExecutionOutcome::ExecutionError(format!(
-                    "job {} timed out after {:?}",
-                    ctx.job_id, ctx.timeout
-                ));
-            }
-            WaitBranch::Cancelled => {
-                if let Some(pid) = pid {
-                    unsafe {
-                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                WaitBranch::Cancelled => {
+                    if let Some(pid) = pid {
+                        unsafe {
+                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                        }
                     }
+                    let _ = child.wait().await;
+                    pg_guard.disarm_process();
+                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
                 }
-                let _ = child.wait().await;
-                pg_guard.disarm_process();
-                return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
-            }
-            WaitBranch::Exited(Err(e)) => {
-                return ExecutionOutcome::ExecutionError(format!(
-                    "failed waiting on child process: {e}"
-                ));
-            }
-            WaitBranch::Exited(Ok(status)) => {
-                pg_guard.disarm_process();
-                status
+                WaitBranch::Exited(Err(e)) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed waiting on child process: {e}"
+                    ));
+                }
+                WaitBranch::Exited(Ok(status)) => {
+                    pg_guard.disarm_process();
+                    status
+                }
             }
         };
 
@@ -1073,9 +1779,17 @@ impl Executor for LocalProcessExecutor {
             );
         };
 
-        let stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
+        let mut stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
+        if is_bitcode_shard && !original_requested_llvm_bc {
+            stderr = filter_synthetic_llvm_bc_stderr(&stderr);
+        }
 
         if exit_code != 0 {
+            if let Some(mut drv) = bc_driver.take() {
+                drv.watcher_stop.store(true, Ordering::Release);
+                drv.bg_tasks.abort_all();
+                while drv.bg_tasks.join_next().await.is_some() {}
+            }
             if ctx.link_mode == LinkMode::ClientVirtualSysroot {
                 if let Some(ref fallback_path) = fallback_sentinel_path
                     && fallback_path.exists()
@@ -1129,6 +1843,149 @@ impl Executor for LocalProcessExecutor {
                 },
                 inline_outputs: Vec::new(),
             };
+        }
+
+        if let Some(mut drv) = bc_driver.take() {
+            drv.watcher_stop.store(true, Ordering::Release);
+            if let Some(watcher_handle) = drv.watcher_handle.take() {
+                let watcher_res = tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        drv.bg_tasks.abort_all();
+                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                    }
+                    _ = &mut sleep => {
+                        drv.bg_tasks.abort_all();
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "job {} timed out after {:?}",
+                            ctx.job_id, ctx.timeout
+                        ));
+                    }
+                    res = watcher_handle => res,
+                };
+                if let Err(e) = watcher_res {
+                    drv.bg_tasks.abort_all();
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "bitcode CGU watcher task failed: {e}"
+                    ));
+                }
+            }
+
+            while let Ok(bc_path) = drv.bc_path_rx.try_recv() {
+                handle_bc_path(&mut drv, bc_path, &cas_uploader);
+            }
+
+            while !drv.pending_remote.is_empty() || !drv.bg_tasks.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        drv.bg_tasks.abort_all();
+                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                    }
+                    _ = &mut sleep => {
+                        drv.bg_tasks.abort_all();
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "job {} timed out after {:?}",
+                            ctx.job_id, ctx.timeout
+                        ));
+                    }
+                    maybe_res = drv.bc_cfg.result_rx.recv(), if !drv.result_rx_closed && !drv.pending_remote.is_empty() => {
+                        match maybe_res {
+                            Some(res) => handle_bitcode_cgu_result(&mut drv, res, &cas_uploader),
+                            None => {
+                                drv.result_rx_closed = true;
+                                drain_pending_remote_locally(&mut drv);
+                            }
+                        }
+                    }
+                    Some(joined) = drv.bg_tasks.join_next(), if !drv.bg_tasks.is_empty() => {
+                        match joined {
+                            Ok(outcome) => {
+                                if let Err(exec_err) = handle_cgu_bg_outcome(&mut drv, outcome) {
+                                    drv.bg_tasks.abort_all();
+                                    return exec_err;
+                                }
+                            }
+                            Err(join_err) => {
+                                drv.bg_tasks.abort_all();
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "bitcode background task panicked: {join_err}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let emit_dir = ctx.sandbox.emit_dir.clone();
+            let bc_obj_dir = drv.bc_obj_dir.clone();
+            let llvm_lib_path = drv.bc_cfg.llvm_lib_path.clone();
+            let codegen_spec = drv.bc_cfg.codegen_spec.clone();
+            let compiled_objs = std::mem::take(&mut drv.compiled_objs);
+            let repack_res = tokio::select! {
+                biased;
+                _ = &mut cancel_fut => {
+                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                }
+                _ = &mut sleep => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "job {} timed out after {:?}",
+                        ctx.job_id, ctx.timeout
+                    ));
+                }
+                res = tokio::task::spawn_blocking(move || {
+                    reconcile_and_repack_bitcode_rlibs(
+                        &emit_dir,
+                        &bc_obj_dir,
+                        &llvm_lib_path,
+                        &codegen_spec,
+                        &compiled_objs,
+                    )
+                }) => res,
+            };
+            match repack_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "bitcode rlib repack failed: {e:#}"
+                    ));
+                }
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "bitcode rlib repack task failed: {e}"
+                    ));
+                }
+            }
+
+            if !original_requested_llvm_bc {
+                let mut bc_files = Vec::new();
+                for entry in WalkDir::new(&ctx.sandbox.emit_dir).follow_links(false) {
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(e) => {
+                            return ExecutionOutcome::ExecutionError(format!(
+                                "failed walking emit_dir for bitcode cleanup: {e}"
+                            ));
+                        }
+                    };
+                    if entry.file_type().is_file()
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .is_some_and(|n| n.ends_with(".bc"))
+                    {
+                        bc_files.push(entry.path().to_path_buf());
+                    }
+                }
+                for path in bc_files {
+                    if let Err(e) = tokio::fs::remove_file(&path).await {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed removing synthetic bitcode file {}: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
         }
 
         if let Some(ShardExecutionConfig {
@@ -1671,6 +2528,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1767,6 +2625,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -1835,6 +2694,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader,
@@ -1904,6 +2764,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader,
@@ -2050,6 +2911,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -2128,6 +2990,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -2185,6 +3048,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -2315,6 +3179,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader,
@@ -2421,6 +3286,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -2539,6 +3405,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 rx1,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2587,6 +3454,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2636,6 +3504,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -2695,6 +3564,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 rx4,
                 uploader_4.clone(),
@@ -2853,6 +3723,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 rx,
                 uploader,
@@ -2940,6 +3811,7 @@ mod tests {
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -3093,6 +3965,7 @@ mod tests {
                     link_mode: LinkMode::WorkerNativeLibc,
                     worker_glibc: Some(worker_glibc),
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx1,
                 real_uploader,
@@ -3162,6 +4035,7 @@ mod tests {
                     link_mode: LinkMode::WorkerNativeLibc,
                     worker_glibc: Some(worker_glibc),
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx2,
                 bad_uploader.clone(),
@@ -3206,6 +4080,7 @@ mod tests {
                     link_mode: LinkMode::WorkerNativeLibc,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx3,
                 no_glibc_uploader.clone(),
@@ -3378,6 +4253,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         lld_bin: lld_bin.clone(),
                         driver_bin: driver_sh.clone(),
                     }),
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3488,6 +4364,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         lld_bin: lld_bin.clone(),
                         driver_bin: sentinel_driver,
                     }),
+                    bitcode_shard: None,
                 },
                 rx2,
                 fb_uploader.clone(),
@@ -3563,6 +4440,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         lld_bin,
                         driver_bin: driver_sh,
                     }),
+                    bitcode_shard: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -3594,6 +4472,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
                     }),
+                    bitcode_shard: None,
                 },
                 rx4,
                 Arc::new(BatchTrackingUploader::default()),
@@ -3774,6 +4653,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
                     }),
+                    bitcode_shard: None,
                 },
                 rx1,
                 uploader1.clone(),
@@ -3834,6 +4714,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/false"),
                     }),
+                    bitcode_shard: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -3945,6 +4826,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                                 lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                                 driver_bin: PathBuf::from("/usr/bin/true"),
                             }),
+                            bitcode_shard: None,
                         },
                         rx,
                         uploader.clone(),
@@ -4104,6 +4986,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -4216,6 +5099,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         lld_bin: PathBuf::from("/usr/bin/ld.lld"),
                         driver_bin: PathBuf::from("/usr/bin/true"),
                     }),
+                    bitcode_shard: None,
                 },
                 cancel_rx1,
                 uploader_vsys.clone(),
@@ -4277,6 +5161,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                         minor: 35,
                     }),
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx2,
                 uploader_native.clone(),
@@ -4388,6 +5273,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx1,
                 up_live.clone(),
@@ -4437,6 +5323,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     link_mode: LinkMode::None,
                     worker_glibc: None,
                     sysroot_lld: None,
+                    bitcode_shard: None,
                 },
                 cancel_rx2,
                 up_sync.clone(),
@@ -4450,5 +5337,137 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let digests: HashSet<&str> = sync_batches[0].iter().map(|e| e.digest.as_str()).collect();
         assert!(digests.contains(expected_rmeta_digest.as_str()));
         assert!(digests.contains(expected_rlib_digest.as_str()));
+    }
+
+    #[test]
+    fn rewrite_args_for_bitcode_shard0_and_stderr_filter_and_member_matching() {
+        // 1a. --emit= append + default codegen-units=16 spliced before "--".
+        let args_with_emit = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        let (rewritten, orig_bc) = rewrite_args_for_bitcode_shard0(&args_with_emit, 0);
+        assert!(!orig_bc);
+        assert_eq!(
+            rewritten,
+            vec![
+                "--crate-type",
+                "rlib",
+                "--emit=dep-info,metadata,link,llvm-bc",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "-C",
+                "lto=no",
+                "-C",
+                "embed-bitcode=yes",
+                "-C",
+                "codegen-units=16",
+                "--",
+                "src/lib.rs",
+            ]
+        );
+
+        // 1b. No --emit token injects --emit=llvm-bc,link; explicit codegen_units omits codegen-units=16.
+        let args_no_emit = vec!["--crate-type".to_string(), "rlib".to_string()];
+        let (rewritten_no_emit, orig_bc_no_emit) =
+            rewrite_args_for_bitcode_shard0(&args_no_emit, 4);
+        assert!(!orig_bc_no_emit);
+        assert_eq!(
+            rewritten_no_emit,
+            vec![
+                "--crate-type",
+                "rlib",
+                "--emit=llvm-bc,link",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "-C",
+                "lto=no",
+                "-C",
+                "embed-bitcode=yes",
+            ]
+        );
+
+        // 1c. Space-separated --emit with llvm-bc=path sets original_requested_llvm_bc = true.
+        let args_orig_bc = vec![
+            "--emit".to_string(),
+            "llvm-bc=custom.bc,link".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        let (rewritten_orig_bc, orig_bc_true) = rewrite_args_for_bitcode_shard0(&args_orig_bc, 8);
+        assert!(orig_bc_true);
+        assert_eq!(rewritten_orig_bc[1], "llvm-bc=custom.bc,link");
+
+        // 2. filter_synthetic_llvm_bc_stderr drops only $message_type=="artifact" && emit=="llvm-bc",
+        // preserving real diagnostics, non-llvm-bc artifacts, trailing newlines, and non-UTF-8 bytes.
+        let mut raw_stderr = Vec::new();
+        raw_stderr.extend_from_slice(
+            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rmeta","emit":"metadata"}
+{"$message_type":"artifact","artifact":"/__many_rusts__/emit/foo.cgu.0.rcgu.bc","emit":"llvm-bc"}
+{"$message_type":"diagnostic","message":"unused variable","level":"warning"}
+"#,
+        );
+        raw_stderr.extend_from_slice(b"non-utf8-\xff-line\n");
+        raw_stderr.extend_from_slice(
+            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rlib","emit":"link"}"#,
+        );
+        let filtered = filter_synthetic_llvm_bc_stderr(&raw_stderr);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(
+            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rmeta","emit":"metadata"}
+{"$message_type":"diagnostic","message":"unused variable","level":"warning"}
+"#,
+        );
+        expected.extend_from_slice(b"non-utf8-\xff-line\n");
+        expected.extend_from_slice(
+            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rlib","emit":"link"}"#,
+        );
+        assert_eq!(filtered, expected);
+
+        // 3. match_rlib_member_to_cgu exact / lib-stripped / suffix-without-crate / unique-suffix.
+        let mut compiled = HashMap::new();
+        let exact_p = PathBuf::from("/tmp/exact.o");
+        let libstrip_p = PathBuf::from("/tmp/libstrip.o");
+        let no_extra_p = PathBuf::from("/tmp/no_extra.o");
+        let unique_suffix_p = PathBuf::from("/tmp/unique_suffix.o");
+        let ambig_a_p = PathBuf::from("/tmp/ambig_a.o");
+        let ambig_b_p = PathBuf::from("/tmp/ambig_b.o");
+        compiled.insert("exact_mod.exact_mod.111-cgu.0.rcgu".to_string(), exact_p.clone());
+        compiled.insert("rich.rich.222-cgu.0.rcgu".to_string(), libstrip_p.clone());
+        compiled.insert("foo.333-cgu.0.rcgu".to_string(), no_extra_p.clone());
+        compiled.insert("other.444-cgu.0.rcgu".to_string(), unique_suffix_p.clone());
+        compiled.insert("a.555-cgu.0.rcgu".to_string(), ambig_a_p);
+        compiled.insert("b.555-cgu.0.rcgu".to_string(), ambig_b_p);
+
+        assert_eq!(
+            match_rlib_member_to_cgu("exact_mod.exact_mod.111-cgu.0.rcgu.o", &compiled),
+            Some(&exact_p)
+        );
+        assert_eq!(
+            match_rlib_member_to_cgu("librich.rich.222-cgu.0.rcgu.o", &compiled),
+            Some(&libstrip_p)
+        );
+        assert_eq!(
+            match_rlib_member_to_cgu("libfoo.foo.333-cgu.0.rcgu.o", &compiled),
+            Some(&no_extra_p)
+        );
+        assert_eq!(
+            match_rlib_member_to_cgu("renamed.444-cgu.0.rcgu.o", &compiled),
+            Some(&unique_suffix_p)
+        );
+        assert_eq!(
+            match_rlib_member_to_cgu("missing.555-cgu.0.rcgu.o", &compiled),
+            None
+        );
+        assert_eq!(
+            match_rlib_member_to_cgu("lib.rmeta", &compiled),
+            None
+        );
     }
 }
