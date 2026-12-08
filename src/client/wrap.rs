@@ -555,6 +555,45 @@ fn compute_needs_external_sysroot(
     (needs_external, proc_macro_has_external_dylib)
 }
 
+/// Returns `true` if any local non-stub `.so` dependency in `resolved_deps.files`
+/// links a non-OS-runtime `DT_NEEDED` library (e.g. `libsqlite3.so.0` or a local
+/// `TempDir` `.so`). Such proc-macro `.so`s cannot be `dlopen`ed on remote workers
+/// (and `rustc 1.99+` collapses the OS `dlopen` failure into `E0463: can't find crate`),
+/// so downstream crates depending on them must fall back locally cleanly.
+fn has_non_portable_local_so_dep(files: &[crate::client::dag::ResolvedDepFile]) -> bool {
+    for dep in files {
+        if !dep.is_so || dep.is_stub {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&dep.local_path) else {
+            continue;
+        };
+        if !crate::elf::is_elf_bytes(&bytes) {
+            continue;
+        }
+        match crate::elf::check_native_elf_dt_needed(&bytes) {
+            Ok(disallowed) if !disallowed.is_empty() => {
+                tracing::debug!(
+                    path = %dep.local_path.display(),
+                    disallowed = ?disallowed,
+                    "local proc-macro .so links non-OS-runtime DT_NEEDED; falling back locally"
+                );
+                return true;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(
+                    path = %dep.local_path.display(),
+                    error = %err,
+                    "failed checking DT_NEEDED on local .so; falling back locally"
+                );
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn missing_lib_token_to_request(token: &str) -> ExternalLibRequest {
     if let Some(v) = token.strip_prefix(':') {
         ExternalLibRequest {
@@ -1104,6 +1143,27 @@ async fn run_wrap_inner(
         )
         .await;
     };
+
+    if resolved_deps.has_so_inputs && has_non_portable_local_so_dep(&resolved_deps.files) {
+        return run_shardable_or_local_fallback(
+            shardable_fallback,
+            fallback_dag_ctx,
+            daemon,
+            config,
+            rustc_path,
+            args,
+            cwd,
+            client_env,
+            inherit_os_env,
+            stream_stdio,
+            &dag_store,
+            manifest_dir,
+            out_dir_env,
+            None,
+            None,
+        )
+        .await;
+    }
 
     let dag_native_libs = filter_native_libs_for_dag_record(
         &classified.cli_native_libs,
@@ -5049,6 +5109,12 @@ async fn try_remote_execute(
                                         &mut req.input_manifest,
                                         new_bundle.digest.clone(),
                                     );
+                                    if let Some(old_digest) = current_sysroot_digest.take()
+                                        && old_digest != new_bundle.digest
+                                        && !req.input_manifest.iter().any(|e| e.digest == old_digest)
+                                    {
+                                        blobs.remove(&old_digest);
+                                    }
                                     blobs.insert(new_bundle.digest.clone(), new_bundle.bytes);
                                     current_sysroot_digest = Some(new_bundle.digest);
                                     reactive_retry_count = 1;
@@ -8335,5 +8401,120 @@ mod tests {
             dag_store.load_native_libs(&rlib_digest).unwrap(),
             Some(cli_libs_for_dag[1..].to_vec())
         );
+    }
+
+    fn build_test_elf64_so(needed: &[&str]) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut name_offs = Vec::with_capacity(needed.len());
+        for name in needed {
+            name_offs.push(strtab.len() as u64);
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+        }
+
+        let ehdr_size = 64usize;
+        let phdr_size = 56usize;
+        let phnum = 2usize;
+        let ph_off = ehdr_size;
+        let strtab_off = ph_off + phnum * phdr_size;
+        let dyn_entries = name_offs.len() + 3; // DT_STRTAB, DT_STRSZ, DT_NEEDED..., DT_NULL
+        let dyn_off = strtab_off + strtab.len();
+        let dyn_size = dyn_entries * 16;
+        let total_len = dyn_off + dyn_size;
+
+        let load_vaddr = 0x40_0000u64;
+        let strtab_vaddr = load_vaddr + strtab_off as u64;
+
+        let mut buf = vec![0u8; total_len];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[32..40].copy_from_slice(&(ph_off as u64).to_le_bytes());
+        buf[54..56].copy_from_slice(&(phdr_size as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+
+        // Phdr 0: PT_LOAD covering entire file
+        buf[ph_off..ph_off + 4].copy_from_slice(&1u32.to_le_bytes());
+        buf[ph_off + 4..ph_off + 8].copy_from_slice(&5u32.to_le_bytes());
+        buf[ph_off + 16..ph_off + 24].copy_from_slice(&load_vaddr.to_le_bytes());
+        buf[ph_off + 24..ph_off + 32].copy_from_slice(&load_vaddr.to_le_bytes());
+        buf[ph_off + 32..ph_off + 40].copy_from_slice(&(total_len as u64).to_le_bytes());
+        buf[ph_off + 40..ph_off + 48].copy_from_slice(&(total_len as u64).to_le_bytes());
+
+        // Phdr 1: PT_DYNAMIC
+        let ph1 = ph_off + phdr_size;
+        buf[ph1..ph1 + 4].copy_from_slice(&2u32.to_le_bytes());
+        buf[ph1 + 4..ph1 + 8].copy_from_slice(&6u32.to_le_bytes());
+        buf[ph1 + 8..ph1 + 16].copy_from_slice(&(dyn_off as u64).to_le_bytes());
+        buf[ph1 + 16..ph1 + 24].copy_from_slice(&(load_vaddr + dyn_off as u64).to_le_bytes());
+        buf[ph1 + 24..ph1 + 32].copy_from_slice(&(load_vaddr + dyn_off as u64).to_le_bytes());
+        buf[ph1 + 32..ph1 + 40].copy_from_slice(&(dyn_size as u64).to_le_bytes());
+        buf[ph1 + 40..ph1 + 48].copy_from_slice(&(dyn_size as u64).to_le_bytes());
+
+        buf[strtab_off..strtab_off + strtab.len()].copy_from_slice(&strtab);
+
+        let mut cur = dyn_off;
+        buf[cur..cur + 8].copy_from_slice(&5u64.to_le_bytes()); // DT_STRTAB
+        buf[cur + 8..cur + 16].copy_from_slice(&strtab_vaddr.to_le_bytes());
+        cur += 16;
+
+        buf[cur..cur + 8].copy_from_slice(&10u64.to_le_bytes()); // DT_STRSZ
+        buf[cur + 8..cur + 16].copy_from_slice(&(strtab.len() as u64).to_le_bytes());
+        cur += 16;
+
+        for noff in name_offs {
+            buf[cur..cur + 8].copy_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
+            buf[cur + 8..cur + 16].copy_from_slice(&noff.to_le_bytes());
+            cur += 16;
+        }
+
+        // DT_NULL already zeroed
+        buf
+    }
+
+    #[test]
+    fn has_non_portable_local_so_dep_detects_external_dt_needed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_dep = |name: &str, is_so: bool, is_stub: bool, needed: &[&str]| {
+            let path = tmp.path().join(name);
+            fs::write(&path, build_test_elf64_so(needed)).unwrap();
+            crate::client::dag::ResolvedDepFile {
+                local_path: path,
+                canonical_path: format!("/build/deps/{name}"),
+                digest: format!("digest-{name}"),
+                size_bytes: 0,
+                is_executable: false,
+                is_so,
+                is_stub,
+                linked_glibc: None,
+            }
+        };
+
+        let portable_so = make_dep("libportable_pm.so", true, false, &["libc.so.6"]);
+        assert!(!has_non_portable_local_so_dep(std::slice::from_ref(
+            &portable_so
+        )));
+
+        // Stub .so files are skipped even if they carry external DT_NEEDED.
+        let stub_so = make_dep("libstub_pm.so", true, true, &["libextver.so.1"]);
+        assert!(!has_non_portable_local_so_dep(&[
+            portable_so.clone(),
+            stub_so.clone(),
+        ]));
+
+        // Local non-stub .so linking an external library triggers fallback.
+        let external_so = make_dep(
+            "libexternal_pm.so",
+            true,
+            false,
+            &["libc.so.6", "libextver.so.1"],
+        );
+        assert!(has_non_portable_local_so_dep(&[
+            portable_so,
+            stub_so,
+            external_so,
+        ]));
     }
 }
