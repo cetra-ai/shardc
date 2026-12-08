@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use walkdir::WalkDir;
 
@@ -23,6 +24,18 @@ const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
 const MAX_MISSING_NATIVE_LIBS: usize = 64;
 const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
 
+#[derive(Debug)]
+pub enum OutputUploadPayload {
+    Bytes(Vec<u8>),
+    File { path: PathBuf, size_bytes: u64 },
+}
+
+#[derive(Debug)]
+pub struct OutputUploadEntry {
+    pub digest: String,
+    pub payload: OutputUploadPayload,
+}
+
 #[async_trait::async_trait]
 pub trait OutputUploader: Send + Sync {
     async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()>;
@@ -32,6 +45,20 @@ pub trait OutputUploader: Send + Sync {
             self.upload_blob(&digest, data).await?;
         }
         Ok(())
+    }
+
+    async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        let mut blobs = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let data = match entry.payload {
+                OutputUploadPayload::Bytes(b) => b,
+                OutputUploadPayload::File { path, .. } => tokio::fs::read(&path)
+                    .await
+                    .with_context(|| format!("failed reading output file {}", path.display()))?,
+            };
+            blobs.push((entry.digest, data));
+        }
+        self.upload_blobs(blobs).await
     }
 }
 
@@ -434,28 +461,68 @@ async fn collect_shard_blob(
     seen_digests: &mut HashSet<String>,
     inline_total_bytes: &mut usize,
     inline_outputs: &mut Vec<InlineBlob>,
-    to_upload: &mut Vec<(String, Vec<u8>)>,
+    to_upload: &mut Vec<OutputUploadEntry>,
 ) -> Result<OutputFile, String> {
     let full_path = shard_dir.join(filename);
-    let data = tokio::fs::read(&full_path)
+    let meta = tokio::fs::metadata(&full_path)
         .await
-        .map_err(|e| format!("failed reading shard artifact {}: {e}", full_path.display()))?;
-    let digest = blake3::hash(&data).to_hex().to_string();
-    let size_bytes = data.len() as u64;
-    if seen_digests.insert(digest.clone()) {
-        if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
-            && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
-        {
-            *inline_total_bytes += data.len();
-            inline_outputs.push(encode_inline_blob(digest.clone(), data));
-        } else {
-            to_upload.push((digest.clone(), data));
+        .map_err(|e| format!("failed stating shard artifact {}: {e}", full_path.display()))?;
+    let size_bytes = meta.len();
+    let (digest, actual_size) = if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
+        && (*inline_total_bytes as u64).saturating_add(size_bytes)
+            <= MAX_INLINE_OUTPUT_TOTAL_BYTES as u64
+    {
+        let data = tokio::fs::read(&full_path)
+            .await
+            .map_err(|e| format!("failed reading shard artifact {}: {e}", full_path.display()))?;
+        let digest = blake3::hash(&data).to_hex().to_string();
+        let actual_size = data.len() as u64;
+        if seen_digests.insert(digest.clone()) {
+            if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
+            {
+                *inline_total_bytes += data.len();
+                inline_outputs.push(encode_inline_blob(digest.clone(), data));
+            } else {
+                to_upload.push(OutputUploadEntry {
+                    digest: digest.clone(),
+                    payload: OutputUploadPayload::Bytes(data),
+                });
+            }
         }
-    }
+        (digest, actual_size)
+    } else {
+        let hash_path = full_path.clone();
+        let (digest, actual_size) =
+            tokio::task::spawn_blocking(move || crate::cas::hash_file_streaming(&hash_path))
+                .await
+                .map_err(|e| {
+                    format!(
+                        "shard artifact hash task failed {}: {e}",
+                        full_path.display()
+                    )
+                })?
+                .map_err(|e| {
+                    format!(
+                        "failed hashing shard artifact {}: {e}",
+                        full_path.display()
+                    )
+                })?;
+        if seen_digests.insert(digest.clone()) {
+            to_upload.push(OutputUploadEntry {
+                digest: digest.clone(),
+                payload: OutputUploadPayload::File {
+                    path: full_path,
+                    size_bytes: actual_size,
+                },
+            });
+        }
+        (digest, actual_size)
+    };
     Ok(OutputFile {
         rel_path: filename.to_string(),
         digest,
-        size_bytes,
+        size_bytes: actual_size,
         is_executable: false,
     })
 }
@@ -756,39 +823,108 @@ impl Executor for LocalProcessExecutor {
                     let Some(rel_path) = relative_slash_path(&emit_dir, artifact_path) else {
                         continue;
                     };
-                    let data = match tokio::fs::read(artifact_path).await {
-                        Ok(d) => d,
+                    let artifact_path_buf = artifact_path.to_path_buf();
+                    let meta = match tokio::fs::metadata(&artifact_path_buf).await {
+                        Ok(m) => m,
                         Err(e) => {
                             tracing::debug!(
-                                path = %artifact_path.display(),
+                                path = %artifact_path_buf.display(),
                                 error = %e,
-                                "failed reading pipelined .rmeta artifact"
+                                "failed stating pipelined .rmeta artifact"
                             );
                             continue;
                         }
                     };
-                    let digest = blake3::hash(&data).to_hex().to_string();
-                    let size_bytes = data.len() as u64;
-                    let inline_blob = if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
-                        Some(encode_inline_blob(digest.clone(), data))
-                    } else {
-                        if let Err(e) = uploader_c
-                            .upload_blobs(vec![(digest.clone(), data)])
+                    let (digest, size_bytes, inline_blob) =
+                        if meta.len() <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+                            let data = match tokio::fs::read(&artifact_path_buf).await {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    tracing::debug!(
+                                        path = %artifact_path_buf.display(),
+                                        error = %e,
+                                        "failed reading pipelined .rmeta artifact"
+                                    );
+                                    continue;
+                                }
+                            };
+                            let digest = blake3::hash(&data).to_hex().to_string();
+                            let size_bytes = data.len() as u64;
+                            if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
+                                (
+                                    digest.clone(),
+                                    size_bytes,
+                                    Some(encode_inline_blob(digest, data)),
+                                )
+                            } else {
+                                if let Err(e) = uploader_c
+                                    .upload_blob_entries(vec![OutputUploadEntry {
+                                        digest: digest.clone(),
+                                        payload: OutputUploadPayload::Bytes(data),
+                                    }])
+                                    .await
+                                {
+                                    tracing::debug!(
+                                        %digest,
+                                        error = %e,
+                                        "failed uploading pipelined .rmeta artifact"
+                                    );
+                                    continue;
+                                }
+                                uploaded_digests_c
+                                    .lock()
+                                    .expect("pipelined_uploaded_digests mutex poisoned")
+                                    .insert(digest.clone());
+                                (digest, size_bytes, None)
+                            }
+                        } else {
+                            let hash_path = artifact_path_buf.clone();
+                            let (digest, actual_size) = match tokio::task::spawn_blocking(move || {
+                                crate::cas::hash_file_streaming(&hash_path)
+                            })
                             .await
-                        {
-                            tracing::debug!(
-                                %digest,
-                                error = %e,
-                                "failed uploading pipelined .rmeta artifact"
-                            );
-                            continue;
-                        }
-                        uploaded_digests_c
-                            .lock()
-                            .expect("pipelined_uploaded_digests mutex poisoned")
-                            .insert(digest.clone());
-                        None
-                    };
+                            {
+                                Ok(Ok(pair)) => pair,
+                                Ok(Err(e)) => {
+                                    tracing::debug!(
+                                        path = %artifact_path_buf.display(),
+                                        error = %e,
+                                        "failed hashing pipelined .rmeta artifact"
+                                    );
+                                    continue;
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        path = %artifact_path_buf.display(),
+                                        error = %e,
+                                        "pipelined .rmeta hash task failed"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if let Err(e) = uploader_c
+                                .upload_blob_entries(vec![OutputUploadEntry {
+                                    digest: digest.clone(),
+                                    payload: OutputUploadPayload::File {
+                                        path: artifact_path_buf,
+                                        size_bytes: actual_size,
+                                    },
+                                }])
+                                .await
+                            {
+                                tracing::debug!(
+                                    %digest,
+                                    error = %e,
+                                    "failed uploading pipelined .rmeta artifact"
+                                );
+                                continue;
+                            }
+                            uploaded_digests_c
+                                .lock()
+                                .expect("pipelined_uploaded_digests mutex poisoned")
+                                .insert(digest.clone());
+                            (digest, actual_size, None)
+                        };
                     let json_artifact_line = normalize_worker_stderr(&line_buf, &sandbox_root);
                     if let Err(e) = pipelined_tx
                         .send(PipelinedMetadataEmit {
@@ -1023,7 +1159,7 @@ impl Executor for LocalProcessExecutor {
             let mut seen_digests = HashSet::new();
             let mut inline_outputs: Vec<InlineBlob> = Vec::new();
             let mut inline_total_bytes = 0usize;
-            let mut to_upload: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut to_upload: Vec<OutputUploadEntry> = Vec::new();
             let mut artifacts: Vec<ShardCguArtifact> =
                 Vec::with_capacity(manifest.modules.len());
 
@@ -1096,7 +1232,7 @@ impl Executor for LocalProcessExecutor {
                             ctx.job_id, ctx.timeout
                         ));
                     }
-                    res = cas_uploader.upload_blobs(to_upload) => res,
+                    res = cas_uploader.upload_blob_entries(to_upload) => res,
                 };
                 if let Err(e) = upload_res {
                     return ExecutionOutcome::ExecutionError(format!(
@@ -1129,7 +1265,7 @@ impl Executor for LocalProcessExecutor {
             };
         }
 
-        let mut emitted: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut emitted: Vec<(String, PathBuf, bool, u64)> = Vec::new();
         for entry in WalkDir::new(&ctx.sandbox.emit_dir).follow_links(false) {
             let entry = match entry {
                 Ok(e) => e,
@@ -1165,7 +1301,12 @@ impl Executor for LocalProcessExecutor {
                 }
             };
             let is_executable = (meta.permissions().mode() & 0o111) != 0;
-            emitted.push((rel_str.to_string(), entry.path().to_path_buf(), is_executable));
+            emitted.push((
+                rel_str.to_string(),
+                entry.path().to_path_buf(),
+                is_executable,
+                meta.len(),
+            ));
         }
         emitted.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -1180,86 +1321,206 @@ impl Executor for LocalProcessExecutor {
         let enforce_os_dt_needed = ctx.link_mode == LinkMode::WorkerNativeLibc
             || (ctx.link_mode == LinkMode::ClientVirtualSysroot
                 && crate::action_key::args_are_proc_macro(&ctx.normalized_args));
-        let mut to_upload: Vec<(String, Vec<u8>)> = Vec::with_capacity(emitted.len());
+        let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
-        for (rel_path, full_path, is_executable) in emitted {
-            let mut data = match tokio::fs::read(&full_path).await {
-                Ok(d) => d,
-                Err(e) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed reading output {}: {e}",
-                        full_path.display()
-                    ));
-                }
-            };
-
-            if rel_path.ends_with(".d") {
-                data = replace_bytes(
-                    &data,
-                    escaped_sandbox.as_bytes(),
-                    CANONICAL_PREFIX.as_bytes(),
-                );
-                data = replace_bytes(
-                    &data,
-                    sandbox_root_str.as_bytes(),
-                    CANONICAL_PREFIX.as_bytes(),
-                );
-            }
-
-            if matches!(
-                ctx.link_mode,
-                LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
-            ) && crate::elf::is_elf_bytes(&data)
-            {
-                if enforce_os_dt_needed {
-                    match crate::elf::check_native_elf_dt_needed(&data) {
-                        Ok(disallowed) if !disallowed.is_empty() => {
-                            return ExecutionOutcome::LinkFallback {
-                                reason: format!(
-                                    "disallowed DT_NEEDED in {}: {}",
-                                    rel_path,
-                                    disallowed.join(", ")
-                                ),
-                                missing_native_libs: Vec::new(),
-                            };
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            return ExecutionOutcome::LinkFallback {
-                                reason: format!(
-                                    "failed to parse ELF DT_NEEDED in {rel_path}: {err}"
-                                ),
-                                missing_native_libs: Vec::new(),
-                            };
-                        }
+        for (rel_path, full_path, is_executable, size_bytes) in emitted {
+            if rel_path.ends_with(".d") || size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+                let mut data = match tokio::fs::read(&full_path).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed reading output {}: {e}",
+                            full_path.display()
+                        ));
                     }
-                } else if let Err(err) = crate::elf::parse_dt_needed(&data) {
-                    return ExecutionOutcome::LinkFallback {
-                        reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
-                        missing_native_libs: Vec::new(),
-                    };
-                }
-            }
+                };
 
-            let digest = blake3::hash(&data).to_hex().to_string();
-            let size_bytes = data.len() as u64;
-            if seen_digests.insert(digest.clone()) {
-                if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
-                    && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
+                if rel_path.ends_with(".d") {
+                    data = replace_bytes(
+                        &data,
+                        escaped_sandbox.as_bytes(),
+                        CANONICAL_PREFIX.as_bytes(),
+                    );
+                    data = replace_bytes(
+                        &data,
+                        sandbox_root_str.as_bytes(),
+                        CANONICAL_PREFIX.as_bytes(),
+                    );
+                }
+
+                if matches!(
+                    ctx.link_mode,
+                    LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
+                ) && crate::elf::is_elf_bytes(&data)
                 {
-                    inline_total_bytes += data.len();
-                    inline_outputs.push(encode_inline_blob(digest.clone(), data));
-                } else if !already_uploaded.contains(&digest) {
-                    to_upload.push((digest.clone(), data));
+                    if enforce_os_dt_needed {
+                        match crate::elf::check_native_elf_dt_needed(&data) {
+                            Ok(disallowed) if !disallowed.is_empty() => {
+                                return ExecutionOutcome::LinkFallback {
+                                    reason: format!(
+                                        "disallowed DT_NEEDED in {}: {}",
+                                        rel_path,
+                                        disallowed.join(", ")
+                                    ),
+                                    missing_native_libs: Vec::new(),
+                                };
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                return ExecutionOutcome::LinkFallback {
+                                    reason: format!(
+                                        "failed to parse ELF DT_NEEDED in {rel_path}: {err}"
+                                    ),
+                                    missing_native_libs: Vec::new(),
+                                };
+                            }
+                        }
+                    } else if let Err(err) = crate::elf::parse_dt_needed(&data) {
+                        return ExecutionOutcome::LinkFallback {
+                            reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
+                            missing_native_libs: Vec::new(),
+                        };
+                    }
                 }
-            }
 
-            outputs.push(OutputFile {
-                rel_path,
-                digest,
-                size_bytes,
-                is_executable,
-            });
+                let digest = blake3::hash(&data).to_hex().to_string();
+                let size_bytes = data.len() as u64;
+                if seen_digests.insert(digest.clone()) {
+                    if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                        && inline_total_bytes.saturating_add(data.len())
+                            <= MAX_INLINE_OUTPUT_TOTAL_BYTES
+                    {
+                        inline_total_bytes += data.len();
+                        inline_outputs.push(encode_inline_blob(digest.clone(), data));
+                    } else if !already_uploaded.contains(&digest) {
+                        to_upload.push(OutputUploadEntry {
+                            digest: digest.clone(),
+                            payload: OutputUploadPayload::Bytes(data),
+                        });
+                    }
+                }
+
+                outputs.push(OutputFile {
+                    rel_path,
+                    digest,
+                    size_bytes,
+                    is_executable,
+                });
+            } else {
+                let path_c = full_path.clone();
+                let rel_c = rel_path.clone();
+                let link_mode = ctx.link_mode;
+                let inspect_res = tokio::task::spawn_blocking(
+                    move || -> Result<(String, u64), ExecutionOutcome> {
+                        if matches!(
+                            link_mode,
+                            LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
+                        ) {
+                            match crate::elf::is_elf_file(&path_c) {
+                                Err(crate::elf::ElfError::Io(e)) => {
+                                    return Err(ExecutionOutcome::ExecutionError(format!(
+                                        "failed reading output {}: {e}",
+                                        path_c.display()
+                                    )));
+                                }
+                                Err(err) => {
+                                    return Err(ExecutionOutcome::LinkFallback {
+                                        reason: format!(
+                                            "failed to parse ELF DT_NEEDED in {rel_c}: {err}"
+                                        ),
+                                        missing_native_libs: Vec::new(),
+                                    });
+                                }
+                                Ok(true) => {
+                                    if enforce_os_dt_needed {
+                                        match crate::elf::check_native_elf_dt_needed_file(&path_c) {
+                                            Ok(disallowed) if !disallowed.is_empty() => {
+                                                return Err(ExecutionOutcome::LinkFallback {
+                                                    reason: format!(
+                                                        "disallowed DT_NEEDED in {rel_c}: {}",
+                                                        disallowed.join(", ")
+                                                    ),
+                                                    missing_native_libs: Vec::new(),
+                                                });
+                                            }
+                                            Ok(_) => {}
+                                            Err(crate::elf::ElfError::Io(e)) => {
+                                                return Err(ExecutionOutcome::ExecutionError(
+                                                    format!(
+                                                        "failed reading output {}: {e}",
+                                                        path_c.display()
+                                                    ),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                return Err(ExecutionOutcome::LinkFallback {
+                                                    reason: format!(
+                                                        "failed to parse ELF DT_NEEDED in {rel_c}: {err}"
+                                                    ),
+                                                    missing_native_libs: Vec::new(),
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        match crate::elf::parse_dt_needed_file(&path_c) {
+                                            Ok(_) => {}
+                                            Err(crate::elf::ElfError::Io(e)) => {
+                                                return Err(ExecutionOutcome::ExecutionError(
+                                                    format!(
+                                                        "failed reading output {}: {e}",
+                                                        path_c.display()
+                                                    ),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                return Err(ExecutionOutcome::LinkFallback {
+                                                    reason: format!(
+                                                        "failed to parse ELF DT_NEEDED in {rel_c}: {err}"
+                                                    ),
+                                                    missing_native_libs: Vec::new(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(false) => {}
+                            }
+                        }
+                        crate::cas::hash_file_streaming(&path_c).map_err(|e| {
+                            ExecutionOutcome::ExecutionError(format!(
+                                "failed hashing output {}: {e}",
+                                path_c.display()
+                            ))
+                        })
+                    },
+                )
+                .await;
+
+                let (digest, actual_size) = match inspect_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(outcome)) => return outcome,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "output inspection task failed for {rel_path}: {e}"
+                        ));
+                    }
+                };
+                if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
+                    to_upload.push(OutputUploadEntry {
+                        digest: digest.clone(),
+                        payload: OutputUploadPayload::File {
+                            path: full_path,
+                            size_bytes: actual_size,
+                        },
+                    });
+                }
+                outputs.push(OutputFile {
+                    rel_path,
+                    digest,
+                    size_bytes: actual_size,
+                    is_executable,
+                });
+            }
         }
 
         if !to_upload.is_empty() {
@@ -1274,7 +1535,7 @@ impl Executor for LocalProcessExecutor {
                         ctx.job_id, ctx.timeout
                     ));
                 }
-                res = cas_uploader.upload_blobs(to_upload) => res,
+                res = cas_uploader.upload_blob_entries(to_upload) => res,
             };
             if let Err(e) = upload_res {
                 return ExecutionOutcome::ExecutionError(format!(
@@ -3762,5 +4023,261 @@ rust-lld: error: unable to find library -l\"quoted\n\
             other => panic!("expected LinkFallback for corrupt ELF bin, got {other:?}"),
         }
         assert!(up_corrupt.batches.lock().unwrap().is_empty());
+    }
+
+    #[derive(Default)]
+    struct EntryTrackingUploader {
+        batches: Mutex<Vec<Vec<OutputUploadEntry>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl OutputUploader for EntryTrackingUploader {
+        async fn upload_blob(&self, _digest: &str, _data: Vec<u8>) -> anyhow::Result<()> {
+            panic!("LocalProcessExecutor should call upload_blob_entries instead of upload_blob");
+        }
+
+        async fn upload_blobs(&self, _blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
+            panic!("LocalProcessExecutor should call upload_blob_entries instead of upload_blobs");
+        }
+
+        async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+            self.batches.lock().unwrap().push(entries);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_large_output_uses_file_backed_upload_entry() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("emit-large-and-dep.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nset -e\nfor a in \"$@\"; do out_dir=\"$a\"; done\ndd if=/dev/zero bs=1024 count=300 of=\"$out_dir/big.rlib\" 2>/dev/null\nprintf 'dep: %s/src/lib.rs\\n' \"$(dirname \"$out_dir\")\" > \"$out_dir/big.d\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sb = mgr.materialize("job_large_file_entry", &[]).unwrap();
+        let emit_arg = sb.emit_dir.to_string_lossy().into_owned();
+        let expected_big_path = sb.emit_dir.join("big.rlib");
+        let uploader = Arc::new(EntryTrackingUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+
+        let outcome = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_large_file_entry".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb,
+                    normalized_args: vec![emit_arg],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                },
+                cancel_rx,
+                uploader.clone(),
+            )
+            .await;
+
+        let (res, inline_outputs) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => (result, inline_outputs),
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.outputs.len(), 2);
+
+        let expected_d_digest = blake3::hash(b"dep: /__many_rusts__/src/lib.rs\n")
+            .to_hex()
+            .to_string();
+        assert_eq!(inline_outputs.len(), 1);
+        assert_eq!(inline_outputs[0].digest, expected_d_digest);
+
+        let expected_big_size = 300 * 1024u64;
+        let expected_big_digest = blake3::hash(&vec![0u8; expected_big_size as usize])
+            .to_hex()
+            .to_string();
+
+        let batches = uploader.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[0][0].digest, expected_big_digest);
+        match &batches[0][0].payload {
+            OutputUploadPayload::File { path, size_bytes } => {
+                assert_eq!(path, &expected_big_path);
+                assert_eq!(*size_bytes, expected_big_size);
+            }
+            other => panic!("expected OutputUploadPayload::File, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_large_client_virtual_sysroot_elf_allows_non_os_dt_needed() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let (sysroot_digest, _sysroot_pin) = make_minimal_sysroot_bundle(&mgr);
+
+        let ext_elf = build_synthetic_elf64_with_dt_needed(
+            &["libc.so.6", "libssl.so.3"],
+            MAX_INLINE_OUTPUT_FILE_BYTES + 4096,
+        );
+        let expected_digest = blake3::hash(&ext_elf).to_hex().to_string();
+        let expected_size = ext_elf.len() as u64;
+
+        let ext_elf_path = dir.path().join("large_ext_elf");
+        std::fs::write(&ext_elf_path, &ext_elf).unwrap();
+
+        let script_path = dir.path().join("emit_large_elf.sh");
+        std::fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nset -e\nout_dir=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--out-dir\" ]; then out_dir=\"$a\"; break; fi\n  prev=\"$a\"\ndone\ncp \"{}\" \"$out_dir/large_bin\"\nchmod +x \"$out_dir/large_bin\"\n",
+                ext_elf_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. ClientVirtualSysroot non-proc-macro bin allows non-OS DT_NEEDED and streams via File.
+        let sb_vsys = mgr
+            .materialize(
+                "job_large_elf_vsys",
+                &[InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    is_executable: false,
+                    digest: sysroot_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let expected_out_path = sb_vsys.emit_dir.join("large_bin");
+        let uploader_vsys = Arc::new(EntryTrackingUploader::default());
+        let (_cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel();
+        let out_vsys = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_large_elf_vsys".to_string(),
+                    rustc_bin: script_path.clone(),
+                    sandbox: sb_vsys,
+                    normalized_args: vec![
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::ClientVirtualSysroot,
+                    worker_glibc: None,
+                    sysroot_lld: Some(SysrootLldConfig {
+                        lld_bin: PathBuf::from("/usr/bin/ld.lld"),
+                        driver_bin: PathBuf::from("/usr/bin/true"),
+                    }),
+                },
+                cancel_rx1,
+                uploader_vsys.clone(),
+            )
+            .await;
+
+        match out_vsys {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+            } => {
+                assert_eq!(result.exit_code, 0);
+                assert!(inline_outputs.is_empty());
+                assert_eq!(result.outputs.len(), 1);
+                assert_eq!(result.outputs[0].digest, expected_digest);
+                assert_eq!(result.outputs[0].size_bytes, expected_size);
+                assert!(result.outputs[0].is_executable);
+            }
+            other => panic!("expected Completed under ClientVirtualSysroot, got {other:?}"),
+        }
+        {
+            let batches = uploader_vsys.batches.lock().unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].len(), 1);
+            assert_eq!(batches[0][0].digest, expected_digest);
+            match &batches[0][0].payload {
+                OutputUploadPayload::File { path, size_bytes } => {
+                    assert_eq!(path, &expected_out_path);
+                    assert_eq!(*size_bytes, expected_size);
+                }
+                other => panic!("expected OutputUploadPayload::File, got {other:?}"),
+            }
+        }
+
+        // 2. WorkerNativeLibc rejects the same large ELF citing libssl.so.3 with 0 uploads.
+        let sb_native = mgr.materialize("job_large_elf_native", &[]).unwrap();
+        let uploader_native = Arc::new(EntryTrackingUploader::default());
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+        let out_native = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_large_elf_native".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb_native,
+                    normalized_args: vec![
+                        "--crate-type".to_string(),
+                        "bin".to_string(),
+                        "--out-dir".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit"),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(10),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::WorkerNativeLibc,
+                    worker_glibc: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    sysroot_lld: None,
+                },
+                cancel_rx2,
+                uploader_native.clone(),
+            )
+            .await;
+
+        match out_native {
+            ExecutionOutcome::LinkFallback {
+                reason,
+                missing_native_libs,
+            } => {
+                assert!(
+                    reason.contains("libssl.so.3"),
+                    "expected libssl.so.3 in LinkFallback reason, got {reason}"
+                );
+                assert!(missing_native_libs.is_empty());
+            }
+            other => panic!("expected LinkFallback under WorkerNativeLibc, got {other:?}"),
+        }
+        assert!(uploader_native.batches.lock().unwrap().is_empty());
     }
 }

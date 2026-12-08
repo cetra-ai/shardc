@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::action_key::{request_link_mode, request_requires_host_abi};
 use crate::cas::{
-    CasBlobKey, CasStore, CasWriter, PinGuard, decode_inline_blob, decompress_chunk,
-    encode_blob_chunks,
+    CasBlobKey, CasError, CasStore, CasWriter, PinGuard, decode_inline_blob, decompress_chunk,
+    encode_blob_chunks, spawn_stream_encode_file_chunks,
 };
 use crate::config::Config;
 use crate::jobserver::EpochJobserver;
@@ -36,8 +36,9 @@ use crate::worker::codegen_plugin::{
     sysroot_has_rustc_dev,
 };
 use crate::worker::executor::{
-    ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploader,
-    PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole,
+    ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploadEntry,
+    OutputUploadPayload, OutputUploader, PipelinedMetadataEmit, ShardExecutionConfig,
+    ShardExecutionRole,
 };
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
@@ -124,16 +125,28 @@ impl OutputUploader for GrpcOutputUploader {
     }
 
     async fn upload_blobs(&self, blobs: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> {
-        if blobs.is_empty() {
+        let entries = blobs
+            .into_iter()
+            .map(|(digest, data)| OutputUploadEntry {
+                digest,
+                payload: OutputUploadPayload::Bytes(data),
+            })
+            .collect();
+        self.upload_blob_entries(entries).await
+    }
+
+    async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        if entries.is_empty() {
             return Ok(());
         }
-        let mut blob_map: HashMap<String, Vec<u8>> = HashMap::with_capacity(blobs.len());
-        for (digest, data) in blobs {
-            blob_map.entry(digest).or_insert(data);
+        let mut entry_map: HashMap<String, OutputUploadPayload> =
+            HashMap::with_capacity(entries.len());
+        for entry in entries {
+            entry_map.entry(entry.digest).or_insert(entry.payload);
         }
 
         let mut join_set: JoinSet<anyhow::Result<()>> = JoinSet::new();
-        for (digest, data) in blob_map {
+        for (digest, payload) in entry_map {
             while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                 join_set
                     .join_next()
@@ -143,15 +156,75 @@ impl OutputUploader for GrpcOutputUploader {
             }
             let mut task_client = self.cas_pool.next_client();
             join_set.spawn(async move {
-                let d = digest.clone();
-                let chunks = tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("encode_blob_chunks task failed for {digest}: {e}"))??;
-                task_client
-                    .upload_blob(tokio_stream::iter(chunks))
-                    .await
-                    .map_err(|status| anyhow::anyhow!("UploadBlob failed for {digest}: {status}"))?;
-                Ok(())
+                match payload {
+                    OutputUploadPayload::Bytes(data) => {
+                        let d = digest.clone();
+                        let chunks =
+                            tokio::task::spawn_blocking(move || encode_blob_chunks(&d, &data))
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "encode_blob_chunks task failed for {digest}: {e}"
+                                    )
+                                })??;
+                        task_client
+                            .upload_blob(tokio_stream::iter(chunks))
+                            .await
+                            .map_err(|status| {
+                                anyhow::anyhow!("UploadBlob failed for {digest}: {status}")
+                            })?;
+                        Ok(())
+                    }
+                    OutputUploadPayload::File { path, size_bytes } => {
+                        let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+                        let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
+                        let enc_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+                        let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
+                            digest.clone(),
+                            path,
+                            size_bytes,
+                            String::new(),
+                            None,
+                            res_tx,
+                        ));
+                        let enc_err_c = Arc::clone(&enc_err);
+                        let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
+                            while let Some(res) = res_rx.recv().await {
+                                match res {
+                                    Ok(chunk) => {
+                                        if chunk_tx.send(chunk).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) =
+                                            Some(e.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            drop(chunk_tx);
+                        }));
+
+                        let rpc_res = task_client
+                            .upload_blob(ReceiverStream::new(chunk_rx))
+                            .await;
+                        if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            anyhow::bail!("stream encode failed for {digest}: {err}");
+                        }
+                        rpc_res.map_err(|status| {
+                            anyhow::anyhow!("UploadBlob failed for {digest}: {status}")
+                        })?;
+                        let _ = (&mut bridge_guard.0).await;
+                        let _ = (&mut enc_guard.0).await;
+                        if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            anyhow::bail!("stream encode failed for {digest}: {err}");
+                        }
+                        Ok(())
+                    }
+                }
             });
         }
 
@@ -5531,5 +5604,206 @@ mod tests {
             initial_score.to_bits(),
             "LinkFallback must not decay worker speed_score"
         );
+    }
+
+    #[tokio::test]
+    async fn grpc_output_uploader_streams_large_file_entry_without_buffering() {
+        use crate::cas::hash_file_streaming;
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BlobChunk, FindMissingBlobsRequest, FindMissingBlobsResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone, Default)]
+        struct RecordingUploadCas {
+            uploads: Arc<Mutex<Vec<Vec<BlobChunk>>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for RecordingUploadCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut chunks = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    chunks.push(chunk);
+                }
+                if chunks.is_empty() {
+                    return Err(tonic::Status::invalid_argument("empty upload stream"));
+                }
+                let digest = chunks[0].digest.clone();
+                let committed_bytes = chunks[0].total_size;
+                self.uploads.lock().unwrap().push(chunks);
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes,
+                }))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("large-output.rlib");
+        let total_size = 9 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..total_size)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&file_path, &payload).unwrap();
+        let (expected_digest, expected_size) = hash_file_streaming(&file_path).unwrap();
+        assert_eq!(expected_size, total_size as u64);
+
+        let mock_cas = RecordingUploadCas::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let cas_clone = mock_cas.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(cas_clone))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let client = CasServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let uploader = GrpcOutputUploader {
+            cas_pool: Arc::new(WorkerCasPool::from_single(client)),
+        };
+
+        uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: expected_digest.clone(),
+                payload: OutputUploadPayload::File {
+                    path: file_path.clone(),
+                    size_bytes: expected_size,
+                },
+            }])
+            .await
+            .unwrap();
+
+        {
+            let uploads = mock_cas.uploads.lock().unwrap();
+            assert_eq!(uploads.len(), 1);
+            let chunks = &uploads[0];
+            assert!(chunks.len() > 1, "9 MiB upload must span multiple chunks");
+
+            let mut expected_offset = 0u64;
+            let mut hasher = blake3::Hasher::new();
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if idx == 0 {
+                    assert_eq!(chunk.digest, expected_digest);
+                    assert_eq!(chunk.total_size, expected_size);
+                } else {
+                    assert!(chunk.digest.is_empty());
+                    assert_eq!(chunk.total_size, 0);
+                }
+                assert_eq!(chunk.offset, expected_offset);
+                let raw = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize).unwrap();
+                assert_eq!(raw.len(), chunk.raw_len as usize);
+                hasher.update(&raw);
+                expected_offset += raw.len() as u64;
+            }
+            assert_eq!(expected_offset, expected_size);
+            assert_eq!(hasher.finalize().to_hex().to_string(), expected_digest);
+        }
+
+        // Missing file surfaces encoder Err (not UploadBlob server Err).
+        let missing_err = uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: expected_digest.clone(),
+                payload: OutputUploadPayload::File {
+                    path: dir.path().join("does-not-exist.rlib"),
+                    size_bytes: 128,
+                },
+            }])
+            .await
+            .unwrap_err();
+        let missing_msg = missing_err.to_string();
+        assert!(
+            missing_msg.contains("stream encode failed"),
+            "expected stream encode error for missing file, got: {missing_msg}"
+        );
+
+        // Wrong-size file surfaces encoder size-mismatch Err.
+        let size_err = uploader
+            .upload_blob_entries(vec![OutputUploadEntry {
+                digest: expected_digest,
+                payload: OutputUploadPayload::File {
+                    path: file_path,
+                    size_bytes: expected_size + 1,
+                },
+            }])
+            .await
+            .unwrap_err();
+        let size_msg = size_err.to_string();
+        assert!(
+            size_msg.contains("stream encode failed") && size_msg.contains("file size mismatch"),
+            "expected stream encode size mismatch error, got: {size_msg}"
+        );
+
+        server_task.abort();
     }
 }
