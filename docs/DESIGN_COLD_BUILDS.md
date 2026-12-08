@@ -126,19 +126,18 @@ Split cleanly into three sequential, self-contained capabilities:
   - **Trust model & hardening:** `many-rusts` operates over plaintext HTTP/2 on a trusted private LAN or VPN (HMAC prevents unauthorized unauthenticated access, not active MITM without TLS). Both coordinator and client strictly validate `--cas-advertise` URLs (`http`/`https` scheme + host:port only, rejecting paths/queries/userinfo to prevent SSRF). Tokens are scoped to `HMAC(session_secret, digest || expires_at || worker_id)` with short expiry (e.g., 120s), constant-time verification, and mandatory client BLAKE3 verification. Clients use a tight connect timeout (`200ms`) and fall back transparently to Coordinator CAS on any failure.
 
 ### 3.4 Cross-Arch LLVM Bitcode CGU Sharding & BwoB Remote-Link Sharding (M7e)
-- **Why a feasibility spike (`M7e-0`) is mandatory first:** Inspection of nightly `rustc-src` confirmed that `rustc_codegen_llvm` keeps all internal modules (`back`, `llvm`, `ModuleLlvm::parse`, `ThinData`) private/`pub(crate)`, and `LlvmCodegenBackend::new()` returns an opaque trait object. Therefore, a `rustc_private` plugin cannot directly call `rustc_codegen_llvm`'s Rust methods to intercept/replay per-CGU bitcode. `M7e-0` will time-box and validate four concrete questions before committing to protocol/coordinator changes:
-  1. **Bitcode execution mechanism:** *Candidate A* (`extern "C"` FFI against dynamically exported `LLVMRust*` C++ symbols in `librustc_driver`, exact Rust-bundled LLVM version + pass pipeline + built-in `X86`/`AArch64` targets) vs. *Candidate B* (`--emit=llvm-bc` / `-C no-prepopulate-passes` + rustup `llvm-tools` or `clang`, with ABI/output parity verification).
-  2. **Emission cadence:** Incremental per-CGU `.bc` emission vs. batch-at-end emission (which determines whether remote shard slots are reserved upfront or dispatched dynamically after Shard 0's frontend completes, preventing 15–20s of idle remote slots).
-  3. **Bitcode transport:** CAS blobs (reusing M7c-1/M7c-2 streaming) vs. direct coordinator stream.
-  4. **Coexistence:** Clean fallback to existing M5a-2 source-replicated sharding when `supports_bitcode_sharding` is absent on workers.
-- **Target architecture once `M7e-0` settles the mechanism:**
+- **M7e-0 Spike Verdict (Completed — see `docs/SPIKE_M7E0.md`):**
+  - Empirically proved that **Refined Candidate A** — calling the standard LLVM C API (`LLVM*`, 1,309 symbols) exported by Rust's bundled `$SYSROOT/lib/libLLVM.so.*` — works on **both stable (`1.99.1+`) AND nightly (`1.102.0-nightly`)** with **zero `rustc-dev`, `rustc_private`, `llvm-tools`, or `clang`**, with all 19 LLVM targets compiled in (including `X86` on `aarch64`).
+  - ThinLTO / `-C embed-bitcode=yes` solved via `LLVMRunPasses("default<O3>,embed-bitcode<thinlto>")` + in-memory `.llvm.lto` → `.llvmbc` (`SHT_PROGBITS`, `SHF_EXCLUDE`) rewrite, passing downstream `-C lto=no`, `-C lto=thin`, and `-C lto=fat` cleanly.
+  - Shard 0 uses `--emit=llvm-bc -C linker-plugin-lto -C no-prepopulate-passes -C lto=no -C embed-bitcode=yes` (`0 ms` wasted ISel, `3.24×` faster opt-heavy Shard 0, incremental `.rcgu.bc` emission via `inotify`), gated to optimized Linux ELF builds (`opt-level != 0`), with dynamic post-frontend CGU dispatch (zero upfront remote slot reservation) and hybrid `zstd -1` transport (inline `<= 512 KiB` compressed / CAS digest `> 512 KiB`).
+- **Target architecture:**
   - **M7e-1 (`rlib` cross-arch bitcode sharding):**
-    - Shard 0 (`x86_64` when proc-macros present) runs `rustc` frontend, proc-macro expansion, MIR, and CGU partitioning **once**, emitting per-CGU bitcode (`.bc`) + a serialized codegen target/opt spec for remote shards (`1..K-1`) while compiling its own local CGUs concurrently.
-    - Remote shard workers match strictly on `(rustc_commit_hash, llvm_version)` + `supports_bitcode_sharding` (**no** host-ABI / `.so` / glibc requirement!), enabling native `aarch64` workers (`macbook-m4-vm`) to emit `x86_64` ELF `.o` files at full native speed.
+    - Shard 0 (`x86_64` when proc-macros present) runs `rustc` frontend, proc-macro expansion, MIR, and CGU partitioning **once** on **both stable (`1.99.1+`) and nightly**, emitting per-CGU bitcode (`.rcgu.bc`) incrementally via `inotify` + a serialized `BitcodeCodeGenSpec` for remote workers while compiling overflow CGUs locally via `libLLVM.so`.
+    - Remote bitcode CGU workers match strictly on `(rustc_commit_hash, llvm_version, target_arch in llvm_targets)` + `bitcode_sharding_supported` (**no** host-ABI / `.so` / glibc / `rustc-dev` requirement!), enabling native `aarch64` workers (`macbook-m4-vm`) to emit `x86_64` ELF `.o` files at full native speed.
     - **LTO & AC regimes:**
-      - Standard `rlib`s and `-C embed-bitcode=yes` `rlib`s (e.g., `cetra-server` under `[profile.release] lto = "thin"`): remote `.o` emission **must** preserve embedded `.llvmbc` sections so downstream ThinLTO linking succeeds, and when thin-local LTO is disabled for sharding, outputs **must** use the secondary sharded Action Cache key (never the primary unsharded key).
-      - `-C linker-plugin-lto` remains **excluded** (it skips machine codegen on `rlib`s, leaving no `.bc → .o` work to shard).
-      - Any shard failure falls back cleanly to standard single-worker execution (or local Shard 0 compilation if supported by the `M7e-0` mechanism).
+      - Standard `rlib`s and `-C embed-bitcode=yes` `rlib`s (e.g., `cetra-server` under `[profile.release] lto = "thin"`): remote `.o` emission preserves ThinLTO summary-equipped `.llvmbc` sections via `embed-bitcode<thinlto>` + `.llvm.lto` → `.llvmbc`, repacks `.rlib` deterministically via `ar rcsD` preserving exact `lib.rmeta-link` member names, and stores outputs strictly under a dedicated secondary Action Cache key (`many-rusts-action-key-v2-bitcode-sharded`).
+      - `-C linker-plugin-lto`, `-C opt-level=0`, `-C target-cpu=native`, `-C save-temps`, non-Linux targets, and PGO/coverage/unpacked-debuginfo flags remain **excluded**.
+      - Per-CGU remote failure retries once then compiles that CGU locally on Shard 0 via `compile_bc_to_obj`; Shard 0 failure falls back cleanly to standard single-worker execution.
   - **M7e-2 (BwoB `ClientVirtualSysroot` non-LTO `bin`/`test` sharding):**
     - Lifts the existing sharding eligibility guards (`bin`, `--test`, and `LinkMode == None`) for **non-LTO (`lto = "off"` / default)** targets using `LinkMode::ClientVirtualSysroot`: Shard 0 assembles remote `.o`s and links remotely via `ld.lld` + client virtual sysroot, staying 100% BwoB with zero local `.rlib` hydration while preserving `no_cache = true` for linked binaries.
     - Cross-module `bin`/`test` ThinLTO (`-C lto=thin`, such as `cetra`'s final binary) and fat-LTO (`cgu=1`) remain explicitly single-worker links.
@@ -206,12 +205,17 @@ Each milestone is sized to one cohesive 3–6 phase plan, ordered by value deliv
 - **Depends on:** Current `main`.
 - **Leaves out:** Production coordinator/worker protocol wiring.
 
-### Milestone 7e-1 — Cross-Arch LLVM Bitcode CGU Sharding (`rlib`)
-- **Delivers:** Coordinator + worker bitcode shard dispatch keyed by `(rustc_commit_hash, llvm_version)` without host-ABI or proc-macro `.so` constraints, Shard 0 single-frontend `.bc` export + concurrent local CGU compilation, remote cross-arch `.bc → .o` execution (including embedded `.llvmbc` preservation for `-C embed-bitcode=yes` and secondary sharded Action Cache keying, keeping `-C linker-plugin-lto` excluded), and clean fallback on shard errors.
-- **Depends on:** M7e-0, M7b, M7c-1b.
-- **Leaves out:** Remote-linked `bin`/`test` targets and cross-module ThinLTO.
+### Milestone 7e-1a — Cross-Arch Bitcode Engine, Proto Contracts, Toolchain Probing & Action-Key Analysis
+- **Delivers:** Standalone `src/worker/bitcode.rs` engine (`$SYSROOT/lib/libLLVM.so.*` standard LLVM C API `dlopen` runtime supporting stable `1.99.1+` and nightly with zero `rustc-dev`, ThinLTO `embed-bitcode<thinlto>` + in-memory ELF `.llvm.lto` → `.llvmbc` rewrite, deterministic `ar rcsD` `.rlib` member replacement, synchronous-init Linux `inotify` `.rcgu.bc` watcher, hybrid `zstd -1` inline codec), additive proto3 contracts (`ToolchainInfo.{bitcode_sharding_supported, llvm_targets}`, `GetActionResultRequest.bitcode_action_key`, `BitcodeShardSpec` / `BitcodeCguEmit` / `BitcodeCguTask` / `BitcodeCguDone` / `BitcodeCguResult`), `CoordinatorConfig.enable_bitcode_sharding`, `BitcodeShardingAnalysis` + dedicated secondary Action Cache key, and lifting the client nightly-only `allow_cgu_sharding` gate.
+- **Depends on:** M7e-0, M7b, M7c-1a.
+- **Leaves out:** Coordinator dynamic CGU broker, worker Shard 0 / remote `BitcodeCguTask` execution, and end-to-end bitcode sharding tests (`M7e-1b`).
+
+### Milestone 7e-1b — Coordinator Bitcode CGU Broker, Worker Execution & Cross-Arch E2E Suite
+- **Delivers:** Coordinator cross-arch bitcode worker matching keyed strictly by `(rustc_commit_hash, llvm_version, target_arch in llvm_targets)` without host-ABI, glibc, or proc-macro `.so` constraints, dynamic post-frontend CGU broker (`BitcodeCguEmit` → `BitcodeCguTask` → `BitcodeCguDone` → `BitcodeCguResult`) with 1-retry fault tolerance and Shard 0 local fallback, worker Bitcode Shard 0 (`--emit=llvm-bc` + `inotify` + deterministic `.rlib` repack + `*.bc`/stderr cleanup) and cancellable remote `BitcodeCguTask` execution, secondary Action Cache key isolation, and full cross-arch E2E verification.
+- **Depends on:** M7e-1a.
+- **Leaves out:** Remote-linked `bin`/`test` targets (`M7e-2`) and cross-module ThinLTO.
 
 ### Milestone 7e-2 — BwoB `ClientVirtualSysroot` Bitcode Sharding (non-LTO `bin`/`test`)
 - **Delivers:** Lifts the `bin`, `--test`, and `LinkMode == None` sharding guards for non-LTO targets using `ClientVirtualSysroot` remote linking on Shard 0 (preserving `no_cache = true` for linked binaries), keeping 100% BwoB with zero local `.rlib` hydration.
-- **Depends on:** M7e-1.
+- **Depends on:** M7e-1b.
 - **Leaves out:** Cross-module `lto = "thin"` and fat-LTO (`cgu=1`) binary links.
