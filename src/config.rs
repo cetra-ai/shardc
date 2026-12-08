@@ -36,6 +36,7 @@ pub struct ClientConfig {
     pub bwob_max_external_static_bytes: u64,
     pub out_dir_hygiene: bool,
     pub deterministic_build_scripts: bool,
+    pub trace_file: Option<PathBuf>,
 }
 
 impl Default for ClientConfig {
@@ -60,6 +61,7 @@ impl Default for ClientConfig {
             bwob_max_external_static_bytes: DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES,
             out_dir_hygiene: true,
             deterministic_build_scripts: true,
+            trace_file: None,
         }
     }
 }
@@ -321,6 +323,17 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS") {
             config.client.deterministic_build_scripts =
                 parse_env_bool("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS", &val)?;
+        }
+        if let Some(tf) = env("MANY_RUSTS_TRACE_FILE").filter(|s| !s.is_empty()) {
+            config.client.trace_file = Some(PathBuf::from(tf));
+        }
+        if config
+            .client
+            .trace_file
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.client.trace_file = None;
         }
 
         anyhow::ensure!(
@@ -1355,5 +1368,45 @@ deterministic_build_scripts = false
                 "expected error for MANY_RUSTS_MAX_SOURCE_BYTES={bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn config_trace_file_default_toml_and_env() {
+        let default_cfg = Config::default();
+        assert_eq!(default_cfg.client.trace_file, None);
+
+        // TOML [client] trace_file parses relative path.
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp, "[client]\ntrace_file = \"out/trace.jsonl\"\n").unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.client.trace_file,
+            Some(PathBuf::from("out/trace.jsonl"))
+        );
+
+        // TOML [client] trace_file = "" normalizes to None.
+        let mut tmp_empty = tempfile::NamedTempFile::new().unwrap();
+        writeln!(tmp_empty, "[client]\ntrace_file = \"\"\n").unwrap();
+        let empty_toml_cfg = Config::load_with_env(Some(tmp_empty.path()), &|_| None).unwrap();
+        assert_eq!(empty_toml_cfg.client.trace_file, None);
+
+        // MANY_RUSTS_TRACE_FILE overrides TOML.
+        let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_TRACE_FILE" => Some("/tmp/t.jsonl".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_cfg.client.trace_file, Some(PathBuf::from("/tmp/t.jsonl")));
+
+        // Empty string MANY_RUSTS_TRACE_FILE="" is ignored (preserves TOML value).
+        let empty_env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_TRACE_FILE" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            empty_env_cfg.client.trace_file,
+            Some(PathBuf::from("out/trace.jsonl"))
+        );
     }
 }

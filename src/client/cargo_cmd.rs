@@ -349,6 +349,18 @@ fn should_inject_zero_ar_date(
     deterministic_build_scripts && existing_zero_ar_date.is_none()
 }
 
+fn resolve_trace_file_for_cargo(trace_file: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+    let p = trace_file?;
+    if p.as_os_str().is_empty() {
+        return None;
+    }
+    if p.is_relative() {
+        Some(lexical_normalize(&cwd.join(p)))
+    } else {
+        Some(p.to_path_buf())
+    }
+}
+
 /// Launches `cargo <cargo_args...>` with `RUSTC_WRAPPER`, propagated CLI flags,
 /// and cluster-amplified `CARGO_BUILD_JOBS`.
 pub async fn run_cargo(
@@ -448,6 +460,11 @@ pub async fn run_cargo(
             let resolved = lexical_normalize(&cwd.join(p));
             cmd.env("MANY_RUSTS_CONFIG", resolved);
         }
+    }
+    if let Some(resolved_trace) =
+        resolve_trace_file_for_cargo(config.client.trace_file.as_deref(), cwd)
+    {
+        cmd.env("MANY_RUSTS_TRACE_FILE", resolved_trace);
     }
     if cli_no_cache {
         cmd.env("MANY_RUSTS_NO_CACHE", "1");
@@ -897,5 +914,24 @@ mod tests {
         assert!(!should_inject_zero_ar_date(true, Some(OsStr::new("0"))));
         assert!(!should_inject_zero_ar_date(true, Some(OsStr::new(""))));
         assert!(!should_inject_zero_ar_date(false, None));
+    }
+
+    #[test]
+    fn resolve_trace_file_for_cargo_normalizes_relative_and_preserves_absolute() {
+        let cwd = Path::new("/workspace/crates/app");
+        assert_eq!(resolve_trace_file_for_cargo(None, cwd), None);
+        assert_eq!(resolve_trace_file_for_cargo(Some(Path::new("")), cwd), None);
+        assert_eq!(
+            resolve_trace_file_for_cargo(Some(Path::new("traces/run.jsonl")), cwd),
+            Some(PathBuf::from("/workspace/crates/app/traces/run.jsonl"))
+        );
+        assert_eq!(
+            resolve_trace_file_for_cargo(Some(Path::new("../../out/../traces/run.jsonl")), cwd),
+            Some(PathBuf::from("/workspace/traces/run.jsonl"))
+        );
+        assert_eq!(
+            resolve_trace_file_for_cargo(Some(Path::new("/tmp/abs-trace.jsonl")), cwd),
+            Some(PathBuf::from("/tmp/abs-trace.jsonl"))
+        );
     }
 }

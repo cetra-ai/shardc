@@ -1,0 +1,604 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Per-invocation remote pipeline timings and byte counters returned by the client daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RemoteTraceStats {
+    pub find_missing_ms: u64,
+    pub upload_ms: u64,
+    pub queue_wait_ms: u64,
+    pub remote_exec_ms: u64,
+    pub download_ms: u64,
+    pub bytes_uploaded: u64,
+    pub bytes_downloaded: u64,
+    pub bwob_bytes_avoided: u64,
+    pub output_files: u32,
+    pub from_action_cache: bool,
+    pub was_sharded: bool,
+}
+
+impl RemoteTraceStats {
+    /// Accumulates counters from a subsequent attempt (e.g. reactive sysroot or tree-bundle retry).
+    pub fn merge_from(&mut self, other: &Self) {
+        self.find_missing_ms = self.find_missing_ms.saturating_add(other.find_missing_ms);
+        self.upload_ms = self.upload_ms.saturating_add(other.upload_ms);
+        self.queue_wait_ms = self.queue_wait_ms.saturating_add(other.queue_wait_ms);
+        self.remote_exec_ms = self.remote_exec_ms.saturating_add(other.remote_exec_ms);
+        self.download_ms = self.download_ms.saturating_add(other.download_ms);
+        self.bytes_uploaded = self.bytes_uploaded.saturating_add(other.bytes_uploaded);
+        self.bytes_downloaded = self.bytes_downloaded.saturating_add(other.bytes_downloaded);
+        self.bwob_bytes_avoided = self
+            .bwob_bytes_avoided
+            .saturating_add(other.bwob_bytes_avoided);
+        self.output_files = other.output_files;
+        self.from_action_cache = other.from_action_cache;
+        self.was_sharded = self.was_sharded || other.was_sharded;
+    }
+}
+
+/// Crate metadata extracted from `rustc` arguments without performing filesystem I/O.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TraceCrateMeta {
+    pub crate_name: Option<String>,
+    pub crate_type: Option<String>,
+    pub opt_level: String,
+    pub target_triple: Option<String>,
+    pub is_build_script: bool,
+    pub is_proc_macro: bool,
+}
+
+/// One JSONL diagnostic record emitted per `rustc` wrapper invocation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TraceRecord {
+    pub crate_name: Option<String>,
+    pub crate_type: Option<String>,
+    pub opt_level: String,
+    pub target_triple: Option<String>,
+    pub is_build_script: bool,
+    pub is_proc_macro: bool,
+    pub pid: u32,
+    pub start_unix_ms: u64,
+    pub total_ms: u64,
+    pub exit_code: i32,
+    pub classify_ms: u64,
+    pub collect_ms: u64,
+    pub find_missing_ms: u64,
+    pub upload_ms: u64,
+    pub queue_wait_ms: u64,
+    pub remote_exec_ms: u64,
+    pub download_ms: u64,
+    pub local_exec_ms: u64,
+    pub bytes_uploaded: u64,
+    pub bytes_downloaded: u64,
+    pub bwob_bytes_avoided: u64,
+    pub input_files: u32,
+    pub output_files: u32,
+    /// One of: "remote_hit", "remote_miss", "sharded", "local_fallback", "local_only", "disabled", "error".
+    pub outcome: String,
+    pub fallback_reason: Option<String>,
+    pub cgu_sharded: bool,
+    pub from_action_cache: bool,
+    pub link_mode: Option<String>,
+}
+
+fn take_flag_value<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str, usize)> {
+    let arg = args[i].as_str();
+    if arg == flag {
+        let next = args.get(i + 1)?.as_str();
+        if next == "--" {
+            return None;
+        }
+        Some((next, 2))
+    } else if let Some(val) = arg
+        .strip_prefix(flag)
+        .and_then(|rest| rest.strip_prefix('='))
+    {
+        Some((val, 1))
+    } else {
+        None
+    }
+}
+
+fn update_opt_level_from_codegen(val: &str, opt_level: &mut String) {
+    if let Some((key, rhs)) = val.split_once('=')
+        && key.replace('_', "-") == "opt-level"
+        && !rhs.is_empty()
+    {
+        *opt_level = rhs.to_string();
+    }
+}
+
+/// Extracts crate identity, crate type, optimization level, and target triple from `rustc` args.
+pub fn extract_trace_crate_meta(args: &[String]) -> TraceCrateMeta {
+    let mut crate_name: Option<String> = None;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut opt_level = "0".to_string();
+    let mut target_triple: Option<String> = None;
+    let mut is_build_script = false;
+    let mut is_proc_macro = false;
+    let mut has_test = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+
+        if let Some((val, step)) = take_flag_value(args, i, "--crate-name") {
+            if !val.is_empty() {
+                crate_name = Some(val.to_string());
+                is_build_script = val.starts_with("build_script_");
+            }
+            i += step;
+            continue;
+        }
+
+        if let Some((val, step)) = take_flag_value(args, i, "--crate-type") {
+            for ty in val.split(',').filter(|t| !t.is_empty()) {
+                if ty == "proc-macro" {
+                    is_proc_macro = true;
+                }
+                crate_types.push(ty);
+            }
+            i += step;
+            continue;
+        }
+
+        if arg == "--test" {
+            has_test = true;
+            i += 1;
+            continue;
+        }
+
+        if let Some((val, step)) = take_flag_value(args, i, "--target") {
+            if !val.is_empty() {
+                target_triple = Some(val.to_string());
+            }
+            i += step;
+            continue;
+        }
+
+        if arg == "-O" {
+            opt_level = "2".to_string();
+            i += 1;
+            continue;
+        }
+
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(val) = args.get(i + 1).map(String::as_str) {
+                if val == "--" {
+                    break;
+                }
+                update_opt_level_from_codegen(val, &mut opt_level);
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--codegen=") {
+            update_opt_level_from_codegen(val, &mut opt_level);
+            i += 1;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            update_opt_level_from_codegen(val, &mut opt_level);
+            i += 1;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    let crate_type = if has_test && crate_types.is_empty() {
+        Some("test".to_string())
+    } else if !crate_types.is_empty() {
+        Some(crate_types.join(","))
+    } else {
+        None
+    };
+
+    TraceCrateMeta {
+        crate_name,
+        crate_type,
+        opt_level,
+        target_triple,
+        is_build_script,
+        is_proc_macro,
+    }
+}
+
+/// Appends one `TraceRecord` as a single JSON line using `O_APPEND` for concurrent safety.
+pub fn write_trace_record(path: &Path, record: &TraceRecord) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut buf = serde_json::to_vec(record).map_err(std::io::Error::other)?;
+    buf.push(b'\n');
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(&buf)
+}
+
+/// Tracks per-invocation phase timings, byte counters, and outcome before writing a `TraceRecord`.
+pub struct TraceSession {
+    path: PathBuf,
+    started: Instant,
+    record: TraceRecord,
+}
+
+impl TraceSession {
+    /// Starts a new trace session from `rustc` arguments without performing filesystem I/O.
+    pub fn start(path: PathBuf, args: &[String]) -> Self {
+        let meta = extract_trace_crate_meta(args);
+        let start_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            path,
+            started: Instant::now(),
+            record: TraceRecord {
+                crate_name: meta.crate_name,
+                crate_type: meta.crate_type,
+                opt_level: meta.opt_level,
+                target_triple: meta.target_triple,
+                is_build_script: meta.is_build_script,
+                is_proc_macro: meta.is_proc_macro,
+                pid: std::process::id(),
+                start_unix_ms,
+                total_ms: 0,
+                exit_code: 0,
+                classify_ms: 0,
+                collect_ms: 0,
+                find_missing_ms: 0,
+                upload_ms: 0,
+                queue_wait_ms: 0,
+                remote_exec_ms: 0,
+                download_ms: 0,
+                local_exec_ms: 0,
+                bytes_uploaded: 0,
+                bytes_downloaded: 0,
+                bwob_bytes_avoided: 0,
+                input_files: 0,
+                output_files: 0,
+                outcome: String::new(),
+                fallback_reason: None,
+                cgu_sharded: false,
+                from_action_cache: false,
+                link_mode: None,
+            },
+        }
+    }
+
+    pub fn outcome(&self) -> &str {
+        &self.record.outcome
+    }
+
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.record.fallback_reason.as_deref()
+    }
+
+    pub fn set_target_triple_if_missing(&mut self, triple: &str) {
+        if self.record.target_triple.is_none() && !triple.is_empty() {
+            self.record.target_triple = Some(triple.to_string());
+        }
+    }
+
+    pub fn set_classify_ms(&mut self, ms: u64) {
+        self.record.classify_ms = ms;
+    }
+
+    pub fn add_collect_ms(&mut self, ms: u64) {
+        self.record.collect_ms = self.record.collect_ms.saturating_add(ms);
+    }
+
+    pub fn set_input_files(&mut self, count: u32) {
+        self.record.input_files = count;
+    }
+
+    pub fn set_link_mode(&mut self, mode: Option<&str>) {
+        self.record.link_mode = mode.map(ToString::to_string);
+    }
+
+    pub fn add_local_exec_ms(&mut self, ms: u64) {
+        self.record.local_exec_ms = self.record.local_exec_ms.saturating_add(ms);
+    }
+
+    pub fn merge_remote_stats(&mut self, stats: &RemoteTraceStats) {
+        self.record.find_missing_ms = self
+            .record
+            .find_missing_ms
+            .saturating_add(stats.find_missing_ms);
+        self.record.upload_ms = self.record.upload_ms.saturating_add(stats.upload_ms);
+        self.record.queue_wait_ms = self
+            .record
+            .queue_wait_ms
+            .saturating_add(stats.queue_wait_ms);
+        self.record.remote_exec_ms = self
+            .record
+            .remote_exec_ms
+            .saturating_add(stats.remote_exec_ms);
+        self.record.download_ms = self.record.download_ms.saturating_add(stats.download_ms);
+        self.record.bytes_uploaded = self
+            .record
+            .bytes_uploaded
+            .saturating_add(stats.bytes_uploaded);
+        self.record.bytes_downloaded = self
+            .record
+            .bytes_downloaded
+            .saturating_add(stats.bytes_downloaded);
+        self.record.bwob_bytes_avoided = self
+            .record
+            .bwob_bytes_avoided
+            .saturating_add(stats.bwob_bytes_avoided);
+        self.record.output_files = stats.output_files;
+        self.record.cgu_sharded |= stats.was_sharded;
+        self.record.from_action_cache = stats.from_action_cache;
+    }
+
+    pub fn set_outcome(&mut self, outcome: &str, fallback_reason: Option<String>) {
+        self.record.outcome = outcome.to_string();
+        self.record.fallback_reason = fallback_reason;
+    }
+
+    pub fn set_fallback(&mut self, reason: impl Into<String>) {
+        self.record.outcome = "local_fallback".to_string();
+        self.record.fallback_reason = Some(reason.into());
+    }
+
+    pub fn set_cgu_sharded(&mut self, sharded: bool) {
+        self.record.cgu_sharded = sharded;
+    }
+
+    pub fn set_from_action_cache(&mut self, hit: bool) {
+        self.record.from_action_cache = hit;
+    }
+
+    pub fn into_record(mut self, exit_code: i32) -> TraceRecord {
+        if self.record.outcome.is_empty() {
+            self.record.outcome = "local_fallback".to_string();
+        }
+        self.record.total_ms = self.started.elapsed().as_millis() as u64;
+        self.record.exit_code = exit_code;
+        self.record
+    }
+
+    pub fn finish_and_write(self, exit_code: i32) {
+        let path = self.path.clone();
+        let record = self.into_record(exit_code);
+        if let Err(err) = write_trace_record(&path, &record) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to write trace record"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn extract_trace_crate_meta_handles_lib_bin_test_build_script_proc_macro_and_opt_levels() {
+        let lib_meta = extract_trace_crate_meta(&vec_args(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "rlib,dylib",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "opt-level=3",
+            "src/lib.rs",
+        ]));
+        assert_eq!(
+            lib_meta,
+            TraceCrateMeta {
+                crate_name: Some("my_lib".to_string()),
+                crate_type: Some("rlib,dylib".to_string()),
+                opt_level: "3".to_string(),
+                target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
+                is_build_script: false,
+                is_proc_macro: false,
+            }
+        );
+
+        let pm_meta = extract_trace_crate_meta(&vec_args(&[
+            "--crate-name=my_macro",
+            "--crate-type=proc-macro",
+            "--target=aarch64-unknown-linux-gnu",
+            "-O",
+            "-Copt_level=s",
+        ]));
+        assert_eq!(
+            pm_meta,
+            TraceCrateMeta {
+                crate_name: Some("my_macro".to_string()),
+                crate_type: Some("proc-macro".to_string()),
+                opt_level: "s".to_string(),
+                target_triple: Some("aarch64-unknown-linux-gnu".to_string()),
+                is_build_script: false,
+                is_proc_macro: true,
+            }
+        );
+
+        let test_meta = extract_trace_crate_meta(&vec_args(&[
+            "--crate-name",
+            "unit_tests",
+            "--test",
+            "-O",
+            "--",
+            "--crate-name",
+            "ignored_after_ddash",
+            "--target",
+            "ignored-target",
+            "-C",
+            "opt-level=0",
+        ]));
+        assert_eq!(
+            test_meta,
+            TraceCrateMeta {
+                crate_name: Some("unit_tests".to_string()),
+                crate_type: Some("test".to_string()),
+                opt_level: "2".to_string(),
+                target_triple: None,
+                is_build_script: false,
+                is_proc_macro: false,
+            }
+        );
+
+        let build_script_meta = extract_trace_crate_meta(&vec_args(&[
+            "--crate-name",
+            "build_script_build",
+            "--crate-type",
+            "bin",
+            "--codegen=opt-level=2",
+        ]));
+        assert_eq!(
+            build_script_meta,
+            TraceCrateMeta {
+                crate_name: Some("build_script_build".to_string()),
+                crate_type: Some("bin".to_string()),
+                opt_level: "2".to_string(),
+                target_triple: None,
+                is_build_script: true,
+                is_proc_macro: false,
+            }
+        );
+
+        let default_opt_meta = extract_trace_crate_meta(&vec_args(&[
+            "--crate-name",
+            "plain",
+            "--codegen",
+            "opt_level=z",
+        ]));
+        assert_eq!(default_opt_meta.opt_level, "z");
+        assert_eq!(default_opt_meta.crate_type, None);
+
+        let bare_meta = extract_trace_crate_meta(&vec_args(&["src/main.rs"]));
+        assert_eq!(bare_meta.opt_level, "0");
+        assert_eq!(bare_meta.crate_name, None);
+        assert_eq!(bare_meta.crate_type, None);
+    }
+
+    #[test]
+    fn write_trace_record_concurrent_append_produces_valid_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/traces/run.jsonl");
+
+        let mut handles = Vec::new();
+        for tid in 0..16u32 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for seq in 0..20u64 {
+                    let rec = TraceRecord {
+                        crate_name: Some(format!("crate_{tid}_{seq}")),
+                        crate_type: Some("rlib".to_string()),
+                        opt_level: "2".to_string(),
+                        target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
+                        is_build_script: false,
+                        is_proc_macro: false,
+                        pid: 1000 + tid,
+                        start_unix_ms: 1_700_000_000_000 + seq,
+                        total_ms: 42 + seq,
+                        exit_code: 0,
+                        classify_ms: 1,
+                        collect_ms: 2,
+                        find_missing_ms: 3,
+                        upload_ms: 4,
+                        queue_wait_ms: 5,
+                        remote_exec_ms: 20,
+                        download_ms: 7,
+                        local_exec_ms: 0,
+                        bytes_uploaded: 1024,
+                        bytes_downloaded: 2048,
+                        bwob_bytes_avoided: 4096,
+                        input_files: 10,
+                        output_files: 2,
+                        outcome: "remote_miss".to_string(),
+                        fallback_reason: None,
+                        cgu_sharded: false,
+                        from_action_cache: false,
+                        link_mode: None,
+                    };
+                    write_trace_record(&path, &rec).unwrap();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let content = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 320);
+
+        let mut seen = std::collections::HashSet::new();
+        for line in lines {
+            let parsed: TraceRecord = serde_json::from_str(line).unwrap();
+            seen.insert(parsed.crate_name.unwrap());
+        }
+        assert_eq!(seen.len(), 320);
+    }
+
+    #[test]
+    fn remote_trace_stats_merge_and_serde_default() {
+        let empty: RemoteTraceStats = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, RemoteTraceStats::default());
+
+        let mut acc = RemoteTraceStats {
+            find_missing_ms: 10,
+            upload_ms: 20,
+            queue_wait_ms: 30,
+            remote_exec_ms: 40,
+            download_ms: 50,
+            bytes_uploaded: 100,
+            bytes_downloaded: 200,
+            bwob_bytes_avoided: 300,
+            output_files: 2,
+            from_action_cache: true,
+            was_sharded: false,
+        };
+        let next = RemoteTraceStats {
+            find_missing_ms: 1,
+            upload_ms: 2,
+            queue_wait_ms: 3,
+            remote_exec_ms: 4,
+            download_ms: 5,
+            bytes_uploaded: 10,
+            bytes_downloaded: 20,
+            bwob_bytes_avoided: 30,
+            output_files: 5,
+            from_action_cache: false,
+            was_sharded: true,
+        };
+        acc.merge_from(&next);
+        assert_eq!(
+            acc,
+            RemoteTraceStats {
+                find_missing_ms: 11,
+                upload_ms: 22,
+                queue_wait_ms: 33,
+                remote_exec_ms: 44,
+                download_ms: 55,
+                bytes_uploaded: 110,
+                bytes_downloaded: 220,
+                bwob_bytes_avoided: 330,
+                output_files: 5,
+                from_action_cache: false,
+                was_sharded: true,
+            }
+        );
+    }
+}

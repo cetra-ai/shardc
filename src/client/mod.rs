@@ -9,4 +9,5 @@ pub mod hydrate;
 pub mod linker_script;
 pub mod rewrite;
 pub mod sysroot;
+pub mod trace;
 pub mod wrap;
