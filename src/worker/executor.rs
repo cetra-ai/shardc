@@ -60,6 +60,17 @@ pub trait OutputUploader: Send + Sync {
         }
         self.upload_blobs(blobs).await
     }
+
+    fn supports_overlapped_upload(&self) -> bool {
+        false
+    }
+
+    async fn upload_blob_entries_live(
+        &self,
+        entries: Vec<OutputUploadEntry>,
+    ) -> anyhow::Result<()> {
+        self.upload_blob_entries(entries).await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1524,6 +1535,13 @@ impl Executor for LocalProcessExecutor {
         }
 
         if !to_upload.is_empty() {
+            let upload_fut = async {
+                if cas_uploader.supports_overlapped_upload() {
+                    cas_uploader.upload_blob_entries_live(to_upload).await
+                } else {
+                    cas_uploader.upload_blob_entries(to_upload).await
+                }
+            };
             let upload_res = tokio::select! {
                 biased;
                 _ = &mut cancel_fut => {
@@ -1535,7 +1553,7 @@ impl Executor for LocalProcessExecutor {
                         ctx.job_id, ctx.timeout
                     ));
                 }
-                res = cas_uploader.upload_blob_entries(to_upload) => res,
+                res = upload_fut => res,
             };
             if let Err(e) = upload_res {
                 return ExecutionOutcome::ExecutionError(format!(
@@ -4279,5 +4297,158 @@ rust-lld: error: unable to find library -l\"quoted\n\
             other => panic!("expected LinkFallback under WorkerNativeLibc, got {other:?}"),
         }
         assert!(uploader_native.batches.lock().unwrap().is_empty());
+    }
+
+    struct TrackingLiveUploader {
+        overlapped: bool,
+        sync_batches: Mutex<Vec<Vec<OutputUploadEntry>>>,
+        live_batches: Mutex<Vec<Vec<OutputUploadEntry>>>,
+    }
+
+    impl TrackingLiveUploader {
+        fn new(overlapped: bool) -> Self {
+            Self {
+                overlapped,
+                sync_batches: Mutex::new(Vec::new()),
+                live_batches: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OutputUploader for TrackingLiveUploader {
+        async fn upload_blob(&self, _digest: &str, _data: Vec<u8>) -> anyhow::Result<()> {
+            panic!("LocalProcessExecutor should not call upload_blob directly");
+        }
+
+        async fn upload_blob_entries(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+            self.sync_batches.lock().unwrap().push(entries);
+            Ok(())
+        }
+
+        fn supports_overlapped_upload(&self) -> bool {
+            self.overlapped
+        }
+
+        async fn upload_blob_entries_live(
+            &self,
+            entries: Vec<OutputUploadEntry>,
+        ) -> anyhow::Result<()> {
+            self.live_batches.lock().unwrap().push(entries);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_routes_main_outputs_to_live_uploader_only_when_supported() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            16 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let script_path = dir.path().join("emit-rmeta-and-rlib.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nset -e\nout_dir=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"--out-dir\" ]; then out_dir=\"$a\"; break; fi\n  prev=\"$a\"\ndone\ndd if=/dev/zero bs=1024 count=300 of=\"$out_dir/libfoo.rmeta\" 2>/dev/null\nprintf '{\"$message_type\":\"artifact\",\"artifact\":\"%s/libfoo.rmeta\",\"emit\":\"metadata\"}\\n' \"$out_dir\" >&2\ndd if=/dev/zero bs=1024 count=310 of=\"$out_dir/libfoo.rlib\" 2>/dev/null\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_rmeta_digest = blake3::hash(&vec![0u8; 300 * 1024]).to_hex().to_string();
+        let expected_rlib_digest = blake3::hash(&vec![0u8; 310 * 1024]).to_hex().to_string();
+
+        // 1. supports_overlapped_upload() == true: pipelined .rmeta uses upload_blob_entries,
+        //    while main outputs use upload_blob_entries_live.
+        let sb_live = mgr.materialize("job_live_route_true", &[]).unwrap();
+        let emit_live = sb_live.emit_dir.to_string_lossy().into_owned();
+        let (pipe_tx, mut pipe_rx) = tokio::sync::mpsc::channel(4);
+        let up_live = Arc::new(TrackingLiveUploader::new(true));
+        let (_cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel();
+        let out_live = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_live_route_true".to_string(),
+                    rustc_bin: script_path.clone(),
+                    sandbox: sb_live,
+                    normalized_args: vec![
+                        "--json=artifacts".to_string(),
+                        "--emit=metadata,link".to_string(),
+                        "--out-dir".to_string(),
+                        emit_live,
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pipe_tx),
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                },
+                cancel_rx1,
+                up_live.clone(),
+            )
+            .await;
+
+        assert!(matches!(out_live, ExecutionOutcome::Completed { .. }));
+        let pm = pipe_rx
+            .recv()
+            .await
+            .expect("expected pipelined metadata emit");
+        assert_eq!(pm.metadata.digest, expected_rmeta_digest);
+
+        {
+            let sync = up_live.sync_batches.lock().unwrap();
+            assert_eq!(sync.len(), 1);
+            assert_eq!(sync[0].len(), 1);
+            assert_eq!(sync[0][0].digest, expected_rmeta_digest);
+
+            let live = up_live.live_batches.lock().unwrap();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].len(), 1);
+            assert_eq!(live[0][0].digest, expected_rlib_digest);
+        }
+
+        // 2. supports_overlapped_upload() == false: main outputs use upload_blob_entries.
+        let sb_sync = mgr.materialize("job_live_route_false", &[]).unwrap();
+        let emit_sync = sb_sync.emit_dir.to_string_lossy().into_owned();
+        let up_sync = Arc::new(TrackingLiveUploader::new(false));
+        let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
+        let out_sync = LocalProcessExecutor
+            .execute(
+                ExecutionContext {
+                    job_id: "job_live_route_false".to_string(),
+                    rustc_bin: script_path,
+                    sandbox: sb_sync,
+                    normalized_args: vec![
+                        "--emit=metadata,link".to_string(),
+                        "--out-dir".to_string(),
+                        emit_sync,
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(5),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                },
+                cancel_rx2,
+                up_sync.clone(),
+            )
+            .await;
+
+        assert!(matches!(out_sync, ExecutionOutcome::Completed { .. }));
+        assert!(up_sync.live_batches.lock().unwrap().is_empty());
+        let sync_batches = up_sync.sync_batches.lock().unwrap();
+        assert_eq!(sync_batches.len(), 1);
+        let digests: HashSet<&str> = sync_batches[0].iter().map(|e| e.digest.as_str()).collect();
+        assert!(digests.contains(expected_rmeta_digest.as_str()));
+        assert!(digests.contains(expected_rlib_digest.as_str()));
     }
 }

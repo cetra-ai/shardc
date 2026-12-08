@@ -24,9 +24,10 @@ use crate::proto::{
     DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
     JobLinkFallback, JobPipelinedMetadata, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, ShardCompileError, ShardCompleted,
-    ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains, WorkerHeartbeat, WorkerRegister,
-    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
+    ShardCompileError, ShardCompleted, ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains,
+    UploadBlobLiveAck, UploadBlobLiveStage, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
 };
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
 use crate::worker::codegen_plugin::{
@@ -67,6 +68,9 @@ impl Drop for ActiveJobGuard {
 const WORKER_CAS_POOL_SIZE: usize = 4;
 const MAX_WORKER_CONCURRENT_CAS_DOWNLOADS: usize = 16;
 const BATCH_DOWNLOAD_MAX_DIGESTS: usize = 64;
+const MAX_CONCURRENT_BG_UPLOADS: usize = 4;
+const MAX_BG_UPLOAD_STAGED_BYTES: u64 = 1024 * 1024 * 1024;
+const UPLOAD_STAGING_DIR_NAME: &str = ".upload-staging";
 
 type DownloadWatchRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 type InFlightDownloadMap = Arc<Mutex<HashMap<CasBlobKey, DownloadWatchRx>>>;
@@ -79,6 +83,7 @@ pub(crate) struct WorkerCasPool {
     in_flight_downloads: InFlightDownloadMap,
     in_flight_tree_downloads: InFlightTreeDownloadMap,
     batch_download_supported: AtomicBool,
+    live_upload_supported: AtomicBool,
 }
 
 impl WorkerCasPool {
@@ -99,6 +104,7 @@ impl WorkerCasPool {
             in_flight_downloads: Arc::new(Mutex::new(HashMap::new())),
             in_flight_tree_downloads: Arc::new(Mutex::new(HashMap::new())),
             batch_download_supported: AtomicBool::new(true),
+            live_upload_supported: AtomicBool::new(true),
         }
     }
 
@@ -108,8 +114,266 @@ impl WorkerCasPool {
     }
 }
 
+struct StagedUploadFile {
+    path: PathBuf,
+    staged_paths: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Drop for StagedUploadFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        self.staged_paths
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.path);
+    }
+}
+
+struct BgUploadReservation {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    staged_bytes: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for BgUploadReservation {
+    fn drop(&mut self) {
+        self.staged_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct BackgroundUploadSupervisor {
+    staging_dir: PathBuf,
+    max_staged_bytes: u64,
+    slot_sem: Arc<Semaphore>,
+    staged_bytes: Arc<AtomicU64>,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    staged_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    #[cfg(test)]
+    force_rename: AtomicBool,
+}
+
+impl BackgroundUploadSupervisor {
+    fn new(staging_dir: PathBuf) -> Self {
+        Self {
+            staging_dir,
+            max_staged_bytes: MAX_BG_UPLOAD_STAGED_BYTES,
+            slot_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BG_UPLOADS)),
+            staged_bytes: Arc::new(AtomicU64::new(0)),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+            staged_paths: Arc::new(Mutex::new(HashSet::new())),
+            #[cfg(test)]
+            force_rename: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(staging_dir: PathBuf, max_concurrent: usize, max_staged_bytes: u64) -> Self {
+        Self {
+            staging_dir,
+            max_staged_bytes,
+            slot_sem: Arc::new(Semaphore::new(max_concurrent)),
+            staged_bytes: Arc::new(AtomicU64::new(0)),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+            staged_paths: Arc::new(Mutex::new(HashSet::new())),
+            force_rename: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    fn staged_bytes(&self) -> u64 {
+        self.staged_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn set_force_rename(&self, enabled: bool) {
+        self.force_rename.store(enabled, Ordering::Relaxed);
+    }
+
+    fn try_reserve(&self, bytes: u64) -> Option<BgUploadReservation> {
+        let permit = self.slot_sem.clone().try_acquire_owned().ok()?;
+        let mut cur = self.staged_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes).filter(|&n| n <= self.max_staged_bytes)?;
+            match self.staged_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(BgUploadReservation {
+                        _permit: permit,
+                        staged_bytes: Arc::clone(&self.staged_bytes),
+                        bytes,
+                    });
+                }
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn stage_file(&self, src_path: &Path, digest: &str) -> anyhow::Result<Arc<StagedUploadFile>> {
+        use anyhow::Context as _;
+
+        std::fs::create_dir_all(&self.staging_dir).with_context(|| {
+            format!(
+                "failed creating background upload staging dir {}",
+                self.staging_dir.display()
+            )
+        })?;
+        let dst = self
+            .staging_dir
+            .join(format!("{}-{}.stage", Uuid::new_v4(), digest));
+
+        #[cfg(test)]
+        let force_rename = self.force_rename.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let force_rename = false;
+
+        if force_rename {
+            std::fs::rename(src_path, &dst).with_context(|| {
+                format!(
+                    "failed moving {} to staging path {}",
+                    src_path.display(),
+                    dst.display()
+                )
+            })?;
+        } else if let Err(link_err) = std::fs::hard_link(src_path, &dst) {
+            std::fs::rename(src_path, &dst).with_context(|| {
+                format!(
+                    "failed hardlinking ({link_err}) or renaming {} to staging path {}",
+                    src_path.display(),
+                    dst.display()
+                )
+            })?;
+        }
+
+        self.staged_paths
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(dst.clone());
+
+        Ok(Arc::new(StagedUploadFile {
+            path: dst,
+            staged_paths: Arc::clone(&self.staged_paths),
+        }))
+    }
+
+    fn spawn_task(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|h| !h.is_finished());
+        guard.push(tokio::spawn(fut));
+    }
+
+    async fn shutdown(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for h in &handles {
+            h.abort();
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        let remaining: Vec<PathBuf> = {
+            let mut guard = self.staged_paths.lock().unwrap_or_else(|p| p.into_inner());
+            guard.drain().collect()
+        };
+        for path in remaining {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for BackgroundUploadSupervisor {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for h in tasks.drain(..) {
+                h.abort();
+            }
+        }
+        if let Ok(mut paths) = self.staged_paths.lock() {
+            for path in paths.drain() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn spawn_file_chunk_stream(
+    digest: String,
+    path: PathBuf,
+    size_bytes: u64,
+) -> (
+    mpsc::Receiver<BlobChunk>,
+    Arc<Mutex<Option<String>>>,
+    AbortOnDrop,
+    AbortOnDrop,
+) {
+    let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+    let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
+    let enc_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
+        digest,
+        path,
+        size_bytes,
+        String::new(),
+        None,
+        res_tx,
+    ));
+    let enc_err_c = Arc::clone(&enc_err);
+    let bridge_guard = AbortOnDrop(tokio::spawn(async move {
+        while let Some(res) = res_rx.recv().await {
+            match res {
+                Ok(chunk) => {
+                    if chunk_tx.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        drop(chunk_tx);
+    }));
+    (chunk_rx, enc_err, enc_guard, bridge_guard)
+}
+
+fn staged_to_upload_entries(staged: &[(String, u64, Arc<StagedUploadFile>)]) -> Vec<OutputUploadEntry> {
+    staged
+        .iter()
+        .map(|(digest, size_bytes, sf)| OutputUploadEntry {
+            digest: digest.clone(),
+            payload: OutputUploadPayload::File {
+                path: sf.path.clone(),
+                size_bytes: *size_bytes,
+            },
+        })
+        .collect()
+}
+
+struct RegisteredLiveUpload {
+    digest: String,
+    staged_file: Arc<StagedUploadFile>,
+    resp_stream: tonic::Streaming<UploadBlobLiveAck>,
+    enc_guard: AbortOnDrop,
+    bridge_guard: AbortOnDrop,
+    enc_err: Arc<Mutex<Option<String>>>,
+}
+
+enum LiveRegisterOutcome {
+    Registered(Box<RegisteredLiveUpload>),
+    Unimplemented,
+    Failed(anyhow::Error),
+}
+
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
+    bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
+    allow_overlapped_upload: bool,
 }
 
 #[async_trait::async_trait]
@@ -176,35 +440,8 @@ impl OutputUploader for GrpcOutputUploader {
                         Ok(())
                     }
                     OutputUploadPayload::File { path, size_bytes } => {
-                        let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
-                        let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
-                        let enc_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-                        let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
-                            digest.clone(),
-                            path,
-                            size_bytes,
-                            String::new(),
-                            None,
-                            res_tx,
-                        ));
-                        let enc_err_c = Arc::clone(&enc_err);
-                        let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
-                            while let Some(res) = res_rx.recv().await {
-                                match res {
-                                    Ok(chunk) => {
-                                        if chunk_tx.send(chunk).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) =
-                                            Some(e.to_string());
-                                        break;
-                                    }
-                                }
-                            }
-                            drop(chunk_tx);
-                        }));
+                        let (chunk_rx, enc_err, mut enc_guard, mut bridge_guard) =
+                            spawn_file_chunk_stream(digest.clone(), path, size_bytes);
 
                         let rpc_res = task_client
                             .upload_blob(ReceiverStream::new(chunk_rx))
@@ -231,6 +468,328 @@ impl OutputUploader for GrpcOutputUploader {
         while let Some(joined) = join_set.join_next().await {
             joined.map_err(|e| anyhow::anyhow!("output upload task failed: {e}"))??;
         }
+        Ok(())
+    }
+
+    fn supports_overlapped_upload(&self) -> bool {
+        self.allow_overlapped_upload
+            && self.bg_uploads.is_some()
+            && self.cas_pool.live_upload_supported.load(Ordering::Relaxed)
+    }
+
+    async fn upload_blob_entries_live(&self, entries: Vec<OutputUploadEntry>) -> anyhow::Result<()> {
+        if !self.supports_overlapped_upload() {
+            return self.upload_blob_entries(entries).await;
+        }
+        let Some(supervisor) = self.bg_uploads.as_ref() else {
+            return self.upload_blob_entries(entries).await;
+        };
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let mut seen_digests = HashSet::with_capacity(entries.len());
+        let mut live_files: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut sync_entries: Vec<OutputUploadEntry> = Vec::new();
+        for entry in entries {
+            if !seen_digests.insert(entry.digest.clone()) {
+                continue;
+            }
+            match entry.payload {
+                OutputUploadPayload::File { path, size_bytes }
+                    if size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 =>
+                {
+                    live_files.push((entry.digest, path, size_bytes));
+                }
+                payload => {
+                    sync_entries.push(OutputUploadEntry {
+                        digest: entry.digest,
+                        payload,
+                    });
+                }
+            }
+        }
+
+        if live_files.is_empty() {
+            return self.upload_blob_entries(sync_entries).await;
+        }
+
+        if !sync_entries.is_empty() {
+            self.upload_blob_entries(sync_entries).await?;
+        }
+
+        let total_staged_bytes = live_files
+            .iter()
+            .try_fold(0u64, |acc, (_, _, size_bytes)| acc.checked_add(*size_bytes));
+        let Some(reservation) = total_staged_bytes.and_then(|bytes| supervisor.try_reserve(bytes))
+        else {
+            let fallback: Vec<OutputUploadEntry> = live_files
+                .into_iter()
+                .map(|(digest, path, size_bytes)| OutputUploadEntry {
+                    digest,
+                    payload: OutputUploadPayload::File { path, size_bytes },
+                })
+                .collect();
+            return self.upload_blob_entries(fallback).await;
+        };
+
+        let mut staged: Vec<(String, u64, Arc<StagedUploadFile>)> =
+            Vec::with_capacity(live_files.len());
+        let mut staging_failed = false;
+        let mut fallback_entries: Vec<OutputUploadEntry> = Vec::new();
+        let mut live_iter = live_files.into_iter();
+        while let Some((digest, src_path, size_bytes)) = live_iter.next() {
+            match supervisor.stage_file(&src_path, &digest) {
+                Ok(staged_file) => staged.push((digest, size_bytes, staged_file)),
+                Err(err) => {
+                    tracing::warn!(
+                        %digest,
+                        src = %src_path.display(),
+                        error = %err,
+                        "failed staging output for live upload; falling back to synchronous upload"
+                    );
+                    staging_failed = true;
+                    fallback_entries.extend(staged_to_upload_entries(&staged));
+                    fallback_entries.push(OutputUploadEntry {
+                        digest,
+                        payload: OutputUploadPayload::File {
+                            path: src_path,
+                            size_bytes,
+                        },
+                    });
+                    for (d, src, sz) in live_iter {
+                        fallback_entries.push(OutputUploadEntry {
+                            digest: d,
+                            payload: OutputUploadPayload::File {
+                                path: src,
+                                size_bytes: sz,
+                            },
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        if staging_failed {
+            drop(reservation);
+            let res = self.upload_blob_entries(fallback_entries).await;
+            drop(staged);
+            return res;
+        }
+
+        let mut join_set: JoinSet<LiveRegisterOutcome> = JoinSet::new();
+        let mut registered: Vec<RegisteredLiveUpload> = Vec::with_capacity(staged.len());
+
+        for (digest, size_bytes, staged_file) in &staged {
+            while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
+                match join_set.join_next().await.expect("join_set non-empty") {
+                    Ok(LiveRegisterOutcome::Registered(reg)) => registered.push(*reg),
+                    Ok(LiveRegisterOutcome::Unimplemented) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        drop(registered);
+                        drop(reservation);
+                        self.cas_pool
+                            .live_upload_supported
+                            .store(false, Ordering::Relaxed);
+                        let fallback = staged_to_upload_entries(&staged);
+                        let res = self.upload_blob_entries(fallback).await;
+                        drop(staged);
+                        return res;
+                    }
+                    Ok(LiveRegisterOutcome::Failed(err)) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        drop(registered);
+                        drop(staged);
+                        drop(reservation);
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        drop(registered);
+                        drop(staged);
+                        drop(reservation);
+                        return Err(anyhow::anyhow!("live upload registration task failed: {err}"));
+                    }
+                }
+            }
+
+            let mut task_client = self.cas_pool.next_client();
+            let digest_c = digest.clone();
+            let size_bytes_c = *size_bytes;
+            let staged_file_c = Arc::clone(staged_file);
+
+            join_set.spawn(async move {
+                let (chunk_rx, enc_err, enc_guard, bridge_guard) = spawn_file_chunk_stream(
+                    digest_c.clone(),
+                    staged_file_c.path.clone(),
+                    size_bytes_c,
+                );
+
+                let resp = match task_client
+                    .upload_blob_live(ReceiverStream::new(chunk_rx))
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(status) => {
+                        if status.code() == tonic::Code::Unimplemented {
+                            return LiveRegisterOutcome::Unimplemented;
+                        }
+                        if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            return LiveRegisterOutcome::Failed(anyhow::anyhow!(
+                                "stream encode failed for {digest_c}: {err}"
+                            ));
+                        }
+                        return LiveRegisterOutcome::Failed(anyhow::anyhow!(
+                            "UploadBlobLive failed for {digest_c}: {status}"
+                        ));
+                    }
+                };
+
+                let mut resp_stream = resp.into_inner();
+                match resp_stream.message().await {
+                    Ok(Some(ack)) => {
+                        if ack.stage != UploadBlobLiveStage::Registered as i32
+                            || ack.digest != digest_c
+                        {
+                            return LiveRegisterOutcome::Failed(anyhow::anyhow!(
+                                "unexpected UploadBlobLive first ack for {digest_c}: stage={}, digest={}",
+                                ack.stage,
+                                ack.digest
+                            ));
+                        }
+                        LiveRegisterOutcome::Registered(Box::new(RegisteredLiveUpload {
+                            digest: digest_c,
+                            staged_file: staged_file_c,
+                            resp_stream,
+                            enc_guard,
+                            bridge_guard,
+                            enc_err,
+                        }))
+                    }
+                    Ok(None) => {
+                        if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            return LiveRegisterOutcome::Failed(anyhow::anyhow!(
+                                "stream encode failed for {digest_c}: {err}"
+                            ));
+                        }
+                        LiveRegisterOutcome::Failed(anyhow::anyhow!(
+                            "UploadBlobLive stream closed before REGISTERED ack for {digest_c}"
+                        ))
+                    }
+                    Err(status) => {
+                        if status.code() == tonic::Code::Unimplemented {
+                            return LiveRegisterOutcome::Unimplemented;
+                        }
+                        if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone()
+                        {
+                            return LiveRegisterOutcome::Failed(anyhow::anyhow!(
+                                "stream encode failed for {digest_c}: {err}"
+                            ));
+                        }
+                        LiveRegisterOutcome::Failed(anyhow::anyhow!(
+                            "UploadBlobLive ack failed for {digest_c}: {status}"
+                        ))
+                    }
+                }
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(LiveRegisterOutcome::Registered(reg)) => registered.push(*reg),
+                Ok(LiveRegisterOutcome::Unimplemented) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    drop(registered);
+                    drop(reservation);
+                    self.cas_pool
+                        .live_upload_supported
+                        .store(false, Ordering::Relaxed);
+                    let fallback = staged_to_upload_entries(&staged);
+                    let res = self.upload_blob_entries(fallback).await;
+                    drop(staged);
+                    return res;
+                }
+                Ok(LiveRegisterOutcome::Failed(err)) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    drop(registered);
+                    drop(staged);
+                    drop(reservation);
+                    return Err(err);
+                }
+                Err(err) => {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    drop(registered);
+                    drop(staged);
+                    drop(reservation);
+                    return Err(anyhow::anyhow!("live upload registration task failed: {err}"));
+                }
+            }
+        }
+
+        // Release parent's staged handles before spawning background tasks so only the
+        // background tasks own Arc<StagedUploadFile> refs.
+        drop(staged);
+
+        let reservation = Arc::new(reservation);
+        for reg in registered {
+            let reservation = Arc::clone(&reservation);
+            supervisor.spawn_task(async move {
+                // Strict drop-reverse order: stream/bridge/enc abort before unlinking staged_file,
+                // and reservation drops last so staged_bytes decrements after unlink.
+                let _reservation = reservation;
+                let _staged_file = reg.staged_file;
+                let (mut enc_guard, mut bridge_guard, mut resp_stream) =
+                    (reg.enc_guard, reg.bridge_guard, reg.resp_stream);
+                let enc_err = reg.enc_err;
+                let digest = reg.digest;
+
+                let mut committed = false;
+                loop {
+                    match resp_stream.message().await {
+                        Ok(Some(ack)) => {
+                            if ack.stage == UploadBlobLiveStage::Committed as i32
+                                && ack.digest == digest
+                            {
+                                committed = true;
+                                break;
+                            }
+                            tracing::warn!(
+                                %digest,
+                                stage = ack.stage,
+                                ack_digest = %ack.digest,
+                                "unexpected UploadBlobLiveAck while awaiting COMMITTED"
+                            );
+                        }
+                        Ok(None) => break,
+                        Err(status) => {
+                            let enc_msg = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                            tracing::warn!(
+                                %digest,
+                                %status,
+                                enc_err = ?enc_msg,
+                                "background UploadBlobLive failed before COMMITTED"
+                            );
+                            break;
+                        }
+                    }
+                }
+                if committed {
+                    let _ = (&mut bridge_guard.0).await;
+                    let _ = (&mut enc_guard.0).await;
+                } else {
+                    tracing::warn!(%digest, "background UploadBlobLive ended without COMMITTED ack");
+                }
+            });
+        }
+
         Ok(())
     }
 }
@@ -1183,6 +1742,9 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         let active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let assemble_mailboxes: AssembleMailboxMap = Arc::new(Mutex::new(HashMap::new()));
+        let bg_uploads = Arc::new(BackgroundUploadSupervisor::new(
+            sandbox_mgr.work_dir.join(UPLOAD_STAGING_DIR_NAME),
+        ));
         let mut job_tasks: JoinSet<()> = JoinSet::new();
         let mut should_shutdown = false;
         let mut next_ping_seq: u64 = 1;
@@ -1282,6 +1844,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let out_tx_c = out_tx.clone();
                                 let speed_score_c = Arc::clone(&speed_score);
                                 let driver_bin_c = driver_bin.clone();
+                                let bg_uploads_c = Arc::clone(&bg_uploads);
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -1305,6 +1868,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         base_score,
                                         glibc_version,
                                         driver_bin_c,
+                                        Some(bg_uploads_c),
                                     )
                                     .await;
                                 });
@@ -1559,6 +2123,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             .expect("assemble_mailboxes mutex poisoned")
             .clear();
         while job_tasks.join_next().await.is_some() {}
+        bg_uploads.shutdown().await;
 
         if should_shutdown {
             return Ok(());
@@ -2092,6 +2657,7 @@ async fn run_assigned_job(
     base_score: f64,
     glibc_version: Option<GlibcVersion>,
     driver_bin: Option<PathBuf>,
+    bg_uploads: Option<Arc<BackgroundUploadSupervisor>>,
 ) {
     let validated_shard = match shard_spec {
         Some(spec) => match validate_shard_spec(&job_id, spec, assemble_mailbox.is_some()) {
@@ -2208,6 +2774,8 @@ async fn run_assigned_job(
     }
 
     let link_mode = request_link_mode(&req);
+    let allow_overlapped_upload =
+        crate::action_key::should_allow_overlapped_upload(&req) && validated_shard.is_none();
     let job_id_clone = job_id.clone();
     let manifest = req.input_manifest;
     let sandbox_mgr_c = Arc::clone(&sandbox_mgr);
@@ -2273,6 +2841,8 @@ async fn run_assigned_job(
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(GrpcOutputUploader {
         cas_pool: Arc::clone(&cas_pool),
+        bg_uploads,
+        allow_overlapped_upload,
     });
     let is_sharded = validated_shard.is_some();
     let shard_role_index = validated_shard.as_ref().and_then(|s| match s.role {
@@ -4400,6 +4970,8 @@ mod tests {
         // deduplicated blobs directly without a FindMissingBlobs round-trip.
         let uploader = GrpcOutputUploader {
             cas_pool: Arc::new(WorkerCasPool::from_single(cas_client.clone())),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
         };
         let mut out_blobs = Vec::new();
         let mut expected_outputs = Vec::new();
@@ -5704,6 +6276,7 @@ mod tests {
                 minor: 35,
             }),
             None,
+            None,
         )
         .await;
 
@@ -5864,6 +6437,8 @@ mod tests {
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let uploader = GrpcOutputUploader {
             cas_pool: Arc::new(WorkerCasPool::from_single(client)),
+            bg_uploads: None,
+            allow_overlapped_upload: false,
         };
 
         uploader
@@ -5938,5 +6513,489 @@ mod tests {
         );
 
         server_task.abort();
+    }
+
+    #[derive(Clone)]
+    enum MockLiveUploadMode {
+        AcceptWithCommitGate(tokio::sync::watch::Receiver<bool>),
+        UnimplementedImmediate,
+        UnimplementedOnFirstMessage,
+    }
+
+    type RecordedBlobUploads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    #[derive(Clone)]
+    struct MockLiveCas {
+        mode: MockLiveUploadMode,
+        sync_uploads: RecordedBlobUploads,
+        live_uploads: RecordedBlobUploads,
+        live_call_count: Arc<AtomicUsize>,
+    }
+
+    impl MockLiveCas {
+        fn new(mode: MockLiveUploadMode) -> Self {
+            Self {
+                mode,
+                sync_uploads: Arc::new(Mutex::new(Vec::new())),
+                live_uploads: Arc::new(Mutex::new(Vec::new())),
+                live_call_count: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[tonic::async_trait]
+    impl crate::proto::cas_service_server::CasService for MockLiveCas {
+        async fn find_missing_blobs(
+            &self,
+            _request: tonic::Request<crate::proto::FindMissingBlobsRequest>,
+        ) -> Result<tonic::Response<crate::proto::FindMissingBlobsResponse>, tonic::Status>
+        {
+            Ok(tonic::Response::new(
+                crate::proto::FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                },
+            ))
+        }
+
+        async fn upload_blob(
+            &self,
+            request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::UploadBlobResponse>, tonic::Status> {
+            let mut stream = request.into_inner();
+            let mut digest = String::new();
+            let mut raw = Vec::new();
+            let mut first = true;
+            while let Some(chunk) = stream.message().await? {
+                if first {
+                    digest = chunk.digest.clone();
+                    first = false;
+                }
+                let decoded = decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                    .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                raw.extend_from_slice(&decoded);
+            }
+            if first {
+                return Err(tonic::Status::invalid_argument("empty upload stream"));
+            }
+            let committed_bytes = raw.len() as u64;
+            self.sync_uploads
+                .lock()
+                .unwrap()
+                .push((digest.clone(), raw));
+            Ok(tonic::Response::new(crate::proto::UploadBlobResponse {
+                digest,
+                committed_bytes,
+            }))
+        }
+
+        type UploadBlobLiveStream =
+            tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+
+        async fn upload_blob_live(
+            &self,
+            request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+            match &self.mode {
+                MockLiveUploadMode::UnimplementedImmediate => Err(tonic::Status::unimplemented(
+                    "UploadBlobLive not implemented",
+                )),
+                MockLiveUploadMode::UnimplementedOnFirstMessage => {
+                    self.live_call_count.fetch_add(1, Ordering::Relaxed);
+                    let (tx, rx) = mpsc::channel(4);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Err(tonic::Status::unimplemented(
+                                "UploadBlobLive stream unimplemented",
+                            )))
+                            .await;
+                    });
+                    Ok(tonic::Response::new(ReceiverStream::new(rx)))
+                }
+                MockLiveUploadMode::AcceptWithCommitGate(gate_rx) => {
+                    self.live_call_count.fetch_add(1, Ordering::Relaxed);
+                    let mut stream = request.into_inner();
+                    let mut gate_rx = gate_rx.clone();
+                    let live_uploads = Arc::clone(&self.live_uploads);
+                    let (tx, rx) = mpsc::channel(4);
+                    tokio::spawn(async move {
+                        let first = match stream.message().await {
+                            Ok(Some(c)) => c,
+                            Ok(None) => {
+                                let _ = tx
+                                    .send(Err(tonic::Status::invalid_argument("empty live upload")))
+                                    .await;
+                                return;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e)).await;
+                                return;
+                            }
+                        };
+                        let digest = first.digest.clone();
+                        let total_size = first.total_size;
+                        if tx
+                            .send(Ok(UploadBlobLiveAck {
+                                stage: UploadBlobLiveStage::Registered as i32,
+                                digest: digest.clone(),
+                                committed_bytes: 0,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut raw = Vec::with_capacity(total_size as usize);
+                        match decompress_chunk(&first.zstd_data, first.raw_len as usize) {
+                            Ok(bytes) => raw.extend_from_slice(&bytes),
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(tonic::Status::invalid_argument(e.to_string())))
+                                    .await;
+                                return;
+                            }
+                        }
+                        loop {
+                            match stream.message().await {
+                                Ok(Some(chunk)) => {
+                                    match decompress_chunk(&chunk.zstd_data, chunk.raw_len as usize)
+                                    {
+                                        Ok(bytes) => raw.extend_from_slice(&bytes),
+                                        Err(e) => {
+                                            let _ = tx
+                                                .send(Err(tonic::Status::invalid_argument(
+                                                    e.to_string(),
+                                                )))
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    let _ = tx.send(Err(e)).await;
+                                    return;
+                                }
+                            }
+                        }
+                        if gate_rx.wait_for(|v| *v).await.is_err() {
+                            return;
+                        }
+                        let committed_bytes = raw.len() as u64;
+                        live_uploads.lock().unwrap().push((digest.clone(), raw));
+                        let _ = tx
+                            .send(Ok(UploadBlobLiveAck {
+                                stage: UploadBlobLiveStage::Committed as i32,
+                                digest,
+                                committed_bytes,
+                            }))
+                            .await;
+                    });
+                    Ok(tonic::Response::new(ReceiverStream::new(rx)))
+                }
+            }
+        }
+
+        type DownloadBlobStream =
+            tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+        async fn download_blob(
+            &self,
+            _request: tonic::Request<DownloadBlobRequest>,
+        ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+
+        async fn batch_upload_blobs(
+            &self,
+            _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+        ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+
+        type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+            Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+        >;
+
+        async fn batch_download_blobs(
+            &self,
+            _request: tonic::Request<BatchDownloadBlobsRequest>,
+        ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+
+        async fn release_session_lease(
+            &self,
+            _request: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+        ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("not used"))
+        }
+    }
+
+    async fn spawn_mock_live_cas(
+        cas: MockLiveCas,
+    ) -> (CasServiceClient<Channel>, tokio::task::JoinHandle<()>) {
+        use crate::proto::cas_service_server::CasServiceServer;
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let client = CasServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        (client, server_task)
+    }
+
+    #[tokio::test]
+    async fn grpc_output_uploader_live_returns_on_registered_ack_and_cleans_staging_on_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join(UPLOAD_STAGING_DIR_NAME);
+        let sandbox_file = dir.path().join("sandbox-big.rlib");
+
+        let total_size = 2 * 1024 * 1024 + 512 * 1024usize;
+        let payload: Vec<u8> = (0..total_size)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 7)) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&sandbox_file, &payload).unwrap();
+        let digest = blake3::hash(&payload).to_hex().to_string();
+
+        let small_bytes = b"small-sync-blob".to_vec();
+        let small_digest = blake3::hash(&small_bytes).to_hex().to_string();
+
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let mock_cas = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client, server_task) = spawn_mock_live_cas(mock_cas.clone()).await;
+
+        let cas_pool = Arc::new(WorkerCasPool::from_single(client));
+        let supervisor = Arc::new(BackgroundUploadSupervisor::new(staging_dir.clone()));
+        let uploader = GrpcOutputUploader {
+            cas_pool,
+            bg_uploads: Some(Arc::clone(&supervisor)),
+            allow_overlapped_upload: true,
+        };
+
+        uploader
+            .upload_blob_entries_live(vec![
+                OutputUploadEntry {
+                    digest: small_digest.clone(),
+                    payload: OutputUploadPayload::Bytes(small_bytes.clone()),
+                },
+                OutputUploadEntry {
+                    digest: digest.clone(),
+                    payload: OutputUploadPayload::File {
+                        path: sandbox_file.clone(),
+                        size_bytes: total_size as u64,
+                    },
+                },
+            ])
+            .await
+            .unwrap();
+
+        // upload_blob_entries_live must return right after REGISTERED, before COMMITTED is released.
+        assert_eq!(supervisor.staged_bytes(), total_size as u64);
+        assert!(mock_cas.live_uploads.lock().unwrap().is_empty());
+        {
+            let sync = mock_cas.sync_uploads.lock().unwrap();
+            assert_eq!(sync.len(), 1);
+            assert_eq!(sync[0], (small_digest, small_bytes));
+        }
+
+        // Simulate releasing the job sandbox immediately after JobCompleted.
+        std::fs::remove_file(&sandbox_file).unwrap();
+
+        // Release COMMITTED gate and poll until background task cleans staging.
+        gate_tx.send(true).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while supervisor.staged_bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background upload did not release staged_bytes in time");
+
+        let leftover: Vec<_> = std::fs::read_dir(&staging_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "expected staging dir to be empty after commit, found {leftover:?}"
+        );
+
+        {
+            let live = mock_cas.live_uploads.lock().unwrap();
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].0, digest);
+            assert_eq!(live[0].1, payload);
+        }
+
+        supervisor.shutdown().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_output_uploader_live_falls_back_on_unimplemented_and_staging_budget_full() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Immediate Code::Unimplemented with force_rename staging enabled.
+        let staging_1 = dir.path().join("staging-1").join(UPLOAD_STAGING_DIR_NAME);
+        let file_1 = dir.path().join("out-1.rlib");
+        let payload_1 = vec![0xA5u8; MAX_INLINE_OUTPUT_FILE_BYTES + 4096];
+        std::fs::write(&file_1, &payload_1).unwrap();
+        let digest_1 = blake3::hash(&payload_1).to_hex().to_string();
+
+        let mock_1 = MockLiveCas::new(MockLiveUploadMode::UnimplementedImmediate);
+        let (client_1, server_1) = spawn_mock_live_cas(mock_1.clone()).await;
+        let pool_1 = Arc::new(WorkerCasPool::from_single(client_1));
+        let sup_1 = Arc::new(BackgroundUploadSupervisor::new(staging_1.clone()));
+        sup_1.set_force_rename(true);
+        let up_1 = GrpcOutputUploader {
+            cas_pool: Arc::clone(&pool_1),
+            bg_uploads: Some(Arc::clone(&sup_1)),
+            allow_overlapped_upload: true,
+        };
+
+        up_1.upload_blob_entries_live(vec![OutputUploadEntry {
+            digest: digest_1.clone(),
+            payload: OutputUploadPayload::File {
+                path: file_1.clone(),
+                size_bytes: payload_1.len() as u64,
+            },
+        }])
+        .await
+        .unwrap();
+
+        assert!(!pool_1.live_upload_supported.load(Ordering::Relaxed));
+        assert!(!up_1.supports_overlapped_upload());
+        assert_eq!(sup_1.staged_bytes(), 0);
+        assert!(
+            std::fs::read_dir(&staging_1)
+                .unwrap()
+                .filter_map(Result::ok)
+                .next()
+                .is_none()
+        );
+        {
+            let sync = mock_1.sync_uploads.lock().unwrap();
+            assert_eq!(sync.len(), 1);
+            assert_eq!(sync[0], (digest_1, payload_1));
+        }
+        sup_1.shutdown().await;
+        server_1.abort();
+
+        // 2. First-stream-message Code::Unimplemented with force_rename on multi-chunk file.
+        let staging_2 = dir.path().join("staging-2").join(UPLOAD_STAGING_DIR_NAME);
+        let file_2 = dir.path().join("out-2.rlib");
+        let payload_2: Vec<u8> = (0..(2 * 1024 * 1024 + 8192usize))
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&file_2, &payload_2).unwrap();
+        let digest_2 = blake3::hash(&payload_2).to_hex().to_string();
+
+        let mock_2 = MockLiveCas::new(MockLiveUploadMode::UnimplementedOnFirstMessage);
+        let (client_2, server_2) = spawn_mock_live_cas(mock_2.clone()).await;
+        let pool_2 = Arc::new(WorkerCasPool::from_single(client_2));
+        let sup_2 = Arc::new(BackgroundUploadSupervisor::new(staging_2.clone()));
+        sup_2.set_force_rename(true);
+        let up_2 = GrpcOutputUploader {
+            cas_pool: Arc::clone(&pool_2),
+            bg_uploads: Some(Arc::clone(&sup_2)),
+            allow_overlapped_upload: true,
+        };
+
+        up_2.upload_blob_entries_live(vec![OutputUploadEntry {
+            digest: digest_2.clone(),
+            payload: OutputUploadPayload::File {
+                path: file_2.clone(),
+                size_bytes: payload_2.len() as u64,
+            },
+        }])
+        .await
+        .unwrap();
+
+        assert_eq!(mock_2.live_call_count.load(Ordering::Relaxed), 1);
+        assert!(!pool_2.live_upload_supported.load(Ordering::Relaxed));
+        assert_eq!(sup_2.staged_bytes(), 0);
+        assert!(
+            std::fs::read_dir(&staging_2)
+                .unwrap()
+                .filter_map(Result::ok)
+                .next()
+                .is_none()
+        );
+        {
+            let sync = mock_2.sync_uploads.lock().unwrap();
+            assert_eq!(sync.len(), 1);
+            assert_eq!(sync[0], (digest_2, payload_2));
+        }
+        sup_2.shutdown().await;
+        server_2.abort();
+
+        // 3. Tight max_staged_bytes saturation falls back synchronously without disabling live upload.
+        let staging_3 = dir.path().join("staging-3").join(UPLOAD_STAGING_DIR_NAME);
+        let file_3 = dir.path().join("out-3.rlib");
+        let payload_3 = vec![0x5Cu8; 600 * 1024];
+        std::fs::write(&file_3, &payload_3).unwrap();
+        let digest_3 = blake3::hash(&payload_3).to_hex().to_string();
+
+        let (_gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+        let mock_3 = MockLiveCas::new(MockLiveUploadMode::AcceptWithCommitGate(gate_rx));
+        let (client_3, server_3) = spawn_mock_live_cas(mock_3.clone()).await;
+        let pool_3 = Arc::new(WorkerCasPool::from_single(client_3));
+        let sup_3 = Arc::new(BackgroundUploadSupervisor::with_limits(
+            staging_3,
+            MAX_CONCURRENT_BG_UPLOADS,
+            512 * 1024,
+        ));
+        let up_3 = GrpcOutputUploader {
+            cas_pool: Arc::clone(&pool_3),
+            bg_uploads: Some(Arc::clone(&sup_3)),
+            allow_overlapped_upload: true,
+        };
+
+        up_3.upload_blob_entries_live(vec![OutputUploadEntry {
+            digest: digest_3.clone(),
+            payload: OutputUploadPayload::File {
+                path: file_3,
+                size_bytes: payload_3.len() as u64,
+            },
+        }])
+        .await
+        .unwrap();
+
+        assert!(pool_3.live_upload_supported.load(Ordering::Relaxed));
+        assert_eq!(mock_3.live_call_count.load(Ordering::Relaxed), 0);
+        assert_eq!(sup_3.staged_bytes(), 0);
+        {
+            let sync = mock_3.sync_uploads.lock().unwrap();
+            assert_eq!(sync.len(), 1);
+            assert_eq!(sync[0], (digest_3, payload_3));
+        }
+        sup_3.shutdown().await;
+        server_3.abort();
     }
 }
