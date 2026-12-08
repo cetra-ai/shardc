@@ -464,6 +464,7 @@ fn build_manifest_tree_exclusions(
         skip_standard_dirs: true,
         skip_cargo_markers: true,
         excluded_abs_dirs,
+        ..Default::default()
     }
 }
 
@@ -617,6 +618,7 @@ pub fn collect_cargo_inputs_with_mode(
                         skip_standard_dirs: false,
                         skip_cargo_markers: false,
                         excluded_abs_dirs: Vec::new(),
+                        ..Default::default()
                     };
                     let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
                     let packed = crate::tree_bundle::pack_directory(
@@ -903,6 +905,7 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
                         skip_standard_dirs: false,
                         skip_cargo_markers: false,
                         excluded_abs_dirs: Vec::new(),
+                        ..Default::default()
                     };
                     let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
                     let packed = daemon

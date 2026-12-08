@@ -851,12 +851,37 @@ impl TreeBundleCache {
         h.update(&[
             u8::from(exclusions.skip_standard_dirs),
             u8::from(exclusions.skip_cargo_markers),
+            u8::from(exclusions.out_dir_hygiene),
         ]);
         h.update(&(exclusions.excluded_abs_dirs.len() as u64).to_le_bytes());
         for dir in &exclusions.excluded_abs_dirs {
             let raw = dir.as_os_str().as_encoded_bytes();
             h.update(&(raw.len() as u64).to_le_bytes());
             h.update(raw);
+        }
+        let mut dedup_dirs: Vec<&str> = exclusions
+            .dedup_archive_rel_dirs
+            .iter()
+            .map(String::as_str)
+            .collect();
+        dedup_dirs.sort_unstable();
+        dedup_dirs.dedup();
+        h.update(&(dedup_dirs.len() as u64).to_le_bytes());
+        for dir in dedup_dirs {
+            h.update(&(dir.len() as u64).to_le_bytes());
+            h.update(dir.as_bytes());
+        }
+        let mut keep_paths: Vec<&str> = exclusions
+            .keep_rel_paths
+            .iter()
+            .map(String::as_str)
+            .collect();
+        keep_paths.sort_unstable();
+        keep_paths.dedup();
+        h.update(&(keep_paths.len() as u64).to_le_bytes());
+        for path in keep_paths {
+            h.update(&(path.len() as u64).to_le_bytes());
+            h.update(path.as_bytes());
         }
         *h.finalize().as_bytes()
     }
@@ -8205,6 +8230,7 @@ esac
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: Vec::new(),
+            ..Default::default()
         };
 
         // 1. Cold pack with track_rel_path = "src/lib.rs" -> packs and caches meta + bytes.
@@ -8299,6 +8325,120 @@ esac
         assert!(m4.saw_tracked_path);
         assert_ne!(m4.digest, m1.digest);
         assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn tree_bundle_cache_exclusions_hash_distinguishes_hygiene_fields() {
+        let base = TreePackExclusions::default();
+        let with_hygiene = TreePackExclusions {
+            out_dir_hygiene: true,
+            ..Default::default()
+        };
+        let with_dedup_a = TreePackExclusions {
+            out_dir_hygiene: true,
+            dedup_archive_rel_dirs: vec!["".to_string(), "build".to_string()],
+            ..Default::default()
+        };
+        let with_dedup_reordered = TreePackExclusions {
+            out_dir_hygiene: true,
+            dedup_archive_rel_dirs: vec!["build".to_string(), "".to_string()],
+            ..Default::default()
+        };
+        let with_keep_a = TreePackExclusions {
+            out_dir_hygiene: true,
+            dedup_archive_rel_dirs: vec!["".to_string(), "build".to_string()],
+            keep_rel_paths: vec!["a.o".to_string(), "b.a".to_string()],
+            ..Default::default()
+        };
+        let with_keep_reordered = TreePackExclusions {
+            out_dir_hygiene: true,
+            dedup_archive_rel_dirs: vec!["build".to_string(), "".to_string()],
+            keep_rel_paths: vec!["b.a".to_string(), "a.o".to_string()],
+            ..Default::default()
+        };
+
+        let h_base = TreeBundleCache::exclusions_hash(&base);
+        let h_hygiene = TreeBundleCache::exclusions_hash(&with_hygiene);
+        let h_dedup_a = TreeBundleCache::exclusions_hash(&with_dedup_a);
+        let h_dedup_reordered = TreeBundleCache::exclusions_hash(&with_dedup_reordered);
+        let h_keep_a = TreeBundleCache::exclusions_hash(&with_keep_a);
+        let h_keep_reordered = TreeBundleCache::exclusions_hash(&with_keep_reordered);
+
+        assert_ne!(h_base, h_hygiene);
+        assert_ne!(h_hygiene, h_dedup_a);
+        assert_ne!(h_dedup_a, h_keep_a);
+        assert_eq!(h_dedup_a, h_dedup_reordered);
+        assert_eq!(h_keep_a, h_keep_reordered);
+
+        // Verify TreeBundleCache meta entries are keyed separately when toggling hygiene
+        // on the same non-racy directory.
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(out_dir.join("build")).unwrap();
+        let gen_rs = out_dir.join("gen.rs");
+        let a_o = out_dir.join("a.o");
+        let lib_a = out_dir.join("build/libfoo.a");
+        std::fs::write(&gen_rs, b"pub const X: u32 = 1;\n").unwrap();
+        std::fs::write(&a_o, b"obj").unwrap();
+        std::fs::write(&lib_a, b"archive").unwrap();
+
+        let past = std::time::SystemTime::now() - Duration::from_secs(10);
+        for f in [&gen_rs, &a_o, &lib_a] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+
+        let cache = TreeBundleCache::new(64, 1024 * 1024);
+
+        let m_base = pack_tree_bundle_with_cache(&cache, &out_dir, &base, None, 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_base.entry_count, 3);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.meta_hits.load(Ordering::Relaxed), 0);
+
+        let m_hygiene =
+            pack_tree_bundle_with_cache(&cache, &out_dir, &with_hygiene, None, 1024 * 1024)
+                .unwrap()
+                .unwrap();
+        assert_eq!(m_hygiene.entry_count, 2);
+        assert_ne!(m_hygiene.digest, m_base.digest);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.meta_hits.load(Ordering::Relaxed), 0);
+
+        let m_dedup =
+            pack_tree_bundle_with_cache(&cache, &out_dir, &with_dedup_a, None, 1024 * 1024)
+                .unwrap()
+                .unwrap();
+        assert_eq!(m_dedup.entry_count, 1);
+        assert_ne!(m_dedup.digest, m_hygiene.digest);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 3);
+
+        // Reordered equivalent exclusions hit meta_cache.
+        let m_dedup_hit = pack_tree_bundle_with_cache(
+            &cache,
+            &out_dir,
+            &with_dedup_reordered,
+            None,
+            1024 * 1024,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(m_dedup_hit.digest, m_dedup.digest);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(cache.meta_hits.load(Ordering::Relaxed), 1);
+
+        let m_keep =
+            pack_tree_bundle_with_cache(&cache, &out_dir, &with_keep_a, None, 1024 * 1024)
+                .unwrap()
+                .unwrap();
+        assert_eq!(m_keep.entry_count, 2);
+        assert_ne!(m_keep.digest, m_dedup.digest);
+        assert_eq!(cache.pack_calls.load(Ordering::Relaxed), 4);
     }
 
     #[tokio::test]
@@ -8650,6 +8790,7 @@ esac
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: Vec::new(),
+            ..Default::default()
         };
         let packed = pack_directory(&pkg, &exclusions, Some("src/lib.rs"), 1024 * 1024)
             .unwrap()
@@ -11330,6 +11471,7 @@ esac
             skip_standard_dirs: true,
             skip_cargo_markers: false,
             excluded_abs_dirs: Vec::new(),
+            ..Default::default()
         };
         let tb_packed = pack_directory(&tb_root, &tb_exclusions, None, 1024 * 1024)
             .unwrap()
