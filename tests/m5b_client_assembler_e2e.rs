@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use many_rusts::client::cache::CrateTimeEntry;
+use many_rusts::client::cache::{CRATE_TIME_STORE_VERSION, CrateTimeEntry, PersistedCrateTimesV2};
 use many_rusts::client::classify::{CrateTimeKind, crate_time_key};
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::config::Config;
@@ -1054,25 +1054,31 @@ fn main() {{
         &tc.info.host_triple,
         false,
     );
-    let cold_times: BTreeMap<String, CrateTimeEntry> =
+    let cold_times: PersistedCrateTimesV2 =
         serde_json::from_slice(&fs::read(&crate_times_path).unwrap()).unwrap();
+    assert_eq!(cold_times.version, CRATE_TIME_STORE_VERSION);
     let cold_entry = cold_times
+        .entries
         .get(&bin_key)
         .unwrap_or_else(|| panic!("missing {bin_key} in crate_times.json: {cold_times:?}"));
     assert_eq!(cold_entry.samples, 1);
-    assert!(cold_entry.ewma_ms > 0.0);
+    assert!(cold_entry.unit_ewma_ms > 0.0);
 
-    // Pre-seed Bin entry with 4500.0 ms (samples = 1), clean, and rebuild -> must shard & preserve 4500.0 / 1.
+    // Pre-seed Bin entry with 100_000.0 unit-ms (samples = 1), clean, and rebuild -> must shard & preserve 100_000.0 / 1.
     let mut seeded = BTreeMap::new();
     seeded.insert(
         bin_key.clone(),
         CrateTimeEntry {
-            ewma_ms: 4500.0,
+            unit_ewma_ms: 100_000.0,
             samples: 1,
             last_updated_unix_secs: now_unix_secs(),
         },
     );
-    fs::write(&crate_times_path, serde_json::to_vec(&seeded).unwrap()).unwrap();
+    let seeded_doc = PersistedCrateTimesV2 {
+        version: CRATE_TIME_STORE_VERSION,
+        entries: seeded,
+    };
+    fs::write(&crate_times_path, serde_json::to_vec(&seeded_doc).unwrap()).unwrap();
 
     let mut clean_ws2_cmd = Command::new("cargo");
     clean_ws2_cmd.current_dir(ws2.path()).arg("clean");
@@ -1123,14 +1129,16 @@ fn main() {{
     );
 
     shutdown_daemon_and_wait(&env2, &mut daemon_guard3).await;
-    let persisted_after_sharded: BTreeMap<String, CrateTimeEntry> =
+    let persisted_after_sharded: PersistedCrateTimesV2 =
         serde_json::from_slice(&fs::read(&crate_times_path).unwrap()).unwrap();
+    assert_eq!(persisted_after_sharded.version, CRATE_TIME_STORE_VERSION);
     let entry_after = persisted_after_sharded
+        .entries
         .get(&bin_key)
         .unwrap_or_else(|| panic!("missing {bin_key} after sharded build"));
     assert_eq!(
-        entry_after.ewma_ms, 4500.0,
-        "sharded M5b completion must NOT overwrite pre-seeded CrateTimeStore ewma_ms"
+        entry_after.unit_ewma_ms, 100_000.0,
+        "sharded M5b completion must NOT overwrite pre-seeded CrateTimeStore unit_ewma_ms"
     );
     assert_eq!(
         entry_after.samples, 1,

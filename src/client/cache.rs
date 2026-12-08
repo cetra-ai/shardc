@@ -713,16 +713,32 @@ pub fn prune_expired_dag_files(dag_dir: &Path, max_age: Duration) -> usize {
     deleted
 }
 
+pub const CRATE_TIME_STORE_VERSION: u32 = 2;
 pub const CRATE_TIME_MAX_ENTRIES: usize = 4096;
 pub const CRATE_TIME_MIN_SAMPLE_MS: u64 = 10;
 pub const CRATE_TIME_MAX_SAMPLE_MS: u64 = 600_000;
+pub const CRATE_TIME_MAX_UNIT_SAMPLE_MS: u64 = 12_000_000; // 600s * max worker speed 20.0
 const CRATE_TIME_ALPHA: f64 = 0.35;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CrateTimeEntry {
-    pub ewma_ms: f64,
+    pub unit_ewma_ms: f64,
     pub samples: u32,
     pub last_updated_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PersistedCrateTimesV2 {
+    pub version: u32,
+    pub entries: BTreeMap<String, CrateTimeEntry>,
+}
+
+fn sanitize_speed_score(speed_score: f64) -> f64 {
+    if speed_score.is_finite() && speed_score > 0.0 {
+        speed_score
+    } else {
+        1.0
+    }
 }
 
 struct CrateTimeInner {
@@ -760,17 +776,33 @@ fn evict_oldest_crate_time_entries(
 impl CrateTimeStore {
     pub fn open(path: PathBuf) -> Arc<Self> {
         let entries = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, CrateTimeEntry>>(&bytes) {
-                Ok(mut parsed) => {
-                    parsed.retain(|k, v| !k.is_empty() && v.ewma_ms.is_finite() && v.ewma_ms > 0.0);
-                    evict_oldest_crate_time_entries(&mut parsed, CRATE_TIME_MAX_ENTRIES);
-                    parsed
+            Ok(bytes) => match serde_json::from_slice::<PersistedCrateTimesV2>(&bytes) {
+                Ok(mut doc) if doc.version == CRATE_TIME_STORE_VERSION => {
+                    doc.entries.retain(|k, v| {
+                        !k.is_empty() && v.unit_ewma_ms.is_finite() && v.unit_ewma_ms > 0.0
+                    });
+                    for entry in doc.entries.values_mut() {
+                        entry.unit_ewma_ms = entry
+                            .unit_ewma_ms
+                            .clamp(1.0, CRATE_TIME_MAX_UNIT_SAMPLE_MS as f64);
+                    }
+                    evict_oldest_crate_time_entries(&mut doc.entries, CRATE_TIME_MAX_ENTRIES);
+                    doc.entries
+                }
+                Ok(doc) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        version = doc.version,
+                        expected_version = CRATE_TIME_STORE_VERSION,
+                        "discarding unsupported crate_times.json version"
+                    );
+                    BTreeMap::new()
                 }
                 Err(err) => {
                     tracing::debug!(
                         path = %path.display(),
                         error = %err,
-                        "ignoring corrupt crate_times.json"
+                        "ignoring legacy or corrupt crate_times.json"
                     );
                     BTreeMap::new()
                 }
@@ -798,25 +830,37 @@ impl CrateTimeStore {
         })
     }
 
-    pub fn estimate_ms(&self, key: &str) -> Option<u64> {
+    pub fn estimate_unit_ms(&self, key: &str) -> Option<f64> {
         let inner = self.inner.lock().expect("crate_times inner mutex poisoned");
         let entry = inner.entries.get(key)?;
-        if !entry.ewma_ms.is_finite() || entry.ewma_ms <= 0.0 {
+        if !entry.unit_ewma_ms.is_finite() || entry.unit_ewma_ms <= 0.0 {
             return None;
         }
         Some(
             entry
-                .ewma_ms
+                .unit_ewma_ms
+                .clamp(1.0, CRATE_TIME_MAX_UNIT_SAMPLE_MS as f64),
+        )
+    }
+
+    pub fn estimate_wall_ms(&self, key: &str, worker_speed_score: f64) -> Option<u64> {
+        let unit = self.estimate_unit_ms(key)?;
+        let speed = sanitize_speed_score(worker_speed_score);
+        Some(
+            (unit / speed)
                 .round()
                 .clamp(1.0, CRATE_TIME_MAX_SAMPLE_MS as f64) as u64,
         )
     }
 
-    pub fn record(&self, key: &str, duration_ms: u64) {
-        if key.is_empty() || duration_ms < CRATE_TIME_MIN_SAMPLE_MS {
+    pub fn record_normalized(&self, key: &str, wall_duration_ms: u64, speed_score: f64) {
+        if key.is_empty() || wall_duration_ms < CRATE_TIME_MIN_SAMPLE_MS {
             return;
         }
-        let sample = duration_ms.min(CRATE_TIME_MAX_SAMPLE_MS) as f64;
+        let speed = sanitize_speed_score(speed_score);
+        let wall_clamped = wall_duration_ms.min(CRATE_TIME_MAX_SAMPLE_MS) as f64;
+        let unit_sample =
+            (wall_clamped * speed).clamp(1.0, CRATE_TIME_MAX_UNIT_SAMPLE_MS as f64);
         let now_secs = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -825,8 +869,8 @@ impl CrateTimeStore {
         let mut inner = self.inner.lock().expect("crate_times inner mutex poisoned");
         match inner.entries.get_mut(key) {
             Some(entry) => {
-                entry.ewma_ms =
-                    entry.ewma_ms * (1.0 - CRATE_TIME_ALPHA) + sample * CRATE_TIME_ALPHA;
+                entry.unit_ewma_ms =
+                    entry.unit_ewma_ms * (1.0 - CRATE_TIME_ALPHA) + unit_sample * CRATE_TIME_ALPHA;
                 entry.samples = entry.samples.saturating_add(1);
                 entry.last_updated_unix_secs = now_secs;
             }
@@ -834,7 +878,7 @@ impl CrateTimeStore {
                 inner.entries.insert(
                     key.to_string(),
                     CrateTimeEntry {
-                        ewma_ms: sample,
+                        unit_ewma_ms: unit_sample,
                         samples: 1,
                         last_updated_unix_secs: now_secs,
                     },
@@ -869,7 +913,11 @@ impl CrateTimeStore {
                 parent.display()
             )
         })?;
-        let bytes = serde_json::to_vec(&snapshot)?;
+        let doc = PersistedCrateTimesV2 {
+            version: CRATE_TIME_STORE_VERSION,
+            entries: snapshot,
+        };
+        let bytes = serde_json::to_vec(&doc)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(&bytes)?;
         tmp.as_file().flush()?;
@@ -1124,25 +1172,31 @@ esac
         let path = dir.path().join("client").join("crate_times.json");
 
         let store = CrateTimeStore::open(path.clone());
-        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), None);
+        assert_eq!(store.estimate_wall_ms("serde|0|x86_64|build", 1.0), None);
         assert!(!store.flush_if_dirty().unwrap());
 
         // Ignores empty keys and sub-minimum samples.
-        store.record("", 100);
-        store.record("serde|0|x86_64|build", CRATE_TIME_MIN_SAMPLE_MS - 1);
-        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), None);
+        store.record_normalized("", 100, 1.0);
+        store.record_normalized("serde|0|x86_64|build", CRATE_TIME_MIN_SAMPLE_MS - 1, 1.0);
+        assert_eq!(store.estimate_wall_ms("serde|0|x86_64|build", 1.0), None);
         assert!(!store.flush_if_dirty().unwrap());
 
         // First sample sets EWMA directly; second sample blends with ALPHA=0.35.
-        store.record("serde|0|x86_64|build", 100);
-        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), Some(100));
-        store.record("serde|0|x86_64|build", 200);
-        assert_eq!(store.estimate_ms("serde|0|x86_64|build"), Some(135));
-
-        // Clamps oversized samples to CRATE_TIME_MAX_SAMPLE_MS.
-        store.record("huge|0|x86_64|build", CRATE_TIME_MAX_SAMPLE_MS + 50_000);
+        store.record_normalized("serde|0|x86_64|build", 100, 1.0);
         assert_eq!(
-            store.estimate_ms("huge|0|x86_64|build"),
+            store.estimate_wall_ms("serde|0|x86_64|build", 1.0),
+            Some(100)
+        );
+        store.record_normalized("serde|0|x86_64|build", 200, 1.0);
+        assert_eq!(
+            store.estimate_wall_ms("serde|0|x86_64|build", 1.0),
+            Some(135)
+        );
+
+        // Clamps oversized wall samples to CRATE_TIME_MAX_SAMPLE_MS.
+        store.record_normalized("huge|0|x86_64|build", CRATE_TIME_MAX_SAMPLE_MS + 50_000, 1.0);
+        assert_eq!(
+            store.estimate_wall_ms("huge|0|x86_64|build", 1.0),
             Some(CRATE_TIME_MAX_SAMPLE_MS)
         );
 
@@ -1151,9 +1205,12 @@ esac
 
         // Reload from disk.
         let reloaded = CrateTimeStore::open(path.clone());
-        assert_eq!(reloaded.estimate_ms("serde|0|x86_64|build"), Some(135));
         assert_eq!(
-            reloaded.estimate_ms("huge|0|x86_64|build"),
+            reloaded.estimate_wall_ms("serde|0|x86_64|build", 1.0),
+            Some(135)
+        );
+        assert_eq!(
+            reloaded.estimate_wall_ms("huge|0|x86_64|build", 1.0),
             Some(CRATE_TIME_MAX_SAMPLE_MS)
         );
 
@@ -1161,14 +1218,17 @@ esac
         let corrupt_path = dir.path().join("corrupt.json");
         std::fs::write(&corrupt_path, b"{not valid json").unwrap();
         let corrupt_store = CrateTimeStore::open(corrupt_path);
-        assert_eq!(corrupt_store.estimate_ms("serde|0|x86_64|build"), None);
+        assert_eq!(
+            corrupt_store.estimate_wall_ms("serde|0|x86_64|build", 1.0),
+            None
+        );
 
         // Invalid entries (non-positive / non-finite) and excess entries are evicted on open.
         let mut raw_map = BTreeMap::new();
         raw_map.insert(
             "invalid_zero".to_string(),
             CrateTimeEntry {
-                ewma_ms: 0.0,
+                unit_ewma_ms: 0.0,
                 samples: 1,
                 last_updated_unix_secs: 999_999,
             },
@@ -1177,23 +1237,86 @@ esac
             raw_map.insert(
                 format!("k{i:04}"),
                 CrateTimeEntry {
-                    ewma_ms: 50.0,
+                    unit_ewma_ms: 50.0,
                     samples: 1,
                     last_updated_unix_secs: i as u64,
                 },
             );
         }
         let capped_path = dir.path().join("capped.json");
-        std::fs::write(&capped_path, serde_json::to_vec(&raw_map).unwrap()).unwrap();
+        let capped_doc = PersistedCrateTimesV2 {
+            version: CRATE_TIME_STORE_VERSION,
+            entries: raw_map,
+        };
+        std::fs::write(&capped_path, serde_json::to_vec(&capped_doc).unwrap()).unwrap();
         let capped = CrateTimeStore::open(capped_path);
-        assert_eq!(capped.estimate_ms("invalid_zero"), None);
+        assert_eq!(capped.estimate_wall_ms("invalid_zero", 1.0), None);
         // Oldest 5 entries (k0000..k0004) should have been evicted; newest retained.
         for i in 0..5 {
-            assert_eq!(capped.estimate_ms(&format!("k{i:04}")), None);
+            assert_eq!(capped.estimate_wall_ms(&format!("k{i:04}"), 1.0), None);
         }
         assert_eq!(
-            capped.estimate_ms(&format!("k{:04}", CRATE_TIME_MAX_ENTRIES + 4)),
+            capped.estimate_wall_ms(&format!("k{:04}", CRATE_TIME_MAX_ENTRIES + 4), 1.0),
             Some(50)
         );
+    }
+
+    #[test]
+    fn crate_time_store_v2_unit_normalization_heavy_ceiling_and_v1_discard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crate_times.json");
+        let store = CrateTimeStore::open(path.clone());
+
+        // 105_000 ms at speed_score = 9.4 stores 987_000.0 unit-ms (unclamped!).
+        store.record_normalized("heavy|3|x86_64|build", 105_000, 9.4);
+        assert_eq!(
+            store.estimate_unit_ms("heavy|3|x86_64|build"),
+            Some(987_000.0)
+        );
+        assert_eq!(
+            store.estimate_wall_ms("heavy|3|x86_64|build", 9.4),
+            Some(105_000)
+        );
+        // (987_000.0 / 5.94).round() == 166_162
+        assert_eq!(
+            store.estimate_wall_ms("heavy|3|x86_64|build", 5.94),
+            Some(166_162)
+        );
+
+        // Non-positive or non-finite speed_score falls back cleanly to 1.0.
+        for (idx, bad_speed) in [0.0, -1.0, f64::NAN, f64::INFINITY].into_iter().enumerate() {
+            let k = format!("bad_speed_{idx}");
+            store.record_normalized(&k, 250, bad_speed);
+            assert_eq!(store.estimate_unit_ms(&k), Some(250.0));
+            assert_eq!(store.estimate_wall_ms(&k, bad_speed), Some(250));
+        }
+
+        // Clamping ceiling enforces CRATE_TIME_MAX_UNIT_SAMPLE_MS = 12_000_000.
+        store.record_normalized("ceiling", CRATE_TIME_MAX_SAMPLE_MS, 30.0);
+        assert_eq!(
+            store.estimate_unit_ms("ceiling"),
+            Some(CRATE_TIME_MAX_UNIT_SAMPLE_MS as f64)
+        );
+        assert!(store.flush_if_dirty().unwrap());
+
+        // Legacy v1 bare map JSON is cleanly discarded on open.
+        let v1_path = dir.path().join("v1.json");
+        std::fs::write(
+            &v1_path,
+            br#"{"foo":{"ewma_ms":500.0,"samples":2,"last_updated_unix_secs":100}}"#,
+        )
+        .unwrap();
+        let v1_store = CrateTimeStore::open(v1_path);
+        assert_eq!(v1_store.estimate_unit_ms("foo"), None);
+
+        // Wrong-version vN JSON is cleanly discarded on open.
+        let wrong_ver_path = dir.path().join("wrong_ver.json");
+        std::fs::write(
+            &wrong_ver_path,
+            br#"{"version":99,"entries":{"foo":{"unit_ewma_ms":500.0,"samples":2,"last_updated_unix_secs":100}}}"#,
+        )
+        .unwrap();
+        let wrong_ver_store = CrateTimeStore::open(wrong_ver_path);
+        assert_eq!(wrong_ver_store.estimate_unit_ms("foo"), None);
     }
 }

@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use many_rusts::cas::encode_inline_blob;
-use many_rusts::client::cache::{CRATE_TIME_MIN_SAMPLE_MS, CrateTimeEntry};
+use many_rusts::client::cache::{
+    CRATE_TIME_MIN_SAMPLE_MS, CRATE_TIME_STORE_VERSION, CrateTimeEntry, PersistedCrateTimesV2,
+};
 use many_rusts::client::classify::{CrateTimeKind, crate_time_key};
 use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
 use many_rusts::config::Config;
@@ -775,15 +777,19 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
         "expected crate_times.json at {} immediately after ShutdownAck",
         crate_times_path.display()
     );
-    let mut persisted: BTreeMap<String, CrateTimeEntry> =
+    let mut persisted: PersistedCrateTimesV2 =
         serde_json::from_slice(&fs::read(&crate_times_path).unwrap()).unwrap();
+    assert_eq!(persisted.version, CRATE_TIME_STORE_VERSION);
+    let recorded_entry = persisted
+        .entries
+        .get(&recorded_key)
+        .unwrap_or_else(|| panic!("expected persisted key {recorded_key} in {persisted:?}"));
+    assert_eq!(recorded_entry.samples, 1);
+    let expected_min_unit = (CRATE_TIME_MIN_SAMPLE_MS + 40) as f64;
     assert!(
-        persisted.contains_key(&recorded_key),
-        "expected persisted key {recorded_key} in {persisted:?}"
-    );
-    assert_eq!(
-        persisted[&recorded_key].ewma_ms,
-        (CRATE_TIME_MIN_SAMPLE_MS + 40) as f64
+        recorded_entry.unit_ewma_ms >= 10.0 && recorded_entry.unit_ewma_ms <= 1000.0,
+        "expected unit_ewma_ms normalized from {expected_min_unit}ms to be in [10, 1000], got {}",
+        recorded_entry.unit_ewma_ms
     );
 
     if let Some(mut child) = daemon1_guard.0.take() {
@@ -791,20 +797,21 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
         let _ = child.start_kill();
     }
 
-    // Seed short_crate (< 2 * 250ms) and heavy_crate (>= 2 * 250ms) into crate_times.json.
+    // Seed short_crate (< 2 * 250ms) and heavy_crate (>= 2 * 250ms) into crate_times.json
+    // scaled by w-high-rtt's speed_score (100.0) so wall-ms estimates equal 120ms and 2000ms.
     let now_secs = now_unix_secs();
-    persisted.insert(
+    persisted.entries.insert(
         crate_time_key("short_crate", CrateTimeKind::Lib, "0", &host_triple, false),
         CrateTimeEntry {
-            ewma_ms: 120.0,
+            unit_ewma_ms: 120.0 * 100.0,
             samples: 1,
             last_updated_unix_secs: now_secs,
         },
     );
-    persisted.insert(
+    persisted.entries.insert(
         crate_time_key("heavy_crate", CrateTimeKind::Lib, "0", &host_triple, false),
         CrateTimeEntry {
-            ewma_ms: 2000.0,
+            unit_ewma_ms: 2000.0 * 100.0,
             samples: 1,
             last_updated_unix_secs: now_secs,
         },
@@ -1075,12 +1082,16 @@ async fn e2e_m4a2_adaptive_hedge_delay_rescues_fast_crate_before_base_delay() {
             false,
         ),
         CrateTimeEntry {
-            ewma_ms: 300.0,
+            unit_ewma_ms: 300.0,
             samples: 1,
             last_updated_unix_secs: now_unix_secs(),
         },
     );
-    fs::write(&crate_times_path, serde_json::to_vec(&seed).unwrap()).unwrap();
+    let seed_doc = PersistedCrateTimesV2 {
+        version: CRATE_TIME_STORE_VERSION,
+        entries: seed,
+    };
+    fs::write(&crate_times_path, serde_json::to_vec(&seed_doc).unwrap()).unwrap();
 
     let mut daemon_guard = spawn_daemon_and_wait(&env, proj.path(), 2).await;
 
