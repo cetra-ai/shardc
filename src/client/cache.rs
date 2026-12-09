@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -932,6 +932,230 @@ impl CrateTimeStore {
     }
 }
 
+const LEARNED_ENV_STORE_VERSION: u32 = 1;
+const LEARNED_ENV_MAX_ENTRIES: usize = 4_096;
+const LEARNED_ENV_MAX_KEYS_PER_CRATE: usize = 32;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct LearnedEnvEntry {
+    keys: BTreeSet<String>,
+    last_updated_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedLearnedEnvV1 {
+    version: u32,
+    entries: BTreeMap<String, LearnedEnvEntry>,
+}
+
+struct LearnedEnvInner {
+    entries: BTreeMap<String, LearnedEnvEntry>,
+    write_gen: u64,
+    flushed_gen: u64,
+}
+
+pub struct LearnedEnvStore {
+    path: PathBuf,
+    inner: Mutex<LearnedEnvInner>,
+    flush_lock: Mutex<()>,
+}
+
+fn evict_oldest_learned_env_entries(
+    entries: &mut BTreeMap<String, LearnedEnvEntry>,
+    max_entries: usize,
+) {
+    while entries.len() > max_entries {
+        let Some(oldest_key) = entries
+            .iter()
+            .min_by(|(ka, va), (kb, vb)| {
+                va.last_updated_unix_secs
+                    .cmp(&vb.last_updated_unix_secs)
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        entries.remove(&oldest_key);
+    }
+}
+
+impl LearnedEnvStore {
+    pub fn open(path: PathBuf) -> Arc<Self> {
+        let entries = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<PersistedLearnedEnvV1>(&bytes) {
+                Ok(mut doc) if doc.version == LEARNED_ENV_STORE_VERSION => {
+                    doc.entries.retain(|k, v| {
+                        if k.is_empty() {
+                            return false;
+                        }
+                        v.keys.retain(|ek| !ek.is_empty());
+                        while v.keys.len() > LEARNED_ENV_MAX_KEYS_PER_CRATE {
+                            v.keys.pop_last();
+                        }
+                        !v.keys.is_empty()
+                    });
+                    evict_oldest_learned_env_entries(&mut doc.entries, LEARNED_ENV_MAX_ENTRIES);
+                    doc.entries
+                }
+                Ok(doc) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        version = doc.version,
+                        expected_version = LEARNED_ENV_STORE_VERSION,
+                        "discarding unsupported learned_env.json version"
+                    );
+                    BTreeMap::new()
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring corrupt learned_env.json"
+                    );
+                    BTreeMap::new()
+                }
+            },
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read learned_env.json"
+                    );
+                }
+                BTreeMap::new()
+            }
+        };
+
+        Arc::new(Self {
+            path,
+            inner: Mutex::new(LearnedEnvInner {
+                entries,
+                write_gen: 0,
+                flushed_gen: 0,
+            }),
+            flush_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn get_keys(&self, crate_key: &str) -> Vec<String> {
+        let inner = self.inner.lock().expect("learned_env inner mutex poisoned");
+        inner
+            .entries
+            .get(crate_key)
+            .map(|entry| entry.keys.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Records new env keys for `crate_key`. Returns `false` early if `crate_key.is_empty()`
+    /// or `new_keys` contains no non-empty strings. Returns `true` and bumps `write_gen`
+    /// ONLY when at least one new non-empty key is actually inserted (bounded by
+    /// `LEARNED_ENV_MAX_KEYS_PER_CRATE`; never inserts an empty `LearnedEnvEntry`). When
+    /// inserting a new `crate_key` exceeds `LEARNED_ENV_MAX_ENTRIES`, evicts oldest
+    /// `last_updated_unix_secs` (tie-broken by key) down to `LEARNED_ENV_MAX_ENTRIES`,
+    /// matching `CrateTimeStore::record_normalized`.
+    pub fn record_keys(&self, crate_key: &str, new_keys: &[String]) -> bool {
+        if crate_key.is_empty() || !new_keys.iter().any(|k| !k.is_empty()) {
+            return false;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut inner = self.inner.lock().expect("learned_env inner mutex poisoned");
+        match inner.entries.get_mut(crate_key) {
+            Some(entry) => {
+                let mut inserted = false;
+                for k in new_keys {
+                    if k.is_empty() || entry.keys.contains(k) {
+                        continue;
+                    }
+                    if entry.keys.len() >= LEARNED_ENV_MAX_KEYS_PER_CRATE {
+                        break;
+                    }
+                    if entry.keys.insert(k.clone()) {
+                        inserted = true;
+                    }
+                }
+                if !inserted {
+                    return false;
+                }
+                entry.last_updated_unix_secs = now_secs;
+                inner.write_gen = inner.write_gen.saturating_add(1);
+                true
+            }
+            None => {
+                let mut keys = BTreeSet::new();
+                for k in new_keys {
+                    if k.is_empty() {
+                        continue;
+                    }
+                    if keys.len() >= LEARNED_ENV_MAX_KEYS_PER_CRATE {
+                        break;
+                    }
+                    keys.insert(k.clone());
+                }
+                if keys.is_empty() {
+                    return false;
+                }
+                inner.entries.insert(
+                    crate_key.to_string(),
+                    LearnedEnvEntry {
+                        keys,
+                        last_updated_unix_secs: now_secs,
+                    },
+                );
+                inner.write_gen = inner.write_gen.saturating_add(1);
+                evict_oldest_learned_env_entries(&mut inner.entries, LEARNED_ENV_MAX_ENTRIES);
+                true
+            }
+        }
+    }
+
+    /// Atomically persists `learned_env.json` via `tempfile::NamedTempFile::new_in` + `persist`
+    /// if dirty, matching `CrateTimeStore::flush_if_dirty`.
+    pub fn flush_if_dirty(&self) -> anyhow::Result<bool> {
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .expect("learned_env flush_lock poisoned");
+        let (snapshot_gen, snapshot) = {
+            let inner = self.inner.lock().expect("learned_env inner mutex poisoned");
+            if inner.flushed_gen == inner.write_gen {
+                return Ok(false);
+            }
+            (inner.write_gen, inner.entries.clone())
+        };
+
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create learned_env parent directory {}",
+                parent.display()
+            )
+        })?;
+        let doc = PersistedLearnedEnvV1 {
+            version: LEARNED_ENV_STORE_VERSION,
+            entries: snapshot,
+        };
+        let bytes = serde_json::to_vec(&doc)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().flush()?;
+        tmp.persist(&self.path).map_err(|e| e.error)?;
+
+        let mut inner = self.inner.lock().expect("learned_env inner mutex poisoned");
+        inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1321,5 +1545,137 @@ esac
         .unwrap();
         let wrong_ver_store = CrateTimeStore::open(wrong_ver_path);
         assert_eq!(wrong_ver_store.estimate_unit_ms("foo"), None);
+    }
+
+    #[test]
+    fn learned_env_store_records_persists_deduplicates_sanitizes_and_caps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client").join("learned_env.json");
+        let store = LearnedEnvStore::open(path.clone());
+
+        assert!(!store.flush_if_dirty().unwrap());
+        assert!(!store.record_keys("", &["FOO".to_string()]));
+        assert!(!store.record_keys("crate_a", &[]));
+        assert!(!store.record_keys("crate_a", &[String::new()]));
+        assert!(store.get_keys("crate_a").is_empty());
+        assert!(!store.flush_if_dirty().unwrap());
+
+        assert!(store.record_keys(
+            "crate_a",
+            &[
+                "BETA".to_string(),
+                String::new(),
+                "ALPHA".to_string(),
+                "BETA".to_string(),
+            ]
+        ));
+        assert_eq!(
+            store.get_keys("crate_a"),
+            vec!["ALPHA".to_string(), "BETA".to_string()]
+        );
+
+        // Duplicate keys return false and do not mark store dirty again.
+        assert!(store.flush_if_dirty().unwrap());
+        assert!(!store.flush_if_dirty().unwrap());
+        assert!(!store.record_keys("crate_a", &["ALPHA".to_string(), "BETA".to_string()]));
+        assert!(!store.flush_if_dirty().unwrap());
+
+        // Reload from disk preserves sorted keys.
+        let reloaded = LearnedEnvStore::open(path);
+        assert_eq!(
+            reloaded.get_keys("crate_a"),
+            vec!["ALPHA".to_string(), "BETA".to_string()]
+        );
+
+        // Per-crate key cap (32): recording beyond cap returns false and keeps existing 32.
+        let cap_keys: Vec<String> = (0..(LEARNED_ENV_MAX_KEYS_PER_CRATE + 5))
+            .map(|i| format!("K_{i:02}"))
+            .collect();
+        assert!(reloaded.record_keys("capped_crate", &cap_keys));
+        assert_eq!(
+            reloaded.get_keys("capped_crate").len(),
+            LEARNED_ENV_MAX_KEYS_PER_CRATE
+        );
+        assert!(!reloaded.record_keys("capped_crate", &["K_99".to_string()]));
+
+        // Corrupt JSON & wrong version are ignored cleanly.
+        let corrupt_path = dir.path().join("corrupt_learned.json");
+        std::fs::write(&corrupt_path, b"{not valid json").unwrap();
+        let corrupt = LearnedEnvStore::open(corrupt_path);
+        assert!(corrupt.get_keys("crate_a").is_empty());
+
+        let wrong_ver_path = dir.path().join("wrong_ver_learned.json");
+        std::fs::write(
+            &wrong_ver_path,
+            br#"{"version":99,"entries":{"crate_a":{"keys":["ALPHA"],"last_updated_unix_secs":100}}}"#,
+        )
+        .unwrap();
+        let wrong_ver = LearnedEnvStore::open(wrong_ver_path);
+        assert!(wrong_ver.get_keys("crate_a").is_empty());
+
+        // Sanitization on open: drops empty crate keys, strips empty env keys, drops empty entries,
+        // truncates > 32 keys keeping first 32 sorted, and evicts oldest beyond 4096 entries.
+        let mut raw_entries = BTreeMap::new();
+        raw_entries.insert(
+            String::new(),
+            LearnedEnvEntry {
+                keys: BTreeSet::from(["ORPHAN".to_string()]),
+                last_updated_unix_secs: 999_999,
+            },
+        );
+        raw_entries.insert(
+            "only_empty_key".to_string(),
+            LearnedEnvEntry {
+                keys: BTreeSet::from([String::new()]),
+                last_updated_unix_secs: 999_999,
+            },
+        );
+        raw_entries.insert(
+            "too_many_keys".to_string(),
+            LearnedEnvEntry {
+                keys: (0..40)
+                    .map(|i| format!("KEY_{i:02}"))
+                    .chain(std::iter::once(String::new()))
+                    .collect(),
+                last_updated_unix_secs: 999_999,
+            },
+        );
+        for i in 0..(LEARNED_ENV_MAX_ENTRIES + 4) {
+            raw_entries.insert(
+                format!("entry_{i:04}"),
+                LearnedEnvEntry {
+                    keys: BTreeSet::from(["V".to_string()]),
+                    last_updated_unix_secs: i as u64,
+                },
+            );
+        }
+        let sanitized_path = dir.path().join("sanitized.json");
+        std::fs::write(
+            &sanitized_path,
+            serde_json::to_vec(&PersistedLearnedEnvV1 {
+                version: LEARNED_ENV_STORE_VERSION,
+                entries: raw_entries,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let sanitized = LearnedEnvStore::open(sanitized_path);
+        assert!(sanitized.get_keys("").is_empty());
+        assert!(sanitized.get_keys("only_empty_key").is_empty());
+        assert_eq!(
+            sanitized.get_keys("too_many_keys").len(),
+            LEARNED_ENV_MAX_KEYS_PER_CRATE
+        );
+        assert_eq!(sanitized.get_keys("too_many_keys")[0], "KEY_00");
+        assert_eq!(sanitized.get_keys("too_many_keys")[31], "KEY_31");
+        // Total entries had LEARNED_ENV_MAX_ENTRIES + 5 valid keys after dropping "" and "only_empty_key"
+        // (too_many_keys + entry_0000..entry_4099 = 4101 -> 5 oldest entry_0000..entry_0004 evicted).
+        for i in 0..5 {
+            assert!(sanitized.get_keys(&format!("entry_{i:04}")).is_empty());
+        }
+        assert_eq!(
+            sanitized.get_keys(&format!("entry_{:04}", LEARNED_ENV_MAX_ENTRIES + 3)),
+            vec!["V".to_string()]
+        );
     }
 }

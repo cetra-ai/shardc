@@ -58,6 +58,7 @@ pub struct ClientConfig {
     #[serde(skip)]
     pub auth_token_env: Option<crate::transport::AuthTokenSecret>,
     pub allow_insecure_http_token: bool,
+    pub auto_env_discovery: bool,
 }
 
 impl Default for ClientConfig {
@@ -97,6 +98,7 @@ impl Default for ClientConfig {
             auth_token_file: None,
             auth_token_env: None,
             allow_insecure_http_token: false,
+            auto_env_discovery: true,
         }
     }
 }
@@ -469,6 +471,10 @@ impl Config {
             config.client.async_c_cache_puts =
                 parse_env_bool("MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS", &val)?;
         }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY") {
+            config.client.auto_env_discovery =
+                parse_env_bool("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY", &val)?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
         }
@@ -630,6 +636,12 @@ impl Config {
         self.resolved_data_dir()
             .join("client")
             .join("crate_times.json")
+    }
+
+    pub fn client_learned_env_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("client")
+            .join("learned_env.json")
     }
 
     pub fn worker_codegen_plugins_dir(&self) -> PathBuf {
@@ -2319,5 +2331,46 @@ async_c_cache_puts = false
             .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
             .unwrap();
         assert_eq!(resolved_custom, custom);
+    }
+
+    #[test]
+    fn auto_env_discovery_defaults_true_and_env_overrides() {
+        assert!(Config::default().client.auto_env_discovery);
+        let default_loaded = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_loaded.client.auto_env_discovery);
+        assert!(
+            default_loaded
+                .client_learned_env_path()
+                .ends_with(Path::new("client/learned_env.json"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[client]\nauto_env_discovery = false\n").unwrap();
+
+        let toml_false = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_false.client.auto_env_discovery);
+
+        let env_one = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY").then(|| "1".to_string())
+        })
+        .unwrap();
+        assert!(env_one.client.auto_env_discovery);
+
+        let env_zero = Config::load_with_env(None, &|k| {
+            (k == "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert!(!env_zero.client.auto_env_discovery);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY").then(|| "maybe".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY"),
+            "unexpected error: {err:#}"
+        );
     }
 }

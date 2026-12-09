@@ -28,7 +28,7 @@ use crate::cas::{
 };
 use crate::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CachedToolchainProbe, CrateTimeStore, DepFileInfo, FileHashCache,
-    ProbeCache, prune_expired_dag_files,
+    LearnedEnvStore, ProbeCache, prune_expired_dag_files,
 };
 use crate::client::classify::lexical_normalize;
 use crate::client::collect::TreeBundleSpec;
@@ -61,6 +61,15 @@ const FILE_HASH_CACHE_MAX_ENTRIES: usize = 50_000;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
 const DAG_PRUNE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 const CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const HTTPS_CHANNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn coordinator_connect_timeout(coordinator_url: &str) -> Duration {
+    if crate::transport::is_https_url(coordinator_url) {
+        HTTPS_CHANNEL_CONNECT_TIMEOUT
+    } else {
+        CHANNEL_CONNECT_TIMEOUT
+    }
+}
 const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SPAWN_POLL_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_KNOWN_REMOTE_DIGESTS_PER_COORDINATOR: usize = 65_536;
@@ -385,6 +394,13 @@ pub enum DaemonRequest {
         key: String,
         duration_ms: u64,
     },
+    GetLearnedEnv {
+        key: String,
+    },
+    RecordLearnedEnv {
+        key: String,
+        keys: Vec<String>,
+    },
     GetClusterStatus {
         coordinator_url: String,
         host_triple: Option<String>,
@@ -571,6 +587,10 @@ pub enum DaemonResponse {
         outcome: HydrateOutcome,
     },
     CrateTimeRecorded,
+    LearnedEnv {
+        keys: Vec<String>,
+    },
+    LearnedEnvRecorded,
     ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
     MatchingHostWorker { has_worker: bool },
     TreeBundleWorker {
@@ -1625,6 +1645,7 @@ struct DaemonState {
     cluster_host_snapshots: std::sync::Mutex<HashMap<String, ClusterHostSnapshot>>,
     cluster_status_in_flight: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     crate_times: Arc<CrateTimeStore>,
+    learned_env: Arc<LearnedEnvStore>,
     in_flight_uploads: InFlightUploadMap,
     upload_scheduler: Arc<UploadScheduler>,
     bg_c_put_queue_sem: Arc<Semaphore>,
@@ -1759,7 +1780,7 @@ impl DaemonState {
             .transport
             .connect_channel(
                 coordinator_url,
-                CHANNEL_CONNECT_TIMEOUT,
+                coordinator_connect_timeout(coordinator_url),
                 Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
             )
             .await?;
@@ -1787,7 +1808,7 @@ impl DaemonState {
         let pool_size = self.cas_pool_size.max(1);
         let (endpoint, interceptor) = self.transport.build_endpoint(
             coordinator_url,
-            CHANNEL_CONNECT_TIMEOUT,
+            coordinator_connect_timeout(coordinator_url),
             Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
         )?;
         let mut channels = Vec::with_capacity(pool_size);
@@ -1858,7 +1879,11 @@ impl DaemonState {
 
         let channel = self
             .transport
-            .connect_channel(coordinator_url, CHANNEL_CONNECT_TIMEOUT, None)
+            .connect_channel(
+                coordinator_url,
+                coordinator_connect_timeout(coordinator_url),
+                None,
+            )
             .await?;
 
         let mut guard = self.control_channels.lock().await;
@@ -2830,6 +2855,7 @@ pub async fn run_daemon_with_shutdown(
         cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
         cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
+        learned_env: LearnedEnvStore::open(config.client_learned_env_path()),
         in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         upload_scheduler: UploadScheduler::new(
             MAX_CONCURRENT_CAS_TRANSFERS,
@@ -2925,7 +2951,12 @@ pub async fn run_daemon_with_shutdown(
             }
             _ = flush_tick.tick() => {
                 let ct = Arc::clone(&state.crate_times);
-                let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
+                let le = Arc::clone(&state.learned_env);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = ct.flush_if_dirty();
+                    let _ = le.flush_if_dirty();
+                })
+                .await;
             }
             _ = lease_tick.tick() => {
                 let last_elapsed = state
@@ -2964,7 +2995,12 @@ pub async fn run_daemon_with_shutdown(
     state.release_all_session_leases().await;
 
     let ct = Arc::clone(&state.crate_times);
-    let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
+    let le = Arc::clone(&state.learned_env);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = ct.flush_if_dirty();
+        let _ = le.flush_if_dirty();
+    })
+    .await;
 
     Ok(())
 }
@@ -3611,6 +3647,16 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             write_json_frame(&mut write_half, &DaemonResponse::CrateTimeRecorded).await?;
         }
 
+        DaemonRequest::GetLearnedEnv { key } => {
+            let keys = state.learned_env.get_keys(&key);
+            write_json_frame(&mut write_half, &DaemonResponse::LearnedEnv { keys }).await?;
+        }
+
+        DaemonRequest::RecordLearnedEnv { key, keys } => {
+            state.learned_env.record_keys(&key, &keys);
+            write_json_frame(&mut write_half, &DaemonResponse::LearnedEnvRecorded).await?;
+        }
+
         DaemonRequest::GetClusterStatus {
             coordinator_url,
             host_triple,
@@ -3946,7 +3992,12 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                 .drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT)
                 .await;
             let ct = Arc::clone(&state.crate_times);
-            let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
+            let le = Arc::clone(&state.learned_env);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = ct.flush_if_dirty();
+                let _ = le.flush_if_dirty();
+            })
+            .await;
             let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
             let _ = state.rpc_shutdown_tx.send(true);
         }
@@ -8623,7 +8674,7 @@ impl DaemonClient {
         let channel = transport
             .connect_channel(
                 coordinator_url,
-                CHANNEL_CONNECT_TIMEOUT,
+                coordinator_connect_timeout(coordinator_url),
                 Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
             )
             .await?;
@@ -8659,6 +8710,53 @@ impl DaemonClient {
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::CrateTimeRecorded => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn get_learned_env(&self, key: &str) -> anyhow::Result<Vec<String>> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::GetLearnedEnv {
+                key: key.to_string(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::LearnedEnv { keys } => Ok(keys),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn record_learned_env(&self, key: &str, keys: &[String]) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::RecordLearnedEnv {
+                key: key.to_string(),
+                keys: keys.to_vec(),
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::LearnedEnvRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -9663,6 +9761,7 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
@@ -9768,6 +9867,7 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
@@ -9947,6 +10047,7 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
+            learned_env: LearnedEnvStore::open(dir.path().join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
@@ -10800,6 +10901,7 @@ esac
             cluster_host_snapshots: std::sync::Mutex::new(HashMap::new()),
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
+            learned_env: LearnedEnvStore::open(dir.join("learned_env.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             upload_scheduler: UploadScheduler::new(
                 MAX_CONCURRENT_CAS_TRANSFERS,
@@ -21455,6 +21557,57 @@ esac
         assert_ne!(
             key_default, key_token,
             "channel cache key must vary with transport fingerprint for identical coordinator_url"
+        );
+    }
+
+    #[test]
+    fn coordinator_connect_timeout_uses_10s_for_https_and_2s_for_http() {
+        assert_eq!(
+            coordinator_connect_timeout("https://1.2.3.4:9876"),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            coordinator_connect_timeout("http://127.0.0.1:9876"),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_get_and_record_learned_env_persists_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("daemon.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+
+        let daemon_sock = socket_path.clone();
+        let daemon_cfg = cfg.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx)
+                .await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let key = "proj|src/main.rs|app|bin";
+        assert!(client.get_learned_env(key).await.unwrap().is_empty());
+
+        client
+            .record_learned_env(key, &["M8G_B".to_string(), "M8G_A".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get_learned_env(key).await.unwrap(),
+            vec!["M8G_A".to_string(), "M8G_B".to_string()]
+        );
+
+        // Shutdown via UDS RPC so both Shutdown handler and post-loop exit flush learned_env.json.
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+
+        let reloaded = LearnedEnvStore::open(cfg.client_learned_env_path());
+        assert_eq!(
+            reloaded.get_keys(key),
+            vec!["M8G_A".to_string(), "M8G_B".to_string()]
         );
     }
 }

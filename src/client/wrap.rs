@@ -16,8 +16,9 @@ use tonic::Code;
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
 use crate::client::classify::{
-    Classification, ClassifiedLocalLink, ClassifiedRemote, DagLocalContext, RemoteLinkKind,
-    SearchDir, classify_rustc_args, crate_time_key, expand_response_files, lexical_normalize,
+    Classification, ClassifiedLocalLink, ClassifiedRemote, CrateTimeKind, DagLocalContext,
+    RemoteLinkKind, SearchDir, classify_rustc_args, crate_time_key, expand_response_files,
+    lexical_normalize,
 };
 use crate::client::collect::{
     CollectOptions, append_in_target_native_so_stubs_daemon,
@@ -32,14 +33,17 @@ use crate::client::dag::{
     ArtifactKind, DagStore, DepEntry, NativeLibKind, NativeLibSpec,
     filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
 };
-use crate::client::env::collect_normalized_env_for_crate;
+use crate::client::env::{
+    EnvDiscoveryOptions, collect_normalized_env_with_options, is_auto_forward_allowed_env,
+    is_hard_denied_env, is_secret_env,
+};
 use crate::client::hydrate::{
     LocalHydrationResult, LocalInvocationKind, hydrate_for_local_invocation,
 };
 use crate::client::rewrite::{
-    EnvDepMismatch, PathMapping, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
-    rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
-    verify_env_dep_lines,
+    EnvDepMismatch, PathMapping, extract_missing_compile_env_keys,
+    rewrite_dep_info_and_verify_env, rewrite_dep_info_paths, rewrite_stderr,
+    rewrite_stderr_with_rules, should_fallback_on_compile_error, verify_env_dep_lines,
 };
 use crate::client::sysroot::{
     AugmentedSysrootRequest, BaseSysrootCacheData, ElfStubCache, ExternalLibKind,
@@ -1638,13 +1642,45 @@ async fn run_wrap_traced(
         Vec::new()
     };
 
-    let normalized_env = collect_normalized_env_for_crate(
+    let direct_extern_crates: Vec<&str> = classified
+        .direct_externs
+        .iter()
+        .map(|e| e.crate_name.as_str())
+        .collect();
+    let learned_env_key = crate_learned_env_key(
+        manifest_dir,
+        &classified.input_rs_abs,
+        classified.crate_name.as_deref(),
+        classified.crate_time_kind,
+    );
+    let mut learned_keys = if config.client.auto_env_discovery
+        && let Some(dc) = daemon
+    {
+        dc.get_learned_env(&learned_env_key)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let env_result = collect_normalized_env_with_options(
         client_env,
         manifest_dir,
         out_dir_env,
         &config.client.forward_env,
-        Some(&classified.input_rs_abs),
+        &EnvDiscoveryOptions {
+            input_rs: Some(&classified.input_rs_abs),
+            direct_extern_crates: &direct_extern_crates,
+            learned_keys: &learned_keys,
+            auto_discovery: config.client.auto_env_discovery,
+        },
     );
+    for k in &env_result.blocked_secret_keys {
+        tracing::warn!(
+            key = %k,
+            "crate references env var blocked from automatic remote forwarding as a potential secret; add it to client.forward_env to opt in, or compile locally"
+        );
+    }
+    let mut normalized_env = env_result.env_vars;
 
     let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
         crate_time_key(
@@ -1728,7 +1764,10 @@ async fn run_wrap_traced(
         enum AttemptOutcome {
             Completed(WrapOutput),
             RetryWithoutTreeBundles,
-            Fallback { missing_native_libs: Vec<String> },
+            Fallback {
+                missing_native_libs: Vec<String>,
+                missing_env_keys: Vec<String>,
+            },
         }
 
         let caps = match daemon_caps {
@@ -1857,7 +1896,9 @@ async fn run_wrap_traced(
                 native_dirs: native_dirs.clone(),
             };
 
+            const MAX_REACTIVE_ENV_RETRIES: u8 = 2;
             let mut reactive_retry_count: u8 = 0;
+            let mut env_retry_count: u8 = 0;
             let mut effective_libs = proactive_libs.clone();
             let mut current_sysroot_digest = base_sysroot_meta.as_ref().map(|m| m.digest.clone());
             let mut pipelined_emitted: Option<EmittedPipelinedMetadata>;
@@ -2017,18 +2058,19 @@ async fn run_wrap_traced(
                                     outcome @ (FinalizeRemoteOutcome::RetryWithoutTreeBundles
                                     | FinalizeRemoteOutcome::Fallback { .. }) => {
                                         drop(remote_fut);
-                                        let missing_native_libs = match outcome {
+                                        let (missing_native_libs, missing_env_keys) = match outcome {
                                             FinalizeRemoteOutcome::RetryWithoutTreeBundles => {
                                                 let _ = dc
                                                     .invalidate_cluster_status(
                                                         &config.client.coordinator_url,
                                                     )
                                                     .await;
-                                                Vec::new()
+                                                (Vec::new(), Vec::new())
                                             }
-                                            FinalizeRemoteOutcome::Fallback { missing_native_libs } => {
-                                                missing_native_libs
-                                            }
+                                            FinalizeRemoteOutcome::Fallback {
+                                                missing_native_libs,
+                                                missing_env_keys,
+                                            } => (missing_native_libs, missing_env_keys),
                                             FinalizeRemoteOutcome::Completed(_) => unreachable!(),
                                         };
                                         if pipelined_emitted.is_none()
@@ -2066,6 +2108,18 @@ async fn run_wrap_traced(
                                                                     )
                                                                     .await;
                                                             }
+                                                            if config.client.auto_env_discovery
+                                                                && !missing_env_keys.is_empty()
+                                                            {
+                                                                let _ = record_learned_env_and_warn_secrets(
+                                                                    dc,
+                                                                    &learned_env_key,
+                                                                    &missing_env_keys,
+                                                                    &learned_keys,
+                                                                    client_env,
+                                                                )
+                                                                .await;
+                                                            }
                                                             break AttemptOutcome::Completed(out);
                                                         }
                                                         Err(err) => {
@@ -2082,6 +2136,7 @@ async fn run_wrap_traced(
                                                             }
                                                             break AttemptOutcome::Fallback {
                                                                 missing_native_libs,
+                                                                missing_env_keys,
                                                             };
                                                         }
                                                     }
@@ -2093,6 +2148,7 @@ async fn run_wrap_traced(
                                                     );
                                                     break AttemptOutcome::Fallback {
                                                         missing_native_libs,
+                                                        missing_env_keys,
                                                     };
                                                 }
                                             }
@@ -2105,6 +2161,7 @@ async fn run_wrap_traced(
                                             }
                                             break AttemptOutcome::Fallback {
                                                 missing_native_libs,
+                                                missing_env_keys,
                                             };
                                         }
                                     }
@@ -2149,6 +2206,7 @@ async fn run_wrap_traced(
                                                 }
                                                 break AttemptOutcome::Fallback {
                                                     missing_native_libs: Vec::new(),
+                                                    missing_env_keys: Vec::new(),
                                                 };
                                             }
                                         }
@@ -2236,10 +2294,17 @@ async fn run_wrap_traced(
                                             .await;
                                         break AttemptOutcome::Fallback {
                                             missing_native_libs: Vec::new(),
+                                            missing_env_keys: Vec::new(),
                                         };
                                     }
-                                    FinalizeRemoteOutcome::Fallback { missing_native_libs } => {
-                                        break AttemptOutcome::Fallback { missing_native_libs };
+                                    FinalizeRemoteOutcome::Fallback {
+                                        missing_native_libs,
+                                        missing_env_keys,
+                                    } => {
+                                        break AttemptOutcome::Fallback {
+                                            missing_native_libs,
+                                            missing_env_keys,
+                                        };
                                     }
                                 }
                             }
@@ -2254,7 +2319,44 @@ async fn run_wrap_traced(
                     AttemptOutcome::RetryWithoutTreeBundles => {
                         break 'reactive AttemptOutcome::RetryWithoutTreeBundles;
                     }
-                    AttemptOutcome::Fallback { missing_native_libs } => {
+                    AttemptOutcome::Fallback {
+                        missing_native_libs,
+                        missing_env_keys,
+                    } => {
+                        if config.client.auto_env_discovery && !missing_env_keys.is_empty() {
+                            let learnable = record_learned_env_and_warn_secrets(
+                                dc,
+                                &learned_env_key,
+                                &missing_env_keys,
+                                &learned_keys,
+                                client_env,
+                            )
+                            .await;
+                            if !learnable.is_empty()
+                                && env_retry_count < MAX_REACTIVE_ENV_RETRIES
+                                && pipelined_emitted.is_none()
+                            {
+                                learned_keys.extend(learnable);
+                                let updated = collect_normalized_env_with_options(
+                                    client_env,
+                                    manifest_dir,
+                                    out_dir_env,
+                                    &config.client.forward_env,
+                                    &EnvDiscoveryOptions {
+                                        input_rs: Some(&classified.input_rs_abs),
+                                        direct_extern_crates: &direct_extern_crates,
+                                        learned_keys: &learned_keys,
+                                        auto_discovery: config.client.auto_env_discovery,
+                                    },
+                                );
+                                if updated.env_vars != req.normalized_env {
+                                    normalized_env = updated.env_vars;
+                                    req.normalized_env = normalized_env.clone();
+                                    env_retry_count += 1;
+                                    continue 'reactive;
+                                }
+                            }
+                        }
                         if selected_link_mode == Some(LinkMode::ClientVirtualSysroot)
                             && !missing_native_libs.is_empty()
                             && reactive_retry_count == 0
@@ -2307,6 +2409,7 @@ async fn run_wrap_traced(
                         }
                         break 'reactive AttemptOutcome::Fallback {
                             missing_native_libs,
+                            missing_env_keys,
                         };
                     }
                 }
@@ -2661,10 +2764,15 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
 
 pub async fn run_status(config: &Config) -> anyhow::Result<()> {
     let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
+    let connect_timeout = if crate::transport::is_https_url(&config.client.coordinator_url) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(5)
+    };
     let channel = transport
         .connect_channel(
             &config.client.coordinator_url,
-            Duration::from_secs(5),
+            connect_timeout,
             Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
         )
         .await?;
@@ -3495,10 +3603,70 @@ fn handle_pipelined_metadata(
     })
 }
 
+fn crate_learned_env_key(
+    manifest_dir: Option<&Path>,
+    input_rs_abs: &Path,
+    crate_name: Option<&str>,
+    kind: CrateTimeKind,
+) -> String {
+    let input_norm = lexical_normalize(input_rs_abs);
+    let (root, rel) = if let Some(mdir) = manifest_dir {
+        let mdir_norm = lexical_normalize(mdir);
+        match input_norm.strip_prefix(&mdir_norm) {
+            Ok(r) => (mdir_norm, r.to_path_buf()),
+            Err(_) => (mdir_norm, input_norm),
+        }
+    } else {
+        (
+            input_norm.parent().unwrap_or(Path::new("")).to_path_buf(),
+            input_norm,
+        )
+    };
+    format!(
+        "{}|{}|{}|{}",
+        root.to_string_lossy(),
+        rel.to_string_lossy(),
+        crate_name.unwrap_or(""),
+        kind.as_str(),
+    )
+}
+
+async fn record_learned_env_and_warn_secrets(
+    dc: &DaemonClient,
+    learned_env_key: &str,
+    missing_env_keys: &[String],
+    already_learned: &[String],
+    client_env: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut learnable = Vec::new();
+    for k in missing_env_keys {
+        if !client_env.contains_key(k) {
+            continue;
+        }
+        if is_auto_forward_allowed_env(k) {
+            if !already_learned.contains(k) && !learnable.contains(k) {
+                learnable.push(k.clone());
+            }
+        } else if is_secret_env(k) && !is_hard_denied_env(k) {
+            tracing::warn!(
+                key = %k,
+                "crate requires env var blocked from automatic remote forwarding as a potential secret; add it to client.forward_env to opt in, or compile locally"
+            );
+        }
+    }
+    if !learnable.is_empty() {
+        let _ = dc.record_learned_env(learned_env_key, &learnable).await;
+    }
+    learnable
+}
+
 enum FinalizeRemoteOutcome {
     Completed(WrapOutput),
     RetryWithoutTreeBundles,
-    Fallback { missing_native_libs: Vec<String> },
+    Fallback {
+        missing_native_libs: Vec<String>,
+        missing_env_keys: Vec<String>,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3517,6 +3685,7 @@ fn try_finalize_remote(
     is_proc_macro_crate: bool,
     mut trace: Option<&mut TraceSession>,
 ) -> FinalizeRemoteOutcome {
+    let mut fallback_missing_env_keys = Vec::new();
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
             result,
@@ -3567,6 +3736,11 @@ fn try_finalize_remote(
                             key = %mismatch.key,
                             "remote output failed # env-dep verification; falling back locally"
                         );
+                        if mismatch.expected_local != mismatch.observed_remote
+                            && client_env.contains_key(&mismatch.key)
+                        {
+                            fallback_missing_env_keys = vec![mismatch.key.clone()];
+                        }
                         if let Some(t) = trace {
                             t.set_fallback("materialize_env_dep_mismatch");
                         }
@@ -3598,6 +3772,8 @@ fn try_finalize_remote(
                         exit_code = result.exit_code,
                         "remote compile error matched local fallback heuristic; falling back"
                     );
+                    fallback_missing_env_keys =
+                        extract_missing_compile_env_keys(&stderr, client_env);
                     if let Some(t) = trace {
                         t.set_fallback("compile_error_local_fallback");
                     }
@@ -3649,6 +3825,7 @@ fn try_finalize_remote(
             }
             return FinalizeRemoteOutcome::Fallback {
                 missing_native_libs,
+                missing_env_keys: Vec::new(),
             };
         }
         Ok(RemoteDaemonOutcome::MissingStubs {
@@ -3677,6 +3854,7 @@ fn try_finalize_remote(
     }
     FinalizeRemoteOutcome::Fallback {
         missing_native_libs: Vec::new(),
+        missing_env_keys: fallback_missing_env_keys,
     }
 }
 
@@ -4200,6 +4378,26 @@ async fn try_client_assembler_sharding(
         None
     };
 
+    let direct_extern_crates: Vec<&str> = local_link
+        .remote_shard
+        .direct_externs
+        .iter()
+        .map(|e| e.crate_name.as_str())
+        .collect();
+    let learned_env_key = crate_learned_env_key(
+        manifest_dir,
+        &local_link.remote_shard.input_rs_abs,
+        local_link.remote_shard.crate_name.as_deref(),
+        local_link.crate_time_kind,
+    );
+    let learned_keys = if config.client.auto_env_discovery {
+        dc.get_learned_env(&learned_env_key)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let mut plugin_path_opt: Option<PathBuf> = None;
     let mut accepted_shards: Option<(crate::client::daemon::ClientShardsStream, u32, PathMapping)> =
         None;
@@ -4302,13 +4500,27 @@ async fn try_client_assembler_sharding(
         }
 
         let input_rs_abs = collected.client_src_root.join(&collected.rel_rs_canonical);
-        let normalized_env = collect_normalized_env_for_crate(
+        let env_result = collect_normalized_env_with_options(
             client_env,
             Some(&collected.client_src_root),
             out_dir_env,
             &config.client.forward_env,
-            Some(&input_rs_abs),
+            &EnvDiscoveryOptions {
+                input_rs: Some(&input_rs_abs),
+                direct_extern_crates: &direct_extern_crates,
+                learned_keys: &learned_keys,
+                auto_discovery: config.client.auto_env_discovery,
+            },
         );
+        if bundle_attempt == 0 {
+            for k in &env_result.blocked_secret_keys {
+                tracing::warn!(
+                    key = %k,
+                    "crate references env var blocked from automatic remote forwarding as a potential secret; add it to client.forward_env to opt in, or compile locally"
+                );
+            }
+        }
+        let normalized_env = env_result.env_vars;
 
         let crates_io_hints = collect_crates_io_hints(
             manifest_dir,
@@ -4412,6 +4624,20 @@ async fn try_client_assembler_sharding(
             }) => {
                 let stderr = rewrite_stderr(&stderr, &mapping);
                 if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env) {
+                    if config.client.auto_env_discovery {
+                        let missing_env_keys =
+                            extract_missing_compile_env_keys(&stderr, client_env);
+                        if !missing_env_keys.is_empty() {
+                            let _ = record_learned_env_and_warn_secrets(
+                                dc,
+                                &learned_env_key,
+                                &missing_env_keys,
+                                &learned_keys,
+                                client_env,
+                            )
+                            .await;
+                        }
+                    }
                     return Ok(None);
                 }
                 if let Some(t) = trace.as_deref_mut() {
@@ -4619,6 +4845,19 @@ async fn try_client_assembler_sharding(
                                 format!("env-dep mismatch for {}", mismatch.key),
                             )
                             .await;
+                            if config.client.auto_env_discovery
+                                && mismatch.expected_local != mismatch.observed_remote
+                                && client_env.contains_key(&mismatch.key)
+                            {
+                                let _ = record_learned_env_and_warn_secrets(
+                                    dc,
+                                    &learned_env_key,
+                                    std::slice::from_ref(&mismatch.key),
+                                    &learned_keys,
+                                    client_env,
+                                )
+                                .await;
+                            }
                             return Ok(None);
                         }
 
@@ -4833,6 +5072,20 @@ async fn try_client_assembler_sharding(
                         let stderr = rewrite_stderr(&stderr, &mapping);
                         if should_fallback_on_compile_error(&stderr, manifest_dir, cwd, client_env)
                         {
+                            if config.client.auto_env_discovery {
+                                let missing_env_keys =
+                                    extract_missing_compile_env_keys(&stderr, client_env);
+                                if !missing_env_keys.is_empty() {
+                                    let _ = record_learned_env_and_warn_secrets(
+                                        dc,
+                                        &learned_env_key,
+                                        &missing_env_keys,
+                                        &learned_keys,
+                                        client_env,
+                                    )
+                                    .await;
+                                }
+                            }
                             return Ok(None);
                         }
                         if let Some(t) = trace.as_deref_mut() {
@@ -5254,10 +5507,15 @@ async fn try_remote_execute(
     direct_dep_entries: &[DepEntry],
 ) -> anyhow::Result<RemoteExecuteOutcome> {
     let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
+    let connect_timeout = if crate::transport::is_https_url(&config.client.coordinator_url) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(2)
+    };
     let channel = transport
         .connect_channel(
             &config.client.coordinator_url,
-            Duration::from_secs(2),
+            connect_timeout,
             Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
         )
         .await?;
@@ -9449,5 +9707,151 @@ mod tests {
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn crate_learned_env_key_distinguishes_nested_main_targets_and_kinds() {
+        let mdir = Path::new("/ws/pkg");
+        let a_main = Path::new("/ws/pkg/tests/a/main.rs");
+        let b_main = Path::new("/ws/pkg/tests/b/main.rs");
+
+        let key_a = crate_learned_env_key(Some(mdir), a_main, None, CrateTimeKind::Test);
+        let key_b = crate_learned_env_key(Some(mdir), b_main, None, CrateTimeKind::Test);
+        assert_ne!(key_a, key_b);
+        assert_eq!(key_a, "/ws/pkg|tests/a/main.rs||test");
+        assert_eq!(key_b, "/ws/pkg|tests/b/main.rs||test");
+
+        let key_lib = crate_learned_env_key(
+            Some(mdir),
+            Path::new("/ws/pkg/src/lib.rs"),
+            Some("my_crate"),
+            CrateTimeKind::Lib,
+        );
+        let key_bin = crate_learned_env_key(
+            Some(mdir),
+            Path::new("/ws/pkg/src/lib.rs"),
+            Some("my_crate"),
+            CrateTimeKind::Bin,
+        );
+        assert_ne!(key_lib, key_bin);
+        assert_eq!(key_lib, "/ws/pkg|src/lib.rs|my_crate|lib");
+        assert_eq!(key_bin, "/ws/pkg|src/lib.rs|my_crate|bin");
+    }
+
+    #[test]
+    fn try_finalize_remote_populates_missing_env_keys_on_env_dep_mismatch_and_compile_error() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+        };
+
+        let mut client_env = HashMap::new();
+        client_env.insert("FOO".to_string(), "bar".to_string());
+        client_env.insert("MY_DYN_KEY".to_string(), "dyn_val".to_string());
+
+        // 1. EnvDepMismatch path: worker recorded FOO=wrong while client_env has FOO=bar.
+        let dep_bytes = format!(
+            "{}/emit/libfoo.rlib: {}/src/lib.rs\n# env-dep:FOO=wrong\n",
+            CANONICAL_PREFIX, CANONICAL_PREFIX
+        )
+        .into_bytes();
+        let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(dep_digest.clone(), dep_bytes.clone());
+        let env_mismatch_outcome = try_finalize_remote(
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libfoo.d".to_string(),
+                        digest: dep_digest,
+                        size_bytes: dep_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    linked_glibc: None,
+                },
+                output_blobs,
+                staged_output_files: HashMap::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                stats: Default::default(),
+            }),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            false,
+            None,
+        );
+        match env_mismatch_outcome {
+            FinalizeRemoteOutcome::Fallback {
+                missing_native_libs,
+                missing_env_keys,
+            } => {
+                assert!(missing_native_libs.is_empty());
+                assert_eq!(missing_env_keys, vec!["FOO".to_string()]);
+            }
+            _ => panic!("expected Fallback with missing_env_keys on EnvDepMismatch"),
+        }
+
+        // 2. CompileError path: rustc reports `MY_DYN_KEY` not defined.
+        let compile_err_outcome = try_finalize_remote(
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: b"error: environment variable `MY_DYN_KEY` not defined at compile time\n"
+                        .to_vec(),
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                },
+                output_blobs: HashMap::new(),
+                staged_output_files: HashMap::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                stats: Default::default(),
+            }),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            false,
+            None,
+        );
+        match compile_err_outcome {
+            FinalizeRemoteOutcome::Fallback {
+                missing_native_libs,
+                missing_env_keys,
+            } => {
+                assert!(missing_native_libs.is_empty());
+                assert_eq!(missing_env_keys, vec!["MY_DYN_KEY".to_string()]);
+            }
+            _ => panic!("expected Fallback with missing_env_keys on CompileError"),
+        }
     }
 }
