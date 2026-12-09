@@ -1,0 +1,70 @@
+---
+import { BRAND } from "../config/brand";
+
+const faqs = [
+  {
+    question: "Will my secrets or shell environment leak to remote workers?",
+    answer:
+      "No. Only explicitly discovered Cargo/crate environment variables (from .cargo/config.toml [env], source env!()/option_env!(), and # env-dep: verification markers) are ever forwarded. A strict secret denylist blocks AWS_*, *_TOKEN, *_PASSWORD, DATABASE_URL, and similar credentials from leaving your machine, and MANY_RUSTS_AUTH_TOKEN is explicitly scrubbed before any build.rs or compiler process runs.",
+  },
+  {
+    question: "Does it break rust-analyzer, Clippy, or Cargo incremental builds?",
+    answer:
+      "No. It runs as a drop-in RUSTC_WRAPPER with zero Cargo.toml changes. Diagnostic check/Clippy invocations and metadata queries stay fast, incremental workflows stay intact, and BwoB stub artifacts automatically hydrate from the cluster whenever a downstream local step or debugger needs the real bytes.",
+  },
+  {
+    question: "What happens if a crate uses a weird local tool or custom proc-macro?",
+    answer:
+      "Any crate or build step that depends on unsupported host tools, non-hermetic paths, or ineligible flags transparently falls back to local execution on your machine — with zero failed builds and zero manual allowlists required.",
+  },
+  {
+    question: "What happens when my remote cache hits 20 GiB or 100 GiB?",
+    answer:
+      "Your builds never fail. Storage quotas use soft per-tenant LRU eviction that keeps active build pins intact and cleanly evicts the coldest historical entries in the background, so CI and developer builds keep running uninterrupted.",
+  },
+  {
+    question: "Can I self-host on my own servers or LAN?",
+    answer: `Yes. The exact same ${BRAND.cli} binary includes the Coordinator, Worker, and Client roles for free self-hosted operation on your own Linux machines, homelab, or Tailscale LAN with direct worker fetch.`,
+  },
+];
+---
+
+<section id="faq" class="border-b border-zinc-800/80 py-20 sm:py-24">
+  <div class="mx-auto max-w-4xl px-4 sm:px-6 lg:px-8">
+    <div>
+      <div class="font-mono text-xs font-semibold uppercase tracking-widest text-orange-400">
+        Technical FAQ
+      </div>
+      <h2 class="mt-2 text-3xl font-bold tracking-tight text-white sm:text-4xl">
+        Straight answers for Rust engineers.
+      </h2>
+    </div>
+
+    <div class="mt-10 divide-y divide-zinc-800/80 rounded-xl border border-zinc-800 bg-[#0d0d10]">
+      {
+        faqs.map((item, idx) => (
+          <details class="faq-item group" open={idx === 0}>
+            <summary class="flex cursor-pointer items-center justify-between gap-4 px-6 py-5 text-left transition-colors hover:bg-zinc-900/40">
+              <span class="text-sm font-semibold text-zinc-100 sm:text-base">
+                {item.question}
+              </span>
+              <svg
+                class="faq-chevron h-4 w-4 shrink-0 text-zinc-400 transition-transform duration-200"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                aria-hidden="true"
+              >
+                <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+              </svg>
+            </summary>
+            <div class="px-6 pb-5 text-sm leading-relaxed text-zinc-400">
+              {item.answer}
+            </div>
+          </details>
+        ))
+      }
+    </div>
+  </div>
+</section>
