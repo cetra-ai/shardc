@@ -4606,7 +4606,12 @@ pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
                 config.coordinator.listen_addr
             )
         })?;
-    tracing::info!(addr = %listener.local_addr()?, "coordinator listening");
+    tracing::info!(
+        addr = %listener.local_addr()?,
+        tls = config.coordinator.tls_cert.is_some(),
+        bearer_auth = config.coordinator.auth_token_file.is_some(),
+        "coordinator listening"
+    );
     serve_coordinator_on_listener(listener, state).await
 }
 
@@ -4614,6 +4619,9 @@ pub async fn serve_coordinator_on_listener(
     listener: TcpListener,
     state: Arc<CoordinatorState>,
 ) -> anyhow::Result<()> {
+    let transport =
+        crate::transport::CoordinatorServerTransport::from_coordinator_config(&state.config)?;
+
     let reaper_state = Arc::clone(&state);
     let reaper_interval = (Duration::from_secs(state.config.lease_ttl_secs.max(1)) / 3)
         .clamp(Duration::from_millis(50), Duration::from_secs(1));
@@ -4635,26 +4643,41 @@ pub async fn serve_coordinator_on_listener(
         }
     }));
 
-    let cas_svc = CasServiceServer::new(CasServiceImpl {
-        state: Arc::clone(&state),
-    })
-    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-
-    let exec_svc = ExecutionServiceServer::new(ExecutionServiceImpl {
-        state: Arc::clone(&state),
-    })
-    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-    .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-
-    let worker_svc = WorkerServiceServer::new(WorkerServiceImpl { state })
+    let cas_svc = tonic::service::interceptor::InterceptedService::new(
+        CasServiceServer::new(CasServiceImpl {
+            state: Arc::clone(&state),
+        })
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let exec_svc = tonic::service::interceptor::InterceptedService::new(
+        ExecutionServiceServer::new(ExecutionServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let worker_svc = tonic::service::interceptor::InterceptedService::new(
+        WorkerServiceServer::new(WorkerServiceImpl { state })
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor,
+    );
 
     let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
-    tonic::transport::Server::builder()
+    let mut builder = tonic::transport::Server::builder()
         .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
+        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES);
+    if let Some(tls_cfg) = transport.tls_config {
+        builder = builder
+            .tls_config(tls_cfg)
+            .context("failed to configure coordinator server TLS")?;
+    }
+    builder
         .add_service(cas_svc)
         .add_service(exec_svc)
         .add_service(worker_svc)
@@ -13597,5 +13620,152 @@ mod tests {
         assert!(!disabled_get.hit);
         assert!(disabled_get.result.is_none());
         assert!(disabled_get.inline_object.is_none());
+    }
+
+    #[tokio::test]
+    async fn coordinator_enforces_bearer_token_on_all_three_services() {
+        use crate::transport::{AuthTokenSecret, BearerAuthInterceptor};
+        use tonic::service::interceptor::InterceptedService;
+
+        let token_dir = TempDir::new().unwrap();
+        let token_path = token_dir.path().join("cluster.token");
+        std::fs::write(&token_path, "expected-cluster-token-abc123\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.auth_token_file = Some(token_path.clone());
+        })
+        .await;
+
+        let wrong_secret = AuthTokenSecret::new("wrong-cluster-token-xyz".to_string()).unwrap();
+        let right_secret = AuthTokenSecret::new("expected-cluster-token-abc123".to_string()).unwrap();
+
+        let no_token_interceptor = BearerAuthInterceptor::none();
+        let wrong_token_interceptor =
+            BearerAuthInterceptor::from_optional_token(Some(&wrong_secret)).unwrap();
+        let right_token_interceptor =
+            BearerAuthInterceptor::from_optional_token(Some(&right_secret)).unwrap();
+
+        // 1. No token and wrong token must be rejected with Code::Unauthenticated on all 3 services.
+        for (label, interceptor) in [
+            ("no-token", no_token_interceptor),
+            ("wrong-token", wrong_token_interceptor),
+        ] {
+            let mut exec = ExecutionServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                interceptor.clone(),
+            ));
+            let exec_err = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                exec_err.code(),
+                Code::Unauthenticated,
+                "{label}: ExecutionService should return Unauthenticated"
+            );
+
+            let mut cas = CasServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                interceptor.clone(),
+            ));
+            let cas_err = cas
+                .find_missing_blobs(FindMissingBlobsRequest {
+                    digests: vec![EMPTY_BLAKE3_HEX.to_string()],
+                    crates_io_hints: Vec::new(),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                cas_err.code(),
+                Code::Unauthenticated,
+                "{label}: CasService should return Unauthenticated"
+            );
+
+            let mut worker = WorkerServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                interceptor,
+            ));
+            let (_tx, rx) = mpsc::channel::<WorkerToCoordinator>(4);
+            let worker_err = worker
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                worker_err.code(),
+                Code::Unauthenticated,
+                "{label}: WorkerService should return Unauthenticated"
+            );
+        }
+
+        // 2. Matching BearerAuthInterceptor must succeed on all 3 services.
+        let mut exec_ok = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            right_token_interceptor.clone(),
+        ));
+        let status_resp = exec_ok
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .expect("ExecutionService with valid bearer token should succeed")
+            .into_inner();
+        assert!(status_resp.workers.is_empty());
+
+        let mut cas_ok = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            right_token_interceptor.clone(),
+        ));
+        let fmb_resp = cas_ok
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![EMPTY_BLAKE3_HEX.to_string()],
+                crates_io_hints: Vec::new(),
+                session_id: String::new(),
+            })
+            .await
+            .expect("CasService with valid bearer token should succeed")
+            .into_inner();
+        assert_eq!(
+            fmb_resp.missing_digests,
+            vec![EMPTY_BLAKE3_HEX.to_string()]
+        );
+
+        let mut worker_ok = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            right_token_interceptor,
+        ));
+        let (tx, rx) = mpsc::channel::<WorkerToCoordinator>(4);
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "auth-test-worker".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![sample_toolchain()],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 1.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: true,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+            })),
+        })
+        .await
+        .unwrap();
+        let mut resp_stream = worker_ok
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .expect("WorkerService with valid bearer token should succeed")
+            .into_inner();
+        let first = resp_stream.message().await.unwrap().unwrap();
+        assert!(matches!(
+            first.msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+        drop(tx);
     }
 }

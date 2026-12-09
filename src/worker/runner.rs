@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::{Channel, Endpoint};
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::Channel;
 use uuid::Uuid;
 
 use crate::action_key::{request_link_mode, request_requires_host_abi};
@@ -35,6 +36,7 @@ use crate::proto::{
     UploadBlobLiveAck, UploadBlobLiveStage, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
     batch_download_blob_event, coordinator_to_worker, worker_to_coordinator,
 };
+use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
@@ -83,7 +85,7 @@ type InFlightDownloadMap = Arc<Mutex<HashMap<CasBlobKey, DownloadWatchRx>>>;
 type InFlightTreeDownloadMap = Arc<Mutex<HashMap<String, DownloadWatchRx>>>;
 
 pub(crate) struct WorkerCasPool {
-    clients: Vec<CasServiceClient<Channel>>,
+    clients: Vec<CasServiceClient<CoordinatorChannel>>,
     next_idx: AtomicUsize,
     download_sem: Arc<Semaphore>,
     in_flight_downloads: InFlightDownloadMap,
@@ -94,11 +96,11 @@ pub(crate) struct WorkerCasPool {
 
 impl WorkerCasPool {
     #[cfg(test)]
-    pub(crate) fn from_single(client: CasServiceClient<Channel>) -> Self {
+    pub(crate) fn from_single(client: CasServiceClient<CoordinatorChannel>) -> Self {
         Self::new(vec![client])
     }
 
-    fn new(clients: Vec<CasServiceClient<Channel>>) -> Self {
+    fn new(clients: Vec<CasServiceClient<CoordinatorChannel>>) -> Self {
         assert!(
             !clients.is_empty(),
             "WorkerCasPool requires at least one CasServiceClient"
@@ -114,7 +116,7 @@ impl WorkerCasPool {
         }
     }
 
-    fn next_client(&self) -> CasServiceClient<Channel> {
+    fn next_client(&self) -> CasServiceClient<CoordinatorChannel> {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.clients.len();
         self.clients[idx].clone()
     }
@@ -1749,6 +1751,12 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         &config.worker.cas_listen,
         &config.worker.cas_advertise,
     )?;
+    let transport = CoordinatorClientTransport::from_worker_config(&config.worker)?;
+    let (endpoint, auth_interceptor) = transport.build_endpoint(
+        &config.worker.coordinator_url,
+        Duration::from_secs(5),
+        Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+    )?;
     let worker_id = config
         .worker
         .worker_id
@@ -1903,12 +1911,6 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             (None, String::new(), None)
         };
 
-    let endpoint = Endpoint::from_shared(config.worker.coordinator_url.clone())?
-        .connect_timeout(Duration::from_secs(5))
-        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
-        .tcp_nodelay(true);
-
     let mut backoff = Duration::from_millis(500);
     let max_backoff = Duration::from_secs(5);
 
@@ -1962,11 +1964,14 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             }
         };
 
-        let mut worker_client = WorkerServiceClient::new(control_channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            control_channel,
+            auth_interceptor.clone(),
+        ))
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let wrap_cas_client = |ch: Channel| {
-            CasServiceClient::new(ch)
+            CasServiceClient::new(InterceptedService::new(ch, auth_interceptor.clone()))
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         };
@@ -4559,7 +4564,7 @@ async fn ensure_blob_in_cas_singleflight(
 
 #[cfg(test)]
 async fn pull_missing_inputs(
-    cas_client: &CasServiceClient<Channel>,
+    cas_client: &CasServiceClient<CoordinatorChannel>,
     cas: &Arc<CasStore>,
     tree_cache: &Arc<WorkerTreeCache>,
     manifest: &[InputFile],
@@ -5352,7 +5357,7 @@ async fn download_targets_individually(
 }
 
 async fn download_tree_blob_single(
-    mut cas_client: CasServiceClient<Channel>,
+    mut cas_client: CasServiceClient<CoordinatorChannel>,
     tree_cache: &Arc<WorkerTreeCache>,
     blob_cas: &Arc<CasStore>,
     digest: &str,
@@ -5498,7 +5503,7 @@ async fn download_tree_blob_single(
 }
 
 async fn download_blob_into_cas(
-    mut cas_client: CasServiceClient<Channel>,
+    mut cas_client: CasServiceClient<CoordinatorChannel>,
     cas: &Arc<CasStore>,
     key: &CasBlobKey,
 ) -> anyhow::Result<()> {
@@ -5645,6 +5650,7 @@ async fn download_blob_into_cas(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tonic::transport::Endpoint;
 
     #[test]
     fn worker_measure_cpu_speed_score_is_bounded_and_finite() {
@@ -6011,9 +6017,10 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(channel))
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
         let worker_cas = CasStore::open(
             worker_dir.path().join("cas"),
@@ -6663,7 +6670,7 @@ mod tests {
         for _ in 0..WORKER_CAS_POOL_SIZE {
             let ch = endpoint.connect().await.unwrap();
             clients.push(
-                CasServiceClient::new(ch)
+                CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
                     .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                     .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
             );
@@ -6896,7 +6903,7 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(ch)
+        let cas_client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
@@ -7129,9 +7136,10 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let legacy_client = CasServiceClient::new(legacy_ch)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let legacy_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(legacy_ch))
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let legacy_pool = Arc::new(WorkerCasPool::from_single(legacy_client));
 
         let legacy_dir = tempfile::tempdir().unwrap();
@@ -7393,7 +7401,8 @@ mod tests {
         let toolchains = Arc::new(RwLock::new(vec![tc]));
 
         let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        let cas_client = CasServiceClient::new(lazy_ch);
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(lazy_ch));
         let cas_pool = Arc::new(WorkerCasPool::from_single(cas_client));
 
         let initial_score = 4.25f64;
@@ -7562,7 +7571,9 @@ mod tests {
         let toolchains = Arc::new(RwLock::new(vec![tc]));
 
         let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(lazy_ch)));
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch),
+        )));
         let speed_score = Arc::new(AtomicU64::new(5.0f64.to_bits()));
         let active_jobs = Arc::new(AtomicU32::new(0));
         let active_cancels = Arc::new(Mutex::new(HashMap::new()));
@@ -7829,7 +7840,7 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let client = CasServiceClient::new(ch)
+        let client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let uploader = GrpcOutputUploader {
@@ -8151,7 +8162,10 @@ mod tests {
 
     async fn spawn_mock_live_cas(
         cas: MockLiveCas,
-    ) -> (CasServiceClient<Channel>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        CasServiceClient<CoordinatorChannel>,
+        tokio::task::JoinHandle<()>,
+    ) {
         use crate::proto::cas_service_server::CasServiceServer;
         use tokio::net::TcpListener;
         use tonic::transport::server::TcpIncoming;
@@ -8171,7 +8185,7 @@ mod tests {
             .connect()
             .await
             .unwrap();
-        let client = CasServiceClient::new(ch)
+        let client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch))
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         (client, server_task)
@@ -8562,7 +8576,9 @@ mod tests {
         )
         .unwrap();
         let lazy_ch = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
-        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(lazy_ch)));
+        let cas_pool = Arc::new(WorkerCasPool::from_single(CasServiceClient::new(
+            crate::transport::wrap_unauthenticated_channel(lazy_ch),
+        )));
         let toolchains = Arc::new(RwLock::new(vec![tc.clone()]));
         let semaphore = Arc::new(Semaphore::new(2));
         let active_jobs = Arc::new(AtomicU32::new(0));
@@ -9404,5 +9420,28 @@ mod tests {
 
         supervisor.shutdown().await;
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_refuses_auth_token_over_http_without_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        config.worker.coordinator_url = "http://127.0.0.1:1".to_string();
+        config.worker.auth_token_env =
+            Some(crate::transport::AuthTokenSecret::new("secret-token".to_string()).unwrap());
+        config.worker.allow_insecure_http_token = false;
+
+        let (_tx, rx) = oneshot::channel();
+        let err = run_worker_with_shutdown(&config, rx)
+            .await
+            .expect_err("expected worker to refuse sending bearer token over plaintext http://");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("http://"),
+            "expected error mentioning plaintext http://, got: {msg}"
+        );
     }
 }

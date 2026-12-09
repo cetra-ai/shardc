@@ -627,6 +627,9 @@ impl CoordinatorState {
     }
 
     pub fn open(config: &Config) -> anyhow::Result<Arc<Self>> {
+        let _ = crate::transport::CoordinatorServerTransport::from_coordinator_config(
+            &config.coordinator,
+        )?;
         let cas = CasStore::open(
             config.coordinator_cas_dir(),
             CasKeyMode::DigestOnly,
