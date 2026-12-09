@@ -44,6 +44,8 @@ Optional build args supported by both Dockerfiles:
 
 Both runtime images run as `USER 1000:1000`, keep `/usr/local/bin/many-rusts` owned by `0:0` (`0755`), persist state under `/var/lib/many-rusts` (`0700`), and set `ENV MANY_RUSTS_DATA_DIR=/var/lib/many-rusts`.
 
+> **Host bind-mount permissions:** Because both container images run as non-root `USER 1000:1000`, host bind-mounted private key and bearer token files (such as `/etc/many-rusts/certs/tls.key` and `/etc/many-rusts/worker.token`) should be owned by `1000:1000` with mode `0600` (`chown 1000:1000 <file> && chmod 0600 <file>`) so the container process can read them without exposing secrets to other host users.
+
 ---
 
 ## 3. Worker `bwrap` (`linux-ns`) Container & Host Kernel Requirements
@@ -81,6 +83,7 @@ Choose one of the following non-privileged options when running `many-rusts-work
      --coordinator https://build.example.com:9876 \
      --tls-ca-cert /etc/many-rusts/ca.crt \
      --auth-token-file /etc/many-rusts/worker.token \
+     --worker-id worker-01 \
      --tenant-pool default \
      --sandbox-mode linux-ns
    ```
@@ -97,11 +100,14 @@ Choose one of the following non-privileged options when running `many-rusts-work
      many-rusts-worker:latest \
      --coordinator https://build.example.com:9876 \
      --auth-token-file /etc/many-rusts/worker.token \
+     --worker-id worker-01 \
      --tenant-pool default \
      --sandbox-mode linux-ns
    ```
 
 Note that `ENV MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns` is baked into `Dockerfile.worker`, so overriding `CMD` with `--coordinator ...` never silently reverts `sandbox_mode` to `"none"`.
+
+> **Worker ID prefix requirement:** When a worker token is minted with `--worker-id-prefix` (such as `--worker-id-prefix worker-` in Section 4), you must pass a matching `--worker-id` (or `MANY_RUSTS_WORKER_ID`, e.g., `worker-01`) on the worker. Default auto-generated worker IDs are bare UUID v4 strings and will be rejected by a prefix-restricted token.
 
 ### Ubuntu 24.04+ Host Sysctl & Dedicated VM Gold Standard
 

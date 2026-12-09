@@ -31,7 +31,7 @@ validate_version_tag() {
       exit 1
       ;;
   esac
-  if ! printf '%s\n' "$_vv_tag" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+  if ! printf '%s\n' "$_vv_tag" | LC_ALL=C grep -Eq '^v[0-9A-Za-z._-]+$'; then
     printf 'error: invalid release version %s (expected vX.Y.Z)\n' "$_vv_tag" >&2
     exit 1
   fi
@@ -53,7 +53,7 @@ case "$REPO" in
     exit 1
     ;;
 esac
-if ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+if ! printf '%s\n' "$REPO" | LC_ALL=C grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
   printf 'error: invalid MANY_RUSTS_REPO: %s (expected owner/repo)\n' "$REPO" >&2
   exit 1
 fi
@@ -79,7 +79,7 @@ if [ -n "$RAW_BASE_URL" ]; then
       exit 1
       ;;
     https://*)
-      if ! printf '%s\n' "$BASE_URL" | grep -Eq '^https://[^[:space:]/]+(/.*)?$'; then
+      if ! printf '%s\n' "$BASE_URL" | LC_ALL=C grep -Eq '^https://[^[:space:]/]+(/.*)?$'; then
         printf 'error: invalid HTTPS MANY_RUSTS_DOWNLOAD_BASE_URL: %s\n' "$BASE_URL" >&2
         exit 1
       fi
@@ -94,7 +94,7 @@ if [ -n "$RAW_BASE_URL" ]; then
           exit 1
           ;;
       esac
-      if ! printf '%s\n' "$BASE_URL" | grep -Eq '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$'; then
+      if ! printf '%s\n' "$BASE_URL" | LC_ALL=C grep -Eq '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$'; then
         printf 'error: plaintext HTTP MANY_RUSTS_DOWNLOAD_BASE_URL is only allowed for localhost (127.0.0.1, localhost, [::1]): %s\n' "$BASE_URL" >&2
         exit 1
       fi
@@ -122,6 +122,13 @@ else
   printf 'error: both XDG_BIN_HOME and HOME are unset; please set MANY_RUSTS_INSTALL_DIR\n' >&2
   exit 1
 fi
+
+while [ "$INSTALL_DIR" != "/" ]; do
+  case "$INSTALL_DIR" in
+    */) INSTALL_DIR="${INSTALL_DIR%/}" ;;
+    *) break ;;
+  esac
+done
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -195,8 +202,8 @@ download_file() {
 TMP_DIR=""
 TMP_INSTALL_FILE=""
 cleanup() {
-  if [ -n "${TMP_INSTALL_FILE:-}" ]; then rm -f "$TMP_INSTALL_FILE"; fi
-  if [ -n "${TMP_DIR:-}" ]; then rm -rf "$TMP_DIR"; fi
+  if [ -n "${TMP_INSTALL_FILE:-}" ]; then rm -f -- "$TMP_INSTALL_FILE"; fi
+  if [ -n "${TMP_DIR:-}" ]; then rm -rf -- "$TMP_DIR"; fi
 }
 trap cleanup EXIT
 trap 'cleanup; exit 129' HUP
@@ -224,15 +231,15 @@ else
   exit 1
 fi
 
-EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')"
-ACTUAL_SHA="$(printf '%s' "$ACTUAL_SHA" | tr 'A-F' 'a-f')"
+EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA" | LC_ALL=C tr 'A-F' 'a-f')"
+ACTUAL_SHA="$(printf '%s' "$ACTUAL_SHA" | LC_ALL=C tr 'A-F' 'a-f')"
 
 if [ -z "$ACTUAL_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
   printf 'error: SHA-256 verification failed for %s\n  expected: %s\n  actual:   %s\n' "$ARCHIVE" "$EXPECTED_SHA" "$ACTUAL_SHA" >&2
   exit 1
 fi
 
-mkdir -p "$TMP_DIR/extract"
+mkdir -p -- "$TMP_DIR/extract"
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract" many-rusts
 
 if [ ! -f "$TMP_DIR/extract/many-rusts" ] || [ -L "$TMP_DIR/extract/many-rusts" ]; then
@@ -240,17 +247,17 @@ if [ ! -f "$TMP_DIR/extract/many-rusts" ] || [ -L "$TMP_DIR/extract/many-rusts" 
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p -- "$INSTALL_DIR"
 TMP_INSTALL_FILE="$(mktemp "$INSTALL_DIR/.many-rusts.tmp.XXXXXX")"
-cp "$TMP_DIR/extract/many-rusts" "$TMP_INSTALL_FILE"
-chmod 0755 "$TMP_INSTALL_FILE"
+cp -- "$TMP_DIR/extract/many-rusts" "$TMP_INSTALL_FILE"
+chmod 0755 -- "$TMP_INSTALL_FILE"
 
 if ! INSTALLED_VERSION="$("$TMP_INSTALL_FILE" --version)"; then
   printf 'error: staged binary failed --version execution check; aborting install\n' >&2
   exit 1
 fi
 
-mv -f "$TMP_INSTALL_FILE" "$INSTALL_DIR/many-rusts"
+mv -f -- "$TMP_INSTALL_FILE" "$INSTALL_DIR/many-rusts"
 TMP_INSTALL_FILE=""
 
 printf 'Installed %s to %s/many-rusts\n' "$INSTALLED_VERSION" "$INSTALL_DIR"
