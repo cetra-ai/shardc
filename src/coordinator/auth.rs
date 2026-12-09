@@ -453,10 +453,10 @@ fn validate_tenant_id(id: &str) -> Result<(), TokenStoreError> {
             "tenant_id {id:?} must contain only ASCII [A-Za-z0-9_-]"
         )));
     }
-    if id.eq_ignore_ascii_case("public") {
-        return Err(TokenStoreError::InvalidArgument(
-            "tenant_id \"public\" is reserved and cannot be used".to_string(),
-        ));
+    if id.eq_ignore_ascii_case("public") || id.eq_ignore_ascii_case("legacy") {
+        return Err(TokenStoreError::InvalidArgument(format!(
+            "tenant_id {id:?} is reserved and cannot be used"
+        )));
     }
     Ok(())
 }
@@ -1468,5 +1468,21 @@ mod tests {
         );
         assert!(AuthRole::from_proto(crate::proto::TokenRole::Unspecified).is_err());
         assert_eq!(AuthRole::parse("  ADMIN ").unwrap(), AuthRole::Admin);
+    }
+
+    #[test]
+    fn validate_tenant_id_rejects_reserved_legacy_and_public() {
+        for reserved in ["public", "PUBLIC", "Public", "legacy", "LEGACY", "Legacy"] {
+            assert!(
+                matches!(
+                    validate_tenant_id(reserved),
+                    Err(TokenStoreError::InvalidArgument(_))
+                ),
+                "expected reserved tenant_id {reserved:?} to be rejected"
+            );
+        }
+        assert!(validate_tenant_id("acme").is_ok());
+        assert!(validate_tenant_id("legacy-team").is_ok());
+        assert!(validate_tenant_id("public_2").is_ok());
     }
 }
