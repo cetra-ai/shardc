@@ -597,6 +597,9 @@ pub async fn run_cargo(
         let resolved = lexical_normalize(&cwd.join(ca));
         cmd.env("MANY_RUSTS_CLIENT_TLS_CA_CERT", resolved);
     }
+    if let Ok(sock_path) = config.resolved_daemon_socket() {
+        cmd.env("MANY_RUSTS_DAEMON_SOCKET", &sock_path);
+    }
 
     let rustc_bin = std::env::var("RUSTC")
         .ok()

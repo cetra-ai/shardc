@@ -686,6 +686,14 @@ impl Config {
             return Ok(p.clone());
         }
 
+        let transport = crate::transport::CoordinatorClientTransport::from_client_config(&self.client)?;
+        let default_fp = crate::transport::CoordinatorClientTransport::default();
+        let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
+            "daemon.sock".to_string()
+        } else {
+            format!("daemon-{}.sock", &transport.fingerprint()[..16])
+        };
+
         let uid = unsafe { libc::geteuid() };
         if let Some(dir) = xdg_runtime_dir
             && !dir.as_os_str().is_empty()
@@ -693,12 +701,12 @@ impl Config {
         {
             let sub = dir.join("many-rusts");
             ensure_private_dir_0700(&sub, uid)?;
-            return Ok(sub.join("daemon.sock"));
+            return Ok(sub.join(&sock_name));
         }
 
         let dir = tmp_base.join(format!("many-rusts-{uid}"));
         ensure_private_dir_0700(&dir, uid)?;
-        Ok(dir.join("daemon.sock"))
+        Ok(dir.join(&sock_name))
     }
 }
 
@@ -2245,5 +2253,71 @@ async_c_cache_puts = false
             "auth_token_env must never be serialized to TOML:\n{serialized}"
         );
         assert!(!serialized.contains("auth_token_env"));
+    }
+
+    #[test]
+    fn resolved_daemon_socket_scopes_by_transport_fingerprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+
+        // Default config (daemon_socket = None, no TLS/auth) -> ends with "daemon.sock".
+        let default_cfg = Config::default();
+        let default_sock = default_cfg
+            .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
+            .unwrap();
+        assert_eq!(
+            default_sock.file_name().and_then(|s| s.to_str()),
+            Some("daemon.sock")
+        );
+        let default_sock_tmp = default_cfg
+            .resolved_daemon_socket_with_env(None, tmp.path())
+            .unwrap();
+        assert_eq!(
+            default_sock_tmp.file_name().and_then(|s| s.to_str()),
+            Some("daemon.sock")
+        );
+
+        // Config with auth_token_env = Some(token_a) -> ends with "daemon-<16hex>.sock".
+        let token_a = crate::transport::AuthTokenSecret::new("token-alpha".to_string()).unwrap();
+        let mut cfg_a = Config::default();
+        cfg_a.client.auth_token_env = Some(token_a);
+        let sock_a = cfg_a
+            .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
+            .unwrap();
+        let name_a = sock_a.file_name().and_then(|s| s.to_str()).unwrap();
+        assert_ne!(name_a, "daemon.sock");
+        let hex_a = name_a
+            .strip_prefix("daemon-")
+            .and_then(|s| s.strip_suffix(".sock"))
+            .expect("expected daemon-<16hex>.sock");
+        assert_eq!(hex_a.len(), 16);
+        assert!(hex_a.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // Config with auth_token_env = Some(token_b) -> different "daemon-<16hex>.sock" than token_a.
+        let token_b = crate::transport::AuthTokenSecret::new("token-beta".to_string()).unwrap();
+        let mut cfg_b = Config::default();
+        cfg_b.client.auth_token_env = Some(token_b);
+        let sock_b = cfg_b
+            .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
+            .unwrap();
+        let name_b = sock_b.file_name().and_then(|s| s.to_str()).unwrap();
+        let hex_b = name_b
+            .strip_prefix("daemon-")
+            .and_then(|s| s.strip_suffix(".sock"))
+            .expect("expected daemon-<16hex>.sock");
+        assert_eq!(hex_b.len(), 16);
+        assert!(hex_b.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(sock_a, sock_b);
+
+        // Explicit daemon_socket = Some(custom) -> returns custom unchanged.
+        let custom = tmp.path().join("explicit").join("custom.sock");
+        let mut cfg_custom = Config::default();
+        cfg_custom.client.daemon_socket = Some(custom.clone());
+        cfg_custom.client.auth_token_env =
+            Some(crate::transport::AuthTokenSecret::new("token-alpha".to_string()).unwrap());
+        let resolved_custom = cfg_custom
+            .resolved_daemon_socket_with_env(Some(xdg.path()), tmp.path())
+            .unwrap();
+        assert_eq!(resolved_custom, custom);
     }
 }

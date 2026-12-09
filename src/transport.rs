@@ -17,8 +17,16 @@ use crate::config::{ClientConfig, CoordinatorConfig, WorkerConfig};
 use crate::direct_fetch::constant_time_eq_32;
 
 /// Redacted secret wrapper so `Config` / `Debug` formatting never leaks cluster tokens.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct AuthTokenSecret(String);
+
+impl PartialEq for AuthTokenSecret {
+    fn eq(&self, other: &Self) -> bool {
+        let a: [u8; 32] = Sha256::digest(self.0.as_bytes()).into();
+        let b: [u8; 32] = Sha256::digest(other.0.as_bytes()).into();
+        constant_time_eq_32(&a, &b)
+    }
+}
 
 impl AuthTokenSecret {
     pub fn new(token: String) -> anyhow::Result<Self> {
@@ -402,6 +410,20 @@ impl CoordinatorServerTransport {
                 let cert_pem = std::fs::read(cert_path).with_context(|| {
                     format!("failed to read coordinator TLS cert {}", cert_path.display())
                 })?;
+                #[cfg(unix)]
+                {
+                    let meta = std::fs::metadata(key_path).with_context(|| {
+                        format!("failed to inspect coordinator TLS key {}", key_path.display())
+                    })?;
+                    let mode = meta.permissions().mode();
+                    if mode & 0o077 != 0 {
+                        tracing::warn!(
+                            path = %key_path.display(),
+                            mode = format!("{:04o}", mode & 0o7777),
+                            "coordinator TLS private key file is readable by group/others; recommend chmod 0600"
+                        );
+                    }
+                }
                 let key_pem = std::fs::read(key_path).with_context(|| {
                     format!("failed to read coordinator TLS key {}", key_path.display())
                 })?;

@@ -32,7 +32,7 @@ use crate::client::dag::{
     ArtifactKind, DagStore, DepEntry, NativeLibKind, NativeLibSpec,
     filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
 };
-use crate::client::env::collect_normalized_env;
+use crate::client::env::collect_normalized_env_for_crate;
 use crate::client::hydrate::{
     LocalHydrationResult, LocalInvocationKind, hydrate_for_local_invocation,
 };
@@ -279,6 +279,7 @@ pub async fn run_wrap(
         .any(|key| std::env::var_os(key).is_some_and(|v| v.into_string().is_err()));
     let client_env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| k != "MANY_RUSTS_AUTH_TOKEN")
         .collect();
     let out = if config.client.disable || is_fast_probe(args) {
         let (outcome, reason) = if config.client.disable {
@@ -1637,11 +1638,12 @@ async fn run_wrap_traced(
         Vec::new()
     };
 
-    let normalized_env = collect_normalized_env(
+    let normalized_env = collect_normalized_env_for_crate(
         client_env,
         manifest_dir,
         out_dir_env,
         &config.client.forward_env,
+        Some(&classified.input_rs_abs),
     );
 
     let crate_time_key: Option<String> = classified.crate_name.as_deref().map(|name| {
@@ -4299,11 +4301,13 @@ async fn try_client_assembler_sharding(
             normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
         }
 
-        let normalized_env = collect_normalized_env(
+        let input_rs_abs = collected.client_src_root.join(&collected.rel_rs_canonical);
+        let normalized_env = collect_normalized_env_for_crate(
             client_env,
             Some(&collected.client_src_root),
             out_dir_env,
             &config.client.forward_env,
+            Some(&input_rs_abs),
         );
 
         let crates_io_hints = collect_crates_io_hints(

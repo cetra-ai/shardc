@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use crate::client::classify::lexical_normalize;
 use crate::proto::{CANONICAL_PREFIX, EnvVar};
+
+const MAX_ON_DEMAND_SCAN_FILES: usize = 64;
+const MAX_ON_DEMAND_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
 fn is_hard_denied_env(key: &str) -> bool {
     matches!(
@@ -27,11 +31,166 @@ fn is_allowlisted_cargo_env(key: &str) -> bool {
             | "CARGO_PRIMARY_PACKAGE"
             | "OUT_DIR"
             | "RUSTC_BOOTSTRAP"
-            | "CARGO_TARGET_TMPDIR"
     ) || key.starts_with("CARGO_PKG_")
         || key.starts_with("CARGO_FEATURE_")
         || key.starts_with("CARGO_CFG_")
-        || key.starts_with("CARGO_BIN_EXE_")
+}
+
+fn is_on_demand_cargo_test_env(key: &str) -> bool {
+    key == "CARGO_TARGET_TMPDIR" || key.starts_with("CARGO_BIN_EXE_")
+}
+
+fn scan_bytes_for_on_demand_env(
+    bytes: &[u8],
+    need_bin_exe: bool,
+    need_tmpdir: bool,
+    found_bin_exe: &mut bool,
+    found_tmpdir: &mut bool,
+) {
+    const BIN_PREFIX: &[u8] = b"CARGO_BIN_EXE_";
+    const TMPDIR_NAME: &[u8] = b"CARGO_TARGET_TMPDIR";
+    for i in 0..bytes.len() {
+        if bytes[i] != b'C' {
+            continue;
+        }
+        let rest = &bytes[i..];
+        if need_bin_exe && !*found_bin_exe && rest.starts_with(BIN_PREFIX) {
+            *found_bin_exe = true;
+        }
+        if need_tmpdir && !*found_tmpdir && rest.starts_with(TMPDIR_NAME) {
+            *found_tmpdir = true;
+        }
+        if (!need_bin_exe || *found_bin_exe) && (!need_tmpdir || *found_tmpdir) {
+            break;
+        }
+    }
+}
+
+struct OnDemandScanState {
+    need_bin_exe: bool,
+    need_tmpdir: bool,
+    found_bin_exe: bool,
+    found_tmpdir: bool,
+    files_scanned: usize,
+    bytes_scanned: usize,
+    seen: HashSet<PathBuf>,
+}
+
+impl OnDemandScanState {
+    fn done(&self) -> bool {
+        ((!self.need_bin_exe || self.found_bin_exe) && (!self.need_tmpdir || self.found_tmpdir))
+            || self.files_scanned >= MAX_ON_DEMAND_SCAN_FILES
+            || self.bytes_scanned >= MAX_ON_DEMAND_SCAN_BYTES
+    }
+
+    fn scan_file(&mut self, path: &Path) {
+        if self.done() {
+            return;
+        }
+        let norm = lexical_normalize(path);
+        if !self.seen.insert(norm) {
+            return;
+        }
+        let Ok(file) = fs::File::open(path) else {
+            return;
+        };
+        let remaining = MAX_ON_DEMAND_SCAN_BYTES.saturating_sub(self.bytes_scanned);
+        if remaining == 0 {
+            return;
+        }
+        let mut buf = Vec::new();
+        if file
+            .take(remaining as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return;
+        }
+        self.files_scanned += 1;
+        self.bytes_scanned += buf.len();
+        scan_bytes_for_on_demand_env(
+            &buf,
+            self.need_bin_exe,
+            self.need_tmpdir,
+            &mut self.found_bin_exe,
+            &mut self.found_tmpdir,
+        );
+    }
+
+    fn scan_rs_dir(&mut self, dir: &Path) {
+        if self.done() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if self.done() {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                self.scan_rs_dir(&path);
+            } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                self.scan_file(&path);
+            }
+        }
+    }
+}
+
+fn detect_on_demand_cargo_test_env(
+    manifest_dir: Option<&Path>,
+    input_rs: Option<&Path>,
+    has_bin_exe_env: bool,
+    has_tmpdir_env: bool,
+) -> (bool, bool) {
+    if !has_bin_exe_env && !has_tmpdir_env {
+        return (false, false);
+    }
+    let Some(rs_path) = input_rs else {
+        return (has_bin_exe_env, has_tmpdir_env);
+    };
+
+    let mut state = OnDemandScanState {
+        need_bin_exe: has_bin_exe_env,
+        need_tmpdir: has_tmpdir_env,
+        found_bin_exe: false,
+        found_tmpdir: false,
+        files_scanned: 0,
+        bytes_scanned: 0,
+        seen: HashSet::new(),
+    };
+
+    state.scan_file(rs_path);
+
+    if !state.done()
+        && let Some(parent) = rs_path.parent()
+        && parent.file_name().and_then(|n| n.to_str()) == Some("tests")
+        && let Ok(entries) = fs::read_dir(parent)
+    {
+        for entry in entries.flatten() {
+            if state.done() {
+                break;
+            }
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                state.scan_rs_dir(&entry.path());
+            }
+        }
+    }
+
+    if !state.done()
+        && let Some(mdir) = manifest_dir
+    {
+        let src_dir = mdir.join("src");
+        if src_dir.is_dir() {
+            state.scan_rs_dir(&src_dir);
+        }
+    }
+
+    (state.found_bin_exe, state.found_tmpdir)
 }
 
 fn is_path_cargo_env(key: &str) -> bool {
@@ -98,6 +257,16 @@ pub fn collect_normalized_env(
     out_dir: Option<&Path>,
     forward_env: &[String],
 ) -> Vec<EnvVar> {
+    collect_normalized_env_for_crate(client_env, manifest_dir, out_dir, forward_env, None)
+}
+
+pub fn collect_normalized_env_for_crate(
+    client_env: &HashMap<String, String>,
+    manifest_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    forward_env: &[String],
+    input_rs: Option<&Path>,
+) -> Vec<EnvVar> {
     let out_dir_norm = out_dir
         .map(lexical_normalize)
         .filter(|p| p != Path::new("/"));
@@ -130,6 +299,15 @@ pub fn collect_normalized_env(
 
     let forward_set: HashSet<&str> = forward_env.iter().map(String::as_str).collect();
 
+    let has_bin_exe_env = client_env.keys().any(|k| k.starts_with("CARGO_BIN_EXE_"));
+    let has_tmpdir_env = client_env.contains_key("CARGO_TARGET_TMPDIR");
+    let (include_bin_exe, include_target_tmpdir) = detect_on_demand_cargo_test_env(
+        manifest_dir,
+        input_rs,
+        has_bin_exe_env,
+        has_tmpdir_env,
+    );
+
     let mut collected: BTreeMap<String, String> = BTreeMap::new();
 
     for (key, val) in client_env {
@@ -137,10 +315,13 @@ pub fn collect_normalized_env(
             continue;
         }
         let allowlisted = is_allowlisted_cargo_env(key);
+        let on_demand = is_on_demand_cargo_test_env(key)
+            && ((include_bin_exe && key.starts_with("CARGO_BIN_EXE_"))
+                || (include_target_tmpdir && key == "CARGO_TARGET_TMPDIR"));
         let from_build_script = build_script_keys.contains(key);
         let forwarded = forward_set.contains(key.as_str());
 
-        if !allowlisted && !from_build_script && !forwarded {
+        if !allowlisted && !on_demand && !from_build_script && !forwarded {
             continue;
         }
 
@@ -411,5 +592,79 @@ mod tests {
 
         assert!(!map.contains_key("MANY_RUSTS_AUTH_TOKEN"));
         assert_eq!(map.get("CARGO_PKG_NAME").map(String::as_str), Some("my_crate"));
+    }
+
+    #[test]
+    fn on_demand_cargo_bin_exe_only_included_when_referenced_by_test_source() {
+        let dir = TempDir::new().unwrap();
+        let manifest_dir = dir.path();
+        let tests_dir = manifest_dir.join("tests");
+        let common_dir = tests_dir.join("common");
+        fs::create_dir_all(&common_dir).unwrap();
+        fs::create_dir_all(manifest_dir.join("src")).unwrap();
+
+        let plain_rs = tests_dir.join("plain.rs");
+        let uses_bin_rs = tests_dir.join("uses_bin.rs");
+        let common_mod_rs = common_dir.join("mod.rs");
+
+        fs::write(&plain_rs, "#[test]\nfn plain() { assert_eq!(1, 1); }\n").unwrap();
+        fs::write(
+            &uses_bin_rs,
+            "#[test]\nfn uses_bin() {\n    let _ = env!(\"CARGO_BIN_EXE_app_bin\");\n    let _ = env!(\"CARGO_TARGET_TMPDIR\");\n}\n",
+        )
+        .unwrap();
+        fs::write(&common_mod_rs, "pub fn helper() -> usize { 42 }\n").unwrap();
+        fs::write(manifest_dir.join("src/lib.rs"), "pub fn lib_fn() {}\n").unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".into(),
+            manifest_dir.to_string_lossy().into_owned(),
+        );
+        client_env.insert("CARGO_PKG_NAME".into(), "test_crate".into());
+        client_env.insert(
+            "CARGO_BIN_EXE_app_bin".into(),
+            "/tmp/target-a/debug/app_bin".into(),
+        );
+        client_env.insert(
+            "CARGO_TARGET_TMPDIR".into(),
+            "/tmp/target-a/tmp/it".into(),
+        );
+
+        let plain_env: HashMap<String, String> = collect_normalized_env_for_crate(
+            &client_env,
+            Some(manifest_dir),
+            None,
+            &[],
+            Some(&plain_rs),
+        )
+        .into_iter()
+        .map(|e| (e.key, e.value))
+        .collect();
+        assert!(!plain_env.contains_key("CARGO_BIN_EXE_app_bin"));
+        assert!(!plain_env.contains_key("CARGO_TARGET_TMPDIR"));
+        assert_eq!(
+            plain_env.get("CARGO_PKG_NAME").map(String::as_str),
+            Some("test_crate")
+        );
+
+        let uses_env: HashMap<String, String> = collect_normalized_env_for_crate(
+            &client_env,
+            Some(manifest_dir),
+            None,
+            &[],
+            Some(&uses_bin_rs),
+        )
+        .into_iter()
+        .map(|e| (e.key, e.value))
+        .collect();
+        assert_eq!(
+            uses_env.get("CARGO_BIN_EXE_app_bin").map(String::as_str),
+            Some("/tmp/target-a/debug/app_bin")
+        );
+        assert_eq!(
+            uses_env.get("CARGO_TARGET_TMPDIR").map(String::as_str),
+            Some("/tmp/target-a/tmp/it")
+        );
     }
 }

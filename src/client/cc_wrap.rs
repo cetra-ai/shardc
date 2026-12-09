@@ -442,6 +442,7 @@ async fn run_probe_cmd(
     let mut cmd = tokio::process::Command::new(real_compiler);
     cmd.args(args)
         .current_dir(cwd)
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -785,6 +786,7 @@ async fn run_preprocess(
     let mut cmd = tokio::process::Command::new(real_compiler);
     cmd.args(&pp_args)
         .current_dir(cwd)
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -990,6 +992,7 @@ async fn exec_local_passthrough(
     let status = tokio::process::Command::new(real_compiler)
         .args(args)
         .current_dir(cwd)
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -1022,6 +1025,7 @@ async fn run_local_compile_captured(
     tokio::process::Command::new(real_compiler)
         .args(local_args)
         .current_dir(cwd)
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
