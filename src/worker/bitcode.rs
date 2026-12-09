@@ -7,6 +7,12 @@ use std::sync::atomic::AtomicBool;
 use anyhow::Context;
 use tempfile::{NamedTempFile, TempDir};
 
+pub const INTERNAL_BITCODE_COMPILE_SUBCOMMAND: &str = "__internal-bitcode-compile";
+pub const MAX_BITCODE_INPUT_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_BITCODE_SPEC_BYTES: usize = 64 * 1024;
+pub const MAX_BITCODE_OBJECT_BYTES: usize = 512 * 1024 * 1024;
+const MAX_AR_STDERR_BYTES: usize = 16 * 1024;
+
 pub const BITCODE_INLINE_MAX_COMPRESSED_BYTES: usize = 512 * 1024;
 pub const BITCODE_INLINE_MAX_RAW_BYTES: usize = 16 * 1024 * 1024;
 pub const LLVM_BITCODE_MAGIC: [u8; 4] = [0x42, 0x43, 0xc0, 0xde]; // "BC\xc0\xde"
@@ -30,7 +36,7 @@ pub struct LlvmLibProbe {
     pub llvm_targets: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BitcodeCodeGenSpec {
     /// "1", "2", "3", "s", or "z"
     pub opt_level: String,
@@ -430,6 +436,7 @@ fn validate_rlib_member_name(member_name: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !member_name.is_empty()
             && !member_name.starts_with('-')
+            && !member_name.starts_with('@')
             && !member_name.contains('/')
             && !member_name.contains('\\')
             && !member_name.contains('\0')
@@ -440,21 +447,132 @@ fn validate_rlib_member_name(member_name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lists member names of an archive via `ar t <rlib_path>` (asserting exit status 0 with stderr context).
-pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
-    let output = Command::new("ar")
-        .arg("t")
-        .arg(rlib_path)
-        .output()
-        .with_context(|| format!("failed to execute ar t {}", rlib_path.display()))?;
+/// Rewinds `file` to byte 0 and verifies the 8-byte `ar` header equals `b"!<arch>\n"`,
+/// explicitly rejecting GNU thin archives (`b"!<thin>\n"`) and any other format.
+pub fn verify_standard_ar_magic(file: &mut std::fs::File) -> anyhow::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)
+        .context("archive file is truncated or missing 8-byte ar magic header")?;
+    if &magic == b"!<thin>\n" {
+        anyhow::bail!("GNU thin archives (!<thin>) are rejected for security");
+    }
     anyhow::ensure!(
-        output.status.success(),
-        "ar t {} failed (status={}): {}",
-        rlib_path.display(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        &magic == b"!<arch>\n",
+        "invalid ar archive header (expected !<arch>\\n, got {:?})",
+        String::from_utf8_lossy(&magic)
     );
-    let stdout = String::from_utf8(output.stdout)
+    Ok(())
+}
+
+fn read_capped_to_eof<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                let rem = cap.saturating_sub(kept.len());
+                if rem > 0 {
+                    kept.extend_from_slice(&scratch[..n.min(rem)]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open {label} {}", path.display()))?;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {label} {}", path.display()))?;
+    anyhow::ensure!(
+        buf.len() <= max_bytes,
+        "{label} {} exceeds max size of {max_bytes} bytes",
+        path.display()
+    );
+    Ok(buf)
+}
+
+const MAX_AR_LIST_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AR_REPACK_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// Runs `ar` with the given arguments while draining stderr concurrently (capped at
+/// `max_stderr_bytes`) and bounding stdout to `max_stdout_bytes`, killing and reaping the
+/// child process if stdout exceeds `max_stdout_bytes` or reading fails.
+fn run_ar_bounded(
+    args: &[&std::ffi::OsStr],
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = Command::new("ar")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to execute ar")?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+
+    let (stdout_res, stderr_bytes) = std::thread::scope(|s| {
+        let stderr_handle = s.spawn(|| read_capped_to_eof(stderr, max_stderr_bytes));
+        let mut out_buf = Vec::new();
+        let limit = (max_stdout_bytes as u64).saturating_add(1);
+        let read_res = stdout.take(limit).read_to_end(&mut out_buf);
+        let err_bytes = stderr_handle.join().unwrap_or_default();
+        (read_res.map(|_| out_buf), err_bytes)
+    });
+
+    let out_buf = match stdout_res {
+        Ok(buf) => buf,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("failed reading stdout from ar");
+        }
+    };
+
+    if out_buf.len() > max_stdout_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("ar stdout exceeds max size of {max_stdout_bytes} bytes");
+    }
+
+    let status = child.wait().context("failed waiting for ar")?;
+    anyhow::ensure!(
+        status.success(),
+        "ar failed (status={}): {}",
+        status,
+        String::from_utf8_lossy(&stderr_bytes).trim()
+    );
+    Ok(out_buf)
+}
+
+/// Lists member names of an archive via `ar t <rlib_path>` (asserting standard `!<arch>\n` magic
+/// and exit status 0 with stderr context).
+pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
+    let mut rlib_file = std::fs::File::open(rlib_path)
+        .with_context(|| format!("failed to open rlib {}", rlib_path.display()))?;
+    verify_standard_ar_magic(&mut rlib_file)
+        .with_context(|| format!("invalid archive magic for {}", rlib_path.display()))?;
+    drop(rlib_file);
+
+    let args = [std::ffi::OsStr::new("t"), rlib_path.as_os_str()];
+    let stdout_bytes = run_ar_bounded(&args, MAX_AR_LIST_STDOUT_BYTES, MAX_AR_STDERR_BYTES)
+        .with_context(|| format!("ar t {} failed", rlib_path.display()))?;
+    let stdout = String::from_utf8(stdout_bytes)
         .with_context(|| format!("non-UTF-8 member list from ar t {}", rlib_path.display()))?;
     Ok(stdout
         .lines()
@@ -464,28 +582,24 @@ pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// Extracts a single named member from `<rlib_path>` via `ar p <rlib_path> <member_name>`.
+/// Extracts a single named member from `<rlib_path>` via `ar p <rlib_path> <member_name>`,
+/// verifying `!<arch>\n` magic, draining stderr concurrently (capped at 16 KiB), and bounding
+/// stdout to `MAX_BITCODE_INPUT_BYTES`.
 pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Result<Vec<u8>> {
     validate_rlib_member_name(member_name)?;
-    let output = Command::new("ar")
-        .arg("p")
-        .arg(rlib_path)
-        .arg(member_name)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to execute ar p {} {member_name}",
-                rlib_path.display()
-            )
-        })?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ar p {} {member_name} failed (status={}): {}",
-        rlib_path.display(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
+    let mut rlib_file = std::fs::File::open(rlib_path)
+        .with_context(|| format!("failed to open rlib {}", rlib_path.display()))?;
+    verify_standard_ar_magic(&mut rlib_file)
+        .with_context(|| format!("invalid archive magic for {}", rlib_path.display()))?;
+    drop(rlib_file);
+
+    let args = [
+        std::ffi::OsStr::new("p"),
+        rlib_path.as_os_str(),
+        std::ffi::OsStr::new(member_name),
+    ];
+    run_ar_bounded(&args, MAX_BITCODE_INPUT_BYTES, MAX_AR_STDERR_BYTES)
+        .with_context(|| format!("ar p {} {member_name} failed", rlib_path.display()))
 }
 
 /// Replaces `.rcgu.o` members in `rlib_path` deterministically via `ar rcsD` and verifies zero
@@ -494,6 +608,12 @@ pub fn repack_rlib_with_objects(
     rlib_path: &Path,
     replacements: &HashMap<String, PathBuf>,
 ) -> anyhow::Result<()> {
+    let mut rlib_file = std::fs::File::open(rlib_path)
+        .with_context(|| format!("failed to open rlib {}", rlib_path.display()))?;
+    verify_standard_ar_magic(&mut rlib_file)
+        .with_context(|| format!("invalid archive magic for {}", rlib_path.display()))?;
+    drop(rlib_file);
+
     let parent = rlib_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -542,19 +662,14 @@ pub fn repack_rlib_with_objects(
             staged_paths.push(dst);
         }
 
-        let output = Command::new("ar")
-            .arg("rcsD")
-            .arg(&tmp_rlib_path)
-            .args(&staged_paths)
-            .output()
-            .with_context(|| format!("failed to execute ar rcsD {}", tmp_rlib_path.display()))?;
-        anyhow::ensure!(
-            output.status.success(),
-            "ar rcsD {} failed (status={}): {}",
-            tmp_rlib_path.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let mut ar_args: Vec<&std::ffi::OsStr> = Vec::with_capacity(2 + staged_paths.len());
+        ar_args.push(std::ffi::OsStr::new("rcsD"));
+        ar_args.push(tmp_rlib_path.as_os_str());
+        for p in &staged_paths {
+            ar_args.push(p.as_os_str());
+        }
+        run_ar_bounded(&ar_args, MAX_AR_REPACK_STDOUT_BYTES, MAX_AR_STDERR_BYTES)
+            .with_context(|| format!("ar rcsD {} failed", tmp_rlib_path.display()))?;
     }
 
     // Unconditional bitcode-leak check, even when `replacements` is empty.
@@ -1293,6 +1408,114 @@ pub fn compile_bc_to_obj(
     linux_impl::compile_bc_to_obj(llvm_lib_path, bc_bytes, spec)
 }
 
+/// Compiles raw LLVM bitcode bytes into an ELF relocatable object (`.o`) respecting `sandbox_mode`:
+/// - `WorkerSandboxMode::None`: runs `compile_bc_to_obj` in `spawn_blocking` bounded by `timeout`.
+/// - `WorkerSandboxMode::LinuxNs`: executes `many-rusts __internal-bitcode-compile` inside a fresh
+///   `bwrap --unshare-all` sandbox via `helper_exe` (failing closed if `helper_exe` is `None`).
+pub async fn compile_bc_to_obj_in_sandbox(
+    sandbox_mode: &crate::worker::bwrap::WorkerSandboxMode,
+    llvm_lib_path: PathBuf,
+    bc_bytes: Vec<u8>,
+    spec: BitcodeCodeGenSpec,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Vec<u8>> {
+    match sandbox_mode {
+        crate::worker::bwrap::WorkerSandboxMode::None => {
+            let task = tokio::task::spawn_blocking(move || {
+                compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+            });
+            match tokio::time::timeout(timeout, task).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(join_err)) => {
+                    Err(anyhow::anyhow!("compile_bc_to_obj task failed: {join_err}"))
+                }
+                Err(_elapsed) => anyhow::bail!("compile_bc_to_obj timed out after {timeout:?}"),
+            }
+        }
+        crate::worker::bwrap::WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes,
+            helper_exe,
+        } => {
+            let helper = helper_exe.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("linux-ns bitcode compile requires helper_exe (fail-closed)")
+            })?;
+            crate::worker::bwrap::run_bwrap_bitcode_compile(
+                bwrap_bin,
+                helper,
+                &llvm_lib_path,
+                &bc_bytes,
+                &spec,
+                *max_job_fsize_bytes,
+                timeout,
+            )
+            .await
+        }
+    }
+}
+
+/// Synchronous internal helper entrypoint invoked inside `bwrap` via
+/// `many-rusts __internal-bitcode-compile --llvm-lib <path> --input <path> --spec <path> --output <path>`.
+pub fn run_internal_bitcode_compile_cli(args: &[String]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let mut llvm_lib: Option<PathBuf> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut spec_path: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        let slot = match flag {
+            "--llvm-lib" => &mut llvm_lib,
+            "--input" => &mut input,
+            "--spec" => &mut spec_path,
+            "--output" => &mut output,
+            other => anyhow::bail!("unknown or unexpected argument {other:?}"),
+        };
+        if slot.is_some() {
+            anyhow::bail!("duplicate flag {flag}");
+        }
+        idx += 1;
+        let val = args
+            .get(idx)
+            .ok_or_else(|| anyhow::anyhow!("missing value for {flag}"))?;
+        anyhow::ensure!(!val.is_empty(), "empty value for {flag}");
+        *slot = Some(PathBuf::from(val));
+        idx += 1;
+    }
+
+    let llvm_lib = llvm_lib.ok_or_else(|| anyhow::anyhow!("missing required flag --llvm-lib"))?;
+    let input = input.ok_or_else(|| anyhow::anyhow!("missing required flag --input"))?;
+    let spec_path = spec_path.ok_or_else(|| anyhow::anyhow!("missing required flag --spec"))?;
+    let output = output.ok_or_else(|| anyhow::anyhow!("missing required flag --output"))?;
+
+    let bc_bytes = read_file_bounded(&input, MAX_BITCODE_INPUT_BYTES, "bitcode input")?;
+    let spec_bytes = read_file_bounded(&spec_path, MAX_BITCODE_SPEC_BYTES, "bitcode spec")?;
+    let spec: BitcodeCodeGenSpec = serde_json::from_slice(&spec_bytes)
+        .with_context(|| format!("failed to parse BitcodeCodeGenSpec JSON {}", spec_path.display()))?;
+
+    let obj_bytes = compile_bc_to_obj(&llvm_lib, &bc_bytes, &spec)?;
+
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create temp object in {}", parent.display()))?;
+    tmp.write_all(&obj_bytes)
+        .with_context(|| format!("failed to write object output to {}", tmp.path().display()))?;
+    tmp.persist(&output).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to persist compiled object {}: {}",
+            output.display(),
+            e.error
+        )
+    })?;
+    Ok(())
+}
+
 /// Synchronously initializes Linux `inotify` on `dir`, performs the initial `read_dir` scan,
 /// and spawns a blocking poll task emitting deduplicated `*.rcgu.bc` `PathBuf`s to `tx`.
 /// On non-Linux targets returns a no-op `JoinHandle`.
@@ -1887,12 +2110,14 @@ fn main() {
             .unwrap();
         assert!(ar_out.status.success());
 
+        assert!(validate_rlib_member_name("@evil.rsp").is_err());
+        assert!(extract_rlib_member(&rlib_path, "@evil.rsp").is_err());
         assert!(extract_rlib_member(&rlib_path, "-x").is_err());
         assert!(extract_rlib_member(&rlib_path, "../x").is_err());
         assert!(extract_rlib_member(&rlib_path, "a/b").is_err());
         assert!(extract_rlib_member(&rlib_path, "").is_err());
 
-        for bad_key in ["-x", "../x", "a/b", "missing.rcgu.o"] {
+        for bad_key in ["-x", "@evil.rsp", "../x", "a/b", "missing.rcgu.o"] {
             let mut bad_map = HashMap::new();
             bad_map.insert(bad_key.to_string(), clean_o.clone());
             assert!(
@@ -2005,6 +2230,203 @@ fn main() {
                 BitcodeCodeGenSpec::try_from_proto(&bad).is_err(),
                 "expected error for code_model={bad_cm}"
             );
+        }
+    }
+
+    #[test]
+    fn internal_bitcode_compile_cli_and_thin_archive_rejection() {
+        let dir = TempDir::new().unwrap();
+        let bc_path = dir.path().join("in.bc");
+        let spec_path = dir.path().join("spec.json");
+        let out_path = dir.path().join("out.o");
+        let dummy_llvm = dir.path().join("libLLVM.so");
+        std::fs::write(&dummy_llvm, b"\x7fELFdummy").unwrap();
+        std::fs::write(&bc_path, b"BC\xc0\xde_dummy").unwrap();
+        std::fs::write(
+            &spec_path,
+            serde_json::to_vec(&BitcodeCodeGenSpec::default()).unwrap(),
+        )
+        .unwrap();
+
+        let s = |p: &Path| p.to_string_lossy().to_string();
+
+        // Missing flags
+        assert!(run_internal_bitcode_compile_cli(&[]).is_err());
+        assert!(
+            run_internal_bitcode_compile_cli(&[
+                "--llvm-lib".into(),
+                s(&dummy_llvm),
+                "--input".into(),
+                s(&bc_path),
+                "--spec".into(),
+                s(&spec_path),
+            ])
+            .is_err()
+        );
+        // Missing value
+        assert!(
+            run_internal_bitcode_compile_cli(&[
+                "--llvm-lib".into(),
+                s(&dummy_llvm),
+                "--input".into(),
+                s(&bc_path),
+                "--spec".into(),
+                s(&spec_path),
+                "--output".into(),
+            ])
+            .is_err()
+        );
+        // Unknown flag
+        assert!(
+            run_internal_bitcode_compile_cli(&[
+                "--bogus".into(),
+                "1".into(),
+                "--llvm-lib".into(),
+                s(&dummy_llvm),
+                "--input".into(),
+                s(&bc_path),
+                "--spec".into(),
+                s(&spec_path),
+                "--output".into(),
+                s(&out_path),
+            ])
+            .is_err()
+        );
+        // Duplicate flag
+        assert!(
+            run_internal_bitcode_compile_cli(&[
+                "--llvm-lib".into(),
+                s(&dummy_llvm),
+                "--llvm-lib".into(),
+                s(&dummy_llvm),
+                "--input".into(),
+                s(&bc_path),
+                "--spec".into(),
+                s(&spec_path),
+                "--output".into(),
+                s(&out_path),
+            ])
+            .is_err()
+        );
+
+        // Oversized spec rejected before compilation
+        let big_spec = dir.path().join("big_spec.json");
+        std::fs::write(&big_spec, vec![b' '; MAX_BITCODE_SPEC_BYTES + 1]).unwrap();
+        let spec_err = run_internal_bitcode_compile_cli(&[
+            "--llvm-lib".into(),
+            s(&dummy_llvm),
+            "--input".into(),
+            s(&bc_path),
+            "--spec".into(),
+            s(&big_spec),
+            "--output".into(),
+            s(&out_path),
+        ])
+        .unwrap_err();
+        assert!(
+            spec_err.to_string().contains("exceeds max size"),
+            "{spec_err:#}"
+        );
+
+        // Oversized input rejected (sparse file avoids disk usage)
+        let big_bc = dir.path().join("big.bc");
+        let f = std::fs::File::create(&big_bc).unwrap();
+        f.set_len((MAX_BITCODE_INPUT_BYTES + 1) as u64).unwrap();
+        drop(f);
+        let input_err = run_internal_bitcode_compile_cli(&[
+            "--llvm-lib".into(),
+            s(&dummy_llvm),
+            "--input".into(),
+            s(&big_bc),
+            "--spec".into(),
+            s(&spec_path),
+            "--output".into(),
+            s(&out_path),
+        ])
+        .unwrap_err();
+        assert!(
+            input_err.to_string().contains("exceeds max size"),
+            "{input_err:#}"
+        );
+        let _ = std::fs::remove_file(&big_bc);
+
+        // GNU thin archive (!<thin>\n) rejected by verify_standard_ar_magic, list, extract, repack
+        let thin_rlib = dir.path().join("libthin.rlib");
+        std::fs::write(&thin_rlib, b"!<thin>\nfoo.rcgu.o/  0 0 0 644 4 `\n/etc\n").unwrap();
+        let mut thin_file = std::fs::File::open(&thin_rlib).unwrap();
+        let magic_err = verify_standard_ar_magic(&mut thin_file).unwrap_err();
+        assert!(
+            magic_err.to_string().contains("thin"),
+            "expected thin archive error, got {magic_err:#}"
+        );
+        assert!(list_rlib_members(&thin_rlib).is_err());
+        assert!(extract_rlib_member(&thin_rlib, "foo.rcgu.o").is_err());
+        assert!(repack_rlib_with_objects(&thin_rlib, &HashMap::new()).is_err());
+
+        #[cfg(target_os = "linux")]
+        {
+            let sysroot = host_rustc_sysroot();
+            let probe = probe_llvm_lib_for_toolchain(&sysroot)
+                .expect("host rustc sysroot must contain usable libLLVM.so");
+            let lib_rs = dir.path().join("cli_lib.rs");
+            std::fs::write(
+                &lib_rs,
+                "#[inline(never)]\npub fn answer(x: i32) -> i32 { x.wrapping_add(42) }\n",
+            )
+            .unwrap();
+            let emit_dir = dir.path().join("emit");
+            std::fs::create_dir_all(&emit_dir).unwrap();
+            let rustc_out = Command::new("rustc")
+                .arg("--crate-name")
+                .arg("cli_lib")
+                .arg("--crate-type")
+                .arg("rlib")
+                .args([
+                    "-C",
+                    "opt-level=2",
+                    "-C",
+                    "codegen-units=1",
+                    "--emit=llvm-bc",
+                    "-C",
+                    "linker-plugin-lto",
+                    "-C",
+                    "no-prepopulate-passes",
+                    "-C",
+                    "lto=no",
+                    "-C",
+                    "embed-bitcode=yes",
+                ])
+                .arg("--out-dir")
+                .arg(&emit_dir)
+                .arg(&lib_rs)
+                .output()
+                .unwrap();
+            assert!(
+                rustc_out.status.success(),
+                "rustc failed: {}",
+                String::from_utf8_lossy(&rustc_out.stderr)
+            );
+            let real_bc = std::fs::read_dir(&emit_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bc"))
+                .expect("expected .bc file from rustc");
+            let real_out = dir.path().join("real_compiled.o");
+
+            run_internal_bitcode_compile_cli(&[
+                "--llvm-lib".into(),
+                s(&probe.llvm_lib_path),
+                "--input".into(),
+                s(&real_bc),
+                "--spec".into(),
+                s(&spec_path),
+                "--output".into(),
+                s(&real_out),
+            ])
+            .expect("run_internal_bitcode_compile_cli must succeed on real .bc");
+            let obj_bytes = std::fs::read(&real_out).unwrap();
+            assert!(crate::elf::is_elf_bytes(&obj_bytes));
         }
     }
 }

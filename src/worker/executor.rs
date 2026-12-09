@@ -637,14 +637,6 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-struct UnlinkOnDrop(PathBuf);
-
-impl Drop for UnlinkOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 async fn kill_child_pg_and_wait(
     pid: Option<u32>,
     child: &mut tokio::process::Child,
@@ -678,12 +670,68 @@ async fn send_bitcode_swap_response(
     Ok(())
 }
 
-fn build_bitcode_lld_swap_replacements(
+fn resolve_emit_or_tmp_root_and_rel<'a>(
+    emit_dir: &'a Path,
+    tmp_dir: &'a Path,
+    raw_path: &Path,
+) -> Option<(&'a Path, PathBuf)> {
+    if let Some(rel) =
+        safe_fs::resolve_rel_under_root(emit_dir, "/__many_rusts__/emit", raw_path)
+    {
+        return Some((emit_dir, rel));
+    }
+    if let Some(rel) = safe_fs::resolve_rel_under_root(tmp_dir, "/__many_rusts__/tmp", raw_path) {
+        return Some((tmp_dir, rel));
+    }
+    None
+}
+
+enum ConfinedBitcodeRead {
+    Ok(Vec<u8>),
+    Vanished,
+    SecurityOrFatal(anyhow::Error),
+}
+
+fn read_confined_bitcode_file(emit_dir: &Path, bc_path: &Path) -> ConfinedBitcodeRead {
+    let Some(rel_path) = safe_fs::resolve_rel_under_root(emit_dir, "/__many_rusts__/emit", bc_path)
+    else {
+        return ConfinedBitcodeRead::SecurityOrFatal(anyhow::anyhow!(
+            "bitcode path {} escapes emit_dir {}",
+            bc_path.display(),
+            emit_dir.display()
+        ));
+    };
+    match safe_fs::open_confined_regular_file(emit_dir, &rel_path) {
+        Ok(mut file) => match safe_fs::read_opened_file_bounded(
+            &mut file,
+            crate::worker::bitcode::MAX_BITCODE_INPUT_BYTES,
+        ) {
+            Ok(bytes) => ConfinedBitcodeRead::Ok(bytes),
+            Err(e) => ConfinedBitcodeRead::SecurityOrFatal(
+                anyhow::Error::new(e)
+                    .context(format!("failed bounded read of {}", bc_path.display())),
+            ),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfinedBitcodeRead::Vanished,
+        Err(e) => ConfinedBitcodeRead::SecurityOrFatal(
+            anyhow::Error::new(e)
+                .context(format!("rejected unsafe bitcode file {}", bc_path.display())),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_bitcode_lld_swap_replacements(
     bitcode_objects: Vec<String>,
     compiled_objs: &HashMap<String, PathBuf>,
+    emit_dir: &Path,
+    tmp_dir: &Path,
     bc_obj_dir: &Path,
     llvm_lib_path: &Path,
     codegen_spec: &crate::worker::bitcode::BitcodeCodeGenSpec,
+    is_linux_ns: bool,
+    sandbox_mode: &WorkerSandboxMode,
+    timeout: Duration,
 ) -> anyhow::Result<HashMap<String, String>> {
     let mut replacements = HashMap::with_capacity(bitcode_objects.len());
     let mut shim_idx = 0usize;
@@ -691,28 +739,76 @@ fn build_bitcode_lld_swap_replacements(
         if replacements.contains_key(&obj_path_str) {
             continue;
         }
-        let file_name = Path::new(&obj_path_str)
+        let (root, rel) =
+            resolve_emit_or_tmp_root_and_rel(emit_dir, tmp_dir, Path::new(&obj_path_str))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "bitcode swap object path escapes emit/tmp roots: {obj_path_str}"
+                    )
+                })?;
+        let file_name = rel
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow::anyhow!("invalid bitcode object path {obj_path_str}"))?;
         if let Some(elf_path) = match_rlib_member_to_cgu(file_name, compiled_objs) {
-            replacements.insert(obj_path_str, elf_path.to_string_lossy().into_owned());
+            let replacement = if is_linux_ns {
+                let elf_file_name = elf_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "compiled CGU object path has invalid file name: {}",
+                            elf_path.display()
+                        )
+                    })?;
+                format!("{CANONICAL_PREFIX}/bc_objs/{elf_file_name}")
+            } else {
+                elf_path.to_string_lossy().into_owned()
+            };
+            replacements.insert(obj_path_str, replacement);
         } else {
-            let bc_bytes = std::fs::read(&obj_path_str)
-                .with_context(|| format!("failed reading bitcode object {obj_path_str}"))?;
+            let root_c = root.to_path_buf();
+            let rel_c = rel.clone();
+            let obj_path_err = obj_path_str.clone();
+            let bc_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                let mut file = safe_fs::open_confined_regular_file(&root_c, &rel_c)
+                    .with_context(|| format!("failed reading bitcode object {obj_path_err}"))?;
+                safe_fs::read_opened_file_bounded(
+                    &mut file,
+                    crate::worker::bitcode::MAX_BITCODE_INPUT_BYTES,
+                )
+                .with_context(|| format!("failed reading bitcode object {obj_path_err}"))
+            })
+            .await
+            .context("bitcode swap object read task failed")??;
             anyhow::ensure!(
                 crate::worker::bitcode::is_llvm_bitcode_bytes(&bc_bytes),
                 "bitcode swap object {obj_path_str} is not valid LLVM bitcode"
             );
-            let obj_bytes = crate::worker::bitcode::compile_bc_to_obj(
-                llvm_lib_path,
-                &bc_bytes,
-                codegen_spec,
-            )?;
-            let out_path = bc_obj_dir.join(format!("shim-{shim_idx}.o"));
+            let obj_bytes = crate::worker::bitcode::compile_bc_to_obj_in_sandbox(
+                sandbox_mode,
+                llvm_lib_path.to_path_buf(),
+                bc_bytes,
+                codegen_spec.clone(),
+                timeout,
+            )
+            .await?;
+            let shim_file_name = format!("shim-{shim_idx}.o");
             shim_idx += 1;
-            atomic_write_file(bc_obj_dir, &out_path, &obj_bytes)?;
-            replacements.insert(obj_path_str, out_path.to_string_lossy().into_owned());
+            let out_path = bc_obj_dir.join(&shim_file_name);
+            let bc_obj_dir_c = bc_obj_dir.to_path_buf();
+            let out_path_c = out_path.clone();
+            tokio::task::spawn_blocking(move || {
+                atomic_write_file(&bc_obj_dir_c, &out_path_c, &obj_bytes)
+            })
+            .await
+            .context("bitcode swap shim write task failed")??;
+            let replacement = if is_linux_ns {
+                format!("{CANONICAL_PREFIX}/bc_objs/{shim_file_name}")
+            } else {
+                out_path.to_string_lossy().into_owned()
+            };
+            replacements.insert(obj_path_str, replacement);
         }
     }
     Ok(replacements)
@@ -861,6 +957,9 @@ impl Drop for WatcherStopGuard {
 struct BitcodeDriverState {
     bc_cfg: BitcodeShardExecutionConfig,
     bc_obj_dir: PathBuf,
+    emit_dir: PathBuf,
+    sandbox_mode: WorkerSandboxMode,
+    timeout: Duration,
     watcher_stop: Arc<AtomicBool>,
     _watcher_stop_guard: WatcherStopGuard,
     watcher_handle: Option<tokio::task::JoinHandle<()>>,
@@ -883,45 +982,74 @@ fn atomic_write_file(dir: &Path, dest: &Path, bytes: &[u8]) -> anyhow::Result<()
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_local_compile(
     bg_tasks: &mut tokio::task::JoinSet<CguBgOutcome>,
     cgu_id: String,
     bc_path: PathBuf,
+    emit_dir: PathBuf,
     llvm_lib_path: PathBuf,
     codegen_spec: crate::worker::bitcode::BitcodeCodeGenSpec,
     bc_obj_dir: PathBuf,
+    sandbox_mode: WorkerSandboxMode,
+    timeout: Duration,
 ) {
     bg_tasks.spawn(async move {
-        let cgu_id_c = cgu_id.clone();
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<PathBuf>> {
-            let bc_bytes = match std::fs::read(&bc_path) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => {
-                    return Err(anyhow::Error::new(e)
-                        .context(format!("failed reading {}", bc_path.display())));
-                }
-            };
-            let obj_bytes = crate::worker::bitcode::compile_bc_to_obj(
-                &llvm_lib_path,
-                &bc_bytes,
-                &codegen_spec,
-            )?;
-            let obj_path = bc_obj_dir.join(format!("{cgu_id_c}.o"));
-            atomic_write_file(&bc_obj_dir, &obj_path, &obj_bytes)?;
-            Ok(Some(obj_path))
+        let read_res = tokio::task::spawn_blocking(move || {
+            read_confined_bitcode_file(&emit_dir, &bc_path)
         })
         .await;
-        match res {
-            Ok(Ok(Some(obj_path))) => CguBgOutcome::LocalCompiled { cgu_id, obj_path },
-            Ok(Ok(None)) => CguBgOutcome::Vanished(cgu_id),
+        let bc_bytes = match read_res {
+            Ok(ConfinedBitcodeRead::Ok(b)) => b,
+            Ok(ConfinedBitcodeRead::Vanished) => return CguBgOutcome::Vanished(cgu_id),
+            Ok(ConfinedBitcodeRead::SecurityOrFatal(e)) => {
+                return CguBgOutcome::LocalFailed {
+                    cgu_id,
+                    err: format!("{e:#}"),
+                };
+            }
+            Err(e) => {
+                return CguBgOutcome::LocalFailed {
+                    cgu_id,
+                    err: format!("local compile read task join error: {e}"),
+                };
+            }
+        };
+
+        let obj_bytes = match crate::worker::bitcode::compile_bc_to_obj_in_sandbox(
+            &sandbox_mode,
+            llvm_lib_path,
+            bc_bytes,
+            codegen_spec,
+            timeout,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return CguBgOutcome::LocalFailed {
+                    cgu_id,
+                    err: format!("{e:#}"),
+                };
+            }
+        };
+
+        let cgu_id_c = cgu_id.clone();
+        let write_res = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+            let obj_path = bc_obj_dir.join(format!("{cgu_id_c}.o"));
+            atomic_write_file(&bc_obj_dir, &obj_path, &obj_bytes)?;
+            Ok(obj_path)
+        })
+        .await;
+        match write_res {
+            Ok(Ok(obj_path)) => CguBgOutcome::LocalCompiled { cgu_id, obj_path },
             Ok(Err(e)) => CguBgOutcome::LocalFailed {
                 cgu_id,
                 err: format!("{e:#}"),
             },
             Err(e) => CguBgOutcome::LocalFailed {
                 cgu_id,
-                err: format!("local compile task join error: {e}"),
+                err: format!("local compile write task join error: {e}"),
             },
         }
     });
@@ -932,40 +1060,57 @@ fn spawn_emit_cgu(
     parent_job_id: String,
     cgu_id: String,
     bc_path: PathBuf,
+    emit_dir: PathBuf,
     emit_tx: tokio::sync::mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>,
     cas_uploader: Arc<dyn OutputUploader>,
 ) {
+    enum EmitPrepOutcome {
+        Ready(String, u64, Vec<u8>, Option<Vec<u8>>),
+        Vanished,
+        SecurityOrFatal(anyhow::Error),
+        EmitFailed(anyhow::Error),
+    }
+
     bg_tasks.spawn(async move {
         let bc_path_c = bc_path.clone();
-        let prep_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<_>> {
-            let raw = match std::fs::read(&bc_path_c) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => {
-                    return Err(anyhow::Error::new(e)
-                        .context(format!("failed reading {}", bc_path_c.display())));
+        let prep_res = tokio::task::spawn_blocking(move || -> EmitPrepOutcome {
+            let raw = match read_confined_bitcode_file(&emit_dir, &bc_path_c) {
+                ConfinedBitcodeRead::Ok(b) => b,
+                ConfinedBitcodeRead::Vanished => return EmitPrepOutcome::Vanished,
+                ConfinedBitcodeRead::SecurityOrFatal(e) => {
+                    return EmitPrepOutcome::SecurityOrFatal(e);
                 }
             };
-            anyhow::ensure!(
-                crate::worker::bitcode::is_llvm_bitcode_bytes(&raw),
-                "emitted file {} is not valid LLVM bitcode",
-                bc_path_c.display()
-            );
+            if !crate::worker::bitcode::is_llvm_bitcode_bytes(&raw) {
+                return EmitPrepOutcome::EmitFailed(anyhow::anyhow!(
+                    "emitted file {} is not valid LLVM bitcode",
+                    bc_path_c.display()
+                ));
+            }
             let bc_raw_size = raw.len() as u64;
             let bc_digest = blake3::hash(&raw).to_hex().to_string();
-            let maybe_inline = crate::worker::bitcode::compress_bitcode_inline(&raw)?;
+            let maybe_inline = match crate::worker::bitcode::compress_bitcode_inline(&raw) {
+                Ok(v) => v,
+                Err(e) => return EmitPrepOutcome::EmitFailed(e),
+            };
             let (bc_zstd_inline, upload_raw) = match maybe_inline {
                 Some(zstd) => (zstd, None),
                 None => (Vec::new(), Some(raw)),
             };
-            Ok(Some((bc_digest, bc_raw_size, bc_zstd_inline, upload_raw)))
+            EmitPrepOutcome::Ready(bc_digest, bc_raw_size, bc_zstd_inline, upload_raw)
         })
         .await;
 
         let (bc_digest, bc_raw_size, bc_zstd_inline, upload_raw) = match prep_res {
-            Ok(Ok(Some(v))) => v,
-            Ok(Ok(None)) => return CguBgOutcome::Vanished(cgu_id),
-            Ok(Err(err)) => {
+            Ok(EmitPrepOutcome::Ready(d, sz, z, u)) => (d, sz, z, u),
+            Ok(EmitPrepOutcome::Vanished) => return CguBgOutcome::Vanished(cgu_id),
+            Ok(EmitPrepOutcome::SecurityOrFatal(err)) => {
+                return CguBgOutcome::LocalFailed {
+                    cgu_id,
+                    err: format!("{err:#}"),
+                };
+            }
+            Ok(EmitPrepOutcome::EmitFailed(err)) => {
                 tracing::debug!(%cgu_id, error = %err, "failed preparing bitcode CGU emit");
                 return CguBgOutcome::EmitFailed(cgu_id);
             }
@@ -1108,9 +1253,12 @@ fn handle_bc_path(
             &mut drv.bg_tasks,
             cgu_id,
             bc_path,
+            drv.emit_dir.clone(),
             drv.bc_cfg.llvm_lib_path.clone(),
             drv.bc_cfg.codegen_spec.clone(),
             drv.bc_obj_dir.clone(),
+            drv.sandbox_mode.clone(),
+            drv.timeout,
         );
     } else {
         drv.pending_remote.insert(cgu_id.clone());
@@ -1119,6 +1267,7 @@ fn handle_bc_path(
             drv.bc_cfg.parent_job_id.clone(),
             cgu_id,
             bc_path,
+            drv.emit_dir.clone(),
             drv.bc_cfg.emit_tx.clone(),
             Arc::clone(cas_uploader),
         );
@@ -1132,9 +1281,12 @@ fn drain_pending_remote_locally(drv: &mut BitcodeDriverState) {
                 &mut drv.bg_tasks,
                 cgu_id,
                 bc_path,
+                drv.emit_dir.clone(),
                 drv.bc_cfg.llvm_lib_path.clone(),
                 drv.bc_cfg.codegen_spec.clone(),
                 drv.bc_obj_dir.clone(),
+                drv.sandbox_mode.clone(),
+                drv.timeout,
             );
         }
     }
@@ -1154,9 +1306,12 @@ fn handle_bitcode_cgu_result(
                 &mut drv.bg_tasks,
                 res.cgu_id,
                 bc_path,
+                drv.emit_dir.clone(),
                 drv.bc_cfg.llvm_lib_path.clone(),
                 drv.bc_cfg.codegen_spec.clone(),
                 drv.bc_obj_dir.clone(),
+                drv.sandbox_mode.clone(),
+                drv.timeout,
             );
         }
     } else {
@@ -1189,9 +1344,12 @@ fn handle_cgu_bg_outcome(
                     &mut drv.bg_tasks,
                     cgu_id,
                     bc_path,
+                    drv.emit_dir.clone(),
                     drv.bc_cfg.llvm_lib_path.clone(),
                     drv.bc_cfg.codegen_spec.clone(),
                     drv.bc_obj_dir.clone(),
+                    drv.sandbox_mode.clone(),
+                    drv.timeout,
                 );
             }
             Ok(())
@@ -1207,9 +1365,12 @@ fn handle_cgu_bg_outcome(
                     &mut drv.bg_tasks,
                     cgu_id,
                     bc_path,
+                    drv.emit_dir.clone(),
                     drv.bc_cfg.llvm_lib_path.clone(),
                     drv.bc_cfg.codegen_spec.clone(),
                     drv.bc_obj_dir.clone(),
+                    drv.sandbox_mode.clone(),
+                    drv.timeout,
                 );
             }
             Ok(())
@@ -1225,27 +1386,75 @@ fn handle_cgu_bg_outcome(
     }
 }
 
-fn reconcile_and_repack_bitcode_rlibs(
+async fn reconcile_and_repack_bitcode_rlibs(
     emit_dir: &Path,
     bc_obj_dir: &Path,
     llvm_lib_path: &Path,
     codegen_spec: &crate::worker::bitcode::BitcodeCodeGenSpec,
     compiled_objs: &HashMap<String, PathBuf>,
+    sandbox_mode: &WorkerSandboxMode,
+    timeout: Duration,
 ) -> anyhow::Result<()> {
-    let mut rlib_paths: Vec<PathBuf> = Vec::new();
-    for entry in WalkDir::new(emit_dir).follow_links(false) {
-        let entry = entry.context("failed walking emit_dir for .rlib repack")?;
-        if entry.file_type().is_file()
-            && entry.path().extension().and_then(|e| e.to_str()) == Some("rlib")
-        {
-            rlib_paths.push(entry.path().to_path_buf());
-        }
-    }
-    rlib_paths.sort();
+    let emit_dir_c = emit_dir.to_path_buf();
+    let rlib_entries: Vec<(PathBuf, Vec<String>)> =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(PathBuf, Vec<String>)>> {
+            let mut rlib_rels: Vec<PathBuf> = Vec::new();
+            for entry in WalkDir::new(&emit_dir_c).follow_links(false) {
+                let entry = entry.context("failed walking emit_dir for .rlib repack")?;
+                let ft = entry.file_type();
+                if !ft.is_dir() && !ft.is_file() {
+                    anyhow::bail!(
+                        "non-regular entry rejected in emit_dir during .rlib repack: {}",
+                        entry.path().display()
+                    );
+                }
+                if ft.is_file()
+                    && entry.path().extension().and_then(|e| e.to_str()) == Some("rlib")
+                {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(&emit_dir_c)
+                        .with_context(|| {
+                            format!(
+                                "rlib {} not under emit_dir {}",
+                                entry.path().display(),
+                                emit_dir_c.display()
+                            )
+                        })?
+                        .to_path_buf();
+                    rlib_rels.push(rel);
+                }
+            }
+            rlib_rels.sort();
+
+            let mut out = Vec::with_capacity(rlib_rels.len());
+            for rel in rlib_rels {
+                let mut file = safe_fs::open_confined_regular_file(&emit_dir_c, &rel)
+                    .with_context(|| format!("failed opening confined rlib {}", rel.display()))?;
+                let len = file
+                    .metadata()
+                    .with_context(|| format!("failed stating rlib {}", rel.display()))?
+                    .len();
+                anyhow::ensure!(
+                    len <= crate::worker::bitcode::MAX_BITCODE_INPUT_BYTES as u64,
+                    "rlib {} ({len} bytes) exceeds max size of {} bytes",
+                    rel.display(),
+                    crate::worker::bitcode::MAX_BITCODE_INPUT_BYTES
+                );
+                crate::worker::bitcode::verify_standard_ar_magic(&mut file)
+                    .with_context(|| format!("invalid archive magic for {}", rel.display()))?;
+                drop(file);
+                let rlib_path = emit_dir_c.join(&rel);
+                let members = crate::worker::bitcode::list_rlib_members(&rlib_path)?;
+                out.push((rlib_path, members));
+            }
+            Ok(out)
+        })
+        .await
+        .context("rlib scan/list task failed")??;
 
     let mut reconciled_idx = 0usize;
-    for rlib_path in rlib_paths {
-        let members = crate::worker::bitcode::list_rlib_members(&rlib_path)?;
+    for (rlib_path, members) in rlib_entries {
         let mut replacements: HashMap<String, PathBuf> = HashMap::new();
         for member in members {
             if !member.ends_with(".rcgu.o") {
@@ -1254,22 +1463,41 @@ fn reconcile_and_repack_bitcode_rlibs(
             if let Some(obj_path) = match_rlib_member_to_cgu(&member, compiled_objs) {
                 replacements.insert(member, obj_path.clone());
             } else {
-                let member_bytes =
-                    crate::worker::bitcode::extract_rlib_member(&rlib_path, &member)?;
+                let rlib_c = rlib_path.clone();
+                let member_c = member.clone();
+                let member_bytes = tokio::task::spawn_blocking(move || {
+                    crate::worker::bitcode::extract_rlib_member(&rlib_c, &member_c)
+                })
+                .await
+                .context("rlib member extract task failed")??;
                 if crate::worker::bitcode::is_llvm_bitcode_bytes(&member_bytes) {
-                    let obj_bytes = crate::worker::bitcode::compile_bc_to_obj(
-                        llvm_lib_path,
-                        &member_bytes,
-                        codegen_spec,
-                    )?;
+                    let obj_bytes = crate::worker::bitcode::compile_bc_to_obj_in_sandbox(
+                        sandbox_mode,
+                        llvm_lib_path.to_path_buf(),
+                        member_bytes,
+                        codegen_spec.clone(),
+                        timeout,
+                    )
+                    .await?;
                     let obj_path = bc_obj_dir.join(format!("reconciled-{reconciled_idx}.o"));
                     reconciled_idx += 1;
-                    atomic_write_file(bc_obj_dir, &obj_path, &obj_bytes)?;
+                    let bc_obj_dir_c = bc_obj_dir.to_path_buf();
+                    let obj_path_c = obj_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        atomic_write_file(&bc_obj_dir_c, &obj_path_c, &obj_bytes)
+                    })
+                    .await
+                    .context("reconciled object write task failed")??;
                     replacements.insert(member, obj_path);
                 }
             }
         }
-        crate::worker::bitcode::repack_rlib_with_objects(&rlib_path, &replacements)?;
+        let rlib_c = rlib_path;
+        tokio::task::spawn_blocking(move || {
+            crate::worker::bitcode::repack_rlib_with_objects(&rlib_c, &replacements)
+        })
+        .await
+        .context("rlib repack task failed")??;
     }
     Ok(())
 }
@@ -1354,12 +1582,17 @@ impl Executor for LocalProcessExecutor {
             return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
         }
 
-        let (bwrap_cfg, is_linux_ns) = match &self.sandbox_mode {
-            WorkerSandboxMode::None => (None, false),
+        let (bwrap_cfg, is_linux_ns, has_bitcode_helper) = match &self.sandbox_mode {
+            WorkerSandboxMode::None => (None, false, false),
             WorkerSandboxMode::LinuxNs {
                 bwrap_bin,
                 max_job_fsize_bytes,
-            } => (Some((bwrap_bin.as_path(), *max_job_fsize_bytes)), true),
+                helper_exe,
+            } => (
+                Some((bwrap_bin.as_path(), *max_job_fsize_bytes)),
+                true,
+                helper_exe.is_some(),
+            ),
         };
 
         let is_bitcode_shard = ctx.bitcode_shard.is_some();
@@ -1368,9 +1601,15 @@ impl Executor for LocalProcessExecutor {
                 "bitcode_shard and shard_execution cannot both be set".to_string(),
             );
         }
-        if is_linux_ns && (is_bitcode_shard || ctx.shard_execution.is_some()) {
+        if is_linux_ns && ctx.shard_execution.is_some() {
             return ExecutionOutcome::ExecutionError(
                 "sharding is disabled in linux-ns sandbox mode".to_string(),
+            );
+        }
+        if is_linux_ns && is_bitcode_shard && !has_bitcode_helper {
+            return ExecutionOutcome::ExecutionError(
+                "bitcode sharding in linux-ns sandbox mode requires a valid helper executable"
+                    .to_string(),
             );
         }
         let bc_cfg_opt = ctx.bitcode_shard.take();
@@ -1539,13 +1778,30 @@ impl Executor for LocalProcessExecutor {
             final_args
         };
 
+        let bc_obj_dir_opt = if is_bitcode_shard {
+            let dir = ctx.sandbox.job_dir.join("bc_objs");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "failed creating bitcode obj dir {}: {e}",
+                    dir.display()
+                ));
+            }
+            Some(dir)
+        } else {
+            None
+        };
+
         let (bc_lld_sock_path, bc_lld_err_path, _bc_lld_sock_guard, mut bc_lld_listener) =
             if is_bitcode_shard && ctx.link_mode == LinkMode::ClientVirtualSysroot {
-                let sock_path = std::env::temp_dir().join(format!(
-                    "mr-bc-lld-{}.sock",
-                    &uuid::Uuid::new_v4().simple().to_string()[..16]
-                ));
-                let _ = std::fs::remove_file(&sock_path);
+                let sock_dir = match tempfile::Builder::new().prefix("mr-bc-").tempdir() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed creating bitcode lld IPC socket dir: {e}"
+                        ));
+                    }
+                };
+                let sock_path = sock_dir.path().join("s");
                 let listener = match tokio::net::UnixListener::bind(&sock_path) {
                     Ok(l) => l,
                     Err(e) => {
@@ -1555,9 +1811,22 @@ impl Executor for LocalProcessExecutor {
                         ));
                     }
                 };
+                #[cfg(unix)]
+                if let Err(e) =
+                    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed setting permissions on bitcode lld IPC socket {}: {e}",
+                        sock_path.display()
+                    ));
+                }
                 let err_path = ctx.sandbox.ctl_dir.join("bc_lld_err.txt");
-                let guard = UnlinkOnDrop(sock_path.clone());
-                (Some(sock_path), Some(err_path), Some(guard), Some(listener))
+                (
+                    Some(sock_path),
+                    Some(err_path),
+                    Some(sock_dir),
+                    Some(listener),
+                )
             } else {
                 (None, None, None, None)
             };
@@ -1606,6 +1875,16 @@ impl Executor for LocalProcessExecutor {
                     lld_env.env_fallback_file.clone(),
                 ));
             }
+            if bc_lld_sock_path.is_some() && bc_lld_err_path.is_some() {
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET.to_string(),
+                    format!("{CANONICAL_PREFIX}/bc_lld.sock"),
+                ));
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE.to_string(),
+                    format!("{CANONICAL_PREFIX}/ctl/bc_lld_err.txt"),
+                ));
+            }
             let in_sandbox_cwd = format!("{CANONICAL_PREFIX}/src");
             let spec = BwrapMountSpec {
                 bwrap_bin,
@@ -1617,6 +1896,8 @@ impl Executor for LocalProcessExecutor {
                     .as_ref()
                     .and_then(|e| e.host_driver_exe.as_deref()),
                 lld_bin_host: sysroot_lld_env.as_ref().map(|e| e.lld_bin.as_path()),
+                bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
+                bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
                 env_vars: &env_vars,
                 in_sandbox_cwd: &in_sandbox_cwd,
                 in_sandbox_args: &spawn_args,
@@ -1700,13 +1981,7 @@ impl Executor for LocalProcessExecutor {
             .process_group(0);
 
         let mut bc_driver = if let Some(bc_cfg) = bc_cfg_opt {
-            let bc_obj_dir = ctx.sandbox.job_dir.join("bc_objs");
-            if let Err(e) = std::fs::create_dir_all(&bc_obj_dir) {
-                return ExecutionOutcome::ExecutionError(format!(
-                    "failed creating bitcode obj dir {}: {e}",
-                    bc_obj_dir.display()
-                ));
-            }
+            let bc_obj_dir = bc_obj_dir_opt.expect("created above when is_bitcode_shard");
             let watcher_stop = Arc::new(AtomicBool::new(false));
             let watcher_stop_guard = WatcherStopGuard(Arc::clone(&watcher_stop));
             let (bc_path_tx, bc_path_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1725,6 +2000,9 @@ impl Executor for LocalProcessExecutor {
             Some(BitcodeDriverState {
                 bc_cfg,
                 bc_obj_dir,
+                emit_dir: ctx.sandbox.emit_dir.clone(),
+                sandbox_mode: self.sandbox_mode.clone(),
+                timeout: ctx.timeout,
                 watcher_stop,
                 _watcher_stop_guard: watcher_stop_guard,
                 watcher_handle: Some(watcher_handle),
@@ -2222,7 +2500,7 @@ impl Executor for LocalProcessExecutor {
                                 let bc_obj_dir = drv.bc_obj_dir.clone();
                                 let llvm_lib_path = drv.bc_cfg.llvm_lib_path.clone();
                                 let codegen_spec = drv.bc_cfg.codegen_spec.clone();
-                                let swap_join_res = tokio::select! {
+                                let swap_res = tokio::select! {
                                     biased;
                                     _ = &mut cancel_fut => {
                                         kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
@@ -2251,36 +2529,30 @@ impl Executor for LocalProcessExecutor {
                                             }
                                         }
                                     }
-                                    res = tokio::task::spawn_blocking(move || {
-                                        build_bitcode_lld_swap_replacements(
-                                            bitcode_objects,
-                                            &compiled_objs,
-                                            &bc_obj_dir,
-                                            &llvm_lib_path,
-                                            &codegen_spec,
-                                        )
-                                    }) => res,
+                                    res = build_bitcode_lld_swap_replacements(
+                                        bitcode_objects,
+                                        &compiled_objs,
+                                        &ctx.sandbox.emit_dir,
+                                        &ctx.sandbox.tmp_dir,
+                                        &bc_obj_dir,
+                                        &llvm_lib_path,
+                                        &codegen_spec,
+                                        is_linux_ns,
+                                        &self.sandbox_mode,
+                                        ctx.timeout,
+                                    ) => res,
                                 };
 
-                                let resp = match swap_join_res {
-                                    Ok(Ok(replacements)) => {
+                                let resp = match swap_res {
+                                    Ok(replacements) => {
                                         crate::worker::lld_driver::LldBitcodeSwapResponse {
                                             ok: true,
                                             replacements,
                                             error: None,
                                         }
                                     }
-                                    Ok(Err(e)) => {
-                                        let msg = format!("{e:#}");
-                                        bc_lld_swap_err = Some(msg.clone());
-                                        crate::worker::lld_driver::LldBitcodeSwapResponse {
-                                            ok: false,
-                                            replacements: HashMap::new(),
-                                            error: Some(msg),
-                                        }
-                                    }
                                     Err(e) => {
-                                        let msg = format!("bitcode lld swap task failed: {e}");
+                                        let msg = format!("{e:#}");
                                         bc_lld_swap_err = Some(msg.clone());
                                         crate::worker::lld_driver::LldBitcodeSwapResponse {
                                             ok: false,
@@ -2685,28 +2957,20 @@ impl Executor for LocalProcessExecutor {
                             ctx.job_id, ctx.timeout
                         ));
                     }
-                    res = tokio::task::spawn_blocking(move || {
-                        reconcile_and_repack_bitcode_rlibs(
-                            &emit_dir,
-                            &bc_obj_dir,
-                            &llvm_lib_path,
-                            &codegen_spec,
-                            &compiled_objs,
-                        )
-                    }) => res,
+                    res = reconcile_and_repack_bitcode_rlibs(
+                        &emit_dir,
+                        &bc_obj_dir,
+                        &llvm_lib_path,
+                        &codegen_spec,
+                        &compiled_objs,
+                        &self.sandbox_mode,
+                        ctx.timeout,
+                    ) => res,
                 };
-                match repack_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        return ExecutionOutcome::ExecutionError(format!(
-                            "bitcode rlib repack failed: {e:#}"
-                        ));
-                    }
-                    Err(e) => {
-                        return ExecutionOutcome::ExecutionError(format!(
-                            "bitcode rlib repack task failed: {e}"
-                        ));
-                    }
+                if let Err(e) = repack_res {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "bitcode rlib repack failed: {e:#}"
+                    ));
                 }
             }
 
@@ -6381,6 +6645,9 @@ rust-lld: error: unable to find library -l\"quoted\n\
                 result_rx,
             },
             bc_obj_dir: dir.path().join("objs"),
+            emit_dir: dir.path().to_path_buf(),
+            sandbox_mode: WorkerSandboxMode::None,
+            timeout: Duration::from_secs(30),
             watcher_stop: Arc::clone(&watcher_stop),
             _watcher_stop_guard: WatcherStopGuard(watcher_stop),
             watcher_handle: None,
@@ -6403,6 +6670,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             drv.bc_cfg.parent_job_id.clone(),
             cgu_emit.clone(),
             missing_bc.clone(),
+            drv.emit_dir.clone(),
             drv.bc_cfg.emit_tx.clone(),
             Arc::clone(&uploader),
         );
@@ -6428,9 +6696,12 @@ rust-lld: error: unable to find library -l\"quoted\n\
             &mut drv.bg_tasks,
             cgu_local.clone(),
             missing_bc,
+            drv.emit_dir.clone(),
             drv.bc_cfg.llvm_lib_path.clone(),
             drv.bc_cfg.codegen_spec.clone(),
             drv.bc_obj_dir.clone(),
+            drv.sandbox_mode.clone(),
+            drv.timeout,
         );
         let outcome = drv
             .bg_tasks
@@ -6673,5 +6944,179 @@ rust-lld: error: unable to find library -l\"quoted\n\
             !argv_shard.iter().any(|arg| arg.contains("threads=")),
             "did not expect `-Z threads` when shard_execution is Some: {argv_shard:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn bitcode_lld_swap_rejects_escaping_paths_and_symlinks_and_rewrites_linux_ns_paths() {
+        let dir = TempDir::new().unwrap();
+        let emit_dir = dir.path().join("emit");
+        let tmp_dir = dir.path().join("tmp");
+        let bc_obj_dir = dir.path().join("bc_objs");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&bc_obj_dir).unwrap();
+
+        let llvm_lib_path = dir.path().join("libLLVM.so");
+        let spec = crate::worker::bitcode::BitcodeCodeGenSpec {
+            embed_bitcode: false,
+            ..Default::default()
+        };
+
+        // 1. Paths outside emit/tmp roots are rejected.
+        for bad_path in [
+            "/etc/passwd".to_string(),
+            format!("{CANONICAL_PREFIX}/emit/../etc/passwd"),
+            format!("{CANONICAL_PREFIX}/src/lib.rs"),
+        ] {
+            let err = build_bitcode_lld_swap_replacements(
+                vec![bad_path],
+                &HashMap::new(),
+                &emit_dir,
+                &tmp_dir,
+                &bc_obj_dir,
+                &llvm_lib_path,
+                &spec,
+                true,
+                &WorkerSandboxMode::None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("escapes emit/tmp roots"),
+                "expected escape rejection, got {err:#}"
+            );
+        }
+
+        // 2. Symlink inside emit_dir is rejected by safe_fs::open_confined_regular_file.
+        #[cfg(unix)]
+        {
+            let sym_path = emit_dir.join("sym.rcgu.o");
+            std::os::unix::fs::symlink("/etc/passwd", &sym_path).unwrap();
+            let err = build_bitcode_lld_swap_replacements(
+                vec![format!("{CANONICAL_PREFIX}/emit/sym.rcgu.o")],
+                &HashMap::new(),
+                &emit_dir,
+                &tmp_dir,
+                &bc_obj_dir,
+                &llvm_lib_path,
+                &spec,
+                true,
+                &WorkerSandboxMode::None,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("failed reading bitcode object"),
+                "expected confined read rejection on symlink, got {err:#}"
+            );
+        }
+
+        // 3. Matched CGU uses elf_path.file_name() without re-reading matched .o from disk.
+        let mut compiled_objs = HashMap::new();
+        compiled_objs.insert(
+            "matched_crate.11111111-cgu.0.rcgu".to_string(),
+            bc_obj_dir.join("matched_cgu_compiled.o"), // intentionally absent on disk
+        );
+        let matched_key = format!("{CANONICAL_PREFIX}/emit/matched_crate.11111111-cgu.0.rcgu.o");
+        let matched_rep = build_bitcode_lld_swap_replacements(
+            vec![matched_key.clone()],
+            &compiled_objs,
+            &emit_dir,
+            &tmp_dir,
+            &bc_obj_dir,
+            &llvm_lib_path,
+            &spec,
+            true,
+            &WorkerSandboxMode::None,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("matched CGU should succeed without reading .o from disk");
+        assert_eq!(
+            matched_rep.get(&matched_key).map(String::as_str),
+            Some("/__many_rusts__/bc_objs/matched_cgu_compiled.o")
+        );
+
+        // 4. Unmatched shim in tmp_dir compiles to /__many_rusts__/bc_objs/shim-0.o on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            let tc = crate::worker::toolchain::discover_toolchains()
+                .into_iter()
+                .find(|t| t.llvm_lib_path.is_some())
+                .expect("expected at least one toolchain with libLLVM.so on Linux");
+            let real_llvm = tc.llvm_lib_path.unwrap();
+            let lib_rs = dir.path().join("shim_src.rs");
+            std::fs::write(
+                &lib_rs,
+                "#[inline(never)]\npub fn shim_fn(x: i32) -> i32 { x.wrapping_add(7) }\n",
+            )
+            .unwrap();
+            let rustc_bc_out = std::process::Command::new(&tc.rustc_bin)
+                .args([
+                    "--crate-name",
+                    "shim_crate",
+                    "--crate-type",
+                    "rlib",
+                    "-C",
+                    "opt-level=2",
+                    "-C",
+                    "codegen-units=1",
+                    "--emit=llvm-bc",
+                    "-C",
+                    "linker-plugin-lto",
+                    "-C",
+                    "no-prepopulate-passes",
+                    "-C",
+                    "lto=no",
+                    "-C",
+                    "embed-bitcode=yes",
+                    "--out-dir",
+                ])
+                .arg(&tmp_dir)
+                .arg(&lib_rs)
+                .output()
+                .unwrap();
+            assert!(
+                rustc_bc_out.status.success(),
+                "rustc --emit=llvm-bc failed: {}",
+                String::from_utf8_lossy(&rustc_bc_out.stderr)
+            );
+            let bc_file = std::fs::read_dir(&tmp_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bc"))
+                .expect("expected emitted .bc in tmp_dir");
+            let shim_bc = tmp_dir.join("other_crate.22222222-cgu.0.rcgu.o");
+            std::fs::rename(&bc_file, &shim_bc).unwrap();
+
+            let shim_key = format!("{CANONICAL_PREFIX}/tmp/other_crate.22222222-cgu.0.rcgu.o");
+            let reps = build_bitcode_lld_swap_replacements(
+                vec![matched_key.clone(), shim_key.clone()],
+                &compiled_objs,
+                &emit_dir,
+                &tmp_dir,
+                &bc_obj_dir,
+                &real_llvm,
+                &spec,
+                true,
+                &WorkerSandboxMode::None,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("swap replacements with matched CGU + unmatched shim must succeed");
+            assert_eq!(
+                reps.get(&matched_key).map(String::as_str),
+                Some("/__many_rusts__/bc_objs/matched_cgu_compiled.o")
+            );
+            assert_eq!(
+                reps.get(&shim_key).map(String::as_str),
+                Some("/__many_rusts__/bc_objs/shim-0.o")
+            );
+            let shim_obj_bytes = std::fs::read(bc_obj_dir.join("shim-0.o")).unwrap();
+            assert!(crate::elf::is_elf_bytes(&shim_obj_bytes));
+        }
     }
 }
