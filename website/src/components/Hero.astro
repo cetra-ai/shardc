@@ -119,9 +119,9 @@ const heroStats = [
     <!-- Top 2-Column Hero Grid -->
     <div class="grid items-center gap-10 lg:grid-cols-12 lg:gap-9">
       <!-- Left 6 cols: Messaging & CTAs -->
-      <div class="lg:col-span-6">
+      <div class="min-w-0 lg:col-span-6">
         <div
-          class="mb-5 inline-flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-[#0d0d10]/90 px-3.5 py-1.5 text-xs font-medium text-zinc-300 shadow-sm"
+          class="mb-5 inline-flex max-w-full flex-wrap items-center gap-2 rounded-full border border-white/[0.08] bg-[#0d0d10]/90 px-3.5 py-1.5 text-xs font-medium text-zinc-300 shadow-sm"
         >
           <span class="relative flex h-2 w-2 shrink-0">
             <span
@@ -195,7 +195,7 @@ const heroStats = [
       </div>
 
       <!-- Right 6 cols: Live 1,000+ CPU Matrix Canvas -->
-      <div class="lg:col-span-6">
+      <div class="min-w-0 lg:col-span-6">
         <div
           class="overflow-hidden rounded-xl border border-white/[0.1] bg-[#0a0c12] shadow-2xl shadow-black/70"
         >
@@ -228,28 +228,17 @@ const heroStats = [
             <canvas
               id="hero-fleet-canvas"
               class="block aspect-[16/11] w-full cursor-pointer select-none"
-              aria-label="Live visualization of laptop agents and GitHub Actions hitting a shared cache and bursting across a 1,000+ CPU Rust compile matrix"
+              aria-label="Live visualization of a full-width 1,000+ CPU Rust compile matrix powered by builds streaming upward from Laptop + Agents and GitHub Actions"
             ></canvas>
           </div>
 
-          <!-- Bottom Mini Legend Strip -->
+          <!-- Minimal Bottom Bar -->
           <div
-            class="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-white/[0.08] bg-[#07090e]/95 px-3.5 py-2 font-mono text-[10.5px] text-zinc-400"
+            class="flex items-center justify-between gap-2 border-t border-white/[0.08] bg-[#07090e]/95 px-3.5 py-2 font-mono text-[10.5px] text-zinc-400"
           >
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span class="inline-flex items-center gap-1.5">
-                <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
-                <span>Cache Hit</span>
-              </span>
-              <span class="inline-flex items-center gap-1.5">
-                <span class="h-2 w-2 rounded-full bg-[#2dd4bf]"></span>
-                <span>1,000+ CPU Burst</span>
-              </span>
-              <span class="inline-flex items-center gap-1.5">
-                <span class="h-2 w-2 rounded-full bg-orange-500"></span>
-                <span>Heavy Crate</span>
-              </span>
-            </div>
+            <span class="min-w-0 flex-1 truncate text-zinc-400">
+              Laptop &amp; CI beam builds up • Compiled binaries stream back
+            </span>
             <button
               type="button"
               id="hero-burst-trigger"
@@ -472,10 +461,10 @@ const heroStats = [
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const COLS = 28;
+    const COLS = 44;
     const ROWS = 10;
 
-    // Color palette matching Image 2's cascading teal/emerald LED equalizer + cyan/orange accents
+    // Color palette matching the cascading teal/emerald LED equalizer + subtle cyan/orange peak accents
     const TEAL_PEAK = [94, 242, 194];   // #5ef2c2
     const TEAL_HIGH = [45, 212, 191];   // #2dd4bf
     const TEAL_MID = [20, 184, 166];    // #14b8a6
@@ -488,8 +477,8 @@ const heroStats = [
     const ORANGE_PEAK = [253, 186, 116];// #fdba74
     const ORANGE_MID = [249, 115, 22];  // #f97316
     const ORANGE_DEEP = [124, 45, 18];  // #7c2d12
-    const IDLE_DARK = [17, 24, 32];     // #111820
-    const IDLE_ALT = [20, 29, 38];      // #141d26
+    const IDLE_DARK = [16, 22, 29];     // #10161d
+    const IDLE_ALT = [19, 27, 35];      // #131b23
 
     const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
     let width = 540;
@@ -504,7 +493,7 @@ const heroStats = [
     let nextSourceIdx = 0;
     let burstBoostUntil = 0;
 
-    // Matrix state: 28 columns x 10 rows
+    // Matrix state: 44 columns x 10 rows
     const cells = Array.from({ length: COLS }, () =>
       Array.from({ length: ROWS }, () => ({
         heat: 0,
@@ -515,8 +504,8 @@ const heroStats = [
 
     const waves = [];
     const packets = [];
-    const ripples = [];
-    const cardFlashes = { laptop: 0, gha: 0, cache: 0 };
+    const impacts = [];
+    const cardFlashes = { laptop: 0, gha: 0 };
 
     function shouldAnimate() {
       return (
@@ -569,74 +558,69 @@ const heroStats = [
     }
 
     function computeLayout() {
-      const isCompact = width < 420;
-      const s = Math.max(0.62, Math.min(1.08, width / 540));
+      const isCompact = width < 400;
+      const s = Math.max(0.68, Math.min(1.06, width / 520));
 
-      const cardW = isCompact
-        ? Math.max(74, Math.min(92, width * 0.215))
-        : Math.max(92, Math.min(126, width * 0.215));
-      const cardH = Math.max(44, Math.min(68, height * 0.172));
-      const cardX = isCompact ? Math.max(7, width * 0.022) : Math.max(10, width * 0.028);
+      // Top full-width 1,000+ CPU wall
+      const matX = Math.round(width * 0.032);
+      const matW = width - matX * 2;
+      const matY = Math.round(height * 0.042);
+      const padX = Math.max(6, Math.round(9 * s));
+      const padY = Math.max(6, Math.round(9 * s));
+      const innerW = matW - padX * 2;
+      const gapX = Math.max(1.4, Math.round(2.3 * s * 10) / 10);
+      const cellW = (innerW - (COLS - 1) * gapX) / COLS;
+      const gapY = Math.max(1.6, Math.round(2.5 * s * 10) / 10);
+      const targetMatH = Math.round(height * 0.595);
+      const maxGridH = targetMatH - padY * 2;
+      const cellH = Math.min(cellW * 2.15, (maxGridH - (ROWS - 1) * gapY) / ROWS);
+      const gridH = ROWS * cellH + (ROWS - 1) * gapY;
+      const matH = gridH + padY * 2;
+      const matBottom = matY + matH;
+
+      // Bottom two client cards side-by-side
+      const cardH = Math.max(38, Math.min(58, height * 0.162));
+      const cardGap = Math.max(12, Math.round(width * 0.045));
+      const cardW = Math.min(212, (matW - cardGap) / 2);
+      const totalCardsW = cardW * 2 + cardGap;
+      const startX = (width - totalCardsW) / 2;
+      const cardY = height - cardH - Math.max(10, Math.round(height * 0.042));
 
       const laptop = {
         id: "laptop",
-        x: cardX,
-        y: height * 0.28 - cardH / 2,
+        x: startX,
+        y: cardY,
         w: cardW,
         h: cardH,
-        cx: cardX + cardW / 2,
-        cy: height * 0.28,
-        rx: cardX + cardW,
+        cx: startX + cardW / 2,
+        cy: cardY + cardH / 2,
+        topY: cardY,
       };
 
       const gha = {
         id: "gha",
-        x: cardX,
-        y: height * 0.72 - cardH / 2,
+        x: startX + cardW + cardGap,
+        y: cardY,
         w: cardW,
         h: cardH,
-        cx: cardX + cardW / 2,
-        cy: height * 0.72,
-        rx: cardX + cardW,
+        cx: startX + cardW + cardGap + cardW / 2,
+        cy: cardY + cardH / 2,
+        topY: cardY,
       };
-
-      const cacheR = isCompact
-        ? Math.max(17, Math.min(24, width * 0.054))
-        : Math.max(21, Math.min(33, width * 0.057));
-      const cache = {
-        x: Math.max(cardX + cardW + cacheR + 13 * s, width * 0.34),
-        y: height * 0.5,
-        r: cacheR,
-      };
-
-      const matX = Math.max(cache.x + cache.r + 12 * s, width * 0.435);
-      const matW = width * 0.974 - matX;
-      const padX = Math.round(9 * s);
-      const padY = Math.round(10 * s);
-      const headerH = Math.round(16 * s);
-      const innerW = matW - padX * 2;
-      const gapX = Math.max(1.5, Math.round(2 * s * 10) / 10);
-      const cellW = (innerW - (COLS - 1) * gapX) / COLS;
-      const gapY = Math.max(2, Math.round(2.5 * s * 10) / 10);
-      const maxGridH = height * 0.78 - padY * 2 - headerH;
-      const cellH = Math.min(cellW * 2.25, (maxGridH - (ROWS - 1) * gapY) / ROWS);
-      const gridH = ROWS * cellH + (ROWS - 1) * gapY;
-      const matH = gridH + padY * 2 + headerH;
-      const matY = (height - matH) / 2;
 
       return {
         isCompact,
         s,
         laptop,
         gha,
-        cache,
         matrix: {
           x: matX,
           y: matY,
           w: matW,
           h: matH,
+          bottom: matBottom,
           gridX: matX + padX,
-          gridY: matY + padY + headerH,
+          gridY: matY + padY,
           cellW,
           cellH,
           gapX,
@@ -658,7 +642,7 @@ const heroStats = [
         maxDepth,
         tint: tint || "teal",
         bornAt: now,
-        duration: 720 + span * 26,
+        duration: 780 + span * 20,
       });
     }
 
@@ -667,26 +651,25 @@ const heroStats = [
       burstBoostUntil = now + 2400;
       cardFlashes.laptop = 1;
       cardFlashes.gha = 1;
-      cardFlashes.cache = 1;
-      ripples.push({ bornAt: now, color: "rgba(94, 242, 194, 0.85)", maxScale: 2.1 });
-      ripples.push({ bornAt: now + 110, color: "rgba(56, 189, 248, 0.7)", maxScale: 2.4 });
 
-      // Full-matrix 128-CPU wave cascade across all 28 columns
-      triggerMatrixWave(6, 13, 9.6, "teal", now);
-      triggerMatrixWave(15, 12, 9.8, "cyan", now + 90);
-      triggerMatrixWave(22, 11, 9.2, "orange", now + 170);
+      // Full-width 44-column wave cascade across the entire matrix
+      triggerMatrixWave(8, 18, 9.6, "teal", now);
+      triggerMatrixWave(22, 20, 9.8, "teal", now + 75);
+      triggerMatrixWave(35, 18, 9.4, "cyan", now + 145);
+      triggerMatrixWave(28, 7, 8.6, "orange", now + 190);
 
-      // Fire visual packet volley from both Laptop + Agents and GitHub Actions
-      for (let i = 0; i < 6; i++) {
+      // Fire upward volley from both bottom clients into the CPU wall
+      for (let i = 0; i < 8; i++) {
+        const isLaptop = i % 2 === 0;
+        const frac = isLaptop ? 0.1 + (i / 8) * 0.55 : 0.35 + (i / 8) * 0.55;
         packets.push({
-          kind: "toCache",
-          source: i % 2 === 0 ? "laptop" : "gha",
-          t: -i * 0.08,
-          speed: 1.55,
-          isHit: false,
-          tint: i === 4 ? "orange" : i === 2 ? "cyan" : "teal",
+          kind: "toFleet",
+          source: isLaptop ? "laptop" : "gha",
+          t: -i * 0.06,
+          speed: 1.7,
+          tint: i === 5 ? "orange" : i === 3 ? "cyan" : "teal",
           size: 3.1,
-          targetRowFrac: 0.18 + (i / 6) * 0.64,
+          targetFrac: Math.min(0.94, Math.max(0.06, frac)),
         });
       }
 
@@ -699,42 +682,49 @@ const heroStats = [
     function spawnTrafficPacket(now) {
       const source = nextSourceIdx % 2 === 0 ? "laptop" : "gha";
       nextSourceIdx += 1;
-      const isHit = Math.random() < 0.6; // ~60% bounce back from Shared Cache
       const roll = Math.random();
-      const tint = roll < 0.14 ? "orange" : roll < 0.32 ? "cyan" : "teal";
+      const tint = roll < 0.08 ? "orange" : roll < 0.22 ? "cyan" : "teal";
+      const targetFrac =
+        source === "laptop"
+          ? 0.06 + Math.random() * 0.62
+          : 0.32 + Math.random() * 0.62;
+
       packets.push({
-        kind: "toCache",
+        kind: "toFleet",
         source,
         t: 0,
-        speed: 1.15 + Math.random() * 0.35,
-        isHit,
+        speed: 1.28 + Math.random() * 0.35,
         tint,
-        size: isHit ? 2.8 : 2.6,
-        targetRowFrac: 0.15 + Math.random() * 0.7,
+        size: 2.8,
+        targetFrac,
       });
-      if (now - lastWaveAt > 950) {
+
+      if (now - lastWaveAt > 780) {
         lastWaveAt = now;
         const col = Math.floor(Math.random() * COLS);
-        const wTint = Math.random() < 0.14 ? "orange" : Math.random() < 0.28 ? "cyan" : "teal";
-        triggerMatrixWave(col, 5 + Math.floor(Math.random() * 5), 5.5 + Math.random() * 3.8, wTint, now);
+        const wTint = Math.random() < 0.07 ? "orange" : Math.random() < 0.18 ? "cyan" : "teal";
+        const wSpan = wTint === "orange" ? 4 + Math.floor(Math.random() * 3) : 7 + Math.floor(Math.random() * 7);
+        triggerMatrixWave(col, wSpan, 5.6 + Math.random() * 3.8, wTint, now);
       }
     }
 
     function applyStaticSnapshot(isBurst) {
       for (let c = 0; c < COLS; c++) {
-        const wave1 = Math.sin(c * 0.32) * 0.5 + 0.5;
-        const wave2 = Math.cos(c * 0.19 + 1.2) * 0.5 + 0.5;
-        const depth = isBurst ? 7.5 + wave1 * 2.5 : 3.2 + wave1 * 4.4 + wave2 * 1.8;
+        const wave1 = Math.sin(c * 0.24) * 0.5 + 0.5;
+        const wave2 = Math.cos(c * 0.14 + 1.1) * 0.5 + 0.5;
+        const depth = isBurst ? 7.6 + wave1 * 2.4 : 3.4 + wave1 * 4.2 + wave2 * 1.9;
         const colTint =
-          c >= 20 && c <= 23 ? "orange" : c >= 10 && c <= 14 ? "cyan" : "teal";
+          c >= 31 && c <= 34 ? "orange" : c >= 16 && c <= 21 ? "cyan" : "teal";
         for (let r = 0; r < ROWS; r++) {
           const cell = cells[c][r];
           cell.tint = colTint;
+          // Bright top equalizer band (row 1 peak, soft row 0, cascading downward)
+          const rowBoost = r === 1 ? 0.18 : 0;
           if (r < depth) {
             const norm = 1 - r / Math.max(1, depth);
-            cell.heat = Math.min(1, 0.25 + norm * 0.75);
-          } else if (r === ROWS - 1 || (c + r) % 7 === 0) {
-            cell.heat = 0.16;
+            cell.heat = Math.min(1, 0.24 + norm * 0.72 + rowBoost);
+          } else if ((c + r) % 9 === 0) {
+            cell.heat = 0.22;
           } else {
             cell.heat = 0.02;
           }
@@ -742,30 +732,30 @@ const heroStats = [
       }
       packets.length = 0;
       packets.push(
-        { kind: "toCache", source: "laptop", t: 0.48, speed: 0, isHit: true, tint: "teal", size: 2.9, targetRowFrac: 0.3 },
-        { kind: "cacheHitReturn", source: "gha", t: 0.56, speed: 0, isHit: true, tint: "teal", size: 3.1, targetRowFrac: 0.7 },
-        { kind: "toMatrix", source: "laptop", t: 0.42, speed: 0, isHit: false, tint: "cyan", size: 2.8, targetRowFrac: 0.35 },
-        { kind: "toMatrix", source: "gha", t: 0.72, speed: 0, isHit: false, tint: "orange", size: 2.8, targetRowFrac: 0.65 },
-        { kind: "finalBinary", source: "laptop", t: 0.38, speed: 0, isHit: false, tint: "teal", size: 3.6, targetRowFrac: 0.28 }
+        { kind: "toFleet", source: "laptop", t: 0.34, speed: 0, tint: "teal", size: 2.9, targetFrac: 0.22 },
+        { kind: "toFleet", source: "laptop", t: 0.74, speed: 0, tint: "cyan", size: 2.8, targetFrac: 0.44 },
+        { kind: "toFleet", source: "gha", t: 0.46, speed: 0, tint: "teal", size: 2.9, targetFrac: 0.68 },
+        { kind: "toFleet", source: "gha", t: 0.82, speed: 0, tint: "orange", size: 2.8, targetFrac: 0.84 },
+        { kind: "returnBinary", source: "laptop", t: 0.52, speed: 0, tint: "teal", size: 3.4, targetFrac: 0.32 },
+        { kind: "returnBinary", source: "gha", t: 0.64, speed: 0, tint: "teal", size: 3.4, targetFrac: 0.74 }
       );
       if (cpuReadout) {
-        cpuReadout.textContent = (isBurst ? "512" : "128") + " / 1,024 CPUs active";
+        cpuReadout.textContent = (isBurst ? "584" : "248") + " / 1,024 CPUs active";
       }
     }
 
     function updateSimulation(dt, now) {
-      // Periodic packet spawning
-      if (now - lastPacketAt > 210) {
+      // Periodic upward build-shard packet spawning
+      if (now - lastPacketAt > 175) {
         lastPacketAt = now;
         spawnTrafficPacket(now);
       }
 
-      // Update flashes
+      // Decay card flashes
       cardFlashes.laptop = Math.max(0, cardFlashes.laptop - dt * 1.9);
       cardFlashes.gha = Math.max(0, cardFlashes.gha - dt * 1.9);
-      cardFlashes.cache = Math.max(0, cardFlashes.cache - dt * 2.1);
 
-      // Advance waves & inject energy into matrix columns
+      // Advance waves & inject energy into matrix columns (equalizer cascade)
       for (let i = waves.length - 1; i >= 0; i--) {
         const w = waves[i];
         const age = now - w.bornAt;
@@ -777,44 +767,51 @@ const heroStats = [
         }
         const env = Math.sin(progress * Math.PI);
         for (let c = w.startCol; c <= w.endCol; c++) {
-          const dist = Math.abs(c - w.centerCol) / Math.max(1, w.span * 0.55);
-          const colFactor = Math.max(0, 1 - dist * 0.72);
-          // Sweep columns left-to-right slightly
-          const sweepLag = Math.max(0, 1 - Math.abs(progress - (c - w.startCol) / Math.max(1, w.endCol - w.startCol + 1)) * 1.4);
+          const dist = Math.abs(c - w.centerCol) / Math.max(1, w.span * 0.56);
+          const colFactor = Math.max(0, 1 - dist * 0.7);
+          const sweepLag = Math.max(
+            0,
+            1 - Math.abs(progress - (c - w.startCol) / Math.max(1, w.endCol - w.startCol + 1)) * 1.35
+          );
           const colDepth = w.maxDepth * colFactor * (0.55 + 0.45 * sweepLag) * env;
           const rowsLit = Math.ceil(colDepth);
           for (let r = 0; r < ROWS; r++) {
             const cell = cells[c][r];
             if (r < rowsLit) {
               const rowFade = 1 - r / Math.max(1.2, colDepth + 0.6);
-              const target = Math.min(1, (0.38 + 0.62 * rowFade) * (0.7 + 0.3 * env));
+              const bandBoost = r === 1 ? 0.14 : 0;
+              const target = Math.min(1, (0.36 + 0.62 * rowFade + bandBoost) * (0.72 + 0.28 * env));
               if (target > cell.heat) {
                 cell.heat = lerp(cell.heat, target, Math.min(1, dt * 16));
                 cell.tint = w.tint;
               }
-            } else if (Math.random() < dt * 1.1 * colFactor) {
-              // Scattered sparkling lower-row cores
-              cell.heat = Math.max(cell.heat, 0.22 + Math.random() * 0.28);
+            } else if (Math.random() < dt * 1.15 * colFactor) {
+              // Scattered sparkling lower-row cores like Image 2
+              cell.heat = Math.max(cell.heat, 0.24 + Math.random() * 0.3);
               cell.tint = w.tint;
             }
           }
         }
       }
 
-      // Gentle ambient equalizer shimmer + downward thermal decay
+      // Signature equalizer shimmer along top rows + smooth downward thermal decay
       for (let c = 0; c < COLS; c++) {
-        const ambientDepth = 1.6 + 2.4 * (0.5 + 0.5 * Math.sin(now * 0.0018 + c * 0.35));
+        const ambientDepth = 2.0 + 2.6 * (0.5 + 0.5 * Math.sin(now * 0.0016 + c * 0.26));
         for (let r = ROWS - 1; r >= 0; r--) {
           const cell = cells[c][r];
-          // Thermal decay
-          cell.heat *= Math.pow(0.24, dt);
-          // Subtle downward inertia trickle from cell above
-          if (r > 0 && cells[c][r - 1].heat > cell.heat + 0.15) {
-            cell.heat = Math.min(1, cell.heat + cells[c][r - 1].heat * dt * 0.65);
+          cell.heat *= Math.pow(0.26, dt);
+          if (r > 0 && cells[c][r - 1].heat > cell.heat + 0.14) {
+            cell.heat = Math.min(1, cell.heat + cells[c][r - 1].heat * dt * 0.68);
           }
-          // Keep top few rows faintly breathing so matrix never goes completely dead
-          if (r < ambientDepth) {
-            const base = (1 - r / ambientDepth) * 0.26 * (0.65 + 0.35 * Math.sin(now * 0.004 + cell.sparkleSeed));
+          // Subtle persistent glowing top equalizer band (row 1 brightest, just like reference)
+          if (r === 1) {
+            const topBand = 0.5 + 0.24 * (0.5 + 0.5 * Math.sin(now * 0.0032 + c * 0.38 + cell.sparkleSeed));
+            if (topBand > cell.heat) {
+              cell.heat = topBand;
+              cell.tint = "teal";
+            }
+          } else if (r < ambientDepth) {
+            const base = (1 - r / ambientDepth) * 0.32 * (0.65 + 0.35 * Math.sin(now * 0.0036 + cell.sparkleSeed));
             if (base > cell.heat) {
               cell.heat = base;
               cell.tint = "teal";
@@ -823,71 +820,51 @@ const heroStats = [
         }
       }
 
-      // Advance packets
+      // Advance upward/downward packets
       for (let i = packets.length - 1; i >= 0; i--) {
         const p = packets[i];
         p.t += p.speed * dt;
         if (p.t < 0) continue;
 
         if (p.t >= 1) {
-          if (p.kind === "toCache") {
-            cardFlashes.cache = Math.min(1, cardFlashes.cache + 0.55);
-            if (p.isHit) {
-              // Bounce emerald cache hit straight back to the requester!
-              ripples.push({ bornAt: now, color: "rgba(52, 211, 153, 0.72)", maxScale: 1.75 });
+          if (p.kind === "toFleet") {
+            const targetCol = Math.min(COLS - 1, Math.max(0, Math.round(p.targetFrac * (COLS - 1))));
+            const hitSpan = p.tint === "orange" ? 4 + Math.floor(Math.random() * 3) : 7 + Math.floor(Math.random() * 6);
+            triggerMatrixWave(targetCol, hitSpan, 6.2 + Math.random() * 3.5, p.tint, now);
+            impacts.push({
+              frac: p.targetFrac,
+              bornAt: now,
+              color:
+                p.tint === "orange"
+                  ? "rgba(249, 115, 22, 0.78)"
+                  : p.tint === "cyan"
+                  ? "rgba(56, 189, 248, 0.78)"
+                  : "rgba(94, 242, 194, 0.78)",
+            });
+
+            // Stream compiled binary pulse back down to requesting source
+            if (Math.random() < 0.55) {
               packets.push({
-                kind: "cacheHitReturn",
+                kind: "returnBinary",
                 source: p.source,
                 t: 0,
-                speed: 1.45,
-                isHit: true,
+                speed: 1.35 + Math.random() * 0.2,
                 tint: "teal",
-                size: 3.1,
-                targetRowFrac: p.targetRowFrac,
-              });
-            } else {
-              // Pass through Shared Cache into 1,000+ CPU Matrix
-              packets.push({
-                kind: "toMatrix",
-                source: p.source,
-                t: 0,
-                speed: 1.3 + Math.random() * 0.25,
-                isHit: false,
-                tint: p.tint,
-                size: 2.7,
-                targetRowFrac: p.targetRowFrac,
+                size: 3.3,
+                targetFrac: p.targetFrac,
               });
             }
-          } else if (p.kind === "cacheHitReturn") {
-            cardFlashes[p.source] = Math.min(1, cardFlashes[p.source] + 0.7);
-          } else if (p.kind === "toMatrix") {
-            // Ignite a column cascade inside the matrix!
-            const targetCol = Math.floor(Math.random() * (COLS - 4)) + 2;
-            triggerMatrixWave(targetCol, 6 + Math.floor(Math.random() * 5), 6.2 + Math.random() * 3.4, p.tint, now);
-            // Periodically send a crisp emerald final binary beam back to requester
-            if (Math.random() < 0.45) {
-              packets.push({
-                kind: "finalBinary",
-                source: p.source,
-                t: 0,
-                speed: 1.15,
-                isHit: false,
-                tint: "teal",
-                size: 3.6,
-                targetRowFrac: p.targetRowFrac,
-              });
-            }
-          } else if (p.kind === "finalBinary") {
-            cardFlashes[p.source] = 1;
+          } else if (p.kind === "returnBinary") {
+            cardFlashes[p.source] = Math.min(1, cardFlashes[p.source] + 0.85);
           }
           packets.splice(i, 1);
         }
       }
 
-      // Prune old ripples
-      for (let i = ripples.length - 1; i >= 0; i--) {
-        if (now - ripples[i].bornAt > 750) {
-          ripples.splice(i, 1);
+      // Prune old impact sparks
+      for (let i = impacts.length - 1; i >= 0; i--) {
+        if (now - impacts[i].bornAt > 480) {
+          impacts.splice(i, 1);
         }
       }
 
@@ -897,13 +874,13 @@ const heroStats = [
         let activeCount = 0;
         for (let c = 0; c < COLS; c++) {
           for (let r = 0; r < ROWS; r++) {
-            if (cells[c][r].heat > 0.2) activeCount += 1;
+            if (cells[c][r].heat > 0.22) activeCount += 1;
           }
         }
-        const burstExtra = now < burstBoostUntil ? 220 : 0;
+        const burstExtra = now < burstBoostUntil ? 240 : 0;
         const activeCpus = Math.min(
           1024,
-          Math.max(48, Math.round((activeCount / (COLS * ROWS)) * 520 + 64 + burstExtra))
+          Math.max(84, Math.round((activeCount / (COLS * ROWS)) * 560 + 88 + burstExtra))
         );
         cpuReadout.textContent = activeCpus + " / 1,024 CPUs active";
       }
@@ -918,34 +895,19 @@ const heroStats = [
     }
 
     function getPacketPoints(p, layout) {
-      const { laptop, gha, cache, matrix } = layout;
+      const { laptop, gha, matrix } = layout;
       const src = p.source === "laptop" ? laptop : gha;
-      const ySign = p.source === "laptop" ? -1 : 1;
+      const topPt = { x: matrix.gridX + matrix.innerW * p.targetFrac, y: matrix.bottom };
+      const botPt = { x: src.cx, y: src.topY };
+      const midY = (topPt.y + botPt.y) * 0.5;
 
-      if (p.kind === "toCache") {
-        const p0 = { x: src.rx, y: src.cy - 4 * ySign };
-        const p2 = { x: cache.x - cache.r, y: cache.y + 5 * ySign };
-        const p1 = { x: (p0.x + p2.x) * 0.5, y: p0.y + 8 * ySign };
-        return { p0, p1, p2 };
+      if (p.kind === "toFleet") {
+        const p1 = { x: botPt.x + (topPt.x - botPt.x) * 0.25, y: midY + 4 };
+        return { p0: botPt, p1, p2: topPt };
       }
-      if (p.kind === "cacheHitReturn") {
-        const p0 = { x: cache.x - cache.r, y: cache.y + 10 * ySign };
-        const p2 = { x: src.rx, y: src.cy + 8 * ySign };
-        const p1 = { x: (p0.x + p2.x) * 0.5, y: p2.y + 16 * ySign };
-        return { p0, p1, p2 };
-      }
-      if (p.kind === "toMatrix") {
-        const targetY = matrix.gridY + matrix.gridH * p.targetRowFrac;
-        const p0 = { x: cache.x + cache.r, y: cache.y };
-        const p2 = { x: matrix.x, y: targetY };
-        const p1 = { x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5 - 6 * ySign };
-        return { p0, p1, p2 };
-      }
-      // finalBinary: Matrix -> Cache -> Source
-      const p0 = { x: matrix.x, y: matrix.gridY + matrix.gridH * 0.5 };
-      const p2 = { x: src.rx, y: src.cy };
-      const p1 = { x: cache.x, y: cache.y + 24 * ySign };
-      return { p0, p1, p2 };
+      // returnBinary: Matrix bottom edge -> down into source card
+      const p1 = { x: topPt.x + (botPt.x - topPt.x) * 0.25, y: midY - 4 };
+      return { p0: topPt, p1, p2: botPt };
     }
 
     function drawSourceIcon(type, x, y, s, color) {
@@ -957,7 +919,7 @@ const heroStats = [
       ctx.lineJoin = "round";
 
       if (type === "laptop") {
-        // Tiny terminal/cursor icon
+        // Terminal/cursor icon
         const size = 12 * s;
         ctx.beginPath();
         ctx.roundRect(x, y, size, size * 0.85, 2.5 * s);
@@ -972,7 +934,7 @@ const heroStats = [
         ctx.lineTo(x + 9 * s, y + 7.2 * s);
         ctx.stroke();
       } else {
-        // Tiny GitHub Actions workflow/branch icon
+        // GitHub Actions branch icon
         const r = 1.7 * s;
         const x1 = x + 3 * s;
         const x2 = x + 9 * s;
@@ -1000,12 +962,12 @@ const heroStats = [
 
     function drawFrame(now) {
       const layout = computeLayout();
-      const { isCompact, s, laptop, gha, cache, matrix } = layout;
+      const { isCompact, s, laptop, gha, matrix } = layout;
 
       ctx.clearRect(0, 0, width, height);
 
       // Subtle blueprint dot grid
-      ctx.fillStyle = "rgba(255, 255, 255, 0.032)";
+      ctx.fillStyle = "rgba(255, 255, 255, 0.028)";
       const dotStep = 24;
       for (let gx = 12; gx < width; gx += dotStep) {
         for (let gy = 12; gy < height; gy += dotStep) {
@@ -1013,93 +975,69 @@ const heroStats = [
         }
       }
 
-      // Soft ambient glow behind the CPU matrix
+      // Soft ambient teal/mint glow behind the full-width CPU matrix
       const matGlow = ctx.createRadialGradient(
         matrix.x + matrix.w * 0.5,
-        matrix.y + matrix.h * 0.45,
-        10,
+        matrix.y + matrix.h * 0.35,
+        16,
         matrix.x + matrix.w * 0.5,
         matrix.y + matrix.h * 0.5,
-        matrix.w * 0.72
+        matrix.w * 0.62
       );
-      matGlow.addColorStop(0, "rgba(20, 184, 166, 0.12)");
-      matGlow.addColorStop(0.6, "rgba(56, 189, 248, 0.04)");
+      matGlow.addColorStop(0, "rgba(20, 184, 166, 0.14)");
+      matGlow.addColorStop(0.55, "rgba(45, 212, 191, 0.04)");
       matGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
       ctx.fillStyle = matGlow;
-      ctx.fillRect(matrix.x - 24, matrix.y - 24, matrix.w + 48, matrix.h + 48);
+      ctx.fillRect(0, 0, width, matrix.bottom + 36);
 
-      // 1. Curved bezier guide traces
-      ctx.lineWidth = 1.1;
-      [laptop, gha].forEach((src) => {
-        const ySign = src.id === "laptop" ? -1 : 1;
-        // Source -> Cache
-        ctx.strokeStyle = "rgba(63, 63, 70, 0.55)";
-        ctx.beginPath();
-        ctx.moveTo(src.rx, src.cy - 4 * ySign);
-        ctx.quadraticCurveTo(
-          (src.rx + cache.x - cache.r) * 0.5,
-          src.cy + 4 * ySign,
-          cache.x - cache.r,
-          cache.y + 5 * ySign
-        );
-        ctx.stroke();
+      // 1. Upward fan-out bezier traces from Laptop + Agents and GitHub Actions into the CPU wall
+      ctx.lineWidth = 1.05;
+      const laptopTargets = [0.08, 0.22, 0.36, 0.5, 0.64];
+      const ghaTargets = [0.36, 0.5, 0.64, 0.78, 0.92];
 
-        // Cache hit bounce return trace (subtle emerald arc)
-        ctx.strokeStyle = "rgba(52, 211, 153, 0.22)";
-        ctx.beginPath();
-        ctx.moveTo(cache.x - cache.r, cache.y + 10 * ySign);
-        ctx.quadraticCurveTo(
-          (src.rx + cache.x - cache.r) * 0.5,
-          src.cy + 20 * ySign,
-          src.rx,
-          src.cy + 8 * ySign
-        );
-        ctx.stroke();
+      [
+        { card: laptop, targets: laptopTargets, accent: "rgba(45, 212, 191, 0.22)" },
+        { card: gha, targets: ghaTargets, accent: "rgba(56, 189, 248, 0.22)" },
+      ].forEach(({ card, targets, accent }) => {
+        targets.forEach((frac, idx) => {
+          const tx = matrix.gridX + matrix.innerW * frac;
+          const ty = matrix.bottom;
+          const midY = (ty + card.topY) * 0.5;
+          ctx.strokeStyle = idx === 2 ? accent : "rgba(63, 63, 70, 0.44)";
+          ctx.beginPath();
+          ctx.moveTo(card.cx, card.topY);
+          ctx.quadraticCurveTo(card.cx + (tx - card.cx) * 0.25, midY + 4, tx, ty);
+          ctx.stroke();
+        });
       });
 
-      // Cache -> Matrix fan-out traces (5 crisp curves to left edge of matrix)
-      [0.16, 0.33, 0.5, 0.67, 0.84].forEach((frac, idx) => {
-        const ty = matrix.gridY + matrix.gridH * frac;
-        ctx.strokeStyle = idx === 2 ? "rgba(45, 212, 191, 0.32)" : "rgba(63, 63, 70, 0.45)";
-        ctx.beginPath();
-        ctx.moveTo(cache.x + cache.r, cache.y);
-        ctx.quadraticCurveTo(
-          (cache.x + cache.r + matrix.x) * 0.5,
-          (cache.y + ty) * 0.5,
-          matrix.x,
-          ty
-        );
-        ctx.stroke();
-      });
-
-      // 2. Draw moving packets with soft additive glow trails
+      // 2. Draw moving upward & downward packets with soft glow trails
       packets.forEach((p) => {
         if (p.t < 0 || p.t > 1) return;
         const { p0, p1, p2 } = getPacketPoints(p, layout);
         const color =
-          p.kind === "cacheHitReturn" || p.kind === "finalBinary"
-            ? "#34d399"
+          p.kind === "returnBinary"
+            ? "#5ef2c2"
             : p.tint === "orange"
             ? "#f97316"
             : p.tint === "cyan"
             ? "#38bdf8"
-            : "#5ef2c2";
+            : "#2dd4bf";
 
-        // Soft trail
         for (let k = 3; k >= 1; k--) {
-          const tt = Math.max(0, p.t - k * 0.045);
+          const tt = Math.max(0, p.t - k * 0.05);
           const tpt = quadPoint(p0, p1, p2, tt);
           ctx.beginPath();
           ctx.arc(tpt.x, tpt.y, p.size * (1 - k * 0.22), 0, Math.PI * 2);
           ctx.fillStyle = color;
-          ctx.globalAlpha = 0.26 - k * 0.06;
+          ctx.globalAlpha = 0.28 - k * 0.065;
           ctx.fill();
         }
         ctx.globalAlpha = 1;
 
         const pt = quadPoint(p0, p1, p2, p.t);
         ctx.beginPath();
-        ctx.arc(pt.x, pt.y, p.size * 1.9, 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, p.size * 2.0, 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.globalAlpha = 0.22;
         ctx.fill();
@@ -1107,141 +1045,38 @@ const heroStats = [
         ctx.globalAlpha = 1;
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, p.size, 0, Math.PI * 2);
-        ctx.fillStyle = p.kind === "finalBinary" ? "#a7f3d0" : color;
+        ctx.fillStyle = p.kind === "returnBinary" ? "#a7f3d0" : color;
         ctx.fill();
       });
 
-      // 3. Draw Left Source Cards
-      [laptop, gha].forEach((card) => {
-        const flash = cardFlashes[card.id] || 0;
-        const isLaptop = card.id === "laptop";
-
-        ctx.beginPath();
-        ctx.roundRect(card.x, card.y, card.w, card.h, 8 * s);
-        ctx.fillStyle = "#0d1017";
-        ctx.fill();
-
-        ctx.lineWidth = flash > 0.1 ? 1.5 : 1;
-        ctx.strokeStyle =
-          flash > 0.1
-            ? "rgba(52, 211, 153, " + (0.35 + flash * 0.65).toFixed(2) + ")"
-            : "rgba(255, 255, 255, 0.1)";
-        ctx.stroke();
-
-        const iconColor = isLaptop ? "#5ef2c2" : "#38bdf8";
-        drawSourceIcon(card.id, card.x + 10 * s, card.y + 10 * s, s, iconColor);
-
-        ctx.fillStyle = "#f4f4f5";
-        ctx.font = "600 " + (10.5 * s).toFixed(1) + "px Inter, sans-serif";
-        ctx.textAlign = "left";
-        ctx.fillText(
-          isLaptop
-            ? isCompact
-              ? "Laptop"
-              : "Laptop + Agents"
-            : isCompact
-            ? "GitHub CI"
-            : "GitHub Actions",
-          card.x + 26 * s,
-          card.y + 18 * s
-        );
-
-        ctx.fillStyle = flash > 0.25 ? "#34d399" : "#9ca3af";
-        ctx.font = "500 " + (9.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
-        ctx.fillText(
-          flash > 0.35
-            ? isCompact
-              ? "✓ ready"
-              : "✓ binary ready"
-            : isLaptop
-            ? isCompact
-              ? "$ cargo"
-              : "$ cargo build"
-            : "CI release",
-          card.x + 10 * s,
-          card.y + card.h - 12 * s
-        );
-      });
-
-      // 4. Draw Center-Left Shared Cache Ring
-      const pulse = 0.5 + 0.5 * Math.sin(now * 0.004);
-      const outerHaloR = cache.r + 9 * s + pulse * 3 * s;
-
-      // Ambient emerald radial glow
-      const cacheGlow = ctx.createRadialGradient(
-        cache.x,
-        cache.y,
-        cache.r * 0.3,
-        cache.x,
-        cache.y,
-        cache.r + 22 * s
-      );
-      cacheGlow.addColorStop(0, "rgba(52, 211, 153, " + (0.22 + cardFlashes.cache * 0.22).toFixed(2) + ")");
-      cacheGlow.addColorStop(1, "rgba(52, 211, 153, 0)");
-      ctx.fillStyle = cacheGlow;
-      ctx.beginPath();
-      ctx.arc(cache.x, cache.y, cache.r + 22 * s, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Cache-hit ripple rings
-      ripples.forEach((rp) => {
-        const age = (now - rp.bornAt) / 750;
-        if (age < 0 || age > 1) return;
-        ctx.beginPath();
-        ctx.arc(cache.x, cache.y, cache.r * (1 + age * (rp.maxScale - 1)), 0, Math.PI * 2);
-        ctx.strokeStyle = rp.color;
-        ctx.globalAlpha = (1 - age) * 0.7;
-        ctx.lineWidth = 1.6;
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-      });
-
-      // Outer emerald halo ring
-      ctx.beginPath();
-      ctx.arc(cache.x, cache.y, outerHaloR, 0, Math.PI * 2);
-      ctx.strokeStyle = "rgba(52, 211, 153, " + (0.25 + pulse * 0.22 + cardFlashes.cache * 0.3).toFixed(2) + ")";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      // Core circle
-      ctx.beginPath();
-      ctx.arc(cache.x, cache.y, cache.r, 0, Math.PI * 2);
-      ctx.fillStyle = "#0b1412";
-      ctx.fill();
-      ctx.lineWidth = 1.8;
-      ctx.strokeStyle = cardFlashes.cache > 0.3 ? "#5ef2c2" : "#34d399";
-      ctx.stroke();
-
-      ctx.textAlign = "center";
-      ctx.fillStyle = "#f4f4f5";
-      ctx.font = "700 " + (9.5 * s).toFixed(1) + "px Inter, sans-serif";
-      ctx.fillText("Shared", cache.x, cache.y - 4 * s);
-      ctx.fillText("Cache", cache.x, cache.y + 7 * s);
-      ctx.fillStyle = "#34d399";
-      ctx.font = "600 " + (7.8 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
-      ctx.fillText("~60% HIT", cache.x, cache.y + 18 * s);
-
-      // 5. Draw Right Signature 1,000+ CPU Core Matrix (28x10 vertical rounded-pill LED bars)
+      // 3. Draw Full-Width Signature 1,000+ CPU Matrix (44x10 tall vertical rounded-pill LED bars)
       ctx.beginPath();
       ctx.roundRect(matrix.x, matrix.y, matrix.w, matrix.h, 10 * s);
-      ctx.fillStyle = "#0c1014";
+      ctx.fillStyle = "#0b0f13";
       ctx.fill();
       ctx.lineWidth = 1;
       ctx.strokeStyle = "rgba(255, 255, 255, 0.085)";
       ctx.stroke();
 
-      // Matrix header inside recess
-      ctx.textAlign = "left";
-      ctx.fillStyle = "#94a3b8";
-      ctx.font = "600 " + (8.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
-      ctx.fillText("1,000+ CPU MATRIX", matrix.x + matrix.padX, matrix.y + matrix.padY + 7 * s);
+      // Subtle glowing sparks along the bottom rim where upward packets strike
+      impacts.forEach((imp) => {
+        const age = (now - imp.bornAt) / 480;
+        if (age < 0 || age > 1) return;
+        const ix = matrix.gridX + matrix.innerW * imp.frac;
+        const glowR = (8 + age * 14) * s;
+        const ig = ctx.createRadialGradient(ix, matrix.bottom, 1, ix, matrix.bottom, glowR);
+        ig.addColorStop(0, imp.color);
+        ig.addColorStop(1, "rgba(0, 0, 0, 0)");
+        ctx.save();
+        ctx.globalAlpha = 1 - age;
+        ctx.fillStyle = ig;
+        ctx.beginPath();
+        ctx.arc(ix, matrix.bottom, glowR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
 
-      ctx.textAlign = "right";
-      ctx.fillStyle = "#2dd4bf";
-      ctx.font = "500 " + (8.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
-      ctx.fillText("280 CORE CLUSTERS", matrix.x + matrix.w - matrix.padX, matrix.y + matrix.padY + 7 * s);
-
-      const cellRadius = Math.max(1.8, Math.min(3, matrix.cellW * 0.34));
+      const cellRadius = Math.max(1.6, Math.min(2.8, matrix.cellW * 0.34));
 
       for (let c = 0; c < COLS; c++) {
         const cx = matrix.gridX + c * (matrix.cellW + matrix.gapX);
@@ -1249,21 +1084,21 @@ const heroStats = [
           const cy = matrix.gridY + r * (matrix.cellH + matrix.gapY);
           const cell = cells[c][r];
 
-          // Subtle soft bloom behind peak LED cells
-          if (cell.heat > 0.68) {
+          // Soft LED bloom on bright peak pills
+          if (cell.heat > 0.7) {
             ctx.fillStyle =
               cell.tint === "orange"
                 ? "rgba(249, 115, 22, 0.24)"
                 : cell.tint === "cyan"
                 ? "rgba(56, 189, 248, 0.24)"
-                : "rgba(94, 242, 194, 0.22)";
+                : "rgba(94, 242, 194, 0.2)";
             ctx.beginPath();
             ctx.roundRect(
-              cx - 1.2,
-              cy - 1.2,
-              matrix.cellW + 2.4,
-              matrix.cellH + 2.4,
-              cellRadius + 1
+              cx - 1.1,
+              cy - 1.1,
+              matrix.cellW + 2.2,
+              matrix.cellH + 2.2,
+              cellRadius + 0.8
             );
             ctx.fill();
           }
@@ -1274,6 +1109,73 @@ const heroStats = [
           ctx.fill();
         }
       }
+
+      // 4. Draw Bottom Side-by-Side Client Cards (Laptop + Agents & GitHub Actions)
+      [laptop, gha].forEach((card) => {
+        const flash = cardFlashes[card.id] || 0;
+        const isLaptop = card.id === "laptop";
+
+        // Subtle emerald halo on return pulse
+        if (flash > 0.1) {
+          ctx.save();
+          ctx.shadowColor = "rgba(52, 211, 153, " + (flash * 0.45).toFixed(2) + ")";
+          ctx.shadowBlur = 12 * s;
+          ctx.beginPath();
+          ctx.roundRect(card.x, card.y, card.w, card.h, 8 * s);
+          ctx.fillStyle = "#0d1017";
+          ctx.fill();
+          ctx.restore();
+        } else {
+          ctx.beginPath();
+          ctx.roundRect(card.x, card.y, card.w, card.h, 8 * s);
+          ctx.fillStyle = "#0d1017";
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.roundRect(card.x, card.y, card.w, card.h, 8 * s);
+        ctx.lineWidth = flash > 0.12 ? 1.4 : 1;
+        ctx.strokeStyle =
+          flash > 0.12
+            ? "rgba(94, 242, 194, " + (0.32 + flash * 0.65).toFixed(2) + ")"
+            : "rgba(255, 255, 255, 0.1)";
+        ctx.stroke();
+
+        // Top connection port dot
+        ctx.beginPath();
+        ctx.arc(card.cx, card.topY, 2.5 * s, 0, Math.PI * 2);
+        ctx.fillStyle = flash > 0.25 ? "#5ef2c2" : isLaptop ? "#2dd4bf" : "#38bdf8";
+        ctx.fill();
+
+        const padLeft = 11 * s;
+        const iconColor = isLaptop ? "#5ef2c2" : "#38bdf8";
+        drawSourceIcon(card.id, card.x + padLeft, card.y + 9 * s, s, iconColor);
+
+        ctx.fillStyle = "#f4f4f5";
+        ctx.font = "600 " + (11 * s).toFixed(1) + "px Inter, sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText(
+          isLaptop ? "Laptop + Agents" : "GitHub Actions",
+          card.x + padLeft + 17 * s,
+          card.y + 17.5 * s
+        );
+
+        ctx.fillStyle = flash > 0.25 ? "#5ef2c2" : "#9ca3af";
+        ctx.font = "500 " + (9.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
+        ctx.fillText(
+          flash > 0.35
+            ? "✓ binary ready"
+            : isLaptop
+            ? isCompact
+              ? "$ cargo build"
+              : "$ shardc cargo build"
+            : isCompact
+            ? "CI release"
+            : "CI release build",
+          card.x + padLeft,
+          card.y + card.h - 10 * s
+        );
+      });
     }
 
     function resizeCanvas() {
@@ -1342,11 +1244,11 @@ const heroStats = [
     document.addEventListener("visibilitychange", syncAnimationState);
     reducedMotionQuery.addEventListener("change", syncAnimationState);
 
-    // Seed initial waves so first paint immediately shows active equalizer bars
+    // Seed initial waves so first paint immediately shows active full-width equalizer bars
     const initNow = performance.now();
-    triggerMatrixWave(7, 8, 8.2, "teal", initNow - 180);
-    triggerMatrixWave(17, 7, 7.6, "cyan", initNow - 90);
-    triggerMatrixWave(23, 5, 6.4, "orange", initNow - 40);
+    triggerMatrixWave(9, 13, 8.2, "teal", initNow - 180);
+    triggerMatrixWave(23, 14, 8.8, "teal", initNow - 110);
+    triggerMatrixWave(35, 11, 7.6, "cyan", initNow - 50);
     spawnTrafficPacket(initNow);
 
     resizeCanvas();
