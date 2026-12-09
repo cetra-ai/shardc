@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -27,17 +29,19 @@ use crate::cas::{
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::coordinator::auth::{
     AuthPrincipal, AuthRole, CreateTokenParams, TenantQuotas, TokenRecord, TokenStore,
-    TokenStoreError,
+    TokenStoreError, now_unix_secs,
 };
 use crate::coordinator::state::{
     AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
     CoordinatorState, DispatchAccess, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
     LiveUploadTerminal, QueueWaiterGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
 };
+use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::identity_service_server::{IdentityService, IdentityServiceServer};
+use crate::proto::usage_service_server::{UsageService, UsageServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
@@ -46,19 +50,19 @@ use crate::proto::{
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest, ExecuteEvent,
     ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
     FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse,
-    GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
-    InputKind, InstallToolchain, LinkFallbackEvent, LinkMode, ListTokensRequest,
-    ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest, GetUsageRequest,
+    GetUsageResponse, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
+    HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain, LinkFallbackEvent, LinkMode,
+    ListTokensRequest, ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
     PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole,
     ShardSpec, ShardsAccepted, TokenRole, UploadBlobLiveAck, UploadBlobLiveStage,
-    UploadBlobResponse, WhoAmIRequest, WhoAmIResponse, WorkerRegistered, WorkerToCoordinator,
-    batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
-    worker_to_coordinator,
+    UploadBlobResponse, UsageBucketProto, WhoAmIRequest, WhoAmIResponse, WorkerRegistered,
+    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, execute_event,
+    execute_shards_event, worker_to_coordinator,
 };
 use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
@@ -95,6 +99,11 @@ struct IdentityServiceImpl {
 
 #[derive(Clone)]
 struct AdminServiceImpl {
+    state: Arc<CoordinatorState>,
+}
+
+#[derive(Clone)]
+struct UsageServiceImpl {
     state: Arc<CoordinatorState>,
 }
 
@@ -144,6 +153,44 @@ fn principal_namespace(principal: &AuthPrincipal) -> &str {
 
 fn principal_max_pin_bytes(principal: &AuthPrincipal) -> Option<u64> {
     principal.quotas().map(|q| q.max_session_pin_bytes)
+}
+
+fn register_principal_cas_quota(state: &CoordinatorState, principal: &AuthPrincipal) {
+    if let AuthPrincipal::Tenant {
+        tenant_id, quotas, ..
+    } = principal
+    {
+        state.register_tenant_cas_quota(tenant_id, quotas.max_private_cas_bytes);
+    }
+}
+
+async fn post_record_visibility_quota_check(
+    state: &Arc<CoordinatorState>,
+    namespace: &str,
+    skip_digests: Vec<String>,
+) {
+    if namespace.is_empty() || namespace == PUBLIC_NAMESPACE || namespace == LEGACY_NAMESPACE {
+        return;
+    }
+    let Some(vis) = &state.cas_visibility else {
+        return;
+    };
+    let current_bytes = vis.namespace_stats(namespace).1;
+    state
+        .usage
+        .record_peak_private_cas_bytes(namespace, current_bytes);
+    if let Some(limit) = state.tenant_cas_quota(namespace)
+        && limit > 0
+        && current_bytes > limit
+    {
+        let state_c = Arc::clone(state);
+        let ns_c = namespace.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let skip_refs: Vec<&str> = skip_digests.iter().map(String::as_str).collect();
+            state_c.enforce_tenant_private_cas_quota(&ns_c, limit, &skip_refs);
+        })
+        .await;
+    }
 }
 
 fn is_digest_visible_to(state: &CoordinatorState, namespace: &str, digest: &str) -> bool {
@@ -211,6 +258,7 @@ fn record_ingested_inline_blobs(
     caller_namespace: &str,
     worker_token_id: Option<&str>,
     verified_bytes: &HashMap<String, Vec<u8>>,
+    is_client_upload: bool,
 ) -> anyhow::Result<()> {
     if verified_bytes.is_empty() {
         return Ok(());
@@ -224,7 +272,14 @@ fn record_ingested_inline_blobs(
         .iter()
         .map(|(d, raw)| (d.clone(), raw.len() as u64))
         .collect();
-    record_visibility_blobs_batch_anyhow(state, caller_namespace, &pairs)
+    record_visibility_blobs_batch_anyhow(state, caller_namespace, &pairs)?;
+    if is_client_upload {
+        let total_bytes: u64 = pairs
+            .iter()
+            .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+        state.usage.record_cas_upload(caller_namespace, total_bytes);
+    }
+    Ok(())
 }
 
 fn cas_err_to_status(err: CasError) -> Status {
@@ -369,8 +424,9 @@ fn ingest_inline_blobs_blocking(
         let pin = match cas.pin(&key, CAS_PIN_GRACE) {
             Ok(pin) => pin,
             Err(_) => {
-                cas.put_bytes(Some(&digest), false, &raw, CAS_PIN_GRACE)?;
-                cas.pin(&key, CAS_PIN_GRACE)?
+                let (_digest, pin) =
+                    cas.put_bytes_and_pin(Some(&digest), false, &raw, CAS_PIN_GRACE)?;
+                pin
             }
         };
         pins.push(pin);
@@ -559,8 +615,8 @@ async fn try_lookup_single_key(
     omit_output_blobs: bool,
     max_worker_glibc: Option<&GlibcVersion>,
     is_linked_binary: bool,
-) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
-    if let Some(hit) = try_lookup_single_key_in(
+) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>, bool)>> {
+    if let Some((result, inline_blobs)) = try_lookup_single_key_in(
         state,
         caller_namespace,
         key,
@@ -570,10 +626,15 @@ async fn try_lookup_single_key(
     )
     .await?
     {
-        return Ok(Some(hit));
+        return Ok(Some((
+            result,
+            inline_blobs,
+            caller_namespace == PUBLIC_NAMESPACE,
+        )));
     }
-    if state.is_multi_tenant() && caller_namespace != PUBLIC_NAMESPACE {
-        return try_lookup_single_key_in(
+    if state.is_multi_tenant()
+        && caller_namespace != PUBLIC_NAMESPACE
+        && let Some((result, inline_blobs)) = try_lookup_single_key_in(
             state,
             PUBLIC_NAMESPACE,
             key,
@@ -581,7 +642,9 @@ async fn try_lookup_single_key(
             max_worker_glibc,
             is_linked_binary,
         )
-        .await;
+        .await?
+    {
+        return Ok(Some((result, inline_blobs, true)));
     }
     Ok(None)
 }
@@ -599,9 +662,10 @@ async fn lookup_action_cache_entry(
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
     if is_linked_binary && state.config.max_cached_binary_bytes == 0 {
         state.record_cache_miss();
+        state.usage.record_ac_miss(caller_namespace);
         return Ok(None);
     }
-    if let Some(hit) = try_lookup_single_key(
+    if let Some((result, inline_blobs, is_public)) = try_lookup_single_key(
         state,
         caller_namespace,
         primary_key,
@@ -612,12 +676,13 @@ async fn lookup_action_cache_entry(
     .await?
     {
         state.record_cache_hit();
-        return Ok(Some(hit));
+        state.usage.record_ac_hit(caller_namespace, is_public);
+        return Ok(Some((result, inline_blobs)));
     }
     if let Some(sec) = secondary_key
         && !sec.is_empty()
         && sec != primary_key
-        && let Some(hit) = try_lookup_single_key(
+        && let Some((result, inline_blobs, is_public)) = try_lookup_single_key(
             state,
             caller_namespace,
             sec,
@@ -628,13 +693,14 @@ async fn lookup_action_cache_entry(
         .await?
     {
         state.record_cache_hit();
-        return Ok(Some(hit));
+        state.usage.record_ac_hit(caller_namespace, is_public);
+        return Ok(Some((result, inline_blobs)));
     }
     if let Some(bc) = bitcode_key
         && !bc.is_empty()
         && bc != primary_key
         && Some(bc) != secondary_key
-        && let Some(hit) = try_lookup_single_key(
+        && let Some((result, inline_blobs, is_public)) = try_lookup_single_key(
             state,
             caller_namespace,
             bc,
@@ -645,9 +711,11 @@ async fn lookup_action_cache_entry(
         .await?
     {
         state.record_cache_hit();
-        return Ok(Some(hit));
+        state.usage.record_ac_hit(caller_namespace, is_public);
+        return Ok(Some((result, inline_blobs)));
     }
     state.record_cache_miss();
+    state.usage.record_ac_miss(caller_namespace);
     Ok(None)
 }
 
@@ -724,12 +792,13 @@ async fn find_missing_and_pin_blobs(
         && let Some(ref fetcher) = state.crates_io_fetcher
     {
         let fetched = fetcher
-            .fetch_missing_with_visibility(
+            .fetch_missing_for_namespace(
                 &state.cas,
                 &missing_digests,
                 crates_io_hints,
                 CAS_PIN_GRACE,
                 state.cas_visibility.as_ref(),
+                Some(namespace),
             )
             .await;
         missing_digests.retain(|d| !fetched.contains(d));
@@ -787,6 +856,7 @@ impl CasService for CasServiceImpl {
             ],
             "CasService/UploadBlob",
         )?;
+        register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let first = stream
             .message()
@@ -830,7 +900,7 @@ impl CasService for CasServiceImpl {
             }
         }
         drop(chunk_tx);
-        let resp = blocking_handle
+        let (resp, _pin_guard) = blocking_handle
             .await
             .map_err(|e| Status::internal(format!("upload_blob task failed: {e}")))??;
         match &principal {
@@ -843,6 +913,14 @@ impl CasService for CasServiceImpl {
                     principal_max_pin_bytes(&principal),
                     [resp.digest.as_str()],
                 );
+                self.state.usage.record_cas_upload(ns, resp.committed_bytes);
+                drop(_pin_guard);
+                post_record_visibility_quota_check(
+                    &self.state,
+                    ns,
+                    vec![resp.digest.clone()],
+                )
+                .await;
             }
             AuthPrincipal::Worker { token_id, .. } => {
                 self.state
@@ -851,6 +929,9 @@ impl CasService for CasServiceImpl {
             AuthPrincipal::Legacy => {
                 self.state
                     .pin_digests_for_session(&session_id, [resp.digest.as_str()]);
+                self.state
+                    .usage
+                    .record_cas_upload(LEGACY_NAMESPACE, resp.committed_bytes);
             }
             AuthPrincipal::Admin { .. } => {}
         }
@@ -991,11 +1072,11 @@ impl CasService for CasServiceImpl {
                         None => return Err(Status::cancelled("upload stream aborted")),
                     }
                 }
-                let resp = upload.commit(&hot_cache)?;
+                let (resp, pin_guard) = upload.commit_and_pin(&hot_cache)?;
                 if let Some(ref tid) = worker_tid_blocking {
                     state_blocking.record_worker_uploaded_digest(tid, &resp.digest);
                 }
-                Ok(resp)
+                Ok((resp, pin_guard))
             });
 
             let mut stream_err: Option<Status> = None;
@@ -1050,10 +1131,13 @@ impl CasService for CasServiceImpl {
             }
 
             match blocking_res {
-                Ok(Ok(UploadBlobResponse {
-                    digest,
-                    committed_bytes,
-                })) => {
+                Ok(Ok((
+                    UploadBlobResponse {
+                        digest,
+                        committed_bytes,
+                    },
+                    _pin_guard,
+                ))) => {
                     let bound_namespaces = live_entry.begin_commit_namespaces();
                     if let Some(vis) = &state.cas_visibility {
                         for ns in &bound_namespaces {
@@ -1074,6 +1158,17 @@ impl CasService for CasServiceImpl {
                     if is_legacy {
                         state.pin_digests_for_session(&session_id, [digest.as_str()]);
                     }
+                    for ns in &bound_namespaces {
+                        if !ns.is_empty() {
+                            post_record_visibility_quota_check(
+                                &state,
+                                ns,
+                                vec![digest.clone()],
+                            )
+                            .await;
+                        }
+                    }
+                    drop(_pin_guard);
                     let _ = out_tx
                         .send(Ok(UploadBlobLiveAck {
                             stage: UploadBlobLiveStage::Committed as i32,
@@ -1126,9 +1221,20 @@ impl CasService for CasServiceImpl {
         let state = Arc::clone(&self.state);
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
-            if let Err(status) =
-                stream_blob_source(&state, digest, source, BlobChunkSink::Single(&tx)).await
+            let sink = BlobChunkSink::single(&tx);
+            let res = stream_blob_source(&state, digest, source, &sink).await;
+            let bytes = sink.delivered_bytes();
+            if bytes > 0
+                && !matches!(
+                    principal,
+                    AuthPrincipal::Worker { .. } | AuthPrincipal::Admin { .. }
+                )
             {
+                state
+                    .usage
+                    .record_cas_download(principal_namespace(&principal), bytes);
+            }
+            if let Err(status) = res {
                 let _ = tx.send(Err(status)).await;
             }
         });
@@ -1146,6 +1252,7 @@ impl CasService for CasServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "CasService/BatchUploadBlobs",
         )?;
+        register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(8);
         let cas = Arc::clone(&self.state.cas);
@@ -1174,7 +1281,7 @@ impl CasService for CasServiceImpl {
             }
         }
         drop(chunk_tx);
-        let (uploaded, session_bindings) = blocking_handle
+        let (uploaded, session_bindings, _pin_guards) = blocking_handle
             .await
             .map_err(|e| Status::internal(format!("batch_upload_blobs task failed: {e}")))??;
         let ns = principal_namespace(&principal);
@@ -1200,6 +1307,15 @@ impl CasService for CasServiceImpl {
             self.state
                 .pin_digests_for_session_in(ns, sid, max_pin_bytes, digests);
         }
+        let total_uploaded_bytes: u64 = uploaded
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.committed_bytes));
+        if total_uploaded_bytes > 0 {
+            self.state.usage.record_cas_upload(ns, total_uploaded_bytes);
+        }
+        drop(_pin_guards);
+        let skip_digests: Vec<String> = uploaded.iter().map(|r| r.digest.clone()).collect();
+        post_record_visibility_quota_check(&self.state, ns, skip_digests).await;
         Ok(Response::new(BatchUploadBlobsResponse { uploaded }))
     }
 
@@ -1230,23 +1346,17 @@ impl CasService for CasServiceImpl {
         let state = Arc::clone(&self.state);
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
+            let sink = BlobChunkSink::batch(&tx);
             for digest in digests {
                 match prepare_blob_stream_source(&state, &principal, &digest, preferred_zstd_level)
                 {
                     Ok(Some(source)) => {
-                        match stream_blob_source(
-                            &state,
-                            digest,
-                            source,
-                            BlobChunkSink::Batch(&tx),
-                        )
-                        .await
-                        {
+                        match stream_blob_source(&state, digest, source, &sink).await {
                             Ok(true) => {}
-                            Ok(false) => return,
+                            Ok(false) => break,
                             Err(status) => {
                                 let _ = tx.send(Err(status)).await;
-                                return;
+                                break;
                             }
                         }
                     }
@@ -1255,14 +1365,25 @@ impl CasService for CasServiceImpl {
                             event: Some(batch_download_blob_event::Event::NotFoundDigest(digest)),
                         };
                         if tx.send(Ok(ev)).await.is_err() {
-                            return;
+                            break;
                         }
                     }
                     Err(status) => {
                         let _ = tx.send(Err(status)).await;
-                        return;
+                        break;
                     }
                 }
+            }
+            let bytes = sink.delivered_bytes();
+            if bytes > 0
+                && !matches!(
+                    principal,
+                    AuthPrincipal::Worker { .. } | AuthPrincipal::Admin { .. }
+                )
+            {
+                state
+                    .usage
+                    .record_cas_download(principal_namespace(&principal), bytes);
             }
         });
 
@@ -1365,28 +1486,57 @@ enum BlobStreamSource {
     Live(Arc<LiveUploadEntry>),
 }
 
-enum BlobChunkSink<'a> {
+enum BlobChunkSinkTarget<'a> {
     Single(&'a mpsc::Sender<Result<BlobChunk, Status>>),
     Batch(&'a mpsc::Sender<Result<BatchDownloadBlobEvent, Status>>),
 }
 
-impl BlobChunkSink<'_> {
+struct BlobChunkSink<'a> {
+    target: BlobChunkSinkTarget<'a>,
+    delivered_raw_bytes: AtomicU64,
+}
+
+impl<'a> BlobChunkSink<'a> {
+    fn single(tx: &'a mpsc::Sender<Result<BlobChunk, Status>>) -> Self {
+        Self {
+            target: BlobChunkSinkTarget::Single(tx),
+            delivered_raw_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn batch(tx: &'a mpsc::Sender<Result<BatchDownloadBlobEvent, Status>>) -> Self {
+        Self {
+            target: BlobChunkSinkTarget::Batch(tx),
+            delivered_raw_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn delivered_bytes(&self) -> u64 {
+        self.delivered_raw_bytes.load(Ordering::Relaxed)
+    }
+
     async fn send_chunk(&self, chunk: BlobChunk) -> bool {
-        match self {
-            Self::Single(tx) => tx.send(Ok(chunk)).await.is_ok(),
-            Self::Batch(tx) => tx
+        let raw_len = u64::from(chunk.raw_len);
+        let ok = match self.target {
+            BlobChunkSinkTarget::Single(tx) => tx.send(Ok(chunk)).await.is_ok(),
+            BlobChunkSinkTarget::Batch(tx) => tx
                 .send(Ok(BatchDownloadBlobEvent {
                     event: Some(batch_download_blob_event::Event::Chunk(chunk)),
                 }))
                 .await
                 .is_ok(),
+        };
+        if ok {
+            self.delivered_raw_bytes
+                .fetch_add(raw_len, Ordering::Relaxed);
         }
+        ok
     }
 
     async fn closed(&self) {
-        match self {
-            Self::Single(tx) => tx.closed().await,
-            Self::Batch(tx) => tx.closed().await,
+        match self.target {
+            BlobChunkSinkTarget::Single(tx) => tx.closed().await,
+            BlobChunkSinkTarget::Batch(tx) => tx.closed().await,
         }
     }
 }
@@ -1596,7 +1746,7 @@ async fn stream_blob_source(
     state: &CoordinatorState,
     digest: String,
     source: BlobStreamSource,
-    sink: BlobChunkSink<'_>,
+    sink: &BlobChunkSink<'_>,
 ) -> Result<bool, Status> {
     match source {
         BlobStreamSource::Hot(chunks) => {
@@ -1726,7 +1876,7 @@ async fn stream_blob_source(
                                                         &digest,
                                                         next_offset,
                                                         entry.total_size,
-                                                        &sink,
+                                                        sink,
                                                     )
                                                     .await?
                                                     {
@@ -1767,7 +1917,7 @@ async fn stream_blob_source(
                                 entry.total_size,
                                 next_offset,
                                 written_bytes,
-                                &sink,
+                                sink,
                             )
                             .await?;
                             if !sent_all {
@@ -1938,14 +2088,20 @@ impl ActiveBlobUpload {
         self.expected_offset == self.expected_total_size
     }
 
-    fn commit(self, hot_cache: &HotChunkCache) -> Result<UploadBlobResponse, Status> {
+    fn commit_and_pin(
+        self,
+        hot_cache: &HotChunkCache,
+    ) -> Result<(UploadBlobResponse, PinGuard), Status> {
         if !self.is_complete() {
             return Err(Status::invalid_argument(format!(
                 "incomplete upload: expected {} bytes, got {}",
                 self.expected_total_size, self.expected_offset
             )));
         }
-        let committed_bytes = self.writer.commit(CAS_PIN_GRACE).map_err(cas_err_to_status)?;
+        let (committed_bytes, pin) = self
+            .writer
+            .commit_and_pin(CAS_PIN_GRACE)
+            .map_err(cas_err_to_status)?;
         if let Some(chunks) = self.hot_accum {
             hot_cache.insert_with_level(
                 self.expected_digest.clone(),
@@ -1953,10 +2109,13 @@ impl ActiveBlobUpload {
                 adaptive_zstd_level(self.expected_total_size),
             );
         }
-        Ok(UploadBlobResponse {
-            digest: self.expected_digest,
-            committed_bytes,
-        })
+        Ok((
+            UploadBlobResponse {
+                digest: self.expected_digest,
+                committed_bytes,
+            },
+            pin,
+        ))
     }
 }
 
@@ -1965,7 +2124,7 @@ fn upload_blob_blocking(
     hot_cache: Arc<HotChunkCache>,
     first: BlobChunk,
     chunk_rx: &mut mpsc::Receiver<Option<BlobChunk>>,
-) -> Result<UploadBlobResponse, Status> {
+) -> Result<(UploadBlobResponse, PinGuard), Status> {
     let mut active = ActiveBlobUpload::start(&cas, &hot_cache, first)?;
     loop {
         match chunk_rx.blocking_recv() {
@@ -1974,10 +2133,10 @@ fn upload_blob_blocking(
             None => return Err(Status::cancelled("upload stream aborted")),
         }
     }
-    active.commit(&hot_cache)
+    active.commit_and_pin(&hot_cache)
 }
 
-type BatchUploadOutput = (Vec<UploadBlobResponse>, Vec<(String, String)>);
+type BatchUploadOutput = (Vec<UploadBlobResponse>, Vec<(String, String)>, Vec<PinGuard>);
 
 fn batch_upload_blobs_blocking(
     cas: Arc<CasStore>,
@@ -1986,6 +2145,7 @@ fn batch_upload_blobs_blocking(
 ) -> Result<BatchUploadOutput, Status> {
     let mut uploaded = Vec::new();
     let mut session_bindings: Vec<(String, String)> = Vec::new();
+    let mut pin_guards: Vec<PinGuard> = Vec::new();
     let mut stream_session_id = String::new();
     let mut current_session_id = String::new();
     let mut active: Option<ActiveBlobUpload> = None;
@@ -2008,13 +2168,14 @@ fn batch_upload_blobs_blocking(
                 }
                 if active.as_ref().is_some_and(ActiveBlobUpload::is_complete) {
                     let done = active.take().expect("checked above");
-                    let resp = done.commit(&hot_cache)?;
+                    let (resp, pin) = done.commit_and_pin(&hot_cache)?;
                     if !current_session_id.is_empty() {
                         session_bindings.push((
                             std::mem::take(&mut current_session_id),
                             resp.digest.clone(),
                         ));
                     }
+                    pin_guards.push(pin);
                     uploaded.push(resp);
                 }
             }
@@ -2028,7 +2189,7 @@ fn batch_upload_blobs_blocking(
         }
     }
 
-    Ok((uploaded, session_bindings))
+    Ok((uploaded, session_bindings, pin_guards))
 }
 
 fn validate_input_manifest(manifest: &[InputFile], link_mode: i32) -> Result<(), Status> {
@@ -2172,12 +2333,13 @@ async fn pin_manifest_inputs_with_crates_io_fallback(
                 && let Some(ref fetcher) = state.crates_io_fetcher
             {
                 let fetched = fetcher
-                    .fetch_missing_with_visibility(
+                    .fetch_missing_for_namespace(
                         &state.cas,
                         &missing_digests,
                         crates_io_hints,
                         CAS_PIN_GRACE,
                         state.cas_visibility.as_ref(),
+                        Some(caller_namespace),
                     )
                     .await;
                 if !fetched.is_empty() {
@@ -2465,6 +2627,7 @@ impl ExecutionService for ExecutionServiceImpl {
         };
 
         drop(pin_guard);
+        self.state.usage.record_c_ac_hit(ns);
         Ok(Response::new(GetCObjectResultResponse {
             hit: true,
             result: Some(result),
@@ -2482,6 +2645,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant],
             "ExecutionService/PutCObjectResult",
         )?;
+        register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2540,7 +2704,7 @@ impl ExecutionService for ExecutionServiceImpl {
             )));
         }
 
-        if let Some(inline) = req.inline_object {
+        let (_inline_pin, uploaded_inline) = if let Some(inline) = req.inline_object {
             if inline.digest != obj.digest {
                 return Err(Status::invalid_argument(
                     "inline_object digest does not match object_file digest",
@@ -2567,7 +2731,7 @@ impl ExecutionService for ExecutionServiceImpl {
             let cas = Arc::clone(&self.state.cas);
             let expected_digest = obj.digest.clone();
             let expected_size = obj.size_bytes;
-            tokio::task::spawn_blocking(move || -> Result<(), Status> {
+            let pin = tokio::task::spawn_blocking(move || -> Result<PinGuard, Status> {
                 let (_digest, bytes) =
                     decode_inline_blob(inline, MAX_INLINE_OUTPUT_FILE_BYTES)
                         .map_err(cas_err_to_status)?;
@@ -2577,19 +2741,24 @@ impl ExecutionService for ExecutionServiceImpl {
                         bytes.len()
                     )));
                 }
-                cas.put_bytes(Some(&expected_digest), false, &bytes, CAS_PIN_GRACE)
+                let (_d, pin) = cas
+                    .put_bytes_and_pin(Some(&expected_digest), false, &bytes, CAS_PIN_GRACE)
                     .map_err(cas_err_to_status)?;
-                Ok(())
+                Ok(pin)
             })
             .await
             .map_err(|e| Status::internal(format!("inline object store task failed: {e}")))??;
 
             record_visibility_blob_status(&self.state, ns, &obj.digest, obj.size_bytes)?;
+            self.state.usage.record_cas_upload(ns, obj.size_bytes);
+            (Some(pin), true)
         } else if !is_digest_visible_to(&self.state, ns, &obj.digest) {
             return Err(Status::failed_precondition(
                 "object blob missing from CAS",
             ));
-        }
+        } else {
+            (None, false)
+        };
 
         let pin_guard = match self
             .state
@@ -2625,6 +2794,10 @@ impl ExecutionService for ExecutionServiceImpl {
         }
 
         drop(pin_guard);
+        drop(_inline_pin);
+        if uploaded_inline {
+            post_record_visibility_quota_check(&self.state, ns, vec![obj.digest.clone()]).await;
+        }
         Ok(Response::new(PutCObjectResultResponse { stored: true }))
     }
 
@@ -2640,6 +2813,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "ExecutionService/Execute",
         )?;
+        register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         if req.protocol_version != PROTOCOL_VERSION {
             return Err(Status::invalid_argument(format!(
@@ -2686,6 +2860,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant],
             "ExecutionService/ExecuteShards",
         )?;
+        register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let Some(base_req) = req.base_request.clone() else {
             return Err(Status::invalid_argument("missing base_request"));
@@ -2773,9 +2948,13 @@ async fn run_execute_shards_task(
             .await
         {
             Ok(Ok((pins, verified_bytes))) => {
-                if let Err(err) =
-                    record_ingested_inline_blobs(&state, &caller_namespace, None, &verified_bytes)
-                {
+                if let Err(err) = record_ingested_inline_blobs(
+                    &state,
+                    &caller_namespace,
+                    None,
+                    &verified_bytes,
+                    true,
+                ) {
                     let _ = send_execute_shards_event(
                         &tx,
                         execute_shards_event::Event::UnavailableReason(format!(
@@ -2785,6 +2964,8 @@ async fn run_execute_shards_task(
                     .await;
                     return;
                 }
+                let skip_digests: Vec<String> = verified_bytes.keys().cloned().collect();
+                post_record_visibility_quota_check(&state, &caller_namespace, skip_digests).await;
                 pins
             }
             Ok(Err(err)) => {
@@ -2940,6 +3121,8 @@ async fn run_execute_shards_task(
     }
 
     // 7. Await remote shard events; hold shard_blob_pins for the full RPC lifetime.
+    let shards_started = Instant::now();
+    let mut total_cpu_ms: u64 = 0;
     let mut shard_blob_pins: Vec<PinGuard> = Vec::new();
     let mut pending_remote_shards: HashMap<u32, (String, String)> = HashMap::new();
     let mut remote_events: JoinSet<(u32, Option<JobEvent>)> = JoinSet::new();
@@ -2966,6 +3149,12 @@ async fn run_execute_shards_task(
                     Err(join_err) => {
                         let reason = format!("remote shard waiter task failed: {join_err}");
                         cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                        state.usage.record_job(
+                            &caller_namespace,
+                            true,
+                            total_cpu_ms,
+                            shards_started.elapsed().as_millis() as u64,
+                        );
                         let _ = send_execute_shards_event(
                             &tx,
                             execute_shards_event::Event::UnavailableReason(reason),
@@ -2977,6 +3166,12 @@ async fn run_execute_shards_task(
                         let Some((remote_job_id, remote_worker_id)) = pending_remote_shards.remove(&shard_idx) else {
                             let reason = format!("unknown remote shard index {shard_idx}");
                             cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                            state.usage.record_job(
+                                &caller_namespace,
+                                true,
+                                total_cpu_ms,
+                                shards_started.elapsed().as_millis() as u64,
+                            );
                             let _ = send_execute_shards_event(
                                 &tx,
                                 execute_shards_event::Event::UnavailableReason(reason),
@@ -2986,12 +3181,19 @@ async fn run_execute_shards_task(
                         };
                         match remote_ev {
                             Some(JobEvent::ShardCompleted(sc)) => {
+                                total_cpu_ms = total_cpu_ms.saturating_add(sc.duration_ms);
                                 if sc.shard_index != shard_idx {
                                     let reason = format!(
                                         "shard {shard_idx} worker {remote_worker_id} reported mismatched shard_index {}",
                                         sc.shard_index
                                     );
                                     cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                    state.usage.record_job(
+                                        &caller_namespace,
+                                        true,
+                                        total_cpu_ms,
+                                        shards_started.elapsed().as_millis() as u64,
+                                    );
                                     let _ = send_execute_shards_event(
                                         &tx,
                                         execute_shards_event::Event::UnavailableReason(reason),
@@ -3008,6 +3210,12 @@ async fn run_execute_shards_task(
                                     Ok(files) => files,
                                     Err(reason) => {
                                         cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                        state.usage.record_job(
+                                            &caller_namespace,
+                                            true,
+                                            total_cpu_ms,
+                                            shards_started.elapsed().as_millis() as u64,
+                                        );
                                         let _ = send_execute_shards_event(
                                             &tx,
                                             execute_shards_event::Event::UnavailableReason(reason),
@@ -3035,11 +3243,18 @@ async fn run_execute_shards_task(
                                                 &caller_namespace,
                                                 shard_owner_token,
                                                 &bytes,
+                                                false,
                                             ) {
                                                 let reason = format!(
                                                     "shard {shard_idx} worker {remote_worker_id} inline output visibility failed: {err}"
                                                 );
                                                 cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                                state.usage.record_job(
+                                                    &caller_namespace,
+                                                    true,
+                                                    total_cpu_ms,
+                                                    shards_started.elapsed().as_millis() as u64,
+                                                );
                                                 let _ = send_execute_shards_event(
                                                     &tx,
                                                     execute_shards_event::Event::UnavailableReason(reason),
@@ -3048,6 +3263,14 @@ async fn run_execute_shards_task(
                                                 return;
                                             }
                                             shard_blob_pins.extend(pins);
+                                            let skip_digests: Vec<String> =
+                                                bytes.keys().cloned().collect();
+                                            post_record_visibility_quota_check(
+                                                &state,
+                                                &caller_namespace,
+                                                skip_digests,
+                                            )
+                                            .await;
                                             bytes
                                         }
                                         Ok(Err(err)) => {
@@ -3055,6 +3278,12 @@ async fn run_execute_shards_task(
                                                 "shard {shard_idx} worker {remote_worker_id} inline output ingest failed: {err}"
                                             );
                                             cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                            state.usage.record_job(
+                                                &caller_namespace,
+                                                true,
+                                                total_cpu_ms,
+                                                shards_started.elapsed().as_millis() as u64,
+                                            );
                                             let _ = send_execute_shards_event(
                                                 &tx,
                                                 execute_shards_event::Event::UnavailableReason(reason),
@@ -3067,6 +3296,12 @@ async fn run_execute_shards_task(
                                                 "shard {shard_idx} worker {remote_worker_id} inline output ingest task failed: {err}"
                                             );
                                             cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                            state.usage.record_job(
+                                                &caller_namespace,
+                                                true,
+                                                total_cpu_ms,
+                                                shards_started.elapsed().as_millis() as u64,
+                                            );
                                             let _ = send_execute_shards_event(
                                                 &tx,
                                                 execute_shards_event::Event::UnavailableReason(reason),
@@ -3096,6 +3331,12 @@ async fn run_execute_shards_task(
                                             "shard {shard_idx} worker {remote_worker_id} outputs missing from CAS: {err}"
                                         );
                                         cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                        state.usage.record_job(
+                                            &caller_namespace,
+                                            true,
+                                            total_cpu_ms,
+                                            shards_started.elapsed().as_millis() as u64,
+                                        );
                                         let _ = send_execute_shards_event(
                                             &tx,
                                             execute_shards_event::Event::UnavailableReason(reason),
@@ -3113,6 +3354,12 @@ async fn run_execute_shards_task(
                                         "shard {shard_idx} worker {remote_worker_id} output CAS visibility failed: {err}"
                                     );
                                     cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                    state.usage.record_job(
+                                        &caller_namespace,
+                                        true,
+                                        total_cpu_ms,
+                                        shards_started.elapsed().as_millis() as u64,
+                                    );
                                     let _ = send_execute_shards_event(
                                         &tx,
                                         execute_shards_event::Event::UnavailableReason(reason),
@@ -3126,6 +3373,16 @@ async fn run_execute_shards_task(
                                     max_pin_bytes,
                                     committed_outputs.iter().map(|(d, _)| d.as_str()),
                                 );
+                                let committed_skip: Vec<String> = committed_outputs
+                                    .iter()
+                                    .map(|(d, _)| d.clone())
+                                    .collect();
+                                post_record_visibility_quota_check(
+                                    &state,
+                                    &caller_namespace,
+                                    committed_skip,
+                                )
+                                .await;
 
                                 let cas = Arc::clone(&state.cas);
                                 let hot_cache = Arc::clone(&state.hot_cache);
@@ -3170,6 +3427,12 @@ async fn run_execute_shards_task(
                                     "peer shard compile error",
                                 )
                                 .await;
+                                state.usage.record_job(
+                                    &caller_namespace,
+                                    true,
+                                    total_cpu_ms,
+                                    shards_started.elapsed().as_millis() as u64,
+                                );
                                 let _ = send_execute_shards_event(
                                     &tx,
                                     execute_shards_event::Event::ShardCompileError(ce),
@@ -3179,6 +3442,12 @@ async fn run_execute_shards_task(
                             }
                             Some(JobEvent::Failed(reason)) => {
                                 cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                state.usage.record_job(
+                                    &caller_namespace,
+                                    true,
+                                    total_cpu_ms,
+                                    shards_started.elapsed().as_millis() as u64,
+                                );
                                 let _ = send_execute_shards_event(
                                     &tx,
                                     execute_shards_event::Event::UnavailableReason(reason),
@@ -3191,6 +3460,12 @@ async fn run_execute_shards_task(
                                     "shard {shard_idx} worker {remote_worker_id} job channel dropped"
                                 );
                                 cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                state.usage.record_job(
+                                    &caller_namespace,
+                                    true,
+                                    total_cpu_ms,
+                                    shards_started.elapsed().as_millis() as u64,
+                                );
                                 let _ = send_execute_shards_event(
                                     &tx,
                                     execute_shards_event::Event::UnavailableReason(reason),
@@ -3204,6 +3479,12 @@ async fn run_execute_shards_task(
                                 );
                                 state.cancel_job(&remote_job_id, &reason).await;
                                 cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                state.usage.record_job(
+                                    &caller_namespace,
+                                    true,
+                                    total_cpu_ms,
+                                    shards_started.elapsed().as_millis() as u64,
+                                );
                                 let _ = send_execute_shards_event(
                                     &tx,
                                     execute_shards_event::Event::UnavailableReason(reason),
@@ -3217,6 +3498,12 @@ async fn run_execute_shards_task(
             }
         }
     }
+    state.usage.record_job(
+        &caller_namespace,
+        false,
+        total_cpu_ms,
+        shards_started.elapsed().as_millis() as u64,
+    );
 }
 
 enum ShardedAttemptOutcome {
@@ -3275,7 +3562,7 @@ async fn cancel_remaining_shards(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_w0_terminal_event(
-    state: &CoordinatorState,
+    state: &Arc<CoordinatorState>,
     caller_namespace: &str,
     max_pin_bytes: Option<u64>,
     w0_owner_token: Option<&str>,
@@ -3290,6 +3577,8 @@ async fn handle_w0_terminal_event(
     w0_job_id: &str,
     w0_worker_id: &str,
     w0_session_id: u64,
+    peer_shard_cpu_ms: u64,
+    attempt_started: Instant,
     pending_remote_shards: &mut HashMap<u32, (String, String)>,
     w0_ev: Option<JobEvent>,
 ) -> ShardedAttemptOutcome {
@@ -3301,7 +3590,12 @@ async fn handle_w0_terminal_event(
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
+            let total_cpu_ms = peer_shard_cpu_ms.saturating_add(duration_ms);
+            let wall_ms = attempt_started.elapsed().as_millis() as u64;
             if result.exit_code != 0 {
+                state
+                    .usage
+                    .record_job(caller_namespace, true, total_cpu_ms, wall_ms);
                 let _ = send_completed_event(
                     tx,
                     result,
@@ -3328,6 +3622,7 @@ async fn handle_w0_terminal_event(
                             caller_namespace,
                             w0_owner_token,
                             &bytes,
+                            false,
                         ) {
                             let reason = format!(
                                 "assembler inline output CAS visibility failed: {err}"
@@ -3339,6 +3634,9 @@ async fn handle_w0_terminal_event(
                                 disable_parallel_frontend: false,
                             };
                         }
+                        let skip_digests: Vec<String> = bytes.keys().cloned().collect();
+                        post_record_visibility_quota_check(state, caller_namespace, skip_digests)
+                            .await;
                         (pins, bytes)
                     }
                     Ok(Err(err)) => {
@@ -3400,6 +3698,9 @@ async fn handle_w0_terminal_event(
                 max_pin_bytes,
                 committed_outputs.iter().map(|(d, _)| d.as_str()),
             );
+            let committed_skip: Vec<String> =
+                committed_outputs.iter().map(|(d, _)| d.clone()).collect();
+            post_record_visibility_quota_check(state, caller_namespace, committed_skip).await;
 
             if !no_cache {
                 let cache_write_key = if inject_lto_off {
@@ -3440,6 +3741,9 @@ async fn handle_w0_terminal_event(
                 &skip_digests,
                 omit_output_blobs,
             );
+            state
+                .usage
+                .record_job(caller_namespace, false, total_cpu_ms, wall_ms);
             let _ = send_completed_event(
                 tx,
                 result,
@@ -3623,6 +3927,7 @@ async fn run_bitcode_sharded_attempt(
     let mut cgu_obj_leases: Vec<WorkerDigestLease> = Vec::new();
     let participating_peer_token_ids: Arc<std::sync::Mutex<HashSet<String>>> =
         Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let peer_cpu_ms = Arc::new(AtomicU64::new(0));
     let mut emit_closed = false;
 
     loop {
@@ -3649,6 +3954,7 @@ async fn run_bitcode_sharded_attempt(
                 let task_caller_namespace = caller_namespace.to_string();
                 let task_shard0_owner_token = shard0_owner_token.clone();
                 let task_participating_peers = Arc::clone(&participating_peer_token_ids);
+                let task_peer_cpu_ms = Arc::clone(&peer_cpu_ms);
                 let task_parent_job_id = parent_job_id.clone();
                 let task_shard0_worker_id = shard0_worker_id.clone();
                 let task_shard0_tx = shard0_tx.clone();
@@ -3821,6 +4127,7 @@ async fn run_bitcode_sharded_attempt(
                                         .expect("participating_peer_token_ids lock")
                                         .insert(peer_tid.clone());
                                 }
+                                task_peer_cpu_ms.fetch_add(done.duration_ms, Ordering::Relaxed);
                                 let res_msg = CoordinatorToWorker {
                                     msg: Some(coordinator_to_worker::Msg::BitcodeCguResult(
                                         BitcodeCguResult {
@@ -3892,6 +4199,16 @@ async fn run_bitcode_sharded_attempt(
                         }
 
                         if result.exit_code != 0 {
+                            let peer_ms = peer_cpu_ms.load(Ordering::Relaxed);
+                            let shard0_cpu_ms = duration_ms.saturating_mul(u64::from(
+                                shard0_parallel_frontend_threads.max(1),
+                            ));
+                            state.usage.record_job(
+                                caller_namespace,
+                                true,
+                                peer_ms.saturating_add(shard0_cpu_ms),
+                                duration_ms,
+                            );
                             let _ = send_completed_event(
                                 tx,
                                 result,
@@ -3918,6 +4235,7 @@ async fn run_bitcode_sharded_attempt(
                                         caller_namespace,
                                         shard0_owner_token.as_deref(),
                                         &bytes,
+                                        false,
                                     ) {
                                         let reason = format!(
                                             "bitcode shard0 inline output CAS visibility failed: {err}"
@@ -3929,6 +4247,14 @@ async fn run_bitcode_sharded_attempt(
                                             disable_parallel_frontend: false,
                                         };
                                     }
+                                    let skip_digests: Vec<String> =
+                                        bytes.keys().cloned().collect();
+                                    post_record_visibility_quota_check(
+                                        state,
+                                        caller_namespace,
+                                        skip_digests,
+                                    )
+                                    .await;
                                     (pins, bytes)
                                 }
                                 Ok(Err(err)) => {
@@ -4029,6 +4355,10 @@ async fn run_bitcode_sharded_attempt(
                             max_pin_bytes,
                             committed_outputs.iter().map(|(d, _)| d.as_str()),
                         );
+                        let committed_skip: Vec<String> =
+                            committed_outputs.iter().map(|(d, _)| d.clone()).collect();
+                        post_record_visibility_quota_check(state, caller_namespace, committed_skip)
+                            .await;
 
                         let mut inline_skip_digests: HashSet<String> = HashSet::new();
                         for out in &result.outputs {
@@ -4064,6 +4394,16 @@ async fn run_bitcode_sharded_attempt(
                             &result.outputs,
                             &skip_digests,
                             omit_output_blobs,
+                        );
+                        let peer_ms = peer_cpu_ms.load(Ordering::Relaxed);
+                        let shard0_cpu_ms = duration_ms.saturating_mul(u64::from(
+                            shard0_parallel_frontend_threads.max(1),
+                        ));
+                        state.usage.record_job(
+                            caller_namespace,
+                            false,
+                            peer_ms.saturating_add(shard0_cpu_ms),
+                            duration_ms,
                         );
                         let _ = send_completed_event(
                             tx,
@@ -4254,6 +4594,9 @@ async fn run_sharded_attempt(
         event_rx: mut w0_rx,
     } = w0;
 
+    let attempt_started = Instant::now();
+    let mut peer_shard_cpu_ms: u64 = 0;
+
     loop {
         tokio::select! {
             () = tx.closed() => {
@@ -4285,6 +4628,8 @@ async fn run_sharded_attempt(
                         };
                         match remote_ev {
                             Some(JobEvent::ShardCompleted(sc)) => {
+                                peer_shard_cpu_ms =
+                                    peer_shard_cpu_ms.saturating_add(sc.duration_ms);
                                 if sc.shard_index != shard_idx {
                                     let reason = format!(
                                         "shard {shard_idx} worker {remote_worker_id} reported mismatched shard_index {}",
@@ -4330,6 +4675,7 @@ async fn run_sharded_attempt(
                                                 caller_namespace,
                                                 shard_owner_token,
                                                 &bytes,
+                                                false,
                                             ) {
                                                 let reason = format!(
                                                     "shard {shard_idx} worker {remote_worker_id} inline output CAS visibility failed: {err}"
@@ -4343,6 +4689,14 @@ async fn run_sharded_attempt(
                                                 };
                                             }
                                             shard_blob_pins.extend(pins);
+                                            let skip_digests: Vec<String> =
+                                                bytes.keys().cloned().collect();
+                                            post_record_visibility_quota_check(
+                                                state,
+                                                caller_namespace,
+                                                skip_digests,
+                                            )
+                                            .await;
                                             bytes
                                         }
                                         Ok(Err(err)) => {
@@ -4415,6 +4769,14 @@ async fn run_sharded_attempt(
                                         disable_parallel_frontend: false,
                                     };
                                 }
+                                let committed_skip: Vec<String> =
+                                    committed_outputs.iter().map(|(d, _)| d.clone()).collect();
+                                post_record_visibility_quota_check(
+                                    state,
+                                    caller_namespace,
+                                    committed_skip,
+                                )
+                                .await;
                                 if let Some(ref w0_tid) = w0_owner_token {
                                     let shard_out_digests: Vec<String> = committed_outputs
                                         .iter()
@@ -4476,6 +4838,8 @@ async fn run_sharded_attempt(
                                             &w0_job_id,
                                             &w0_worker_id,
                                             w0_session_id,
+                                            peer_shard_cpu_ms,
+                                            attempt_started,
                                             &mut pending_remote_shards,
                                             w0_ev,
                                         )
@@ -4511,6 +4875,12 @@ async fn run_sharded_attempt(
                                     "peer shard compile error",
                                 )
                                 .await;
+                                state.usage.record_job(
+                                    caller_namespace,
+                                    true,
+                                    peer_shard_cpu_ms,
+                                    attempt_started.elapsed().as_millis() as u64,
+                                );
                                 let _ = send_completed_event(
                                     tx,
                                     ActionResult {
@@ -4584,6 +4954,8 @@ async fn run_sharded_attempt(
                     &w0_job_id,
                     &w0_worker_id,
                     w0_session_id,
+                    peer_shard_cpu_ms,
+                    attempt_started,
                     &mut pending_remote_shards,
                     w0_ev,
                 )
@@ -4658,9 +5030,13 @@ async fn run_execute_task(
             .await
         {
             Ok(Ok((pins, verified_bytes))) => {
-                if let Err(err) =
-                    record_ingested_inline_blobs(&state, &caller_namespace, None, &verified_bytes)
-                {
+                if let Err(err) = record_ingested_inline_blobs(
+                    &state,
+                    &caller_namespace,
+                    None,
+                    &verified_bytes,
+                    true,
+                ) {
                     let _ = send_execute_event(
                         &tx,
                         execute_event::Event::UnavailableReason(format!(
@@ -4670,6 +5046,8 @@ async fn run_execute_task(
                     .await;
                     return;
                 }
+                let skip_digests: Vec<String> = verified_bytes.keys().cloned().collect();
+                post_record_visibility_quota_check(&state, &caller_namespace, skip_digests).await;
                 pins
             }
             Ok(Err(err)) => {
@@ -4865,12 +5243,26 @@ async fn run_execute_task(
                         return;
                     }
                     if waiter.is_none() {
-                        waiter = Some(state.register_queue_waiter_with_access(
+                        match state.try_register_queue_waiter_with_access(
                             &req,
                             exclude_worker_id.as_deref(),
                             access.clone(),
-                        ));
-                        continue;
+                        ) {
+                            Some(guard) => {
+                                waiter = Some(guard);
+                                continue;
+                            }
+                            None => {
+                                let _ = send_execute_event(
+                                    &tx,
+                                    execute_event::Event::UnavailableReason(
+                                        "tenant wait queue full".to_string(),
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
                     }
                     let notified_fut = notified.expect("waiter is Some");
                     tokio::select! {
@@ -4990,6 +5382,7 @@ async fn run_execute_task(
                 execute_event::Event::UnavailableReason("worker channel closed".to_string()),
             )
             .await;
+            state.usage.record_job(&caller_namespace, true, 0, 0);
             return;
         }
 
@@ -5061,6 +5454,12 @@ async fn run_execute_task(
                                     continue;
                                 }
                                 _pipelined_pins.extend(pins);
+                                post_record_visibility_quota_check(
+                                    &state,
+                                    &caller_namespace,
+                                    vec![meta.digest.clone()],
+                                )
+                                .await;
                                 if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
                                     let blob = encode_inline_blob(meta.digest.clone(), data);
                                     if let Some(chunks) = hot_chunks_from_inline_blob(&blob) {
@@ -5115,6 +5514,12 @@ async fn run_execute_task(
                             tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined metadata CAS visibility");
                             continue;
                         }
+                        post_record_visibility_quota_check(
+                            &state,
+                            &caller_namespace,
+                            vec![meta.digest.clone()],
+                        )
+                        .await;
                         if !omit_this_inline
                             && meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
                         {
@@ -5204,8 +5609,10 @@ async fn run_execute_task(
                                         &caller_namespace,
                                         worker_owner_token.as_deref(),
                                         &bytes,
+                                        false,
                                     ) {
                                         tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist inline output CAS visibility");
+                                        state.usage.record_job(&caller_namespace, true, 0, 0);
                                         let _ = send_execute_event(
                                             &tx,
                                             execute_event::Event::UnavailableReason(format!(
@@ -5215,6 +5622,14 @@ async fn run_execute_task(
                                         .await;
                                         return;
                                     }
+                                    let skip_digests: Vec<String> =
+                                        bytes.keys().cloned().collect();
+                                    post_record_visibility_quota_check(
+                                        &state,
+                                        &caller_namespace,
+                                        skip_digests,
+                                    )
+                                    .await;
                                     (pins, bytes)
                                 }
                                 Ok(Err(err)) => {
@@ -5227,6 +5642,7 @@ async fn run_execute_task(
                                         attempt += 1;
                                         continue 'attempt;
                                     }
+                                    state.usage.record_job(&caller_namespace, true, 0, 0);
                                     let _ = send_execute_event(
                                         &tx,
                                         execute_event::Event::UnavailableReason(format!(
@@ -5245,6 +5661,7 @@ async fn run_execute_task(
                                         attempt += 1;
                                         continue 'attempt;
                                     }
+                                    state.usage.record_job(&caller_namespace, true, 0, 0);
                                     let _ = send_execute_event(
                                         &tx,
                                         execute_event::Event::UnavailableReason(format!(
@@ -5281,6 +5698,7 @@ async fn run_execute_task(
                                     &committed_outputs,
                                 ) {
                                     tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist completed job CAS visibility");
+                                    state.usage.record_job(&caller_namespace, true, 0, 0);
                                     let _ = send_execute_event(
                                         &tx,
                                         execute_event::Event::UnavailableReason(format!(
@@ -5290,6 +5708,16 @@ async fn run_execute_task(
                                     .await;
                                     return;
                                 }
+                                let committed_skip: Vec<String> = committed_outputs
+                                    .iter()
+                                    .map(|(d, _)| d.clone())
+                                    .collect();
+                                post_record_visibility_quota_check(
+                                    &state,
+                                    &caller_namespace,
+                                    committed_skip,
+                                )
+                                .await;
                                 let committed_set: HashSet<&str> = committed_outputs
                                     .iter()
                                     .map(|(d, _)| d.as_str())
@@ -5343,6 +5771,15 @@ async fn run_execute_task(
                                 let exec_speed = state
                                     .worker_speed_score(&worker_id)
                                     .unwrap_or(assigned_speed_score);
+                                let cpu_ms = duration_ms.saturating_mul(u64::from(
+                                    assigned_parallel_frontend_threads.max(1),
+                                ));
+                                state.usage.record_job(
+                                    &caller_namespace,
+                                    false,
+                                    cpu_ms,
+                                    duration_ms,
+                                );
                                 let _ = send_completed_event(
                                     &tx,
                                     result,
@@ -5364,6 +5801,7 @@ async fn run_execute_task(
                                     attempt += 1;
                                     continue 'attempt;
                                 }
+                                state.usage.record_job(&caller_namespace, true, 0, 0);
                                 let _ = send_execute_event(
                                     &tx,
                                     execute_event::Event::UnavailableReason(
@@ -5393,6 +5831,15 @@ async fn run_execute_task(
                             // already None so 1-worker clusters still retry on the same worker.
                             continue 'attempt;
                         }
+                        let cpu_ms = duration_ms.saturating_mul(u64::from(
+                            assigned_parallel_frontend_threads.max(1),
+                        ));
+                        state.usage.record_job(
+                            &caller_namespace,
+                            result.exit_code != 0,
+                            cpu_ms,
+                            duration_ms,
+                        );
                         let exec_speed = state
                             .worker_speed_score(&worker_id)
                             .unwrap_or(assigned_speed_score);
@@ -5423,6 +5870,7 @@ async fn run_execute_task(
                         attempt += 1;
                         continue 'attempt;
                     }
+                    state.usage.record_job(&caller_namespace, true, 0, 0);
                     let _ =
                         send_execute_event(&tx, execute_event::Event::UnavailableReason(reason))
                             .await;
@@ -5455,6 +5903,7 @@ async fn run_execute_task(
                         attempt += 1;
                         continue 'attempt;
                     }
+                    state.usage.record_job(&caller_namespace, true, 0, 0);
                     let _ =
                         send_execute_event(&tx, execute_event::Event::UnavailableReason(reason)).await;
                     return;
@@ -5473,6 +5922,7 @@ async fn run_execute_task(
                         attempt += 1;
                         continue 'attempt;
                     }
+                    state.usage.record_job(&caller_namespace, true, 0, 0);
                     let _ =
                         send_execute_event(&tx, execute_event::Event::UnavailableReason(reason)).await;
                     return;
@@ -5779,6 +6229,141 @@ impl AdminService for AdminServiceImpl {
     }
 }
 
+fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> UsageBucketProto {
+    UsageBucketProto {
+        bucket_start_unix_secs,
+        jobs_executed: c.jobs_executed,
+        jobs_failed: c.jobs_failed,
+        remote_cpu_ms: c.remote_cpu_ms,
+        remote_wall_ms: c.remote_wall_ms,
+        private_ac_hits: c.private_ac_hits,
+        public_ac_hits: c.public_ac_hits,
+        ac_misses: c.ac_misses,
+        c_ac_hits: c.c_ac_hits,
+        cas_upload_bytes: c.cas_upload_bytes,
+        cas_download_bytes: c.cas_download_bytes,
+        peak_private_cas_bytes: c.peak_private_cas_bytes,
+    }
+}
+
+#[tonic::async_trait]
+impl UsageService for UsageServiceImpl {
+    async fn get_usage(
+        &self,
+        request: Request<GetUsageRequest>,
+    ) -> Result<Response<GetUsageResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Admin],
+            "UsageService/GetUsage",
+        )?;
+        let req = request.into_inner();
+        if req.from_unix_secs.is_some_and(|v| v > i64::MAX as u64) {
+            return Err(Status::invalid_argument(
+                "from_unix_secs must be <= i64::MAX",
+            ));
+        }
+        if req.to_unix_secs.is_some_and(|v| v > i64::MAX as u64) {
+            return Err(Status::invalid_argument(
+                "to_unix_secs must be <= i64::MAX",
+            ));
+        }
+
+        let (target_tenant, quotas) = match &principal {
+            AuthPrincipal::Tenant {
+                tenant_id, quotas, ..
+            } => {
+                if let Some(ref requested) = req.tenant_id
+                    && !requested.is_empty()
+                    && requested != tenant_id
+                {
+                    return Err(Status::permission_denied(
+                        "tenant tokens may only query their own usage",
+                    ));
+                }
+                (tenant_id.clone(), Some(quotas.to_proto()))
+            }
+            AuthPrincipal::Admin { .. } => {
+                let target_tenant = req
+                    .tenant_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Status::invalid_argument("admin GetUsage requires a non-empty tenant_id")
+                    })?
+                    .to_string();
+                let quotas = if let Some(store) = self.state.auth_store.clone() {
+                    let tenant_c = target_tenant.clone();
+                    let tokens = tokio::task::spawn_blocking(move || {
+                        store.list_tokens(false, Some(&tenant_c), Some(AuthRole::Tenant))
+                    })
+                    .await
+                    .map_err(|e| Status::internal(format!("usage quota lookup task failed: {e}")))?
+                    .map_err(TokenStoreError::into_status)?;
+                    let now = now_unix_secs();
+                    tokens
+                        .into_iter()
+                        .find(|t| t.expires_at_unix_secs.is_none_or(|exp| exp > now))
+                        .and_then(|t| t.quotas.map(|q| q.to_proto()))
+                } else {
+                    None
+                };
+                (target_tenant, quotas)
+            }
+            AuthPrincipal::Legacy => {
+                let target_tenant = req
+                    .tenant_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(LEGACY_NAMESPACE)
+                    .to_string();
+                (target_tenant, None)
+            }
+            AuthPrincipal::Prewarmer { .. } | AuthPrincipal::Worker { .. } => {
+                unreachable!("rejected by require_roles")
+            }
+        };
+
+        let usage = Arc::clone(&self.state.usage);
+        let tenant_c = target_tenant.clone();
+        let from = req.from_unix_secs;
+        let to = req.to_unix_secs;
+        let limit = req.limit_buckets;
+        let (totals, buckets) = tokio::task::spawn_blocking(move || {
+            usage.query_usage(&tenant_c, from, to, limit)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("usage query task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("usage query failed: {e}")))?;
+
+        let (current_private_cas_blobs, current_private_cas_bytes) = self
+            .state
+            .cas_visibility
+            .as_ref()
+            .map(|v| v.namespace_stats(&target_tenant))
+            .unwrap_or((0, 0));
+        let current_session_pinned_bytes = self
+            .state
+            .session_lease_pinned_bytes_in(&target_tenant);
+        let current_active_jobs = self.state.tenant_active_job_count(&target_tenant);
+
+        Ok(Response::new(GetUsageResponse {
+            tenant_id: target_tenant,
+            totals: Some(usage_counters_to_proto(0, &totals)),
+            buckets: buckets
+                .iter()
+                .map(|(ts, c)| usage_counters_to_proto(*ts, c))
+                .collect(),
+            current_private_cas_bytes,
+            current_private_cas_blobs,
+            current_session_pinned_bytes,
+            current_active_jobs,
+            quotas,
+        }))
+    }
+}
+
 pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
     let state = CoordinatorState::open(config)?;
     let listener = TcpListener::bind(&config.coordinator.listen_addr)
@@ -5809,6 +6394,34 @@ pub async fn serve_coordinator_on_listener(
             state.auth_store.clone(),
         )?;
 
+    let _metrics_guard = if let Some(ref addr) = state.config.metrics_listen_addr {
+        let metrics_listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind Prometheus metrics listener on {addr}"))?;
+        let local_addr = metrics_listener.local_addr()?;
+        state.set_metrics_local_addr(local_addr);
+        let legacy_token_sha256: Option<[u8; 32]> = if !state.is_multi_tenant() {
+            if let Some(ref token_path) = state.config.auth_token_file {
+                let secret = crate::transport::load_auth_token_file(token_path)?;
+                Some(Sha256::digest(secret.as_str().as_bytes()).into())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        tracing::info!(addr = %local_addr, "prometheus /metrics listening");
+        Some(TaskAbortGuard(tokio::spawn(
+            crate::coordinator::metrics::serve_metrics_http(
+                metrics_listener,
+                Arc::clone(&state),
+                legacy_token_sha256,
+            ),
+        )))
+    } else {
+        None
+    };
+
     let reaper_state = Arc::clone(&state);
     let reaper_interval = (Duration::from_secs(state.config.lease_ttl_secs.max(1)) / 3)
         .clamp(Duration::from_millis(50), Duration::from_secs(1));
@@ -5816,6 +6429,7 @@ pub async fn serve_coordinator_on_listener(
         let mut interval = tokio::time::interval(reaper_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
+        let mut last_maintenance = Instant::now();
         loop {
             interval.tick().await;
             let now = Instant::now();
@@ -5826,6 +6440,23 @@ pub async fn serve_coordinator_on_listener(
             let expired_leases = reaper_state.expire_stale_session_leases(now);
             if expired_leases > 0 {
                 tracing::debug!(expired_leases, "expired stale client CAS session leases");
+            }
+            if last_maintenance.elapsed() >= Duration::from_secs(5) {
+                let maintenance_state = Arc::clone(&reaper_state);
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = maintenance_state.usage.flush() {
+                        tracing::warn!(error = %err, "periodic usage rollup flush failed");
+                    }
+                    let evicted = maintenance_state.sweep_all_tenant_private_cas_quotas();
+                    if evicted > 0 {
+                        tracing::debug!(
+                            evicted,
+                            "periodic tenant private CAS soft-LRU sweep evicted blobs"
+                        );
+                    }
+                })
+                .await;
+                last_maintenance = Instant::now();
             }
         }
     }));
@@ -5867,7 +6498,16 @@ pub async fn serve_coordinator_on_listener(
     );
 
     let admin_svc = tonic::service::interceptor::InterceptedService::new(
-        AdminServiceServer::new(AdminServiceImpl { state })
+        AdminServiceServer::new(AdminServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let usage_svc = tonic::service::interceptor::InterceptedService::new(
+        UsageServiceServer::new(UsageServiceImpl { state })
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
@@ -5888,6 +6528,7 @@ pub async fn serve_coordinator_on_listener(
         .add_service(worker_svc)
         .add_service(identity_svc)
         .add_service(admin_svc)
+        .add_service(usage_svc)
         .serve_with_incoming(incoming)
         .await?;
 
@@ -11696,11 +12337,12 @@ mod tests {
         let state_b2 = Arc::clone(&coord.state);
         let digest_b2_c = digest_b2.clone();
         let b2_task = tokio::spawn(async move {
+            let sink = BlobChunkSink::single(&b2_tx);
             stream_blob_source(
                 &state_b2,
                 digest_b2_c,
                 BlobStreamSource::Live(entry_b2),
-                BlobChunkSink::Single(&b2_tx),
+                &sink,
             )
             .await
         });
@@ -16600,5 +17242,477 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn usage_service_role_scoping_and_metering_counters() {
+        use crate::proto::usage_service_client::UsageServiceClient;
+        use crate::proto::{
+            GetUsageRequest, OutputFile, PutCObjectResultRequest, batch_download_blob_event,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.queue_wait_ms = 50;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+
+        let acme_quotas = TenantQuotas {
+            fair_share_weight: 4,
+            max_concurrent_jobs: 16,
+            max_private_cas_bytes: 1024 * 1024,
+            max_session_pin_bytes: 512 * 1024,
+        };
+        // Expired token with different quotas must be ignored by Admin quota lookup!
+        let _acme_expired = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas {
+                    fair_share_weight: 99,
+                    max_concurrent_jobs: 99,
+                    max_private_cas_bytes: 99,
+                    max_session_pin_bytes: 99,
+                }),
+                expires_at_unix_secs: Some(1),
+                label: "acme-expired".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(acme_quotas),
+                expires_at_unix_secs: None,
+                label: "acme-active".to_string(),
+            })
+            .unwrap();
+        let globex_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("globex".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "globex".to_string(),
+            })
+            .unwrap();
+        let pw_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw".to_string(),
+            })
+            .unwrap();
+        let wrk_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wrk".to_string(),
+            })
+            .unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap();
+
+        let ic = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut acme_usage = UsageServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&acme_tok.plaintext_token),
+        ));
+        let mut pw_usage = UsageServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&pw_tok.plaintext_token),
+        ));
+        let mut wrk_usage = UsageServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&wrk_tok.plaintext_token),
+        ));
+        let mut admin_usage = UsageServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&admin_tok.plaintext_token),
+        ));
+
+        // Role scoping & validation checks.
+        assert_eq!(
+            pw_usage
+                .get_usage(GetUsageRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            wrk_usage
+                .get_usage(GetUsageRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            acme_usage
+                .get_usage(GetUsageRequest {
+                    tenant_id: Some("globex".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            admin_usage
+                .get_usage(GetUsageRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            acme_usage
+                .get_usage(GetUsageRequest {
+                    from_unix_secs: Some((i64::MAX as u64) + 1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            acme_usage
+                .get_usage(GetUsageRequest {
+                    to_unix_secs: Some((i64::MAX as u64) + 1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+
+        let mut acme_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&acme_tok.plaintext_token),
+        ));
+        let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&acme_tok.plaintext_token),
+        ));
+        let mut wrk_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&wrk_tok.plaintext_token),
+        ));
+        let mut wrk_client = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&wrk_tok.plaintext_token),
+        ));
+        let mut pw_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&pw_tok.plaintext_token),
+        ));
+
+        // Connect one sandboxed worker so Execute runs cleanly.
+        let (w_tx, w_rx) = mpsc::channel::<WorkerToCoordinator>(16);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-usage".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![sample_toolchain()],
+                auto_install_toolchains: false,
+                speed_score: 2.0,
+                tenant_pool: "default".to_string(),
+                sandbox_mode: "linux-ns".to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = wrk_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        // 1. CAS upload + download + batch download for acme, plus worker upload/download (must NOT bill acme).
+        let payload_a = b"acme-usage-blob-payload-alpha-0123456789".to_vec();
+        let digest_a = blake3::hash(&payload_a).to_hex().to_string();
+        let chunks_a = encode_blob_chunks(&digest_a, &payload_a).unwrap();
+        acme_cas
+            .upload_blob(tokio_stream::iter(chunks_a))
+            .await
+            .unwrap();
+
+        let payload_b = b"acme-usage-blob-payload-beta-9876543210".to_vec();
+        let digest_b = blake3::hash(&payload_b).to_hex().to_string();
+        let chunks_b = encode_blob_chunks(&digest_b, &payload_b).unwrap();
+        acme_cas
+            .batch_upload_blobs(tokio_stream::iter(chunks_b))
+            .await
+            .unwrap();
+
+        let mut dl_stream = acme_cas
+            .download_blob(DownloadBlobRequest {
+                digest: digest_a.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        while dl_stream.message().await.unwrap().is_some() {}
+
+        let mut bdl_stream = acme_cas
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![digest_b.clone()],
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        while let Some(ev) = bdl_stream.message().await.unwrap() {
+            assert!(!matches!(
+                ev.event,
+                Some(batch_download_blob_event::Event::NotFoundDigest(_))
+            ));
+        }
+
+        // 2. C-object Put (inline) + Get (hit).
+        let c_obj_bytes = b"c-object-elf-bytes".to_vec();
+        let c_obj_digest = blake3::hash(&c_obj_bytes).to_hex().to_string();
+        let c_cache_key = blake3::hash(b"cc-cache-key-usage").to_hex().to_string();
+        acme_exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: c_cache_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        rel_path: "foo.o".to_string(),
+                        digest: c_obj_digest.clone(),
+                        size_bytes: c_obj_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                }),
+                inline_object: Some(encode_inline_blob(c_obj_digest, c_obj_bytes.clone())),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap();
+        let c_get = acme_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: c_cache_key,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(c_get.hit);
+
+        // 3. Execute cold build (AC miss) -> worker downloads input (must NOT count as acme download!)
+        //    and uploads output (must NOT count as acme upload!) and completes in 250ms.
+        let mut req1 = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                digest: digest_a.clone(),
+                is_executable: false,
+                kind: InputKind::Regular as i32,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        req1.omit_output_blobs = true;
+        let mut exec_stream = acme_exec.execute(req1.clone()).await.unwrap().into_inner();
+
+        let assign = match w_stream.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(a)) => a,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        // Worker downloads input digest_a: must NOT increment acme's cas_download_bytes!
+        let mut w_dl = wrk_cas
+            .download_blob(DownloadBlobRequest {
+                digest: digest_a.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        while w_dl.message().await.unwrap().is_some() {}
+
+        let out_bytes = b"compiled-rlib-output".to_vec();
+        let out_digest = blake3::hash(&out_bytes).to_hex().to_string();
+        let out_chunks = encode_blob_chunks(&out_digest, &out_bytes).unwrap();
+        wrk_cas
+            .upload_blob(tokio_stream::iter(out_chunks))
+            .await
+            .unwrap();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libfoo.rlib".to_string(),
+                        digest: out_digest,
+                        size_bytes: out_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    linked_glibc: None,
+                }),
+                inline_outputs: Vec::new(),
+                duration_ms: 250,
+            })),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut exec_stream).await,
+            execute_event::Event::Completed(_)
+        ));
+
+        // 4. Warm Execute -> private AC hit (must NOT increment jobs_executed).
+        let mut warm_stream = acme_exec.execute(req1).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut warm_stream).await,
+            execute_event::Event::Completed(_)
+        ));
+
+        // 5. Prewarmer populates a public AC entry -> acme hits it as public_ac_hit.
+        let mut req_pub = sample_execute_request(Vec::new(), None);
+        req_pub.normalized_args.push("--cfg=public_usage_test".to_string());
+        req_pub.omit_output_blobs = true;
+        let mut pw_stream = pw_exec.execute(req_pub.clone()).await.unwrap().into_inner();
+        let pw_assign = match w_stream.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(a)) => a,
+            other => panic!("expected AssignJob for prewarmer, got {other:?}"),
+        };
+        let pub_out_bytes = b"public-prewarmed-rlib".to_vec();
+        let pub_out_digest = blake3::hash(&pub_out_bytes).to_hex().to_string();
+        let pub_out_chunks = encode_blob_chunks(&pub_out_digest, &pub_out_bytes).unwrap();
+        wrk_cas
+            .upload_blob(tokio_stream::iter(pub_out_chunks))
+            .await
+            .unwrap();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: pw_assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![OutputFile {
+                        rel_path: "libpub.rlib".to_string(),
+                        digest: pub_out_digest,
+                        size_bytes: pub_out_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    linked_glibc: None,
+                }),
+                inline_outputs: Vec::new(),
+                duration_ms: 100,
+            })),
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut pw_stream).await,
+            execute_event::Event::Completed(_)
+        ));
+        let mut acme_pub_hit = acme_exec.execute(req_pub).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut acme_pub_hit).await,
+            execute_event::Event::Completed(_)
+        ));
+
+        // Verify Tenant self-query and Admin query (with active non-expired token quotas).
+        let tenant_resp = acme_usage
+            .get_usage(GetUsageRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        let admin_resp = admin_usage
+            .get_usage(GetUsageRequest {
+                tenant_id: Some("acme".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(tenant_resp.tenant_id, "acme");
+        assert_eq!(admin_resp.tenant_id, "acme");
+        assert_eq!(tenant_resp.quotas, Some(acme_quotas.to_proto()));
+        assert_eq!(admin_resp.quotas, Some(acme_quotas.to_proto()));
+
+        let t = tenant_resp.totals.as_ref().unwrap();
+        assert_eq!(t.jobs_executed, 1);
+        assert_eq!(t.jobs_failed, 0);
+        assert_eq!(t.remote_cpu_ms, 250);
+        assert_eq!(t.remote_wall_ms, 250);
+        assert_eq!(t.private_ac_hits, 1);
+        assert_eq!(t.public_ac_hits, 1);
+        assert_eq!(t.ac_misses, 1);
+        assert_eq!(t.c_ac_hits, 1);
+        let expected_upload_bytes =
+            (payload_a.len() + payload_b.len() + c_obj_bytes.len()) as u64;
+        let expected_download_bytes = (payload_a.len() + payload_b.len()) as u64;
+        assert_eq!(t.cas_upload_bytes, expected_upload_bytes);
+        assert_eq!(t.cas_download_bytes, expected_download_bytes);
+        assert_eq!(admin_resp.totals, tenant_resp.totals);
+        assert!(!tenant_resp.buckets.is_empty());
+        assert!(tenant_resp.current_private_cas_blobs >= 3);
+        assert!(tenant_resp.current_private_cas_bytes >= expected_upload_bytes);
+        assert_eq!(tenant_resp.current_active_jobs, 0);
+
+        // Globex remains isolated with zero usage.
+        let mut globex_usage = UsageServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&globex_tok.plaintext_token),
+        ));
+        let globex_resp = globex_usage
+            .get_usage(GetUsageRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(globex_resp.totals.unwrap().jobs_executed, 0);
+        assert!(globex_resp.buckets.is_empty());
+
+        drop(w_tx);
     }
 }
