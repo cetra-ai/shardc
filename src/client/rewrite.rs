@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::client::classify::lexical_normalize;
@@ -584,6 +584,47 @@ fn path_triggers_fallback(
     }
 }
 
+fn extract_missing_compile_env_keys_from_texts(
+    texts: &[String],
+    client_env: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    let not_def_needle = " not defined";
+
+    for text in texts {
+        let mut search_from = 0;
+        while let Some(rel_pos) = text[search_from..].find(not_def_needle) {
+            let nd_idx = search_from + rel_pos;
+            if let Some(without_close) = text[..nd_idx].strip_suffix('`')
+                && let Some(open_idx) = without_close.rfind('`')
+            {
+                let key = &without_close[open_idx + 1..];
+                if !key.is_empty()
+                    && !key.contains(char::is_whitespace)
+                    && client_env.contains_key(key)
+                    && seen.insert(key.to_string())
+                {
+                    keys.push(key.to_string());
+                }
+            }
+            search_from = nd_idx + not_def_needle.len();
+        }
+    }
+
+    keys
+}
+
+/// Extracts environment variable names reported as `` `<KEY>` not defined `` in
+/// rewritten `rustc` stderr diagnostics that are present in `client_env`.
+pub fn extract_missing_compile_env_keys(
+    rewritten_stderr: &[u8],
+    client_env: &HashMap<String, String>,
+) -> Vec<String> {
+    let texts = extract_diagnostic_texts(rewritten_stderr);
+    extract_missing_compile_env_keys_from_texts(&texts, client_env)
+}
+
 /// Inspects rewritten `stderr` diagnostics to decide whether a non-zero remote
 /// compilation failure warrants transparent local `rustc` fallback.
 pub fn should_fallback_on_compile_error(
@@ -596,6 +637,10 @@ pub fn should_fallback_on_compile_error(
     let manifest_dir_norm = manifest_dir.map(|m| lexical_normalize(&client_cwd_norm.join(m)));
 
     let texts = extract_diagnostic_texts(rewritten_stderr);
+    if !extract_missing_compile_env_keys_from_texts(&texts, client_env).is_empty() {
+        return true;
+    }
+
     let mut has_missing_file_indicator = false;
 
     for text in &texts {
@@ -617,25 +662,6 @@ pub fn should_fallback_on_compile_error(
         // 2. Missing static library
         if text.contains("could not find native static library") {
             return true;
-        }
-
-        // 3. Missing compile-time env var that is set locally
-        let mut search_from = 0;
-        let not_def_needle = " not defined";
-        while let Some(rel_pos) = text[search_from..].find(not_def_needle) {
-            let nd_idx = search_from + rel_pos;
-            if let Some(without_close) = text[..nd_idx].strip_suffix('`')
-                && let Some(open_idx) = without_close.rfind('`')
-            {
-                let key = &without_close[open_idx + 1..];
-                if !key.is_empty()
-                    && !key.contains(char::is_whitespace)
-                    && client_env.contains_key(key)
-                {
-                    return true;
-                }
-            }
-            search_from = nd_idx + not_def_needle.len();
         }
 
         if text.contains("couldn't read ")
@@ -1177,5 +1203,49 @@ mod tests {
             "\x1b[0m/client/my proj/target/debug/deps/libfoo.rmeta\r\n"
         );
         assert_eq!(err_lines[2], "tail /client/my proj/target/debug/deps/out.d");
+    }
+
+    #[test]
+    fn extract_missing_compile_env_keys_parses_plain_and_json_stderr() {
+        let mut client_env = HashMap::new();
+        client_env.insert("M8G_FIRST".to_string(), "1".to_string());
+        client_env.insert("M8G_SECOND".to_string(), "2".to_string());
+
+        let plain_stderr = concat!(
+            "error: environment variable `M8G_FIRST` not defined at compile time\n",
+            "error: environment variable `UNSET_VAR` not defined at compile time\n",
+            "error: environment variable `M8G_SECOND` not defined at compile time\n",
+            "error: environment variable `M8G_FIRST` not defined at compile time\n",
+        );
+        assert_eq!(
+            extract_missing_compile_env_keys(plain_stderr.as_bytes(), &client_env),
+            vec!["M8G_FIRST".to_string(), "M8G_SECOND".to_string()]
+        );
+
+        let json_1 = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "environment variable `M8G_SECOND` not defined at compile time",
+            "rendered": "error: environment variable `M8G_SECOND` not defined at compile time\n",
+        });
+        let json_2 = serde_json::json!({
+            "$message_type": "diagnostic",
+            "message": "environment variable `UNSET_VAR` not defined at compile time",
+            "children": [
+                {
+                    "message": "note: also `M8G_FIRST` not defined here",
+                    "rendered": "note: `M8G_FIRST` not defined\n",
+                }
+            ],
+            "rendered": "error: environment variable `UNSET_VAR` not defined at compile time\n",
+        });
+        let mut json_stderr = serde_json::to_vec(&json_1).unwrap();
+        json_stderr.push(b'\n');
+        json_stderr.extend_from_slice(&serde_json::to_vec(&json_2).unwrap());
+        json_stderr.push(b'\n');
+
+        assert_eq!(
+            extract_missing_compile_env_keys(&json_stderr, &client_env),
+            vec!["M8G_SECOND".to_string(), "M8G_FIRST".to_string()]
+        );
     }
 }

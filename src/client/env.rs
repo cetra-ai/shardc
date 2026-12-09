@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -6,10 +6,15 @@ use std::path::{Path, PathBuf};
 use crate::client::classify::lexical_normalize;
 use crate::proto::{CANONICAL_PREFIX, EnvVar};
 
-const MAX_ON_DEMAND_SCAN_FILES: usize = 64;
-const MAX_ON_DEMAND_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ENV_SCAN_FILES: usize = 128;
+const MAX_ENV_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CARGO_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_ENV_KEY_LEN: usize = 128;
+const MAX_NON_LITERAL_MACRO_SPAN_BYTES: usize = 256;
 
-fn is_hard_denied_env(key: &str) -> bool {
+/// Returns `true` if `key` is unconditionally excluded from remote forwarding,
+/// even when listed in `client.forward_env`.
+pub fn is_hard_denied_env(key: &str) -> bool {
     matches!(
         key,
         "CARGO_MAKEFLAGS"
@@ -18,6 +23,137 @@ fn is_hard_denied_env(key: &str) -> bool {
             | "LD_LIBRARY_PATH"
             | "MANY_RUSTS_AUTH_TOKEN"
     )
+}
+
+/// Returns `true` if `key` looks like a secret, credential, or connection string
+/// that must never be automatically forwarded without explicit `client.forward_env` opt-in.
+pub fn is_secret_env(key: &str) -> bool {
+    if key.starts_with("CARGO_BIN_EXE_")
+        || key == "CARGO_TARGET_TMPDIR"
+        || is_allowlisted_cargo_env(key)
+    {
+        return false;
+    }
+
+    let upper = key.to_ascii_uppercase();
+    const PREFIXES: &[&str] = &[
+        "AWS_",
+        "GCP_",
+        "AZURE_",
+        "SSH_",
+        "GPG_",
+        "SECRET_",
+        "TOKEN_",
+        "PASSWORD_",
+        "PASSWD_",
+        "PRIVATE_KEY_",
+        "API_KEY_",
+        "CREDENTIAL_",
+        "AUTH_",
+    ];
+    if PREFIXES.iter().any(|p| upper.starts_with(p)) {
+        return true;
+    }
+
+    const EXACT: &[&str] = &[
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "DATABASE_URL",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITLAB_TOKEN",
+        "NPM_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "PASSWD",
+        "API_KEY",
+        "PRIVATE_KEY",
+        "CREDENTIAL",
+        "AUTH",
+    ];
+    if EXACT.contains(&upper.as_str()) {
+        return true;
+    }
+
+    const SUBSTRINGS: &[&str] = &[
+        "_SECRET",
+        "_TOKEN",
+        "_PASSWORD",
+        "_PASSWD",
+        "_PRIVATE_KEY",
+        "_API_KEY",
+        "_CREDENTIAL",
+        "_AUTH",
+    ];
+    SUBSTRINGS.iter().any(|s| upper.contains(s))
+}
+
+/// Returns `true` if `key` is volatile host/session noise that varies across
+/// client machines and must never be auto-forwarded.
+pub fn is_host_noise_env(key: &str) -> bool {
+    if key.starts_with("CARGO_BIN_EXE_")
+        || key == "CARGO_TARGET_TMPDIR"
+        || is_allowlisted_cargo_env(key)
+    {
+        return false;
+    }
+
+    if matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TERM"
+            | "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "TMPDIR"
+            | "TEMP"
+            | "TMP"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
+            | "LANG"
+            | "LS_COLORS"
+            | "COLORTERM"
+            | "RUSTUP_HOME"
+            | "CARGO_HOME"
+            | "CARGO"
+            | "RUSTC"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "HOSTNAME"
+            | "MAIL"
+            | "WINDOWID"
+    ) {
+        return true;
+    }
+
+    const PREFIXES: &[&str] = &[
+        "XDG_",
+        "DBUS_",
+        "LC_",
+        "LD_",
+        "DYLD_",
+        "TMUX",
+        "VSCODE_",
+        "KITTY_",
+        "ANTIGRAVITY_",
+        "TERM_",
+        "MANY_RUSTS_",
+    ];
+    PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// Returns `true` if `key` may be automatically forwarded when discovered by
+/// M8g's 4-layer compile-time env discovery.
+pub fn is_auto_forward_allowed_env(key: &str) -> bool {
+    !is_hard_denied_env(key) && !is_secret_env(key) && !is_host_noise_env(key)
 }
 
 fn is_allowlisted_cargo_env(key: &str) -> bool {
@@ -40,47 +176,463 @@ fn is_on_demand_cargo_test_env(key: &str) -> bool {
     key == "CARGO_TARGET_TMPDIR" || key.starts_with("CARGO_BIN_EXE_")
 }
 
-fn scan_bytes_for_on_demand_env(
-    bytes: &[u8],
-    need_bin_exe: bool,
-    need_tmpdir: bool,
-    found_bin_exe: &mut bool,
-    found_tmpdir: &mut bool,
-) {
-    const BIN_PREFIX: &[u8] = b"CARGO_BIN_EXE_";
-    const TMPDIR_NAME: &[u8] = b"CARGO_TARGET_TMPDIR";
-    for i in 0..bytes.len() {
-        if bytes[i] != b'C' {
-            continue;
-        }
-        let rest = &bytes[i..];
-        if need_bin_exe && !*found_bin_exe && rest.starts_with(BIN_PREFIX) {
-            *found_bin_exe = true;
-        }
-        if need_tmpdir && !*found_tmpdir && rest.starts_with(TMPDIR_NAME) {
-            *found_tmpdir = true;
-        }
-        if (!need_bin_exe || *found_bin_exe) && (!need_tmpdir || *found_tmpdir) {
-            break;
-        }
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_ident_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !is_ident_continue(bytes[idx - 1])
+}
+
+fn utf8_char_len(first: u8) -> Option<usize> {
+    match first {
+        0x00..=0x7f => Some(1),
+        0xc2..=0xdf => Some(2),
+        0xe0..=0xef => Some(3),
+        0xf0..=0xf4 => Some(4),
+        _ => None,
     }
 }
 
-struct OnDemandScanState {
+fn decode_utf8_char(bytes: &[u8]) -> Option<char> {
+    let first = *bytes.first()?;
+    let len = utf8_char_len(first)?;
+    let slice = bytes.get(..len)?;
+    std::str::from_utf8(slice).ok()?.chars().next()
+}
+
+/// Attempts to skip a Rust character or byte-character literal starting at `quote_idx`
+/// (which points at the opening `'`), without misclassifying lifetimes like `'a` or `'static`.
+/// Returns the byte index immediately after the closing `'` on match.
+fn try_skip_char_literal(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    let next = *bytes.get(quote_idx + 1)?;
+    if next == b'\\' {
+        let escaped = *bytes.get(quote_idx + 2)?;
+        if matches!(escaped, b'\n' | b'\r') {
+            return None;
+        }
+        let search_end = (quote_idx + 16).min(bytes.len());
+        for (offset, &b) in bytes[quote_idx + 3..search_end].iter().enumerate() {
+            if matches!(b, b'\n' | b'\r') {
+                return None;
+            }
+            if b == b'\'' {
+                return Some(quote_idx + 3 + offset + 1);
+            }
+        }
+        return None;
+    }
+
+    if matches!(next, b'\n' | b'\r' | b'\'') {
+        return None;
+    }
+    let ch_len = utf8_char_len(next)?;
+    let close_idx = quote_idx + 1 + ch_len;
+    if close_idx >= bytes.len() || bytes[close_idx] != b'\'' {
+        return None;
+    }
+    std::str::from_utf8(&bytes[quote_idx + 1..close_idx]).ok()?;
+    Some(close_idx + 1)
+}
+
+/// Attempts to skip a Rust raw string literal (`r"..."`, `r#"..."#`, `br"..."`, `cr"..."`)
+/// starting at `idx` (already verified at an identifier boundary).
+/// Returns `Some(next_idx)` only when `n >= 0` `#` bytes are immediately followed by `"`,
+/// leaving raw identifiers like `r#type` untouched.
+fn try_skip_raw_string_literal(bytes: &[u8], idx: usize) -> Option<usize> {
+    let prefix_len = if bytes[idx..].starts_with(b"br") || bytes[idx..].starts_with(b"cr") {
+        2
+    } else if bytes[idx] == b'r' {
+        1
+    } else {
+        return None;
+    };
+
+    let mut j = idx + prefix_len;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let hashes = j - (idx + prefix_len);
+    let mut k = j + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'"' {
+            let after_q = k + 1;
+            if after_q + hashes <= bytes.len()
+                && bytes[after_q..after_q + hashes].iter().all(|&b| b == b'#')
+            {
+                return Some(after_q + hashes);
+            }
+        }
+        k += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_normal_string_literal(bytes: &[u8], open_quote_idx: usize) -> usize {
+    let mut k = open_quote_idx + 1;
+    while k < bytes.len() {
+        if bytes[k] == b'\\' {
+            k += 2;
+        } else if bytes[k] == b'"' {
+            return k + 1;
+        } else {
+            k += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn parse_normal_string_literal(bytes: &[u8]) -> Option<(String, usize)> {
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                match bytes[i] {
+                    b'"' => {
+                        out.push('"');
+                        i += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        i += 1;
+                    }
+                    b'0' => {
+                        out.push('\0');
+                        i += 1;
+                    }
+                    b'\'' => {
+                        out.push('\'');
+                        i += 1;
+                    }
+                    b'\n' => {
+                        i += 1;
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                            i += 1;
+                        }
+                    }
+                    b'\r' if bytes.get(i + 1) == Some(&b'\n') => {
+                        i += 2;
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                            i += 1;
+                        }
+                    }
+                    b'x' => {
+                        let hex = bytes.get(i + 1..i + 3)?;
+                        let s = std::str::from_utf8(hex).ok()?;
+                        let val = u8::from_str_radix(s, 16).ok()?;
+                        if val > 0x7f {
+                            return None;
+                        }
+                        out.push(val as char);
+                        i += 3;
+                    }
+                    b'u' => {
+                        if bytes.get(i + 1) != Some(&b'{') {
+                            return None;
+                        }
+                        let start = i + 2;
+                        let rel_end = bytes[start..].iter().position(|&b| b == b'}')?;
+                        let inner = std::str::from_utf8(&bytes[start..start + rel_end]).ok()?;
+                        let cleaned: String = inner.chars().filter(|&c| c != '_').collect();
+                        if cleaned.is_empty() || cleaned.len() > 6 {
+                            return None;
+                        }
+                        let code = u32::from_str_radix(&cleaned, 16).ok()?;
+                        let ch = char::from_u32(code)?;
+                        out.push(ch);
+                        i = start + rel_end + 1;
+                    }
+                    _ => return None,
+                }
+            }
+            b if b < 0x80 => {
+                out.push(b as char);
+                i += 1;
+            }
+            _ => {
+                let ch = decode_utf8_char(&bytes[i..])?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn parse_raw_string_literal(bytes: &[u8]) -> Option<(String, usize)> {
+    if bytes.first() != Some(&b'r') {
+        return None;
+    }
+    let mut j = 1;
+    while j < bytes.len() && bytes[j] == b'#' {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    let hashes = j - 1;
+    let start = j + 1;
+    let mut k = start;
+    while k < bytes.len() {
+        if bytes[k] == b'"' {
+            let after_q = k + 1;
+            if after_q + hashes <= bytes.len()
+                && bytes[after_q..after_q + hashes].iter().all(|&b| b == b'#')
+            {
+                let raw = std::str::from_utf8(&bytes[start..k]).ok()?;
+                return Some((raw.to_string(), after_q + hashes));
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
+fn try_parse_rust_string_literal(bytes: &[u8]) -> Option<(String, usize)> {
+    match bytes.first() {
+        Some(&b'"') => parse_normal_string_literal(bytes),
+        Some(&b'r') => parse_raw_string_literal(bytes),
+        _ => None,
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn match_env_macro_delimiter(bytes: &[u8], idx: usize) -> Option<usize> {
+    let rest = &bytes[idx..];
+    let name_len = if rest.starts_with(b"option_env") {
+        10
+    } else if rest.starts_with(b"env") {
+        3
+    } else {
+        return None;
+    };
+
+    let mut j = idx + name_len;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'!') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if matches!(bytes.get(j), Some(b'(' | b'[' | b'{')) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+/// Scans a bounded non-literal macro argument span (e.g. `concat!("CARGO_BIN_EXE_", "foo")`)
+/// up to `MAX_NON_LITERAL_MACRO_SPAN_BYTES`, returning `Some(after_close_idx)` if balanced
+/// delimiters close within the span.
+fn scan_balanced_macro_span(bytes: &[u8], delim_idx: usize) -> Option<usize> {
+    let limit = (delim_idx + 1 + MAX_NON_LITERAL_MACRO_SPAN_BYTES).min(bytes.len());
+    let mut pos = delim_idx + 1;
+    let mut depth: usize = 1;
+    while pos < limit {
+        match bytes[pos] {
+            b'"' => {
+                pos = skip_normal_string_literal(&bytes[..limit], pos);
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                pos += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                pos += 1;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Scans Rust source bytes in a single linear pass for `env!("...")` and
+/// `option_env!("...")` keys, handling line comments, nested block comments,
+/// char/byte-char literals, lifetimes, raw identifiers, and raw strings.
+fn scan_rs_bytes_for_env_macros(
+    bytes: &[u8],
+    out_keys: &mut HashSet<String>,
+    found_bin_exe_prefix: &mut bool,
+    found_tmpdir: &mut bool,
+) {
+    let mut i = 0;
+    while i < bytes.len() {
+        // 1. Line comments
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 2. Nested block comments
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth: usize = 1;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 3. Character and byte-character literals (preserving lifetimes like 'a / 'static)
+        if bytes[i] == b'b'
+            && bytes.get(i + 1) == Some(&b'\'')
+            && is_ident_boundary(bytes, i)
+            && let Some(next_i) = try_skip_char_literal(bytes, i + 1)
+        {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            if let Some(next_i) = try_skip_char_literal(bytes, i) {
+                i = next_i;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 4. Raw string literals vs raw identifiers (r#type)
+        if matches!(bytes[i], b'r' | b'b' | b'c')
+            && is_ident_boundary(bytes, i)
+            && let Some(next_i) = try_skip_raw_string_literal(bytes, i)
+        {
+            i = next_i;
+            continue;
+        }
+
+        // 5. Normal string literals ("...", b"...", c"...")
+        if matches!(bytes[i], b'b' | b'c')
+            && bytes.get(i + 1) == Some(&b'"')
+            && is_ident_boundary(bytes, i)
+        {
+            i = skip_normal_string_literal(bytes, i + 1);
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = skip_normal_string_literal(bytes, i);
+            continue;
+        }
+
+        // 6. Macro detection at an identifier boundary
+        if matches!(bytes[i], b'e' | b'o')
+            && is_ident_boundary(bytes, i)
+            && let Some(delim_idx) = match_env_macro_delimiter(bytes, i)
+        {
+            let mut arg_start = delim_idx + 1;
+            while arg_start < bytes.len() && bytes[arg_start].is_ascii_whitespace() {
+                arg_start += 1;
+            }
+            if let Some((key, consumed)) = try_parse_rust_string_literal(&bytes[arg_start..]) {
+                if (1..=MAX_ENV_KEY_LEN).contains(&key.len())
+                    && key.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    if key.starts_with("CARGO_BIN_EXE_") {
+                        *found_bin_exe_prefix = true;
+                    }
+                    if key == "CARGO_TARGET_TMPDIR" {
+                        *found_tmpdir = true;
+                    }
+                    out_keys.insert(key);
+                }
+                i = arg_start + consumed;
+                continue;
+            }
+
+            if let Some(after_close) = scan_balanced_macro_span(bytes, delim_idx) {
+                let slice = &bytes[delim_idx + 1..after_close - 1];
+                if contains_subslice(slice, b"CARGO_BIN_EXE_") {
+                    *found_bin_exe_prefix = true;
+                }
+                if contains_subslice(slice, b"CARGO_TARGET_TMPDIR") {
+                    *found_tmpdir = true;
+                }
+                i = after_close;
+            } else {
+                let limit = (delim_idx + 1 + MAX_NON_LITERAL_MACRO_SPAN_BYTES).min(bytes.len());
+                let slice = &bytes[delim_idx + 1..limit];
+                if contains_subslice(slice, b"CARGO_BIN_EXE_") {
+                    *found_bin_exe_prefix = true;
+                }
+                if contains_subslice(slice, b"CARGO_TARGET_TMPDIR") {
+                    *found_tmpdir = true;
+                }
+                i = delim_idx + 1;
+            }
+            continue;
+        }
+
+        i += 1;
+    }
+}
+
+struct RsEnvScanState {
+    collect_general_keys: bool,
     need_bin_exe: bool,
     need_tmpdir: bool,
     found_bin_exe: bool,
     found_tmpdir: bool,
+    discovered_keys: HashSet<String>,
     files_scanned: usize,
     bytes_scanned: usize,
     seen: HashSet<PathBuf>,
 }
 
-impl OnDemandScanState {
+impl RsEnvScanState {
     fn done(&self) -> bool {
-        ((!self.need_bin_exe || self.found_bin_exe) && (!self.need_tmpdir || self.found_tmpdir))
-            || self.files_scanned >= MAX_ON_DEMAND_SCAN_FILES
-            || self.bytes_scanned >= MAX_ON_DEMAND_SCAN_BYTES
+        let on_demand_satisfied = !self.collect_general_keys
+            && (!self.need_bin_exe || self.found_bin_exe)
+            && (!self.need_tmpdir || self.found_tmpdir);
+        on_demand_satisfied
+            || self.files_scanned >= MAX_ENV_SCAN_FILES
+            || self.bytes_scanned >= MAX_ENV_SCAN_BYTES
     }
 
     fn scan_file(&mut self, path: &Path) {
@@ -94,7 +646,7 @@ impl OnDemandScanState {
         let Ok(file) = fs::File::open(path) else {
             return;
         };
-        let remaining = MAX_ON_DEMAND_SCAN_BYTES.saturating_sub(self.bytes_scanned);
+        let remaining = MAX_ENV_SCAN_BYTES.saturating_sub(self.bytes_scanned);
         if remaining == 0 {
             return;
         }
@@ -108,10 +660,9 @@ impl OnDemandScanState {
         }
         self.files_scanned += 1;
         self.bytes_scanned += buf.len();
-        scan_bytes_for_on_demand_env(
+        scan_rs_bytes_for_env_macros(
             &buf,
-            self.need_bin_exe,
-            self.need_tmpdir,
+            &mut self.discovered_keys,
             &mut self.found_bin_exe,
             &mut self.found_tmpdir,
         );
@@ -121,10 +672,12 @@ impl OnDemandScanState {
         if self.done() {
             return;
         }
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(read_dir) = fs::read_dir(dir) else {
             return;
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             if self.done() {
                 break;
             }
@@ -141,24 +694,42 @@ impl OnDemandScanState {
     }
 }
 
-fn detect_on_demand_cargo_test_env(
+struct RsScanOutcome {
+    include_bin_exe: bool,
+    include_target_tmpdir: bool,
+    discovered_keys: HashSet<String>,
+}
+
+fn scan_crate_rs_for_env(
     manifest_dir: Option<&Path>,
     input_rs: Option<&Path>,
     has_bin_exe_env: bool,
     has_tmpdir_env: bool,
-) -> (bool, bool) {
-    if !has_bin_exe_env && !has_tmpdir_env {
-        return (false, false);
-    }
+    collect_general_keys: bool,
+) -> RsScanOutcome {
     let Some(rs_path) = input_rs else {
-        return (has_bin_exe_env, has_tmpdir_env);
+        return RsScanOutcome {
+            include_bin_exe: has_bin_exe_env,
+            include_target_tmpdir: has_tmpdir_env,
+            discovered_keys: HashSet::new(),
+        };
     };
 
-    let mut state = OnDemandScanState {
+    if !collect_general_keys && !has_bin_exe_env && !has_tmpdir_env {
+        return RsScanOutcome {
+            include_bin_exe: false,
+            include_target_tmpdir: false,
+            discovered_keys: HashSet::new(),
+        };
+    }
+
+    let mut state = RsEnvScanState {
+        collect_general_keys,
         need_bin_exe: has_bin_exe_env,
         need_tmpdir: has_tmpdir_env,
         found_bin_exe: false,
         found_tmpdir: false,
+        discovered_keys: HashSet::new(),
         files_scanned: 0,
         bytes_scanned: 0,
         seen: HashSet::new(),
@@ -169,9 +740,11 @@ fn detect_on_demand_cargo_test_env(
     if !state.done()
         && let Some(parent) = rs_path.parent()
         && parent.file_name().and_then(|n| n.to_str()) == Some("tests")
-        && let Ok(entries) = fs::read_dir(parent)
+        && let Ok(read_dir) = fs::read_dir(parent)
     {
-        for entry in entries.flatten() {
+        let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             if state.done() {
                 break;
             }
@@ -190,7 +763,123 @@ fn detect_on_demand_cargo_test_env(
         }
     }
 
-    (state.found_bin_exe, state.found_tmpdir)
+    RsScanOutcome {
+        include_bin_exe: has_bin_exe_env && state.found_bin_exe,
+        include_target_tmpdir: has_tmpdir_env && state.found_tmpdir,
+        discovered_keys: if collect_general_keys {
+            state.discovered_keys
+        } else {
+            HashSet::new()
+        },
+    }
+}
+
+/// Layer 1: discovers `[env]` keys from project `.cargo/config.toml` (or `.cargo/config`)
+/// along `manifest_dir` ancestors, skipping `$CARGO_HOME` and `$HOME/.cargo`.
+/// Returns `(keys, relative_path_keys)`.
+fn discover_cargo_config_env_keys(
+    manifest_dir: &Path,
+    client_env: &HashMap<String, String>,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut keys = HashSet::new();
+    let mut relative_path_keys = HashSet::new();
+
+    let cargo_home = client_env
+        .get("CARGO_HOME")
+        .filter(|s| !s.is_empty())
+        .map(|s| lexical_normalize(Path::new(s)));
+    let home_dot_cargo = client_env
+        .get("HOME")
+        .filter(|s| !s.is_empty())
+        .map(|s| lexical_normalize(&Path::new(s).join(".cargo")));
+
+    let norm_manifest = lexical_normalize(manifest_dir);
+    for dir in norm_manifest.ancestors() {
+        let dot_cargo = lexical_normalize(&dir.join(".cargo"));
+        if cargo_home.as_deref() == Some(dot_cargo.as_path())
+            || home_dot_cargo.as_deref() == Some(dot_cargo.as_path())
+        {
+            continue;
+        }
+
+        let toml_path = dot_cargo.join("config.toml");
+        let config_path = if toml_path.exists() {
+            toml_path
+        } else {
+            dot_cargo.join("config")
+        };
+
+        let Ok(file) = fs::File::open(&config_path) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_CARGO_CONFIG_BYTES {
+            continue;
+        }
+        let mut contents = String::new();
+        if file
+            .take(MAX_CARGO_CONFIG_BYTES + 1)
+            .read_to_string(&mut contents)
+            .is_err()
+            || contents.len() as u64 > MAX_CARGO_CONFIG_BYTES
+        {
+            continue;
+        }
+
+        let Ok(table) = toml::from_str::<toml::Value>(&contents) else {
+            continue;
+        };
+        let Some(env_table) = table.get("env").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (k, v) in env_table {
+            if !k.is_empty()
+                && keys.insert(k.clone())
+                && v.as_table()
+                    .and_then(|t| t.get("relative"))
+                    .and_then(toml::Value::as_bool)
+                    == Some(true)
+            {
+                relative_path_keys.insert(k.clone());
+            }
+        }
+    }
+
+    (keys, relative_path_keys)
+}
+
+/// Layer 4: well-known compile-time env vars gated by the crate's direct proc-macro dependencies.
+fn proc_macro_ecosystem_env_keys(direct_extern_crates: &[&str]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for &name in direct_extern_crates {
+        match name {
+            "sqlx_macros" | "sqlx_macros_core" => {
+                out.extend_from_slice(&["SQLX_OFFLINE", "SQLX_OFFLINE_DIR"]);
+            }
+            "askama_derive" => {
+                out.push("ASKAMA_CONFIG");
+            }
+            "rust_embed_impl" => {
+                out.push("RUST_EMBED_DEBUG_ASSERTIONS");
+            }
+            "diesel_derives" => {
+                out.push("DIESEL_CONFIG_FILE");
+            }
+            "leptos_macro" => {
+                out.extend_from_slice(&[
+                    "LEPTOS_OUTPUT_NAME",
+                    "LEPTOS_SITE_ROOT",
+                    "LEPTOS_SITE_PKG_DIR",
+                    "LEPTOS_SITE_ADDR",
+                    "LEPTOS_ENV",
+                ]);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn is_path_cargo_env(key: &str) -> bool {
@@ -251,13 +940,40 @@ fn normalize_env_path_value(
     val.to_string()
 }
 
+#[derive(Debug, Default)]
+pub struct EnvDiscoveryOptions<'a> {
+    pub input_rs: Option<&'a Path>,
+    pub direct_extern_crates: &'a [&'a str],
+    pub learned_keys: &'a [String],
+    pub auto_discovery: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CollectedEnvResult {
+    pub env_vars: Vec<EnvVar>,
+    /// Sorted, deduplicated discovered keys that are present in `client_env`,
+    /// NOT hard-denied, NOT already allowlisted/from_build_script/explicitly forwarded,
+    /// and blocked specifically by `is_secret_env(key)`.
+    pub blocked_secret_keys: Vec<String>,
+}
+
 pub fn collect_normalized_env(
     client_env: &HashMap<String, String>,
     manifest_dir: Option<&Path>,
     out_dir: Option<&Path>,
     forward_env: &[String],
 ) -> Vec<EnvVar> {
-    collect_normalized_env_for_crate(client_env, manifest_dir, out_dir, forward_env, None)
+    collect_normalized_env_with_options(
+        client_env,
+        manifest_dir,
+        out_dir,
+        forward_env,
+        &EnvDiscoveryOptions {
+            auto_discovery: true,
+            ..Default::default()
+        },
+    )
+    .env_vars
 }
 
 pub fn collect_normalized_env_for_crate(
@@ -267,6 +983,27 @@ pub fn collect_normalized_env_for_crate(
     forward_env: &[String],
     input_rs: Option<&Path>,
 ) -> Vec<EnvVar> {
+    collect_normalized_env_with_options(
+        client_env,
+        manifest_dir,
+        out_dir,
+        forward_env,
+        &EnvDiscoveryOptions {
+            input_rs,
+            auto_discovery: true,
+            ..Default::default()
+        },
+    )
+    .env_vars
+}
+
+pub fn collect_normalized_env_with_options(
+    client_env: &HashMap<String, String>,
+    manifest_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    forward_env: &[String],
+    options: &EnvDiscoveryOptions<'_>,
+) -> CollectedEnvResult {
     let out_dir_norm = out_dir
         .map(lexical_normalize)
         .filter(|p| p != Path::new("/"));
@@ -301,14 +1038,33 @@ pub fn collect_normalized_env_for_crate(
 
     let has_bin_exe_env = client_env.keys().any(|k| k.starts_with("CARGO_BIN_EXE_"));
     let has_tmpdir_env = client_env.contains_key("CARGO_TARGET_TMPDIR");
-    let (include_bin_exe, include_target_tmpdir) = detect_on_demand_cargo_test_env(
+    let rs_scan = scan_crate_rs_for_env(
         manifest_dir,
-        input_rs,
+        options.input_rs,
         has_bin_exe_env,
         has_tmpdir_env,
+        options.auto_discovery,
     );
 
+    let mut auto_discovered_keys: HashSet<String> = HashSet::new();
+    let mut config_relative_keys: HashSet<String> = HashSet::new();
+    if options.auto_discovery {
+        if let Some(mdir) = manifest_dir {
+            let (cfg_keys, cfg_rel_keys) = discover_cargo_config_env_keys(mdir, client_env);
+            auto_discovered_keys.extend(cfg_keys);
+            config_relative_keys = cfg_rel_keys;
+        }
+        auto_discovered_keys.extend(rs_scan.discovered_keys);
+        auto_discovered_keys.extend(options.learned_keys.iter().cloned());
+        auto_discovered_keys.extend(
+            proc_macro_ecosystem_env_keys(options.direct_extern_crates)
+                .into_iter()
+                .map(str::to_string),
+        );
+    }
+
     let mut collected: BTreeMap<String, String> = BTreeMap::new();
+    let mut blocked_secret_keys: BTreeSet<String> = BTreeSet::new();
 
     for (key, val) in client_env {
         if is_hard_denied_env(key) {
@@ -316,16 +1072,28 @@ pub fn collect_normalized_env_for_crate(
         }
         let allowlisted = is_allowlisted_cargo_env(key);
         let on_demand = is_on_demand_cargo_test_env(key)
-            && ((include_bin_exe && key.starts_with("CARGO_BIN_EXE_"))
-                || (include_target_tmpdir && key == "CARGO_TARGET_TMPDIR"));
+            && ((rs_scan.include_bin_exe && key.starts_with("CARGO_BIN_EXE_"))
+                || (rs_scan.include_target_tmpdir && key == "CARGO_TARGET_TMPDIR"));
         let from_build_script = build_script_keys.contains(key);
         let forwarded = forward_set.contains(key.as_str());
+        let discovered = options.auto_discovery && auto_discovered_keys.contains(key);
 
         if !allowlisted && !on_demand && !from_build_script && !forwarded {
-            continue;
+            if !discovered {
+                continue;
+            }
+            if !is_auto_forward_allowed_env(key) {
+                if is_secret_env(key) {
+                    blocked_secret_keys.insert(key.clone());
+                }
+                continue;
+            }
         }
 
-        let final_val = if is_path_cargo_env(key) || from_build_script {
+        let normalize_path = is_path_cargo_env(key)
+            || from_build_script
+            || (discovered && config_relative_keys.contains(key));
+        let final_val = if normalize_path {
             normalize_env_path_value(
                 val,
                 out_dir_str.as_deref(),
@@ -338,10 +1106,13 @@ pub fn collect_normalized_env_for_crate(
         collected.insert(key.clone(), final_val);
     }
 
-    collected
-        .into_iter()
-        .map(|(key, value)| EnvVar { key, value })
-        .collect()
+    CollectedEnvResult {
+        env_vars: collected
+            .into_iter()
+            .map(|(key, value)| EnvVar { key, value })
+            .collect(),
+        blocked_secret_keys: blocked_secret_keys.into_iter().collect(),
+    }
 }
 
 #[cfg(test)]
@@ -665,6 +1436,376 @@ mod tests {
         assert_eq!(
             uses_env.get("CARGO_TARGET_TMPDIR").map(String::as_str),
             Some("/tmp/target-a/tmp/it")
+        );
+    }
+
+    #[test]
+    fn secret_and_host_noise_guards_classify_correctly() {
+        for secret in [
+            "AWS_SECRET_ACCESS_KEY",
+            "MY_API_KEY",
+            "API_KEY_PROD",
+            "SECRET_KEY",
+            "PASSWORD_FILE",
+            "TOKEN_VALUE",
+            "PRIVATE_KEY_PEM",
+            "AUTH_HEADER",
+            "CREDENTIAL_PATH",
+            "DATABASE_URL",
+            "GITHUB_TOKEN",
+            "APP_PASSWORD",
+        ] {
+            assert!(is_secret_env(secret), "{secret} must be classified as secret");
+            assert!(
+                !is_auto_forward_allowed_env(secret),
+                "{secret} must not be auto-forwardable"
+            );
+        }
+
+        for noise in ["HOME", "USER", "PATH", "XDG_RUNTIME_DIR", "TMUX_PANE"] {
+            assert!(
+                is_host_noise_env(noise),
+                "{noise} must be classified as host noise"
+            );
+            assert!(
+                !is_auto_forward_allowed_env(noise),
+                "{noise} must not be auto-forwardable"
+            );
+        }
+
+        for allowed in [
+            "GIT_SHA",
+            "CI",
+            "SQLX_OFFLINE",
+            "BUILD_TAG",
+            "CARGO_BIN_EXE_app",
+            "CARGO_TARGET_TMPDIR",
+        ] {
+            assert!(
+                is_auto_forward_allowed_env(allowed),
+                "{allowed} must be auto-forwardable"
+            );
+        }
+    }
+
+    #[test]
+    fn discovers_project_cargo_config_env_and_skips_cargo_home() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let crate_dir = workspace.join("crates/app");
+        let cargo_home = dir.path().join("cargo_home");
+        let home_dir = dir.path().join("home");
+        fs::create_dir_all(workspace.join(".cargo")).unwrap();
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+        fs::create_dir_all(home_dir.join(".cargo")).unwrap();
+
+        fs::write(
+            workspace.join(".cargo/config.toml"),
+            r#"
+[env]
+M8G_CFG_TAG = "from-workspace"
+M8G_REL_ASSET = { value = "assets/data.bin", relative = true }
+M8G_CFG_API_KEY = "cfg-secret"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            cargo_home.join("config.toml"),
+            "[env]\nM8G_GLOBAL_DECOY = \"from-cargo-home\"\n",
+        )
+        .unwrap();
+        fs::write(
+            home_dir.join(".cargo/config.toml"),
+            "[env]\nM8G_HOME_DECOY = \"from-home\"\n",
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert(
+            "CARGO_HOME".into(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+        client_env.insert("HOME".into(), home_dir.to_string_lossy().into_owned());
+        client_env.insert("M8G_CFG_TAG".into(), "from-workspace".into());
+        client_env.insert(
+            "M8G_REL_ASSET".into(),
+            crate_dir.join("assets/data.bin").to_string_lossy().into_owned(),
+        );
+        client_env.insert("M8G_CFG_API_KEY".into(), "cfg-secret".into());
+        client_env.insert("M8G_GLOBAL_DECOY".into(), "from-cargo-home".into());
+        client_env.insert("M8G_HOME_DECOY".into(), "from-home".into());
+
+        let result = collect_normalized_env_with_options(
+            &client_env,
+            Some(&crate_dir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        let map: HashMap<String, String> = result
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+
+        assert_eq!(
+            map.get("M8G_CFG_TAG").map(String::as_str),
+            Some("from-workspace")
+        );
+        assert_eq!(
+            map.get("M8G_REL_ASSET").map(String::as_str),
+            Some("/__many_rusts__/src/assets/data.bin")
+        );
+        assert!(!map.contains_key("M8G_CFG_API_KEY"));
+        assert!(!map.contains_key("M8G_GLOBAL_DECOY"));
+        assert!(!map.contains_key("M8G_HOME_DECOY"));
+        assert_eq!(
+            result.blocked_secret_keys,
+            vec!["M8G_CFG_API_KEY".to_string()]
+        );
+    }
+
+    #[test]
+    fn rs_byte_scanner_parses_env_and_option_env_with_comments_chars_raw_idents_and_nested_macros() {
+        let src = br##"
+// env!("COMMENTED")
+/* /* nested */ env!("BLOCK") */
+fn main() {
+    let _ = env!("A");
+    let _ = std::env!("B");
+    let _ = core::option_env!(r#"C"#);
+    let _ = option_env!["D"];
+    let _ = "env!(\"IN_STR\")";
+    let _ = my_env!("WRONG");
+    let q = '"';
+    let sq = '\'';
+    let uq = '\u{10_FFFF}';
+    let bq = b'"';
+    let _ = r#type;
+    let _s: &'static str = "x";
+    let _ = env!("AFTER_TRAPS");
+    let _ = env!(concat!("CARGO_BIN_EXE_", "foo"));
+    let _ = (q, sq, uq, bq);
+}
+"##;
+
+        let mut keys = HashSet::new();
+        let mut found_bin_exe = false;
+        let mut found_tmpdir = false;
+        scan_rs_bytes_for_env_macros(src, &mut keys, &mut found_bin_exe, &mut found_tmpdir);
+
+        for expected in ["A", "B", "C", "D", "AFTER_TRAPS"] {
+            assert!(keys.contains(expected), "missing key {expected}");
+        }
+        for ignored in ["COMMENTED", "BLOCK", "IN_STR", "WRONG"] {
+            assert!(!keys.contains(ignored), "should ignore {ignored}");
+        }
+        assert!(found_bin_exe);
+        assert!(!found_tmpdir);
+    }
+
+    #[test]
+    fn auto_discovery_false_preserves_m8f_bin_exe_and_blocks_general_scan() {
+        let dir = TempDir::new().unwrap();
+        let manifest_dir = dir.path();
+        fs::create_dir_all(manifest_dir.join(".cargo")).unwrap();
+        fs::create_dir_all(manifest_dir.join("src")).unwrap();
+        fs::write(
+            manifest_dir.join(".cargo/config.toml"),
+            "[env]\nFROM_CFG = \"yes\"\n",
+        )
+        .unwrap();
+        let main_rs = manifest_dir.join("src/main.rs");
+        fs::write(
+            &main_rs,
+            r#"
+fn main() {
+    let _ = env!("MY_TAG");
+    let _ = env!("CARGO_BIN_EXE_app");
+    let _ = option_env!("MANY_RUSTS_AUTH_TOKEN");
+    let _ = option_env!("OPTED_IN_TOKEN");
+    let _ = option_env!("BLOCKED_API_KEY");
+}
+"#,
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO_BIN_EXE_app".into(), "/tmp/app".into());
+        client_env.insert("MY_TAG".into(), "tag1".into());
+        client_env.insert("FROM_CFG".into(), "yes".into());
+        client_env.insert("SQLX_OFFLINE".into(), "true".into());
+        client_env.insert("LEARNED_KEY".into(), "learned".into());
+        client_env.insert("MANY_RUSTS_AUTH_TOKEN".into(), "cluster-secret".into());
+        client_env.insert("OPTED_IN_TOKEN".into(), "ok".into());
+        client_env.insert("BLOCKED_API_KEY".into(), "nope".into());
+
+        let forward = vec!["OPTED_IN_TOKEN".to_string()];
+        let learned = vec!["LEARNED_KEY".to_string()];
+
+        let disabled = collect_normalized_env_with_options(
+            &client_env,
+            Some(manifest_dir),
+            None,
+            &forward,
+            &EnvDiscoveryOptions {
+                input_rs: Some(&main_rs),
+                direct_extern_crates: &["sqlx_macros"],
+                learned_keys: &learned,
+                auto_discovery: false,
+            },
+        );
+        let disabled_map: HashMap<String, String> = disabled
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(
+            disabled_map.get("CARGO_BIN_EXE_app").map(String::as_str),
+            Some("/tmp/app")
+        );
+        assert_eq!(
+            disabled_map.get("OPTED_IN_TOKEN").map(String::as_str),
+            Some("ok")
+        );
+        assert!(!disabled_map.contains_key("MY_TAG"));
+        assert!(!disabled_map.contains_key("FROM_CFG"));
+        assert!(!disabled_map.contains_key("SQLX_OFFLINE"));
+        assert!(!disabled_map.contains_key("LEARNED_KEY"));
+        assert!(!disabled_map.contains_key("MANY_RUSTS_AUTH_TOKEN"));
+        assert!(!disabled_map.contains_key("BLOCKED_API_KEY"));
+        assert!(disabled.blocked_secret_keys.is_empty());
+
+        // With auto_discovery enabled, MANY_RUSTS_AUTH_TOKEN and explicitly forwarded
+        // OPTED_IN_TOKEN still must never appear in blocked_secret_keys.
+        let enabled = collect_normalized_env_with_options(
+            &client_env,
+            Some(manifest_dir),
+            None,
+            &forward,
+            &EnvDiscoveryOptions {
+                input_rs: Some(&main_rs),
+                direct_extern_crates: &["sqlx_macros"],
+                learned_keys: &learned,
+                auto_discovery: true,
+            },
+        );
+        assert_eq!(
+            enabled.blocked_secret_keys,
+            vec!["BLOCKED_API_KEY".to_string()]
+        );
+    }
+
+    #[test]
+    fn proc_macro_ecosystem_allowlist_gates_by_direct_extern() {
+        let mut client_env = HashMap::new();
+        client_env.insert("SQLX_OFFLINE".into(), "true".into());
+        client_env.insert("SQLX_OFFLINE_DIR".into(), ".sqlx".into());
+
+        let with_sqlx = collect_normalized_env_with_options(
+            &client_env,
+            None,
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                direct_extern_crates: &["serde_derive", "sqlx_macros"],
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        let with_map: HashMap<String, String> = with_sqlx
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(with_map.get("SQLX_OFFLINE").map(String::as_str), Some("true"));
+        assert_eq!(
+            with_map.get("SQLX_OFFLINE_DIR").map(String::as_str),
+            Some(".sqlx")
+        );
+
+        let without_sqlx = collect_normalized_env_with_options(
+            &client_env,
+            None,
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                direct_extern_crates: &["serde_derive"],
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(without_sqlx.env_vars.is_empty());
+    }
+
+    #[test]
+    fn learned_keys_forwarded_and_secrets_still_blocked() {
+        let mut client_env = HashMap::new();
+        client_env.insert("M8G_DYN_VAR".into(), "dyn-val".into());
+        client_env.insert("MY_SECRET_TOKEN".into(), "s3cr3t".into());
+        client_env.insert("OPTED_SECRET".into(), "allowed-secret".into());
+
+        let learned = vec![
+            "M8G_DYN_VAR".to_string(),
+            "MY_SECRET_TOKEN".to_string(),
+            "OPTED_SECRET".to_string(),
+            "MISSING_IN_CLIENT_ENV".to_string(),
+        ];
+
+        let res_no_opt_in = collect_normalized_env_with_options(
+            &client_env,
+            None,
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                learned_keys: &learned,
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        let map_no_opt_in: HashMap<String, String> = res_no_opt_in
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(
+            map_no_opt_in.get("M8G_DYN_VAR").map(String::as_str),
+            Some("dyn-val")
+        );
+        assert!(!map_no_opt_in.contains_key("MY_SECRET_TOKEN"));
+        assert!(!map_no_opt_in.contains_key("OPTED_SECRET"));
+        assert_eq!(
+            res_no_opt_in.blocked_secret_keys,
+            vec!["MY_SECRET_TOKEN".to_string(), "OPTED_SECRET".to_string()]
+        );
+
+        let res_with_opt_in = collect_normalized_env_with_options(
+            &client_env,
+            None,
+            None,
+            &["OPTED_SECRET".to_string()],
+            &EnvDiscoveryOptions {
+                learned_keys: &learned,
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        let map_with_opt_in: HashMap<String, String> = res_with_opt_in
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(
+            map_with_opt_in.get("OPTED_SECRET").map(String::as_str),
+            Some("allowed-secret")
+        );
+        assert_eq!(
+            res_with_opt_in.blocked_secret_keys,
+            vec!["MY_SECRET_TOKEN".to_string()]
         );
     }
 }
