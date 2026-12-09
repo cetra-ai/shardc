@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot,
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use uuid::Uuid;
 
 use crate::action_key::{compute_action_key, request_has_tree_bundles};
@@ -51,6 +51,7 @@ use crate::proto::{
     execute_shards_event,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
+use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
@@ -1367,12 +1368,12 @@ struct CoordinatorSessionLease {
 
 struct CasChannelPool {
     channel_gen: u64,
-    channels: Vec<Channel>,
+    channels: Vec<CoordinatorChannel>,
     next_idx: AtomicUsize,
 }
 
 impl CasChannelPool {
-    fn from_single_channel(channel_gen: u64, channel: Channel) -> Self {
+    fn from_single_channel(channel_gen: u64, channel: CoordinatorChannel) -> Self {
         Self {
             channel_gen,
             channels: vec![channel],
@@ -1380,7 +1381,7 @@ impl CasChannelPool {
         }
     }
 
-    fn next_client(&self) -> CasServiceClient<Channel> {
+    fn next_client(&self) -> CasServiceClient<CoordinatorChannel> {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.channels.len();
         CasServiceClient::new(self.channels[idx].clone())
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
@@ -1394,14 +1395,20 @@ const MAX_DIRECT_CAS_CACHED_CHANNELS: usize = 64;
 struct DirectCasPool {
     enabled: bool,
     connect_timeout: Duration,
+    ca_cert_pem: Option<Arc<Vec<u8>>>,
     channels: Arc<Mutex<HashMap<String, CasServiceClient<Channel>>>>,
 }
 
 impl DirectCasPool {
-    fn new(enabled: bool, connect_timeout_ms: u64) -> Self {
+    fn new(
+        enabled: bool,
+        connect_timeout_ms: u64,
+        ca_cert_pem: Option<Arc<Vec<u8>>>,
+    ) -> Self {
         Self {
             enabled,
             connect_timeout: Duration::from_millis(connect_timeout_ms.clamp(10, 5000)),
+            ca_cert_pem,
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1411,6 +1418,7 @@ impl DirectCasPool {
         Self::new(
             false,
             crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
+            None,
         )
     }
 
@@ -1426,11 +1434,22 @@ impl DirectCasPool {
             }
         }
 
-        let endpoint = Endpoint::from_shared(canonical_url.to_string())?
+        let mut endpoint = Endpoint::from_shared(canonical_url.to_string())?
             .connect_timeout(self.connect_timeout)
             .tcp_nodelay(true)
             .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
             .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES);
+        if crate::transport::is_https_url(canonical_url) {
+            let mut tls = ClientTlsConfig::new()
+                .with_webpki_roots()
+                .timeout(self.connect_timeout);
+            if let Some(ref pem) = self.ca_cert_pem {
+                tls = tls.ca_certificate(Certificate::from_pem((**pem).clone()));
+            }
+            endpoint = endpoint
+                .tls_config(tls)
+                .context("failed to configure direct worker CAS TLS")?;
+        }
         let channel = tokio::time::timeout(self.connect_timeout, endpoint.connect())
             .await
             .with_context(|| format!("direct worker CAS connect timed out for {canonical_url}"))?
@@ -1587,11 +1606,12 @@ struct DaemonState {
     jobserver: EpochJobserver,
     hash_cache: Arc<FileHashCache>,
     probe_cache: ProbeCache,
-    channels: Mutex<HashMap<String, (u64, Channel)>>,
-    cas_channels: Mutex<HashMap<String, Arc<CasChannelPool>>>,
+    transport: CoordinatorClientTransport,
+    channels: Mutex<HashMap<(String, String), (u64, CoordinatorChannel)>>,
+    cas_channels: Mutex<HashMap<(String, String), Arc<CasChannelPool>>>,
     cas_pool_size: usize,
     direct_cas_pool: DirectCasPool,
-    control_channels: Mutex<HashMap<String, (u64, Channel)>>,
+    control_channels: Mutex<HashMap<(String, String), (u64, CoordinatorChannel)>>,
     next_channel_gen: AtomicU64,
     active_conns: AtomicUsize,
     last_activity: std::sync::Mutex<Instant>,
@@ -1631,6 +1651,13 @@ struct DaemonState {
 }
 
 impl DaemonState {
+    fn channel_cache_key(&self, coordinator_url: &str) -> (String, String) {
+        (
+            coordinator_url.to_string(),
+            self.transport.fingerprint().to_string(),
+        )
+    }
+
     async fn drain_background_c_puts(&self, timeout: Duration) {
         let _ = tokio::time::timeout(timeout, async {
             loop {
@@ -1719,26 +1746,26 @@ impl DaemonState {
     async fn get_or_connect_channel(
         &self,
         coordinator_url: &str,
-    ) -> anyhow::Result<(u64, Channel)> {
+    ) -> anyhow::Result<(u64, CoordinatorChannel)> {
+        let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.channels.lock().await;
-            if let Some((channel_gen, ch)) = guard.get(coordinator_url) {
+            if let Some((channel_gen, ch)) = guard.get(&key) {
                 return Ok((*channel_gen, ch.clone()));
             }
         }
 
-        let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
-            .connect_timeout(CHANNEL_CONNECT_TIMEOUT)
-            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
-            .tcp_nodelay(true);
-        let channel = endpoint
-            .connect()
-            .await
-            .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+        let channel = self
+            .transport
+            .connect_channel(
+                coordinator_url,
+                CHANNEL_CONNECT_TIMEOUT,
+                Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+            )
+            .await?;
 
         let mut guard = self.channels.lock().await;
-        let (channel_gen, ch) = guard.entry(coordinator_url.to_string()).or_insert_with(|| {
+        let (channel_gen, ch) = guard.entry(key).or_insert_with(|| {
             let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
             (channel_gen, channel.clone())
         });
@@ -1749,50 +1776,53 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<Arc<CasChannelPool>> {
+        let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.cas_channels.lock().await;
-            if let Some(pool) = guard.get(coordinator_url) {
+            if let Some(pool) = guard.get(&key) {
                 return Ok(Arc::clone(pool));
             }
         }
 
         let pool_size = self.cas_pool_size.max(1);
-        let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
-            .connect_timeout(CHANNEL_CONNECT_TIMEOUT)
-            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
-            .tcp_nodelay(true);
+        let (endpoint, interceptor) = self.transport.build_endpoint(
+            coordinator_url,
+            CHANNEL_CONNECT_TIMEOUT,
+            Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+        )?;
         let mut channels = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             let channel = endpoint
                 .connect()
                 .await
                 .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
-            channels.push(channel);
+            channels.push(tonic::service::interceptor::InterceptedService::new(
+                channel,
+                interceptor.clone(),
+            ));
         }
 
         let mut guard = self.cas_channels.lock().await;
-        let pool = guard
-            .entry(coordinator_url.to_string())
-            .or_insert_with(|| {
-                let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
-                Arc::new(CasChannelPool {
-                    channel_gen,
-                    channels,
-                    next_idx: AtomicUsize::new(0),
-                })
-            });
+        let pool = guard.entry(key).or_insert_with(|| {
+            let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
+            Arc::new(CasChannelPool {
+                channel_gen,
+                channels,
+                next_idx: AtomicUsize::new(0),
+            })
+        });
         Ok(Arc::clone(pool))
     }
 
     async fn evict_cas_pool(&self, coordinator_url: &str, expected_gen: u64) {
+        let key = self.channel_cache_key(coordinator_url);
         let evicted = {
             let mut guard = self.cas_channels.lock().await;
             if guard
-                .get(coordinator_url)
+                .get(&key)
                 .is_some_and(|pool| pool.channel_gen == expected_gen)
             {
-                guard.remove(coordinator_url);
+                guard.remove(&key);
                 true
             } else {
                 false
@@ -1817,24 +1847,22 @@ impl DaemonState {
     async fn get_or_connect_control_channel(
         &self,
         coordinator_url: &str,
-    ) -> anyhow::Result<(u64, Channel)> {
+    ) -> anyhow::Result<(u64, CoordinatorChannel)> {
+        let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.control_channels.lock().await;
-            if let Some((channel_gen, ch)) = guard.get(coordinator_url) {
+            if let Some((channel_gen, ch)) = guard.get(&key) {
                 return Ok((*channel_gen, ch.clone()));
             }
         }
 
-        let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
-            .connect_timeout(CHANNEL_CONNECT_TIMEOUT)
-            .tcp_nodelay(true);
-        let channel = endpoint
-            .connect()
-            .await
-            .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+        let channel = self
+            .transport
+            .connect_channel(coordinator_url, CHANNEL_CONNECT_TIMEOUT, None)
+            .await?;
 
         let mut guard = self.control_channels.lock().await;
-        let (channel_gen, ch) = guard.entry(coordinator_url.to_string()).or_insert_with(|| {
+        let (channel_gen, ch) = guard.entry(key).or_insert_with(|| {
             let channel_gen = self.next_channel_gen.fetch_add(1, Ordering::Relaxed);
             (channel_gen, channel.clone())
         });
@@ -1842,12 +1870,13 @@ impl DaemonState {
     }
 
     async fn evict_control_channel(&self, coordinator_url: &str, expected_gen: u64) {
+        let key = self.channel_cache_key(coordinator_url);
         let evicted = {
             let mut guard = self.control_channels.lock().await;
-            if let Some((channel_gen, _)) = guard.get(coordinator_url)
+            if let Some((channel_gen, _)) = guard.get(&key)
                 && *channel_gen == expected_gen
             {
-                guard.remove(coordinator_url);
+                guard.remove(&key);
                 true
             } else {
                 false
@@ -1864,12 +1893,13 @@ impl DaemonState {
     }
 
     async fn evict_channel(&self, coordinator_url: &str, expected_gen: u64) {
+        let key = self.channel_cache_key(coordinator_url);
         let evicted = {
             let mut guard = self.channels.lock().await;
-            if let Some((channel_gen, _)) = guard.get(coordinator_url)
+            if let Some((channel_gen, _)) = guard.get(&key)
                 && *channel_gen == expected_gen
             {
-                guard.remove(coordinator_url);
+                guard.remove(&key);
                 true
             } else {
                 false
@@ -1913,7 +1943,7 @@ impl DaemonState {
             {
                 guard.remove(coordinator_url);
             }
-            self.cas_channels.lock().await.remove(coordinator_url);
+            self.cas_channels.lock().await.remove(&key);
         }
     }
 
@@ -1921,7 +1951,7 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
         channel_gen: u64,
-        cas_client: &CasServiceClient<Channel>,
+        cas_client: &CasServiceClient<CoordinatorChannel>,
     ) -> String {
         // Fast path (no RPC, no per-coordinator singleflight lock).
         {
@@ -1956,11 +1986,10 @@ impl DaemonState {
         };
         let _singleflight = coord_lock.lock().await;
 
+        let key = self.channel_cache_key(coordinator_url);
         let channel_still_current = {
             let guard = self.channels.lock().await;
-            guard
-                .get(coordinator_url)
-                .is_some_and(|(g, _)| *g == channel_gen)
+            guard.get(&key).is_some_and(|(g, _)| *g == channel_gen)
         };
         if !channel_still_current {
             return String::new();
@@ -2019,9 +2048,7 @@ impl DaemonState {
                 // Strict lock-ordering: inspect channels first, drop before locking session_leases.
                 let channel_still_current = {
                     let guard = self.channels.lock().await;
-                    guard
-                        .get(coordinator_url)
-                        .is_some_and(|(g, _)| *g == channel_gen)
+                    guard.get(&key).is_some_and(|(g, _)| *g == channel_gen)
                 };
                 if !channel_still_current {
                     return String::new();
@@ -2087,10 +2114,11 @@ impl DaemonState {
         };
 
         for (url, channel_gen) in due {
+            let key = self.channel_cache_key(&url);
             let channel = {
                 let guard = self.channels.lock().await;
                 guard
-                    .get(&url)
+                    .get(&key)
                     .filter(|(g, _)| *g == channel_gen)
                     .map(|(_, ch)| ch.clone())
             };
@@ -2114,13 +2142,14 @@ impl DaemonState {
         };
 
         for (url, channel_gen, session_id) in entries {
+            let key = self.channel_cache_key(&url);
             if session_id.is_empty() {
                 continue;
             }
             let channel = {
                 let guard = self.channels.lock().await;
                 guard
-                    .get(&url)
+                    .get(&key)
                     .filter(|(g, _)| *g == channel_gen)
                     .map(|(_, ch)| ch.clone())
             };
@@ -2688,6 +2717,7 @@ pub async fn run_daemon_with_shutdown(
     idle_timeout: Duration,
     mut shutdown: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
+    let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
     let socket_parent = normalize_socket_parent(&socket_path);
     std::fs::create_dir_all(&socket_parent).with_context(|| {
         format!(
@@ -2772,16 +2802,19 @@ pub async fn run_daemon_with_shutdown(
             .unwrap_or(1.0);
 
     let (rpc_shutdown_tx, mut rpc_shutdown_rx) = watch::channel(false);
+    let direct_cas_ca_pem = transport.ca_cert_pem().map(|b| Arc::new(b.to_vec()));
     let state = Arc::new(DaemonState {
         jobserver,
         hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
         probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+        transport,
         channels: Mutex::new(HashMap::new()),
         cas_channels: Mutex::new(HashMap::new()),
         cas_pool_size: config.client.cas_pool_size,
         direct_cas_pool: DirectCasPool::new(
             config.client.direct_fetch,
             config.client.direct_fetch_connect_timeout_ms,
+            direct_cas_ca_pem,
         ),
         control_channels: Mutex::new(HashMap::new()),
         next_channel_gen: AtomicU64::new(1),
@@ -3940,10 +3973,11 @@ async fn enqueue_async_put_c_object(
         return DaemonResponse::CObjectStored { stored: false };
     }
 
+    let key = state.channel_cache_key(&coordinator_url);
     let c_cache_unsupported = {
         let channels = state.channels.lock().await;
         channels
-            .get(&coordinator_url)
+            .get(&key)
             .is_some_and(|(channel_gen, _)| {
                 state.is_c_object_cache_unsupported(&coordinator_url, *channel_gen)
             })
@@ -5477,7 +5511,10 @@ async fn execute_remote_pipeline(
                             preloaded.entry(digest).or_insert(data);
                         }
                         let direct_hints = if state.direct_cas_pool.enabled {
-                            build_validated_direct_hints(&ev.direct_blob_hints)
+                            build_validated_direct_hints(
+                                &ev.direct_blob_hints,
+                                crate::transport::is_https_url(coordinator_url),
+                            )
                         } else {
                             HashMap::new()
                         };
@@ -6575,7 +6612,10 @@ async fn upload_missing_blobs_from_paths(
 
 type DirectBlobHintMap = HashMap<String, (String, String)>;
 
-fn build_validated_direct_hints(hints: &[DirectBlobHint]) -> DirectBlobHintMap {
+fn build_validated_direct_hints(
+    hints: &[DirectBlobHint],
+    require_https: bool,
+) -> DirectBlobHintMap {
     let mut map = HashMap::new();
     if hints.is_empty() {
         return map;
@@ -6590,6 +6630,14 @@ fn build_validated_direct_hints(hints: &[DirectBlobHint]) -> DirectBlobHintMap {
         }
         match validate_direct_cas_url(&hint.url) {
             Ok(canonical_url) => {
+                if require_https && !crate::transport::is_https_url(&canonical_url) {
+                    tracing::debug!(
+                        digest = %hint.digest,
+                        url = %canonical_url,
+                        "ignoring plaintext http:// direct blob hint for https:// coordinator"
+                    );
+                    continue;
+                }
                 map.entry(hint.digest.clone())
                     .or_insert((canonical_url, hint.token.clone()));
             }
@@ -6751,13 +6799,19 @@ async fn download_action_outputs(
     Ok((output_blobs, bwob_bytes_avoided))
 }
 
-async fn open_download_blob_stream(
-    cas_client: &CasServiceClient<Channel>,
+async fn open_download_blob_stream<T>(
+    cas_client: &CasServiceClient<T>,
     digest: &str,
     bearer_token: Option<&str>,
     header_timeout: Option<Duration>,
     preferred_zstd_level: u32,
-) -> Result<tonic::Streaming<BlobChunk>, OutputDownloadError> {
+) -> Result<tonic::Streaming<BlobChunk>, OutputDownloadError>
+where
+    T: tonic::client::GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
     CasStore::validate_digest(digest).map_err(|e| OutputDownloadError::Other(e.into()))?;
 
     let mut req = tonic::Request::new(DownloadBlobRequest {
@@ -6794,7 +6848,7 @@ async fn open_download_blob_stream(
 }
 
 async fn download_verified_blob(
-    cas_client: &CasServiceClient<Channel>,
+    cas_client: &CasServiceClient<CoordinatorChannel>,
     digest: &str,
     expected_size: u64,
     preferred_zstd_level: u32,
@@ -6810,14 +6864,20 @@ async fn download_verified_blob(
     .await
 }
 
-async fn download_verified_blob_with_options(
-    cas_client: &CasServiceClient<Channel>,
+async fn download_verified_blob_with_options<T>(
+    cas_client: &CasServiceClient<T>,
     digest: &str,
     expected_size: u64,
     bearer_token: Option<&str>,
     header_timeout: Option<Duration>,
     preferred_zstd_level: u32,
-) -> Result<Vec<u8>, OutputDownloadError> {
+) -> Result<Vec<u8>, OutputDownloadError>
+where
+    T: tonic::client::GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
     let mut stream = open_download_blob_stream(
         cas_client,
         digest,
@@ -7049,7 +7109,7 @@ fn spawn_staging_file_writer(
 }
 
 async fn download_verified_blob_to_file(
-    cas_client: &CasServiceClient<Channel>,
+    cas_client: &CasServiceClient<CoordinatorChannel>,
     digest: &str,
     expected_size: u64,
     staging_dir: &Path,
@@ -7070,8 +7130,8 @@ async fn download_verified_blob_to_file(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn download_verified_blob_to_file_with_options(
-    cas_client: &CasServiceClient<Channel>,
+async fn download_verified_blob_to_file_with_options<T>(
+    cas_client: &CasServiceClient<T>,
     digest: &str,
     expected_size: u64,
     staging_dir: &Path,
@@ -7079,7 +7139,13 @@ async fn download_verified_blob_to_file_with_options(
     bearer_token: Option<&str>,
     header_timeout: Option<Duration>,
     preferred_zstd_level: u32,
-) -> Result<PathBuf, OutputDownloadError> {
+) -> Result<PathBuf, OutputDownloadError>
+where
+    T: tonic::client::GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
     let mut stream = open_download_blob_stream(
         cas_client,
         digest,
@@ -7972,12 +8038,18 @@ impl DaemonClient {
         let direct_fetch_connect_timeout_ms = config.client.direct_fetch_connect_timeout_ms;
         let wan_rtt_threshold_ms = config.client.wan_rtt_threshold_ms;
         let wan_zstd_level = config.client.wan_zstd_level;
+        let tls_ca_cert = config.client.tls_ca_cert.clone();
+        let auth_token_file = config.client.auth_token_file.clone();
+        let auth_token_env = config.client.auth_token_env.clone();
+        let allow_insecure_http_token = config.client.allow_insecure_http_token;
 
         Self::connect_or_spawn_with(socket_path, move |sock| async move {
             let exe = std::env::current_exe().context("failed to locate current executable")?;
             let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
             let mut cmd = tokio::process::Command::new(exe);
-            cmd.arg("daemon")
+            cmd.arg("--config")
+                .arg("/dev/null")
+                .arg("daemon")
                 .arg("--socket")
                 .arg(&sock)
                 .arg("--idle-timeout")
@@ -7990,10 +8062,35 @@ impl DaemonClient {
                 .env_remove("MANY_RUSTS_CONFIG");
             if let Some(ref dd) = data_dir {
                 cmd.env("MANY_RUSTS_DATA_DIR", dd);
+            } else {
+                cmd.env_remove("MANY_RUSTS_DATA_DIR");
             }
             if let Some(mj) = max_local_jobs {
                 cmd.env("MANY_RUSTS_MAX_LOCAL_JOBS", mj.to_string());
+            } else {
+                cmd.env_remove("MANY_RUSTS_MAX_LOCAL_JOBS");
             }
+            cmd.env_remove("MANY_RUSTS_TLS_CA_CERT")
+                .env_remove("MANY_RUSTS_AUTH_TOKEN_FILE");
+            if let Some(ref ca) = tls_ca_cert {
+                cmd.env("MANY_RUSTS_CLIENT_TLS_CA_CERT", ca);
+            } else {
+                cmd.env_remove("MANY_RUSTS_CLIENT_TLS_CA_CERT");
+            }
+            if let Some(ref tf) = auth_token_file {
+                cmd.env("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE", tf);
+            } else {
+                cmd.env_remove("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE");
+            }
+            if let Some(ref tok) = auth_token_env {
+                cmd.env("MANY_RUSTS_AUTH_TOKEN", tok.as_str());
+            } else {
+                cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+            }
+            cmd.env(
+                "MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN",
+                allow_insecure_http_token.to_string(),
+            );
             cmd.env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", cas_pool_size.to_string());
             cmd.env("MANY_RUSTS_CLIENT_DIRECT_FETCH", direct_fetch.to_string());
             cmd.env(
@@ -8504,21 +8601,32 @@ impl DaemonClient {
         coordinator_url: &str,
         targets: &[HydrateTarget],
     ) -> anyhow::Result<HydrateOutcome> {
+        Self::hydrate_stubs_direct_with_transport(
+            coordinator_url,
+            targets,
+            &CoordinatorClientTransport::default(),
+        )
+        .await
+    }
+
+    pub async fn hydrate_stubs_direct_with_transport(
+        coordinator_url: &str,
+        targets: &[HydrateTarget],
+        transport: &CoordinatorClientTransport,
+    ) -> anyhow::Result<HydrateOutcome> {
         if targets.is_empty() {
             return Ok(HydrateOutcome::Ok {
                 hydrated_count: 0,
                 hydrated_bytes: 0,
             });
         }
-        let endpoint = Endpoint::from_shared(coordinator_url.to_string())?
-            .connect_timeout(CHANNEL_CONNECT_TIMEOUT)
-            .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-            .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
-            .tcp_nodelay(true);
-        let channel = endpoint
-            .connect()
-            .await
-            .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+        let channel = transport
+            .connect_channel(
+                coordinator_url,
+                CHANNEL_CONNECT_TIMEOUT,
+                Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+            )
+            .await?;
         let cas_pool = CasChannelPool::from_single_channel(0, channel);
         let staging_tmp =
             tempfile::tempdir().context("failed to create direct hydrate staging dir")?;
@@ -9381,7 +9489,10 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_pool = CasChannelPool::from_single_channel(1, channel);
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
 
         // 1. Concurrent multi-blob upload (> MAX_CONCURRENT_CAS_TRANSFERS) with duplicate digest.
         let mut blob_paths = HashMap::new();
@@ -9533,6 +9644,7 @@ esac
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
@@ -9637,6 +9749,7 @@ esac
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
@@ -9815,6 +9928,7 @@ esac
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
@@ -10667,6 +10781,7 @@ esac
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
+            transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
             cas_channels: Mutex::new(HashMap::new()),
             cas_pool_size: DEFAULT_CLIENT_CAS_POOL_SIZE,
@@ -11515,7 +11630,10 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_pool = Arc::new(CasChannelPool::from_single_channel(1, channel));
+        let cas_pool = Arc::new(CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        ));
 
         let mut input_blob_paths = HashMap::new();
         input_blob_paths.insert(digest.clone(), blob_path);
@@ -11977,8 +12095,9 @@ esac
             .connect()
             .await
             .unwrap();
-        let pool_gen1 = Arc::new(CasChannelPool::from_single_channel(1, channel.clone()));
-        let pool_gen2 = Arc::new(CasChannelPool::from_single_channel(2, channel));
+        let wrapped = crate::transport::wrap_unauthenticated_channel(channel);
+        let pool_gen1 = Arc::new(CasChannelPool::from_single_channel(1, wrapped.clone()));
+        let pool_gen2 = Arc::new(CasChannelPool::from_single_channel(2, wrapped));
 
         // 1. BatchUploadBlobs splits blobs >32 MiB total into multiple batch streams (without streaming >8 MiB).
         let b1 = b"small-blob-1".to_vec();
@@ -14561,7 +14680,8 @@ esac
                 .all(String::is_empty)
         );
 
-        let channel_gen = state.channels.lock().await.get(&coord_url).unwrap().0;
+        let key = state.channel_cache_key(&coord_url);
+        let channel_gen = state.channels.lock().await.get(&key).unwrap().0;
         state.evict_channel(&coord_url, channel_gen).await;
 
         let outcome3 = execute_remote_pipeline(
@@ -15815,7 +15935,10 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_pool = CasChannelPool::from_single_channel(1, channel);
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
 
         // 1. Small and large InMemory entries resolve via collect_unique_input_sources, classify
         //    inline vs non-inline, resolve bytes, and upload via upload_missing_blobs_from_paths.
@@ -16252,7 +16375,10 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_pool = CasChannelPool::from_single_channel(1, channel);
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
 
         let reg_bytes = vec![0x33u8; MAX_INLINE_INPUT_FILE_BYTES + 64];
         let reg_digest = blake3::hash(&reg_bytes).to_hex().to_string();
@@ -17717,11 +17843,13 @@ esac
             .unwrap()
             .insert(coord_url.clone(), pool.channel_gen);
 
+        let key = state.channel_cache_key(&coord_url);
+
         // Wrong generation is a no-op.
         state
             .evict_cas_pool(&coord_url, pool.channel_gen + 99)
             .await;
-        assert!(state.cas_channels.lock().await.contains_key(&coord_url));
+        assert!(state.cas_channels.lock().await.contains_key(&key));
         assert!(state.is_remote_digest_known(&coord_url, "deadbeef"));
         assert_eq!(
             state
@@ -17736,11 +17864,11 @@ esac
         // Matching evict_cas_pool clears pool, batch_cas_unsupported, and known_remote_digests
         // WITHOUT evicting self.channels or invalidating the main session lease.
         state.evict_cas_pool(&coord_url, pool.channel_gen).await;
-        assert!(!state.cas_channels.lock().await.contains_key(&coord_url));
+        assert!(!state.cas_channels.lock().await.contains_key(&key));
         assert!(!state.is_remote_digest_known(&coord_url, "deadbeef"));
         assert!(!state.batch_cas_unsupported.lock().unwrap().contains_key(&coord_url));
         assert_eq!(
-            state.channels.lock().await.get(&coord_url).map(|(g, _)| *g),
+            state.channels.lock().await.get(&key).map(|(g, _)| *g),
             Some(main_gen)
         );
         assert_eq!(
@@ -17757,8 +17885,8 @@ esac
         let pool2 = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
         assert_ne!(pool2.channel_gen, pool.channel_gen);
         state.evict_channel(&coord_url, main_gen).await;
-        assert!(!state.channels.lock().await.contains_key(&coord_url));
-        assert!(!state.cas_channels.lock().await.contains_key(&coord_url));
+        assert!(!state.channels.lock().await.contains_key(&key));
+        assert!(!state.cas_channels.lock().await.contains_key(&key));
 
         server_task.abort();
     }
@@ -18162,7 +18290,7 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_client = CasServiceClient::new(channel)
+        let cas_client = CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(channel))
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
@@ -18724,7 +18852,10 @@ esac
             .connect()
             .await
             .unwrap();
-        let cas_pool = CasChannelPool::from_single_channel(1, channel);
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let staging_dir = dir.path().join("staging");
@@ -19225,7 +19356,7 @@ esac
         drop(closed_listener);
 
         let mut state = make_daemon_state_for_test(dir.path());
-        Arc::get_mut(&mut state).unwrap().direct_cas_pool = DirectCasPool::new(true, 150);
+        Arc::get_mut(&mut state).unwrap().direct_cas_pool = DirectCasPool::new(true, 150, None);
 
         let initial_pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
         let initial_pool_gen = initial_pool.channel_gen;
@@ -21264,6 +21395,66 @@ esac
         assert!(
             !snapshot_path.exists(),
             "dropping UnlinkOnDrop must remove snapshot file"
+        );
+    }
+
+    #[test]
+    fn direct_hints_reject_http_when_coordinator_is_https() {
+        let d_http = blake3::hash(b"http-blob").to_hex().to_string();
+        let d_https = blake3::hash(b"https-blob").to_hex().to_string();
+        let expires = current_unix_secs() + 60;
+        let hints = vec![
+            DirectBlobHint {
+                digest: d_http.clone(),
+                url: "http://10.0.0.2:9880".to_string(),
+                token: "12345.abcdef".to_string(),
+                expires_at_unix_secs: expires,
+            },
+            DirectBlobHint {
+                digest: d_https.clone(),
+                url: "https://10.0.0.2:9880".to_string(),
+                token: "12345.fedcba".to_string(),
+                expires_at_unix_secs: expires,
+            },
+        ];
+
+        let https_map = build_validated_direct_hints(&hints, true);
+        assert!(
+            !https_map.contains_key(&d_http),
+            "http:// hint must be dropped when coordinator uses https://"
+        );
+        assert!(
+            https_map.contains_key(&d_https),
+            "https:// hint must be kept when coordinator uses https://"
+        );
+
+        let http_map = build_validated_direct_hints(&hints, false);
+        assert!(
+            http_map.contains_key(&d_http),
+            "http:// hint must be kept when coordinator uses http://"
+        );
+        assert!(http_map.contains_key(&d_https));
+    }
+
+    #[tokio::test]
+    async fn channel_cache_key_includes_transport_fingerprint() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let state_default = make_daemon_state_for_test(dir_a.path());
+        let mut state_with_token = make_daemon_state_for_test(dir_b.path());
+        let secret = crate::transport::AuthTokenSecret::new("cluster-secret-token".to_string())
+            .unwrap();
+        Arc::get_mut(&mut state_with_token).unwrap().transport =
+            CoordinatorClientTransport::new(None, None, Some(&secret), false).unwrap();
+
+        let url = "https://coord.example.com:9876";
+        let key_default = state_default.channel_cache_key(url);
+        let key_token = state_with_token.channel_cache_key(url);
+        assert_eq!(key_default.0, url);
+        assert_eq!(key_token.0, url);
+        assert_ne!(
+            key_default, key_token,
+            "channel cache key must vary with transport fingerprint for identical coordinator_url"
         );
     }
 }

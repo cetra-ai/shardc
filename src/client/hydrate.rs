@@ -870,11 +870,27 @@ async fn hydrate_targets_with_daemon_or_direct(
                     error = %err,
                     "daemon HydrateStubs failed; falling back to direct CAS hydration"
                 );
-                DaemonClient::hydrate_stubs_direct(&config.client.coordinator_url, targets).await?
+                let transport =
+                    crate::transport::CoordinatorClientTransport::from_client_config(
+                        &config.client,
+                    )?;
+                DaemonClient::hydrate_stubs_direct_with_transport(
+                    &config.client.coordinator_url,
+                    targets,
+                    &transport,
+                )
+                .await?
             }
         }
     } else {
-        DaemonClient::hydrate_stubs_direct(&config.client.coordinator_url, targets).await?
+        let transport =
+            crate::transport::CoordinatorClientTransport::from_client_config(&config.client)?;
+        DaemonClient::hydrate_stubs_direct_with_transport(
+            &config.client.coordinator_url,
+            targets,
+            &transport,
+        )
+        .await?
     };
 
     match outcome {
@@ -1196,6 +1212,7 @@ pub async fn run_rustdoc_wrapper(
     let status = tokio::process::Command::new(&real_rustdoc)
         .args(args)
         .current_dir(cwd)
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

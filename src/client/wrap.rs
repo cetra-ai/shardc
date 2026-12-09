@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tonic::Code;
-use tonic::transport::{Channel, Endpoint};
 
 use crate::action_key::compute_action_key;
 use crate::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
@@ -60,6 +59,7 @@ use crate::proto::{
 use crate::stub::{
     StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
 };
+use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL,
     ENV_CGU_SHARD, ENV_CGU_SHARD_DIR, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
@@ -2658,15 +2658,14 @@ pub fn format_cluster_status(coordinator_url: &str, status: &ClusterStatus) -> S
 }
 
 pub async fn run_status(config: &Config) -> anyhow::Result<()> {
-    let endpoint = Endpoint::from_shared(config.client.coordinator_url.clone())?
-        .connect_timeout(Duration::from_secs(5))
-        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
-        .tcp_nodelay(true);
-    let channel = endpoint
-        .connect()
-        .await
-        .with_context(|| format!("failed to connect to coordinator at {}", config.client.coordinator_url))?;
+    let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
+    let channel = transport
+        .connect_channel(
+            &config.client.coordinator_url,
+            Duration::from_secs(5),
+            Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+        )
+        .await?;
     let mut client = ExecutionServiceClient::new(channel)
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
@@ -3215,6 +3214,7 @@ async fn run_speculative_local(
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
+    cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
     let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
     makeflags.push(permit.fifo_path());
     cmd.env_remove("MAKEFLAGS")
@@ -3739,6 +3739,7 @@ async fn run_local_with_dag(
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
+    cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
     if let Some(ref p) = permit {
         cmd.env_remove("MAKEFLAGS")
             .env_remove("CARGO_MAKEFLAGS")
@@ -4505,6 +4506,7 @@ async fn try_client_assembler_sharding(
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
+    cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
     let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
     makeflags.push(permit.fifo_path());
     cmd.env_remove("MAKEFLAGS")
@@ -5128,6 +5130,7 @@ async fn verify_driver_and_probe(
     if !inherit_os_env {
         v_cmd.env_clear().envs(client_env);
     }
+    v_cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
     let v_out = v_cmd.output().await.ok()?;
     if !v_out.status.success() {
         return None;
@@ -5142,6 +5145,7 @@ async fn verify_driver_and_probe(
     if !inherit_os_env {
         vv_cmd.env_clear().envs(client_env);
     }
+    vv_cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
     let vv_out = vv_cmd.output().await.ok()?;
     if !vv_out.status.success() {
         return None;
@@ -5245,12 +5249,14 @@ async fn try_remote_execute(
     dag_store: &DagStore,
     direct_dep_entries: &[DepEntry],
 ) -> anyhow::Result<RemoteExecuteOutcome> {
-    let endpoint = Endpoint::from_shared(config.client.coordinator_url.clone())?
-        .connect_timeout(Duration::from_secs(2))
-        .initial_stream_window_size(HTTP2_STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(HTTP2_CONN_WINDOW_BYTES)
-        .tcp_nodelay(true);
-    let channel = endpoint.connect().await?;
+    let transport = CoordinatorClientTransport::from_client_config(&config.client)?;
+    let channel = transport
+        .connect_channel(
+            &config.client.coordinator_url,
+            Duration::from_secs(2),
+            Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+        )
+        .await?;
 
     let mut cas_client = CasServiceClient::new(channel.clone())
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
@@ -5667,7 +5673,7 @@ async fn try_remote_execute(
 }
 
 async fn upload_missing_blobs(
-    cas_client: &mut CasServiceClient<Channel>,
+    cas_client: &mut CasServiceClient<CoordinatorChannel>,
     blobs: &HashMap<String, Vec<u8>>,
     missing_digests: &[String],
 ) -> anyhow::Result<()> {
@@ -5729,7 +5735,7 @@ async fn upload_missing_blobs(
 }
 
 async fn download_verified_blob(
-    cas_client: &CasServiceClient<Channel>,
+    cas_client: &CasServiceClient<CoordinatorChannel>,
     digest: &str,
     expected_size: u64,
 ) -> Result<Vec<u8>, MaterializeError> {
@@ -6173,7 +6179,7 @@ fn materialize_remote_outputs(
 
 #[allow(clippy::too_many_arguments)]
 async fn finalize_remote_success(
-    cas_client: &CasServiceClient<Channel>,
+    cas_client: &CasServiceClient<CoordinatorChannel>,
     result: &ActionResult,
     inline_blobs: &[InlineBlob],
     mapping: &PathMapping,
@@ -6252,6 +6258,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
+    use tonic::transport::Endpoint;
 
     fn vec_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -6740,9 +6747,10 @@ mod tests {
         let mut exec_client = ExecutionServiceClient::new(channel.clone())
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-        let mut cas_client = CasServiceClient::new(channel)
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        let mut cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(channel))
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
 
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
