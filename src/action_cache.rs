@@ -8,20 +8,26 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::proto::{ActionResult, CObjectResult};
 
+pub const LEGACY_NAMESPACE: &str = "legacy";
+pub const PUBLIC_NAMESPACE: &str = "public";
+
 #[derive(Clone, Copy)]
 struct CacheTableSpec {
     table: &'static str,
     key_col: &'static str,
+    protect_public_on_evict: bool,
 }
 
 const ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
     table: "action_cache",
     key_col: "action_key",
+    protect_public_on_evict: true,
 };
 
 const C_ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
     table: "c_action_cache",
     key_col: "cache_key",
+    protect_public_on_evict: false,
 };
 
 #[derive(Debug)]
@@ -47,6 +53,51 @@ fn system_now_ns() -> i64 {
     i64::try_from(ns).unwrap_or(i64::MAX)
 }
 
+fn migrate_table_v1_if_needed(conn: &mut Connection, spec: CacheTableSpec) -> anyhow::Result<()> {
+    let needs_migration = {
+        let pragma_sql = format!("PRAGMA table_info({})", spec.table);
+        let mut stmt = conn.prepare(&pragma_sql)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        !cols.is_empty() && !cols.iter().any(|c| c == "namespace")
+    };
+    if !needs_migration {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    let rename_sql = format!(
+        "ALTER TABLE {} RENAME TO {}_v1_migrating",
+        spec.table, spec.table
+    );
+    let create_sql = format!(
+        "CREATE TABLE {} (
+             namespace TEXT NOT NULL DEFAULT 'legacy',
+             {} TEXT NOT NULL,
+             result_proto BLOB NOT NULL,
+             metadata_bytes INTEGER NOT NULL,
+             last_accessed_ns INTEGER NOT NULL,
+             PRIMARY KEY (namespace, {})
+         )",
+        spec.table, spec.key_col, spec.key_col
+    );
+    let insert_sql = format!(
+        "INSERT INTO {} (namespace, {}, result_proto, metadata_bytes, last_accessed_ns)
+         SELECT 'legacy', {}, result_proto, metadata_bytes, last_accessed_ns
+         FROM {}_v1_migrating",
+        spec.table, spec.key_col, spec.key_col, spec.table
+    );
+    let drop_sql = format!("DROP TABLE {}_v1_migrating", spec.table);
+
+    tx.execute(&rename_sql, [])?;
+    tx.execute(&create_sql, [])?;
+    tx.execute(&insert_sql, [])?;
+    tx.execute(&drop_sql, [])?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct ActionCache {
     inner: Mutex<ActionCacheInner>,
@@ -62,25 +113,42 @@ impl ActionCache {
             fs::create_dir_all(p)?;
         }
 
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;
-             CREATE TABLE IF NOT EXISTS action_cache (
-                 action_key TEXT PRIMARY KEY,
+             PRAGMA busy_timeout=5000;",
+        )?;
+
+        migrate_table_v1_if_needed(&mut conn, ACTION_CACHE_TABLE)?;
+        migrate_table_v1_if_needed(&mut conn, C_ACTION_CACHE_TABLE)?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS action_cache (
+                 namespace TEXT NOT NULL DEFAULT 'legacy',
+                 action_key TEXT NOT NULL,
                  result_proto BLOB NOT NULL,
                  metadata_bytes INTEGER NOT NULL,
-                 last_accessed_ns INTEGER NOT NULL
+                 last_accessed_ns INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, action_key)
              );
-             CREATE INDEX IF NOT EXISTS idx_action_cache_lru ON action_cache(last_accessed_ns);
+             CREATE INDEX IF NOT EXISTS idx_action_cache_lru
+                 ON action_cache(last_accessed_ns);
+             CREATE INDEX IF NOT EXISTS idx_action_cache_ns_lru
+                 ON action_cache(namespace, last_accessed_ns);
+
              CREATE TABLE IF NOT EXISTS c_action_cache (
-                 cache_key TEXT PRIMARY KEY,
+                 namespace TEXT NOT NULL DEFAULT 'legacy',
+                 cache_key TEXT NOT NULL,
                  result_proto BLOB NOT NULL,
                  metadata_bytes INTEGER NOT NULL,
-                 last_accessed_ns INTEGER NOT NULL
+                 last_accessed_ns INTEGER NOT NULL,
+                 PRIMARY KEY (namespace, cache_key)
              );
-             CREATE INDEX IF NOT EXISTS idx_c_action_cache_lru ON c_action_cache(last_accessed_ns);",
+             CREATE INDEX IF NOT EXISTS idx_c_action_cache_lru
+                 ON c_action_cache(last_accessed_ns);
+             CREATE INDEX IF NOT EXISTS idx_c_action_cache_ns_lru
+                 ON c_action_cache(namespace, last_accessed_ns);",
         )?;
 
         let last_ts_ns: i64 = conn.query_row(
@@ -100,15 +168,20 @@ impl ActionCache {
         })
     }
 
-    fn get_raw(&self, spec: CacheTableSpec, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    fn get_raw(
+        &self,
+        spec: CacheTableSpec,
+        namespace: &str,
+        key: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         let mut inner = self.inner.lock().expect("action cache mutex poisoned");
         let select_sql = format!(
-            "SELECT result_proto FROM {} WHERE {} = ?1",
+            "SELECT result_proto FROM {} WHERE namespace = ?1 AND {} = ?2",
             spec.table, spec.key_col
         );
         let raw: Option<Vec<u8>> = inner
             .conn
-            .query_row(&select_sql, params![key], |row| row.get(0))
+            .query_row(&select_sql, params![namespace, key], |row| row.get(0))
             .optional()?;
 
         let Some(bytes) = raw else {
@@ -117,15 +190,23 @@ impl ActionCache {
 
         let ts = inner.next_ts_ns();
         let update_sql = format!(
-            "UPDATE {} SET last_accessed_ns = ?1 WHERE {} = ?2",
+            "UPDATE {} SET last_accessed_ns = ?1 WHERE namespace = ?2 AND {} = ?3",
             spec.table, spec.key_col
         );
-        inner.conn.execute(&update_sql, params![ts, key])?;
+        inner
+            .conn
+            .execute(&update_sql, params![ts, namespace, key])?;
 
         Ok(Some(bytes))
     }
 
-    fn put_raw(&self, spec: CacheTableSpec, key: &str, result_proto: &[u8]) -> anyhow::Result<()> {
+    fn put_raw(
+        &self,
+        spec: CacheTableSpec,
+        namespace: &str,
+        key: &str,
+        result_proto: &[u8],
+    ) -> anyhow::Result<()> {
         let metadata_bytes = i64::try_from(result_proto.len()).unwrap_or(i64::MAX);
 
         let mut inner = self.inner.lock().expect("action cache mutex poisoned");
@@ -133,11 +214,14 @@ impl ActionCache {
         let tx = inner.conn.transaction()?;
 
         let insert_sql = format!(
-            "INSERT OR REPLACE INTO {} ({}, result_proto, metadata_bytes, last_accessed_ns)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO {} (namespace, {}, result_proto, metadata_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             spec.table, spec.key_col
         );
-        tx.execute(&insert_sql, params![key, result_proto, metadata_bytes, ts])?;
+        tx.execute(
+            &insert_sql,
+            params![namespace, key, result_proto, metadata_bytes, ts],
+        )?;
 
         let count_sql = format!(
             "SELECT COUNT(*), COALESCE(SUM(metadata_bytes), 0) FROM {}",
@@ -148,27 +232,37 @@ impl ActionCache {
         let mut count_u64 = u64::try_from(count).unwrap_or(0);
         let mut bytes_u64 = u64::try_from(total_bytes).unwrap_or(0);
 
+        let public_order = if spec.protect_public_on_evict {
+            "(namespace = 'public') ASC, "
+        } else {
+            ""
+        };
         let victim_sql = format!(
-            "SELECT {}, metadata_bytes FROM {}
-             ORDER BY last_accessed_ns ASC, {} ASC
+            "SELECT namespace, {}, metadata_bytes FROM {}
+             ORDER BY {public_order}last_accessed_ns ASC, namespace ASC, {} ASC
              LIMIT 1",
             spec.key_col, spec.table, spec.key_col
         );
-        let delete_sql = format!("DELETE FROM {} WHERE {} = ?1", spec.table, spec.key_col);
+        let delete_sql = format!(
+            "DELETE FROM {} WHERE namespace = ?1 AND {} = ?2",
+            spec.table, spec.key_col
+        );
 
         loop {
             if count_u64 <= 1 || (count_u64 <= self.max_entries && bytes_u64 <= self.max_bytes) {
                 break;
             }
 
-            let victim: Option<(String, i64)> = tx
-                .query_row(&victim_sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            let victim: Option<(String, String, i64)> = tx
+                .query_row(&victim_sql, [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
                 .optional()?;
-            let Some((victim_key, victim_bytes)) = victim else {
+            let Some((victim_ns, victim_key, victim_bytes)) = victim else {
                 break;
             };
 
-            let deleted = tx.execute(&delete_sql, params![victim_key])?;
+            let deleted = tx.execute(&delete_sql, params![victim_ns, victim_key])?;
             if deleted == 0 {
                 break;
             }
@@ -182,58 +276,122 @@ impl ActionCache {
         Ok(())
     }
 
-    fn delete_raw(&self, spec: CacheTableSpec, key: &str) -> anyhow::Result<()> {
+    fn delete_raw(&self, spec: CacheTableSpec, namespace: &str, key: &str) -> anyhow::Result<()> {
         let inner = self.inner.lock().expect("action cache mutex poisoned");
-        let sql = format!("DELETE FROM {} WHERE {} = ?1", spec.table, spec.key_col);
-        inner.conn.execute(&sql, params![key])?;
+        let sql = format!(
+            "DELETE FROM {} WHERE namespace = ?1 AND {} = ?2",
+            spec.table, spec.key_col
+        );
+        inner.conn.execute(&sql, params![namespace, key])?;
         Ok(())
     }
 
-    fn entry_count_raw(&self, spec: CacheTableSpec) -> anyhow::Result<u64> {
+    fn entry_count_raw(
+        &self,
+        spec: CacheTableSpec,
+        namespace: Option<&str>,
+    ) -> anyhow::Result<u64> {
         let inner = self.inner.lock().expect("action cache mutex poisoned");
-        let sql = format!("SELECT COUNT(*) FROM {}", spec.table);
-        let count: i64 = inner.conn.query_row(&sql, [], |row| row.get(0))?;
+        let count: i64 = match namespace {
+            Some(ns) => {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM {} WHERE namespace = ?1",
+                    spec.table
+                );
+                inner.conn.query_row(&sql, params![ns], |row| row.get(0))?
+            }
+            None => {
+                let sql = format!("SELECT COUNT(*) FROM {}", spec.table);
+                inner.conn.query_row(&sql, [], |row| row.get(0))?
+            }
+        };
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
-    pub fn get(&self, action_key: &str) -> anyhow::Result<Option<ActionResult>> {
-        let Some(bytes) = self.get_raw(ACTION_CACHE_TABLE, action_key)? else {
+    pub fn get_in(
+        &self,
+        namespace: &str,
+        action_key: &str,
+    ) -> anyhow::Result<Option<ActionResult>> {
+        let Some(bytes) = self.get_raw(ACTION_CACHE_TABLE, namespace, action_key)? else {
             return Ok(None);
         };
         Ok(Some(ActionResult::decode(bytes.as_slice())?))
     }
 
-    pub fn put(&self, action_key: &str, result: &ActionResult) -> anyhow::Result<()> {
+    pub fn put_in(
+        &self,
+        namespace: &str,
+        action_key: &str,
+        result: &ActionResult,
+    ) -> anyhow::Result<()> {
         let result_proto = result.encode_to_vec();
-        self.put_raw(ACTION_CACHE_TABLE, action_key, &result_proto)
+        self.put_raw(ACTION_CACHE_TABLE, namespace, action_key, &result_proto)
+    }
+
+    pub fn delete_in(&self, namespace: &str, action_key: &str) -> anyhow::Result<()> {
+        self.delete_raw(ACTION_CACHE_TABLE, namespace, action_key)
+    }
+
+    pub fn entry_count_in(&self, namespace: &str) -> anyhow::Result<u64> {
+        self.entry_count_raw(ACTION_CACHE_TABLE, Some(namespace))
+    }
+
+    pub fn get(&self, action_key: &str) -> anyhow::Result<Option<ActionResult>> {
+        self.get_in(LEGACY_NAMESPACE, action_key)
+    }
+
+    pub fn put(&self, action_key: &str, result: &ActionResult) -> anyhow::Result<()> {
+        self.put_in(LEGACY_NAMESPACE, action_key, result)
     }
 
     pub fn delete(&self, action_key: &str) -> anyhow::Result<()> {
-        self.delete_raw(ACTION_CACHE_TABLE, action_key)
+        self.delete_in(LEGACY_NAMESPACE, action_key)
     }
 
     pub fn entry_count(&self) -> anyhow::Result<u64> {
-        self.entry_count_raw(ACTION_CACHE_TABLE)
+        self.entry_count_raw(ACTION_CACHE_TABLE, None)
     }
 
-    pub fn get_c_object(&self, cache_key: &str) -> anyhow::Result<Option<CObjectResult>> {
-        let Some(bytes) = self.get_raw(C_ACTION_CACHE_TABLE, cache_key)? else {
+    pub fn get_c_object_in(
+        &self,
+        namespace: &str,
+        cache_key: &str,
+    ) -> anyhow::Result<Option<CObjectResult>> {
+        let Some(bytes) = self.get_raw(C_ACTION_CACHE_TABLE, namespace, cache_key)? else {
             return Ok(None);
         };
         Ok(Some(CObjectResult::decode(bytes.as_slice())?))
     }
 
-    pub fn put_c_object(&self, cache_key: &str, result: &CObjectResult) -> anyhow::Result<()> {
+    pub fn put_c_object_in(
+        &self,
+        namespace: &str,
+        cache_key: &str,
+        result: &CObjectResult,
+    ) -> anyhow::Result<()> {
         let result_proto = result.encode_to_vec();
-        self.put_raw(C_ACTION_CACHE_TABLE, cache_key, &result_proto)
+        self.put_raw(C_ACTION_CACHE_TABLE, namespace, cache_key, &result_proto)
+    }
+
+    pub fn delete_c_object_in(&self, namespace: &str, cache_key: &str) -> anyhow::Result<()> {
+        self.delete_raw(C_ACTION_CACHE_TABLE, namespace, cache_key)
+    }
+
+    pub fn get_c_object(&self, cache_key: &str) -> anyhow::Result<Option<CObjectResult>> {
+        self.get_c_object_in(LEGACY_NAMESPACE, cache_key)
+    }
+
+    pub fn put_c_object(&self, cache_key: &str, result: &CObjectResult) -> anyhow::Result<()> {
+        self.put_c_object_in(LEGACY_NAMESPACE, cache_key, result)
     }
 
     pub fn delete_c_object(&self, cache_key: &str) -> anyhow::Result<()> {
-        self.delete_raw(C_ACTION_CACHE_TABLE, cache_key)
+        self.delete_c_object_in(LEGACY_NAMESPACE, cache_key)
     }
 
     pub fn c_entry_count(&self) -> anyhow::Result<u64> {
-        self.entry_count_raw(C_ACTION_CACHE_TABLE)
+        self.entry_count_raw(C_ACTION_CACHE_TABLE, None)
     }
 }
 
@@ -388,5 +546,150 @@ mod tests {
         assert!(reopened.get_c_object("big_ca").unwrap().is_none());
         assert_eq!(reopened.get_c_object("big_cb").unwrap(), Some(big_cb));
         assert_eq!(reopened.entry_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn namespace_isolation_and_v1_schema_migration() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("v1-action-cache.db");
+
+        let legacy_rust = sample_result("legacy-rust", 16);
+        let legacy_c = sample_c_object("legacy-c", 16);
+
+        // 1. Seed a genuine v1 SQLite database (no `namespace` column, old single-column PK and indexes).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE action_cache (
+                     action_key TEXT PRIMARY KEY,
+                     result_proto BLOB NOT NULL,
+                     metadata_bytes INTEGER NOT NULL,
+                     last_accessed_ns INTEGER NOT NULL
+                 );
+                 CREATE INDEX idx_action_cache_lru ON action_cache(last_accessed_ns);
+                 CREATE TABLE c_action_cache (
+                     cache_key TEXT PRIMARY KEY,
+                     result_proto BLOB NOT NULL,
+                     metadata_bytes INTEGER NOT NULL,
+                     last_accessed_ns INTEGER NOT NULL
+                 );
+                 CREATE INDEX idx_c_action_cache_lru ON c_action_cache(last_accessed_ns);",
+            )
+            .unwrap();
+            let rust_bytes = legacy_rust.encode_to_vec();
+            let c_bytes = legacy_c.encode_to_vec();
+            conn.execute(
+                "INSERT INTO action_cache (action_key, result_proto, metadata_bytes, last_accessed_ns)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["v1-rust-key", rust_bytes.as_slice(), rust_bytes.len() as i64, 100i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO c_action_cache (cache_key, result_proto, metadata_bytes, last_accessed_ns)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params!["v1-c-key", c_bytes.as_slice(), c_bytes.len() as i64, 200i64],
+            )
+            .unwrap();
+        }
+
+        // 2. Reopen via ActionCache::open -> migrates zero-loss into LEGACY_NAMESPACE and rebuilds indexes.
+        let ac = ActionCache::open(&db_path, 4, 1024 * 1024).unwrap();
+        assert_eq!(ac.get("v1-rust-key").unwrap(), Some(legacy_rust.clone()));
+        assert_eq!(
+            ac.get_in(LEGACY_NAMESPACE, "v1-rust-key").unwrap(),
+            Some(legacy_rust.clone())
+        );
+        assert_eq!(ac.get_c_object("v1-c-key").unwrap(), Some(legacy_c.clone()));
+        assert_eq!(
+            ac.get_c_object_in(LEGACY_NAMESPACE, "v1-c-key").unwrap(),
+            Some(legacy_c.clone())
+        );
+        assert_eq!(ac.entry_count_in(LEGACY_NAMESPACE).unwrap(), 1);
+        assert_eq!(ac.entry_count_in("tenant-a").unwrap(), 0);
+
+        {
+            let inner = ac.inner.lock().unwrap();
+            let mut stmt = inner
+                .conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .unwrap();
+            let indexes: Vec<String> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            for expected_idx in [
+                "idx_action_cache_lru",
+                "idx_action_cache_ns_lru",
+                "idx_c_action_cache_lru",
+                "idx_c_action_cache_ns_lru",
+            ] {
+                assert!(
+                    indexes.iter().any(|name| name == expected_idx),
+                    "missing index {expected_idx} in {indexes:?}"
+                );
+            }
+        }
+
+        // 3. Tenant A and Tenant B with identical keys are strictly isolated in both tables.
+        let rust_a = sample_result("tenant-a", 12);
+        let rust_b = sample_result("tenant-b", 12);
+        ac.put_in("tenant-a", "same-key", &rust_a).unwrap();
+        ac.put_in("tenant-b", "same-key", &rust_b).unwrap();
+        assert_eq!(ac.get_in("tenant-a", "same-key").unwrap(), Some(rust_a.clone()));
+        assert_eq!(ac.get_in("tenant-b", "same-key").unwrap(), Some(rust_b.clone()));
+        assert!(ac.get_in(LEGACY_NAMESPACE, "same-key").unwrap().is_none());
+        assert_eq!(ac.entry_count_in("tenant-a").unwrap(), 1);
+        assert_eq!(ac.entry_count_in("tenant-b").unwrap(), 1);
+        assert_eq!(ac.entry_count().unwrap(), 3);
+
+        ac.delete_in("tenant-a", "same-key").unwrap();
+        assert!(ac.get_in("tenant-a", "same-key").unwrap().is_none());
+        assert_eq!(ac.get_in("tenant-b", "same-key").unwrap(), Some(rust_b));
+        assert_eq!(ac.entry_count_in("tenant-a").unwrap(), 0);
+        assert_eq!(ac.entry_count_in("tenant-b").unwrap(), 1);
+
+        let c_a = sample_c_object("c-a", 12);
+        let c_b = sample_c_object("c-b", 12);
+        ac.put_c_object_in("tenant-a", "same-c", &c_a).unwrap();
+        ac.put_c_object_in("tenant-b", "same-c", &c_b).unwrap();
+        assert_eq!(
+            ac.get_c_object_in("tenant-a", "same-c").unwrap(),
+            Some(c_a)
+        );
+        assert_eq!(
+            ac.get_c_object_in("tenant-b", "same-c").unwrap(),
+            Some(c_b.clone())
+        );
+        assert!(ac.get_c_object("same-c").unwrap().is_none());
+        ac.delete_c_object_in("tenant-a", "same-c").unwrap();
+        assert!(ac.get_c_object_in("tenant-a", "same-c").unwrap().is_none());
+        assert_eq!(ac.get_c_object_in("tenant-b", "same-c").unwrap(), Some(c_b));
+
+        // 4. 'public' action_cache entries survive private tenant eviction churn.
+        drop(ac);
+        let bounded_path = dir.path().join("bounded-public.db");
+        let bounded = ActionCache::open(&bounded_path, 2, 1024 * 1024).unwrap();
+        let pub_res = sample_result("pub", 8);
+        let priv_1 = sample_result("priv1", 8);
+        let priv_2 = sample_result("priv2", 8);
+        let priv_3 = sample_result("priv3", 8);
+
+        bounded.put_in(PUBLIC_NAMESPACE, "pub-key", &pub_res).unwrap();
+        bounded.put_in("tenant-a", "p1", &priv_1).unwrap();
+        // Now at 2 entries; inserting p2 must evict private p1, NOT older 'public' pub-key.
+        bounded.put_in("tenant-a", "p2", &priv_2).unwrap();
+        // Inserting p3 must evict private p2, still keeping 'public' pub-key intact.
+        bounded.put_in("tenant-b", "p3", &priv_3).unwrap();
+
+        assert_eq!(
+            bounded.get_in(PUBLIC_NAMESPACE, "pub-key").unwrap(),
+            Some(pub_res)
+        );
+        assert_eq!(bounded.entry_count_in(PUBLIC_NAMESPACE).unwrap(), 1);
+        assert!(bounded.get_in("tenant-a", "p1").unwrap().is_none());
+        assert!(bounded.get_in("tenant-a", "p2").unwrap().is_none());
+        assert_eq!(bounded.get_in("tenant-b", "p3").unwrap(), Some(priv_3));
+        assert_eq!(bounded.entry_count().unwrap(), 2);
     }
 }

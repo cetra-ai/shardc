@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
@@ -119,12 +120,38 @@ impl Drop for TempFileGuard {
     }
 }
 
-#[derive(Debug)]
+pub type CasEvictionHook = Arc<dyn Fn(&[String]) + Send + Sync>;
+pub type CasProtectedPredicate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct CasStore {
     inner: Mutex<CasIndex>,
     root: PathBuf,
     mode: CasKeyMode,
     max_bytes: u64,
+    eviction_hook: Mutex<Option<CasEvictionHook>>,
+    protected_policy: Mutex<Option<(CasProtectedPredicate, u64)>>,
+}
+
+impl fmt::Debug for CasStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let has_eviction_hook = self
+            .eviction_hook
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        let has_protected_policy = self
+            .protected_policy
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        f.debug_struct("CasStore")
+            .field("root", &self.root)
+            .field("mode", &self.mode)
+            .field("max_bytes", &self.max_bytes)
+            .field("has_eviction_hook", &has_eviction_hook)
+            .field("has_protected_policy", &has_protected_policy)
+            .finish()
+    }
 }
 
 pub struct CasWriter {
@@ -188,15 +215,23 @@ impl CasWriter {
             fs::create_dir_all(parent)?;
         }
 
-        let mut inner = self.store.inner.lock().expect("cas mutex poisoned");
-        self.store.commit_temp_file_locked(
-            &mut inner,
-            &self.tmp_path,
-            &final_path,
-            &self.key,
-            self.written_bytes,
-            grace,
-        )?;
+        let policy = self.store.snapshot_protected_policy();
+        let mut evicted_digests = Vec::new();
+        let commit_res = {
+            let mut inner = self.store.inner.lock().expect("cas mutex poisoned");
+            self.store.commit_temp_file_locked(
+                &mut inner,
+                &self.tmp_path,
+                &final_path,
+                &self.key,
+                self.written_bytes,
+                grace,
+                policy.as_ref(),
+                &mut evicted_digests,
+            )
+        };
+        self.store.notify_evicted(&evicted_digests);
+        commit_res?;
         self.committed = true;
         Ok(self.written_bytes)
     }
@@ -270,7 +305,49 @@ impl CasStore {
             root,
             mode,
             max_bytes,
+            eviction_hook: Mutex::new(None),
+            protected_policy: Mutex::new(None),
         }))
+    }
+
+    pub fn set_eviction_hook(&self, hook: CasEvictionHook) {
+        *self
+            .eviction_hook
+            .lock()
+            .expect("cas eviction hook mutex poisoned") = Some(hook);
+    }
+
+    pub fn set_protected_policy(&self, predicate: CasProtectedPredicate, reserved_bytes: u64) {
+        *self
+            .protected_policy
+            .lock()
+            .expect("cas protected policy mutex poisoned") = Some((predicate, reserved_bytes));
+    }
+
+    pub fn all_digests(&self) -> HashSet<String> {
+        let inner = self.inner.lock().expect("cas mutex poisoned");
+        inner.entries.keys().map(|k| k.digest.clone()).collect()
+    }
+
+    fn snapshot_protected_policy(&self) -> Option<(CasProtectedPredicate, u64)> {
+        self.protected_policy
+            .lock()
+            .expect("cas protected policy mutex poisoned")
+            .clone()
+    }
+
+    fn notify_evicted(&self, digests: &[String]) {
+        if digests.is_empty() {
+            return;
+        }
+        let hook = self
+            .eviction_hook
+            .lock()
+            .expect("cas eviction hook mutex poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            hook(digests);
+        }
     }
 
     pub fn validate_digest(digest: &str) -> Result<(), CasError> {
@@ -291,8 +368,14 @@ impl CasStore {
     }
 
     pub fn contains_and_touch(&self, key: &CasBlobKey) -> bool {
-        let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        self.contains_and_touch_locked(&mut inner, key)
+        let (exists, stale) = {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            self.contains_and_touch_locked(&mut inner, key)
+        };
+        if let Some(digest) = stale {
+            self.notify_evicted(&[digest]);
+        }
+        exists
     }
 
     pub fn touch_if_present(&self, key: &CasBlobKey) -> bool {
@@ -309,20 +392,28 @@ impl CasStore {
     }
 
     pub fn find_missing(&self, keys: &[CasBlobKey]) -> Vec<CasBlobKey> {
-        let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        let now = Instant::now();
-        let grace_deadline = now + Duration::from_secs(60);
         let mut missing = Vec::new();
-        for key in keys {
-            if self.contains_and_touch_locked(&mut inner, key) {
-                let norm = self.normalize_key(key);
-                if let Some(entry) = inner.entries.get_mut(&norm) {
-                    entry.grace_until = entry.grace_until.max(grace_deadline);
+        let mut stale = Vec::new();
+        {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            let now = Instant::now();
+            let grace_deadline = now + Duration::from_secs(60);
+            for key in keys {
+                let (exists, stale_digest) = self.contains_and_touch_locked(&mut inner, key);
+                if exists {
+                    let norm = self.normalize_key(key);
+                    if let Some(entry) = inner.entries.get_mut(&norm) {
+                        entry.grace_until = entry.grace_until.max(grace_deadline);
+                    }
+                } else {
+                    if let Some(d) = stale_digest {
+                        stale.push(d);
+                    }
+                    missing.push(key.clone());
                 }
-            } else {
-                missing.push(key.clone());
             }
         }
+        self.notify_evicted(&stale);
         missing
     }
 
@@ -343,34 +434,41 @@ impl CasStore {
         let norm = self.normalize_key(key);
         let path = Self::blob_path_in(&self.root, self.mode, &norm)?;
 
-        let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        if !inner.entries.contains_key(&norm) {
-            return Err(CasError::NotFound(norm.digest));
-        }
-        if !path.is_file() {
-            if let Some(removed) = inner.entries.remove(&norm) {
-                inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+        let mut stale_digest = None;
+        let result = {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            if !inner.entries.contains_key(&norm) {
+                Err(CasError::NotFound(norm.digest))
+            } else if !path.is_file() {
+                if let Some(removed) = inner.entries.remove(&norm) {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+                    stale_digest = Some(norm.digest.clone());
+                }
+                Err(CasError::NotFound(norm.digest))
+            } else {
+                let now = Instant::now();
+                let seq = inner.alloc_seq();
+                let size_bytes = {
+                    let entry = inner.entries.get_mut(&norm).expect("checked above");
+                    entry.pin_count += 1;
+                    entry.grace_until = entry.grace_until.max(now + grace);
+                    entry.last_used_seq = seq;
+                    entry.size_bytes
+                };
+
+                Ok((
+                    PinGuard {
+                        store: Arc::clone(self),
+                        key: norm,
+                    },
+                    size_bytes,
+                ))
             }
-            return Err(CasError::NotFound(norm.digest));
-        }
-
-        let now = Instant::now();
-        let seq = inner.alloc_seq();
-        let size_bytes = {
-            let entry = inner.entries.get_mut(&norm).expect("checked above");
-            entry.pin_count += 1;
-            entry.grace_until = entry.grace_until.max(now + grace);
-            entry.last_used_seq = seq;
-            entry.size_bytes
         };
-
-        Ok((
-            PinGuard {
-                store: Arc::clone(self),
-                key: norm,
-            },
-            size_bytes,
-        ))
+        if let Some(digest) = stale_digest {
+            self.notify_evicted(&[digest]);
+        }
+        result
     }
 
     pub fn put_bytes(
@@ -415,15 +513,23 @@ impl CasStore {
             fs::create_dir_all(parent)?;
         }
 
-        let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        self.commit_temp_file_locked(
-            &mut inner,
-            &tmp_path,
-            &final_path,
-            &key,
-            data.len() as u64,
-            grace,
-        )?;
+        let policy = self.snapshot_protected_policy();
+        let mut evicted_digests = Vec::new();
+        let commit_res = {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            self.commit_temp_file_locked(
+                &mut inner,
+                &tmp_path,
+                &final_path,
+                &key,
+                data.len() as u64,
+                grace,
+                policy.as_ref(),
+                &mut evicted_digests,
+            )
+        };
+        self.notify_evicted(&evicted_digests);
+        commit_res?;
         tmp_guard.disarm();
 
         Ok(actual_digest)
@@ -490,15 +596,23 @@ impl CasStore {
             fs::create_dir_all(parent)?;
         }
 
-        let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        self.commit_temp_file_locked(
-            &mut inner,
-            &tmp_path,
-            &final_path,
-            &key,
-            size_bytes,
-            grace,
-        )?;
+        let policy = self.snapshot_protected_policy();
+        let mut evicted_digests = Vec::new();
+        let commit_res = {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            self.commit_temp_file_locked(
+                &mut inner,
+                &tmp_path,
+                &final_path,
+                &key,
+                size_bytes,
+                grace,
+                policy.as_ref(),
+                &mut evicted_digests,
+            )
+        };
+        self.notify_evicted(&evicted_digests);
+        commit_res?;
         tmp_guard.disarm();
 
         Ok(size_bytes)
@@ -541,11 +655,19 @@ impl CasStore {
                 Ok(bytes)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut inner = self.inner.lock().expect("cas mutex poisoned");
-                if !path.is_file()
-                    && let Some(removed) = inner.entries.remove(&norm)
-                {
-                    inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+                let stale_digest = {
+                    let mut inner = self.inner.lock().expect("cas mutex poisoned");
+                    if !path.is_file()
+                        && let Some(removed) = inner.entries.remove(&norm)
+                    {
+                        inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+                        Some(norm.digest.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(digest) = stale_digest {
+                    self.notify_evicted(&[digest]);
                 }
                 Err(CasError::NotFound(norm.digest))
             }
@@ -562,8 +684,13 @@ impl CasStore {
     }
 
     pub fn evict_if_needed(&self) -> u64 {
-        let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        self.evict_if_needed_locked(&mut inner, None)
+        let policy = self.snapshot_protected_policy();
+        let evicted = {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            self.evict_if_needed_locked(&mut inner, None, policy.as_ref())
+        };
+        self.notify_evicted(&evicted);
+        evicted.len() as u64
     }
 
     /// Evicts unpinned, past-grace blobs in LRU order until `total_bytes <= target_bytes`
@@ -574,8 +701,13 @@ impl CasStore {
 
     /// Evicts unpinned entries whose `grace_until <= now` in LRU order until `total_bytes <= target_bytes`.
     pub fn evict_to_bytes_at(&self, target_bytes: u64, now: Instant) -> u64 {
-        let mut inner = self.inner.lock().expect("cas mutex poisoned");
-        self.evict_to_bytes_locked(&mut inner, target_bytes, None, now)
+        let policy = self.snapshot_protected_policy();
+        let evicted = {
+            let mut inner = self.inner.lock().expect("cas mutex poisoned");
+            self.evict_to_bytes_locked(&mut inner, target_bytes, None, now, policy.as_ref())
+        };
+        self.notify_evicted(&evicted);
+        evicted.len() as u64
     }
 
     fn normalize_key(&self, key: &CasBlobKey) -> CasBlobKey {
@@ -654,28 +786,34 @@ impl CasStore {
         })
     }
 
-    fn contains_and_touch_locked(&self, inner: &mut CasIndex, key: &CasBlobKey) -> bool {
+    fn contains_and_touch_locked(
+        &self,
+        inner: &mut CasIndex,
+        key: &CasBlobKey,
+    ) -> (bool, Option<String>) {
         let norm = self.normalize_key(key);
         let Ok(path) = Self::blob_path_in(&self.root, self.mode, &norm) else {
-            return false;
+            return (false, None);
         };
         if !inner.entries.contains_key(&norm) {
-            return false;
+            return (false, None);
         }
         if path.is_file() {
             let seq = inner.alloc_seq();
             if let Some(entry) = inner.entries.get_mut(&norm) {
                 entry.last_used_seq = seq;
             }
-            true
+            (true, None)
         } else {
-            if let Some(removed) = inner.entries.remove(&norm) {
+            let stale = inner.entries.remove(&norm).map(|removed| {
                 inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
-            }
-            false
+                norm.digest
+            });
+            (false, stale)
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_temp_file_locked(
         &self,
         inner: &mut CasIndex,
@@ -684,8 +822,11 @@ impl CasStore {
         key: &CasBlobKey,
         size_bytes: u64,
         grace: Duration,
+        protected_policy: Option<&(CasProtectedPredicate, u64)>,
+        evicted_digests: &mut Vec<String>,
     ) -> Result<(), CasError> {
         let now = Instant::now();
+        let mut removed_stale = false;
         if inner.entries.contains_key(key) {
             if final_path.is_file() {
                 let _ = fs::remove_file(tmp_path);
@@ -697,10 +838,16 @@ impl CasStore {
                 return Ok(());
             } else if let Some(removed) = inner.entries.remove(key) {
                 inner.total_bytes = inner.total_bytes.saturating_sub(removed.size_bytes);
+                removed_stale = true;
             }
         }
 
-        fs::rename(tmp_path, final_path)?;
+        if let Err(err) = fs::rename(tmp_path, final_path) {
+            if removed_stale {
+                evicted_digests.push(key.digest.clone());
+            }
+            return Err(CasError::Io(err));
+        }
         let seq = inner.alloc_seq();
         inner.entries.insert(
             key.clone(),
@@ -712,12 +859,44 @@ impl CasStore {
             },
         );
         inner.total_bytes = inner.total_bytes.saturating_add(size_bytes);
-        self.evict_if_needed_locked(inner, Some(key));
+        evicted_digests.extend(self.evict_if_needed_locked(
+            inner,
+            Some(key),
+            protected_policy,
+        ));
         Ok(())
     }
 
-    fn evict_if_needed_locked(&self, inner: &mut CasIndex, skip_key: Option<&CasBlobKey>) -> u64 {
-        self.evict_to_bytes_locked(inner, self.max_bytes, skip_key, Instant::now())
+    fn evict_if_needed_locked(
+        &self,
+        inner: &mut CasIndex,
+        skip_key: Option<&CasBlobKey>,
+        protected_policy: Option<&(CasProtectedPredicate, u64)>,
+    ) -> Vec<String> {
+        self.evict_to_bytes_locked(
+            inner,
+            self.max_bytes,
+            skip_key,
+            Instant::now(),
+            protected_policy,
+        )
+    }
+
+    fn remove_entry_for_eviction(
+        &self,
+        inner: &mut CasIndex,
+        key: &CasBlobKey,
+        size_bytes: u64,
+    ) -> bool {
+        if inner.entries.remove(key).is_some() {
+            inner.total_bytes = inner.total_bytes.saturating_sub(size_bytes);
+            if let Ok(path) = Self::blob_path_in(&self.root, self.mode, key) {
+                let _ = fs::remove_file(path);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn evict_to_bytes_locked(
@@ -726,36 +905,59 @@ impl CasStore {
         target_bytes: u64,
         skip_key: Option<&CasBlobKey>,
         now: Instant,
-    ) -> u64 {
+        protected_policy: Option<&(CasProtectedPredicate, u64)>,
+    ) -> Vec<String> {
         if inner.total_bytes <= target_bytes {
-            return 0;
+            return Vec::new();
         }
 
-        let mut candidates: Vec<(u64, CasBlobKey, u64)> = inner
-            .entries
-            .iter()
-            .filter(|(k, entry)| {
-                skip_key != Some(*k) && entry.pin_count == 0 && entry.grace_until <= now
-            })
-            .map(|(k, entry)| (entry.last_used_seq, k.clone(), entry.size_bytes))
-            .collect();
+        let mut protected_total_bytes = 0u64;
+        let mut unprotected: Vec<(u64, CasBlobKey, u64)> = Vec::new();
+        let mut protected: Vec<(u64, CasBlobKey, u64)> = Vec::new();
 
-        candidates.sort_by_key(|(seq, _, _)| *seq);
+        for (k, entry) in &inner.entries {
+            let is_prot = protected_policy.is_some_and(|(pred, _)| pred(&k.digest));
+            if is_prot {
+                protected_total_bytes = protected_total_bytes.saturating_add(entry.size_bytes);
+            }
+            if skip_key != Some(k) && entry.pin_count == 0 && entry.grace_until <= now {
+                let item = (entry.last_used_seq, k.clone(), entry.size_bytes);
+                if is_prot {
+                    protected.push(item);
+                } else {
+                    unprotected.push(item);
+                }
+            }
+        }
 
-        let mut evicted = 0u64;
-        for (_seq, key, size_bytes) in candidates {
+        unprotected.sort_by_key(|(seq, _, _)| *seq);
+        protected.sort_by_key(|(seq, _, _)| *seq);
+
+        let mut evicted_digests = Vec::new();
+        for (_seq, key, size_bytes) in unprotected {
             if inner.total_bytes <= target_bytes {
                 break;
             }
-            if inner.entries.remove(&key).is_some() {
-                inner.total_bytes = inner.total_bytes.saturating_sub(size_bytes);
-                if let Ok(path) = Self::blob_path_in(&self.root, self.mode, &key) {
-                    let _ = fs::remove_file(path);
-                }
-                evicted += 1;
+            if self.remove_entry_for_eviction(inner, &key, size_bytes) {
+                evicted_digests.push(key.digest);
             }
         }
-        evicted
+
+        if inner.total_bytes > target_bytes
+            && let Some((_, reserved_bytes)) = protected_policy
+        {
+            for (_seq, key, size_bytes) in protected {
+                if inner.total_bytes <= target_bytes || protected_total_bytes <= *reserved_bytes {
+                    break;
+                }
+                if self.remove_entry_for_eviction(inner, &key, size_bytes) {
+                    protected_total_bytes = protected_total_bytes.saturating_sub(size_bytes);
+                    evicted_digests.push(key.digest);
+                }
+            }
+        }
+
+        evicted_digests
     }
 }
 
@@ -2285,5 +2487,140 @@ mod tests {
                 .put_verified_file(&missing_digest, false, &link_src, Duration::ZERO)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cas_eviction_hook_protected_public_budget_and_stale_cleanup() {
+        let dir = TempDir::new().unwrap();
+        // 150-byte max_bytes; 80-byte reserved budget for protected ("public") blobs.
+        let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 150).unwrap();
+
+        let pub1_data = vec![0x11u8; 40];
+        let pub2_data = vec![0x22u8; 40];
+        let pub3_data = vec![0x33u8; 40];
+        let priv1_data = vec![0xAAu8; 50];
+        let priv2_data = vec![0xBBu8; 50];
+        let priv3_data = vec![0xCCu8; 50];
+
+        let pub1 = blake3::hash(&pub1_data).to_hex().to_string();
+        let pub2 = blake3::hash(&pub2_data).to_hex().to_string();
+        let pub3 = blake3::hash(&pub3_data).to_hex().to_string();
+        let protected_set: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(
+            [pub1.clone(), pub2.clone(), pub3.clone()]
+                .into_iter()
+                .collect(),
+        ));
+
+        let hook_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_store = Arc::clone(&store);
+        let hook_calls_c = Arc::clone(&hook_calls);
+        store.set_eviction_hook(Arc::new(move |digests| {
+            // Proves the hook runs outside `store.inner` lock (no deadlock on re-entrant `all_digests`).
+            let _live = hook_store.all_digests();
+            hook_calls_c.lock().unwrap().push(digests.to_vec());
+        }));
+        let pred_set = Arc::clone(&protected_set);
+        store.set_protected_policy(
+            Arc::new(move |digest| pred_set.lock().unwrap().contains(digest)),
+            80,
+        );
+
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("has_eviction_hook: true"));
+        assert!(dbg.contains("has_protected_policy: true"));
+
+        // Insert two protected blobs (total 80 <= 80 reserved) BEFORE private blobs so they are older.
+        store
+            .put_bytes(Some(&pub1), false, &pub1_data, Duration::ZERO)
+            .unwrap();
+        store
+            .put_bytes(Some(&pub2), false, &pub2_data, Duration::ZERO)
+            .unwrap();
+
+        // Insert two private blobs (total 80 + 100 = 180 > 150).
+        // Put priv1 (50 bytes -> 130 <= 150), then priv2 (50 bytes -> 180 > 150).
+        // Eviction must evict priv1 (private), leaving pub1 and pub2 intact!
+        let priv1 = store
+            .put_bytes(None, false, &priv1_data, Duration::ZERO)
+            .unwrap();
+        let priv2 = store
+            .put_bytes(None, false, &priv2_data, Duration::ZERO)
+            .unwrap();
+        assert_eq!(hook_calls.lock().unwrap().as_slice(), &[vec![priv1.clone()]]);
+        assert!(!store.contains_and_touch(&CasBlobKey::new(priv1.clone(), false)));
+        assert!(store.contains_and_touch(&CasBlobKey::new(pub1.clone(), false)));
+        assert!(store.contains_and_touch(&CasBlobKey::new(pub2.clone(), false)));
+        assert!(store.contains_and_touch(&CasBlobKey::new(priv2.clone(), false)));
+        assert_eq!(store.stats().total_bytes, 130);
+
+        // Explicit evict_to_bytes_at down to 0: evicts priv2 (50 bytes -> 80), stops before
+        // evicting pub1/pub2 because protected_total_bytes (80) <= reserved_bytes (80).
+        hook_calls.lock().unwrap().clear();
+        let evicted_count = store.evict_to_bytes_at(0, Instant::now() + Duration::from_secs(10));
+        assert_eq!(evicted_count, 1);
+        assert_eq!(hook_calls.lock().unwrap().as_slice(), &[vec![priv2.clone()]]);
+        assert!(store.contains_and_touch(&CasBlobKey::new(pub1.clone(), false)));
+        assert!(store.contains_and_touch(&CasBlobKey::new(pub2.clone(), false)));
+        assert_eq!(store.stats().total_bytes, 80);
+
+        // Insert pub3 (40 bytes -> protected total 120 > 80 reserved), then evict_to_bytes_at(0):
+        // should evict oldest protected blob (pub1, 40 bytes) down to 80 and stop!
+        store
+            .put_bytes(Some(&pub3), false, &pub3_data, Duration::ZERO)
+            .unwrap();
+        assert_eq!(store.stats().total_bytes, 120);
+        hook_calls.lock().unwrap().clear();
+        let prot_evicted = store.evict_to_bytes_at(0, Instant::now() + Duration::from_secs(10));
+        assert_eq!(prot_evicted, 1);
+        assert_eq!(hook_calls.lock().unwrap().as_slice(), &[vec![pub1.clone()]]);
+        assert!(!store.contains_and_touch(&CasBlobKey::new(pub1.clone(), false)));
+        assert!(store.contains_and_touch(&CasBlobKey::new(pub2.clone(), false)));
+        assert!(store.contains_and_touch(&CasBlobKey::new(pub3.clone(), false)));
+        assert_eq!(store.stats().total_bytes, 80);
+
+        // Unlink pub2 on disk and verify pin_with_size notifies eviction hook.
+        hook_calls.lock().unwrap().clear();
+        let pub2_key = CasBlobKey::new(pub2.clone(), false);
+        fs::remove_file(store.blob_path(&pub2_key).unwrap()).unwrap();
+        assert!(matches!(
+            store.pin_with_size(&pub2_key, Duration::ZERO),
+            Err(CasError::NotFound(_))
+        ));
+        assert_eq!(hook_calls.lock().unwrap().as_slice(), &[vec![pub2.clone()]]);
+
+        // Unlink pub3 on disk and verify find_missing notifies eviction hook.
+        hook_calls.lock().unwrap().clear();
+        let pub3_key = CasBlobKey::new(pub3.clone(), false);
+        fs::remove_file(store.blob_path(&pub3_key).unwrap()).unwrap();
+        let missing = store.find_missing(std::slice::from_ref(&pub3_key));
+        assert_eq!(missing, vec![pub3_key]);
+        assert_eq!(hook_calls.lock().unwrap().as_slice(), &[vec![pub3.clone()]]);
+
+        // Re-put priv3, unlink its file on disk, and re-put via put_bytes:
+        // commit_temp_file_locked must NOT fire the eviction hook for the re-committed live digest!
+        let priv3 = store
+            .put_bytes(None, false, &priv3_data, Duration::ZERO)
+            .unwrap();
+        let priv3_key = CasBlobKey::new(priv3.clone(), false);
+        fs::remove_file(store.blob_path(&priv3_key).unwrap()).unwrap();
+        hook_calls.lock().unwrap().clear();
+        let recommitted = store
+            .put_bytes(Some(&priv3), false, &priv3_data, Duration::ZERO)
+            .unwrap();
+        assert_eq!(recommitted, priv3);
+        assert!(
+            hook_calls.lock().unwrap().is_empty(),
+            "re-putting an unlinked file must not fire eviction hook for live digest"
+        );
+        assert!(store.all_digests().contains(&priv3));
+
+        // Unlink priv3 and verify read_bytes also notifies eviction hook.
+        fs::remove_file(store.blob_path(&priv3_key).unwrap()).unwrap();
+        assert!(matches!(
+            store.read_bytes(&priv3_key),
+            Err(CasError::NotFound(_))
+        ));
+        assert_eq!(hook_calls.lock().unwrap().as_slice(), &[vec![priv3]]);
+        assert!(store.all_digests().is_empty());
     }
 }
