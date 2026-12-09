@@ -404,6 +404,8 @@ message WorkerRegister {
   bool supports_native_linking = 10;
   string cas_advertise_url = 11;
   bool supports_conditional_overlapped_upload = 12;
+  // Optional worker pool affinity (empty treated as "default").
+  string tenant_pool = 13;
 }
 
 message WorkerHeartbeat {
@@ -617,4 +619,102 @@ message CoordinatorToWorker {
 
 service WorkerService {
   rpc WorkerSession(stream WorkerToCoordinator) returns (stream CoordinatorToWorker);
+}
+
+// --- Identity & Admin Services (M9a-1) ---
+
+enum TokenRole {
+  TOKEN_ROLE_UNSPECIFIED = 0;
+  TOKEN_ROLE_LEGACY = 1;
+  TOKEN_ROLE_TENANT = 2;
+  TOKEN_ROLE_PREWARMER = 3;
+  TOKEN_ROLE_WORKER = 4;
+  TOKEN_ROLE_ADMIN = 5;
+}
+
+message TenantQuotasProto {
+  uint32 fair_share_weight = 1;
+  uint32 max_concurrent_jobs = 2;
+  uint64 max_private_cas_bytes = 3;
+  uint64 max_session_pin_bytes = 4;
+}
+
+message WhoAmIRequest {}
+
+message WhoAmIResponse {
+  TokenRole role = 1;
+  string token_id = 2;
+  string tenant_id = 3;
+  repeated string allowed_pools = 4;
+  optional TenantQuotasProto quotas = 5;
+  bool multi_tenant = 6;
+  uint32 action_key_version = 7;
+  bool supports_crates_io_fetch = 8;
+}
+
+service IdentityService {
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+}
+
+message TokenRecordProto {
+  string token_id = 1;
+  TokenRole role = 2;
+  string tenant_id = 3;
+  repeated string allowed_pools = 4;
+  optional string worker_id_prefix = 5;
+  optional TenantQuotasProto quotas = 6;
+  uint64 created_at_unix_secs = 7;
+  optional uint64 expires_at_unix_secs = 8;
+  optional uint64 revoked_at_unix_secs = 9;
+  string label = 10;
+}
+
+message CreateTokenRequest {
+  TokenRole role = 1;
+  string tenant_id = 2;
+  repeated string allowed_pools = 3;
+  optional string worker_id_prefix = 4;
+  optional TenantQuotasProto quotas = 5;
+  optional uint64 expires_at_unix_secs = 6;
+  string label = 7;
+}
+
+message CreateTokenResponse {
+  TokenRecordProto record = 1;
+  string plaintext_token = 2;
+}
+
+message ListTokensRequest {
+  bool include_revoked = 1;
+  optional string tenant_id = 2;
+  optional TokenRole role = 3;
+}
+
+message ListTokensResponse {
+  repeated TokenRecordProto tokens = 1;
+}
+
+message RevokeTokenRequest {
+  string token_id = 1;
+}
+
+message RevokeTokenResponse {
+  bool revoked = 1;
+}
+
+message RotateTokenRequest {
+  string token_id = 1;
+  optional uint64 expires_at_unix_secs = 2;
+}
+
+message RotateTokenResponse {
+  TokenRecordProto record = 1;
+  string plaintext_token = 2;
+}
+
+service AdminService {
+  rpc CreateToken(CreateTokenRequest) returns (CreateTokenResponse);
+  rpc ListTokens(ListTokensRequest) returns (ListTokensResponse);
+  rpc RevokeToken(RevokeTokenRequest) returns (RevokeTokenResponse);
+  rpc RotateToken(RotateTokenRequest) returns (RotateTokenResponse);
 }

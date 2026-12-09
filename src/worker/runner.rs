@@ -2039,6 +2039,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 supports_native_linking,
                 cas_advertise_url: cas_advertise_url.clone(),
                 supports_conditional_overlapped_upload: true,
+                tenant_pool: config.worker.tenant_pool.clone(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {

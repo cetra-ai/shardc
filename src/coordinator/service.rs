@@ -4855,6 +4855,7 @@ mod tests {
                 supports_native_linking,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             })),
         })
         .await
@@ -8004,6 +8005,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             })),
         })
         .await
@@ -8668,6 +8670,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             })),
         })
         .await
@@ -9338,6 +9341,7 @@ mod tests {
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
                     supports_conditional_overlapped_upload: false,
+                    ..Default::default()
                 })),
             })
             .await
@@ -9833,6 +9837,7 @@ mod tests {
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
                     supports_conditional_overlapped_upload: false,
+                    ..Default::default()
                 })),
             })
             .await
@@ -11335,6 +11340,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: "http://192.168.10.20:9900/".to_string(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             })),
         })
         .await
@@ -11485,6 +11491,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             })),
         })
         .await
@@ -11901,6 +11908,7 @@ mod tests {
                     supports_native_linking: false,
                     cas_advertise_url: String::new(),
                     supports_conditional_overlapped_upload,
+                    ..Default::default()
                 })),
             })
             .await
@@ -13752,6 +13760,7 @@ mod tests {
                 supports_native_linking: true,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             })),
         })
         .await

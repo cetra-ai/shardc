@@ -2626,6 +2626,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             },
             tx,
             shutdown_tx,
@@ -3026,6 +3027,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             },
             tx,
             shutdown_tx,
@@ -3645,6 +3647,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             },
             x86_tx,
             x86_sd_tx,
@@ -3671,6 +3674,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             },
             arm_tx,
             arm_sd_tx,
@@ -3763,6 +3767,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             },
             arm_tx2,
             arm_sd_tx2,
@@ -3825,6 +3830,7 @@ mod tests {
             supports_native_linking: false,
             cas_advertise_url: url.to_string(),
             supports_conditional_overlapped_upload: false,
+            ..Default::default()
         };
 
         // 1. Valid advertise URL mints a 32-byte secret and session-scoped verifiable hints.
@@ -4025,6 +4031,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             },
             tx,
             sd_tx,
@@ -4109,6 +4116,7 @@ mod tests {
                 supports_native_linking: false,
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
+                ..Default::default()
             },
             tx2,
             sd_tx2,

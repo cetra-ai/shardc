@@ -20,6 +20,7 @@ pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
+pub const DEFAULT_TENANT_POOL: &str = "default";
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -135,6 +136,9 @@ pub struct CoordinatorConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub auth_token_file: Option<PathBuf>,
+    pub multi_tenant: bool,
+    pub auth_db_path: Option<PathBuf>,
+    pub allow_direct_fetch_in_multi_tenant: bool,
 }
 
 impl Default for CoordinatorConfig {
@@ -166,6 +170,9 @@ impl Default for CoordinatorConfig {
             tls_cert: None,
             tls_key: None,
             auth_token_file: None,
+            multi_tenant: false,
+            auth_db_path: None,
+            allow_direct_fetch_in_multi_tenant: false,
         }
     }
 }
@@ -196,6 +203,7 @@ pub struct WorkerConfig {
     #[serde(skip)]
     pub auth_token_env: Option<crate::transport::AuthTokenSecret>,
     pub allow_insecure_http_token: bool,
+    pub tenant_pool: String,
 }
 
 impl Default for WorkerConfig {
@@ -216,6 +224,7 @@ impl Default for WorkerConfig {
             auth_token_file: None,
             auth_token_env: None,
             allow_insecure_http_token: false,
+            tenant_pool: String::new(),
         }
     }
 }
@@ -490,6 +499,25 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
             config.coordinator.auth_token_file = Some(PathBuf::from(val));
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MULTI_TENANT") {
+            config.coordinator.multi_tenant =
+                parse_env_bool("MANY_RUSTS_COORDINATOR_MULTI_TENANT", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_AUTH_DB")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            config.coordinator.auth_db_path = Some(val);
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT") {
+            config.coordinator.allow_direct_fetch_in_multi_tenant = parse_env_bool(
+                "MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_TENANT_POOL") {
+            config.worker.tenant_pool = val.trim().to_string();
+        }
         if let Some(val) = env("MANY_RUSTS_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
@@ -529,6 +557,23 @@ impl Config {
             .is_some_and(|p| p.as_os_str().is_empty())
         {
             config.client.trace_file = None;
+        }
+        if config
+            .coordinator
+            .auth_db_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.coordinator.auth_db_path = None;
+        }
+        config.worker.tenant_pool = config.worker.tenant_pool.trim().to_string();
+
+        anyhow::ensure!(
+            !(config.coordinator.multi_tenant && config.coordinator.auth_token_file.is_some()),
+            "coordinator.auth_token_file cannot be combined with coordinator.multi_tenant = true; use the Coordinator token registry instead"
+        );
+        if !config.worker.tenant_pool.is_empty() {
+            validate_pool_name(&config.worker.tenant_pool)?;
         }
 
         anyhow::ensure!(
@@ -611,6 +656,14 @@ impl Config {
         self.resolved_data_dir()
             .join("coordinator")
             .join("action-cache.db")
+    }
+
+    pub fn coordinator_auth_db_path(&self) -> PathBuf {
+        self.coordinator.auth_db_path.clone().unwrap_or_else(|| {
+            self.resolved_data_dir()
+                .join("coordinator")
+                .join("auth.db")
+        })
     }
 
     pub fn worker_cas_dir(&self) -> PathBuf {
@@ -774,6 +827,29 @@ fn parse_env_bool(name: &str, val: &str) -> anyhow::Result<bool> {
 
 fn is_valid_parallel_frontend_threads(v: u32) -> bool {
     v == 0 || (2..=MAX_PARALLEL_FRONTEND_THREADS).contains(&v)
+}
+
+pub fn normalize_tenant_pool(pool: &str) -> &str {
+    let trimmed = pool.trim();
+    if trimmed.is_empty() {
+        DEFAULT_TENANT_POOL
+    } else {
+        trimmed
+    }
+}
+
+pub fn validate_pool_name(pool: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!pool.is_empty(), "pool name must not be empty");
+    anyhow::ensure!(
+        pool.len() <= 64,
+        "pool name {pool:?} exceeds maximum length of 64 bytes"
+    );
+    anyhow::ensure!(
+        pool.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "pool name {pool:?} must contain only ASCII [A-Za-z0-9_-]"
+    );
+    Ok(())
 }
 
 fn parse_env_int<T>(name: &str, val: &str) -> anyhow::Result<T>
@@ -2371,6 +2447,95 @@ async_c_cache_puts = false
             err.to_string()
                 .contains("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn multi_tenant_config_defaults_env_overrides_and_conflict_rejection() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(!default_cfg.coordinator.multi_tenant);
+        assert!(!default_cfg.coordinator.allow_direct_fetch_in_multi_tenant);
+        assert!(default_cfg.coordinator.auth_db_path.is_none());
+        assert!(default_cfg.worker.tenant_pool.is_empty());
+        assert_eq!(
+            normalize_tenant_pool(&default_cfg.worker.tenant_pool),
+            DEFAULT_TENANT_POOL
+        );
+        assert_eq!(normalize_tenant_pool("   "), DEFAULT_TENANT_POOL);
+        assert_eq!(normalize_tenant_pool("  gpu-a  "), "gpu-a");
+        assert!(
+            default_cfg
+                .coordinator_auth_db_path()
+                .ends_with(Path::new("coordinator/auth.db"))
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_COORDINATOR_MULTI_TENANT", "true");
+        vars.insert("MANY_RUSTS_COORDINATOR_AUTH_DB", "/var/lib/mr/auth.db");
+        vars.insert(
+            "MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
+            "1",
+        );
+        vars.insert("MANY_RUSTS_WORKER_TENANT_POOL", "  gpu-pool_01  ");
+
+        let env_cfg = Config::load_with_env(None, &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert!(env_cfg.coordinator.multi_tenant);
+        assert!(env_cfg.coordinator.allow_direct_fetch_in_multi_tenant);
+        assert_eq!(
+            env_cfg.coordinator.auth_db_path.as_deref(),
+            Some(Path::new("/var/lib/mr/auth.db"))
+        );
+        assert_eq!(
+            env_cfg.coordinator_auth_db_path(),
+            PathBuf::from("/var/lib/mr/auth.db")
+        );
+        assert_eq!(env_cfg.worker.tenant_pool, "gpu-pool_01");
+
+        // Empty auth_db_path in TOML is normalized to None.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\nauth_db_path = \"\"\n[worker]\ntenant_pool = \"  \"\n",
+        )
+        .unwrap();
+        let empty_db_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(empty_db_cfg.coordinator.auth_db_path.is_none());
+        assert!(empty_db_cfg.worker.tenant_pool.is_empty());
+
+        // Combining multi_tenant = true with auth_token_file is rejected.
+        let conflict_err = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_COORDINATOR_MULTI_TENANT" => Some("true".to_string()),
+            "MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE" => Some("/tmp/legacy.token".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            conflict_err
+                .to_string()
+                .contains("coordinator.auth_token_file cannot be combined with coordinator.multi_tenant = true"),
+            "unexpected conflict error: {conflict_err:#}"
+        );
+
+        // Pool name validation checks.
+        assert!(validate_pool_name("default").is_ok());
+        assert!(validate_pool_name("A_z-09").is_ok());
+        assert!(validate_pool_name(&"a".repeat(64)).is_ok());
+        assert!(validate_pool_name("").is_err());
+        assert!(validate_pool_name(&"a".repeat(65)).is_err());
+        assert!(validate_pool_name("bad pool").is_err());
+        assert!(validate_pool_name("bad/pool").is_err());
+
+        let bad_pool_err = Config::load_with_env(None, &|k| {
+            (k == "MANY_RUSTS_WORKER_TENANT_POOL").then(|| "bad pool!".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            bad_pool_err.to_string().contains("pool name"),
+            "unexpected pool error: {bad_pool_err:#}"
         );
     }
 }
