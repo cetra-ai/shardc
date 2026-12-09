@@ -946,12 +946,6 @@ async fn m9a1_e2e_multitenant_https_build_with_separate_worker_and_tenant_tokens
     assert!(!tenant_status.workers[0].auto_install_toolchains);
     assert_eq!(tenant_status.workers[0].rtt_ms, 0.0);
     assert_eq!(tenant_status.workers[0].last_heartbeat_ms_ago, 0);
-    assert_eq!(tenant_status.cas_blob_count, 0);
-    assert_eq!(tenant_status.cas_total_bytes, 0);
-    assert_eq!(tenant_status.action_cache_entries, 0);
-    assert_eq!(tenant_status.action_cache_hits, 0);
-    assert_eq!(tenant_status.action_cache_misses, 0);
-
     let admin_status = admin_exec
         .get_cluster_status(GetClusterStatusRequest { host_triple: None })
         .await
@@ -963,6 +957,15 @@ async fn m9a1_e2e_multitenant_https_build_with_separate_worker_and_tenant_tokens
     assert!(admin_status.cas_total_bytes > 0);
     assert!(admin_status.action_cache_entries > 0);
     assert!(admin_status.action_cache_misses > 0);
+
+    assert!(tenant_status.cas_blob_count > 0);
+    assert!(tenant_status.cas_total_bytes > 0);
+    assert!(tenant_status.action_cache_entries > 0);
+    assert!(tenant_status.cas_blob_count <= admin_status.cas_blob_count);
+    assert!(tenant_status.cas_total_bytes <= admin_status.cas_total_bytes);
+    assert!(tenant_status.action_cache_entries <= admin_status.action_cache_entries);
+    assert_eq!(tenant_status.action_cache_hits, 0);
+    assert_eq!(tenant_status.action_cache_misses, 0);
 
     canary_task.abort();
     env.shutdown_daemon().await;

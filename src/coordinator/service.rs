@@ -12,6 +12,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::action_cache::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     BitcodeShardingAnalysis, analyze_bitcode_sharding, analyze_cgu_sharding,
     compute_bitcode_sharded_action_key, compute_sharded_action_key, request_is_linked_binary,
@@ -31,7 +32,7 @@ use crate::coordinator::auth::{
 use crate::coordinator::state::{
     AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
     CoordinatorState, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
-    LiveUploadTerminal, QueueWaiterGuard, ShardedAssignment,
+    LiveUploadTerminal, QueueWaiterGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
 };
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
@@ -132,6 +133,100 @@ fn parse_proto_token_role(raw: i32) -> Result<AuthRole, Status> {
     AuthRole::from_proto(proto_role).map_err(|e| Status::invalid_argument(e.to_string()))
 }
 
+fn principal_namespace(principal: &AuthPrincipal) -> &str {
+    match principal {
+        AuthPrincipal::Legacy => LEGACY_NAMESPACE,
+        AuthPrincipal::Tenant { tenant_id, .. } => tenant_id.as_str(),
+        AuthPrincipal::Prewarmer { .. } => PUBLIC_NAMESPACE,
+        AuthPrincipal::Worker { .. } | AuthPrincipal::Admin { .. } => "",
+    }
+}
+
+fn principal_max_pin_bytes(principal: &AuthPrincipal) -> Option<u64> {
+    principal.quotas().map(|q| q.max_session_pin_bytes)
+}
+
+fn is_digest_visible_to(state: &CoordinatorState, namespace: &str, digest: &str) -> bool {
+    match &state.cas_visibility {
+        Some(vis) => vis.is_visible(namespace, digest),
+        None => !state.is_multi_tenant(),
+    }
+}
+
+fn record_visibility_blob_status(
+    state: &CoordinatorState,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) -> Result<(), Status> {
+    if let Some(vis) = &state.cas_visibility {
+        vis.record_blob(namespace, digest, size_bytes)
+            .map_err(|e| Status::internal(format!("failed to record CAS visibility: {e}")))?;
+    }
+    Ok(())
+}
+
+fn record_visibility_blobs_batch_status(
+    state: &CoordinatorState,
+    namespace: &str,
+    blobs: &[(String, u64)],
+) -> Result<(), Status> {
+    if let Some(vis) = &state.cas_visibility
+        && !blobs.is_empty()
+    {
+        vis.record_blobs_batch(namespace, blobs).map_err(|e| {
+            Status::internal(format!("failed to record CAS visibility batch: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn record_visibility_blob_anyhow(
+    state: &CoordinatorState,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) -> anyhow::Result<()> {
+    if let Some(vis) = &state.cas_visibility {
+        vis.record_blob(namespace, digest, size_bytes)?;
+    }
+    Ok(())
+}
+
+fn record_visibility_blobs_batch_anyhow(
+    state: &CoordinatorState,
+    namespace: &str,
+    blobs: &[(String, u64)],
+) -> anyhow::Result<()> {
+    if let Some(vis) = &state.cas_visibility
+        && !blobs.is_empty()
+    {
+        vis.record_blobs_batch(namespace, blobs)?;
+    }
+    Ok(())
+}
+
+fn record_ingested_inline_blobs(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    verified_bytes: &HashMap<String, Vec<u8>>,
+) -> anyhow::Result<()> {
+    if verified_bytes.is_empty() {
+        return Ok(());
+    }
+    if let Some(tid) = worker_token_id {
+        for digest in verified_bytes.keys() {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    let pairs: Vec<(String, u64)> = verified_bytes
+        .iter()
+        .map(|(d, raw)| (d.clone(), raw.len() as u64))
+        .collect();
+    record_visibility_blobs_batch_anyhow(state, caller_namespace, &pairs)
+}
+
 fn cas_err_to_status(err: CasError) -> Status {
     match err {
         CasError::InvalidDigest(msg) | CasError::Codec(msg) => Status::invalid_argument(msg),
@@ -146,43 +241,61 @@ fn cas_err_to_status(err: CasError) -> Status {
     }
 }
 
-fn verify_and_pin_outputs(
-    cas: &Arc<CasStore>,
-    outputs: &[OutputFile],
-) -> Result<Vec<PinGuard>, CasError> {
-    let mut pins = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        let key = CasBlobKey::new(output.digest.clone(), false);
-        pins.push(cas.pin(&key, CAS_PIN_GRACE)?);
-    }
-    Ok(pins)
-}
+type VerifiedOutputs = (Vec<PinGuard>, Vec<(String, u64)>);
 
 fn verify_and_pin_outputs_or_live(
     state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_ids: &[&str],
     outputs: &[OutputFile],
     allow_live: bool,
-) -> Result<Vec<PinGuard>, CasError> {
+) -> Result<VerifiedOutputs, CasError> {
     let mut pins = Vec::with_capacity(outputs.len());
+    let mut committed_outputs = Vec::with_capacity(outputs.len());
     for output in outputs {
         let key = CasBlobKey::new(output.digest.clone(), false);
-        match state.cas.pin(&key, CAS_PIN_GRACE) {
-            Ok(pin) => pins.push(pin),
-            Err(CasError::NotFound(_)) if allow_live => {
-                if state
-                    .live_uploads
-                    .verify_active(&output.digest, output.size_bytes)
-                {
+        if state.verify_worker_output_provenance(
+            worker_token_ids,
+            caller_namespace,
+            &output.digest,
+        ) {
+            match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
+                Ok((pin, actual_size)) => {
+                    pins.push(pin);
+                    committed_outputs.push((output.digest.clone(), actual_size));
                     continue;
                 }
-                // Commit-boundary TOCTOU re-check: upload may have committed just as it left
-                // live_uploads.
-                pins.push(state.cas.pin(&key, CAS_PIN_GRACE)?);
+                Err(CasError::NotFound(_)) if allow_live => {}
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
+        if !allow_live {
+            return Err(CasError::NotFound(output.digest.clone()));
+        }
+        if state.live_uploads.verify_and_authorize_for_worker(
+            &output.digest,
+            output.size_bytes,
+            worker_token_ids,
+            caller_namespace,
+            state.is_multi_tenant(),
+        ) {
+            continue;
+        }
+        // Commit-boundary TOCTOU re-check: upload may have committed just as it left
+        // live_uploads.
+        if state.verify_worker_output_provenance(
+            worker_token_ids,
+            caller_namespace,
+            &output.digest,
+        ) {
+            let (pin, actual_size) = state.cas.pin_with_size(&key, CAS_PIN_GRACE)?;
+            pins.push(pin);
+            committed_outputs.push((output.digest.clone(), actual_size));
+            continue;
+        }
+        return Err(CasError::NotFound(output.digest.clone()));
     }
-    Ok(pins)
+    Ok((pins, committed_outputs))
 }
 
 fn total_output_bytes(outputs: &[OutputFile]) -> u64 {
@@ -389,14 +502,15 @@ async fn send_accepted_event(
     .is_ok()
 }
 
-async fn try_lookup_single_key(
+async fn try_lookup_single_key_in(
     state: &CoordinatorState,
+    hit_ns: &str,
     key: &str,
     omit_output_blobs: bool,
     max_worker_glibc: Option<&GlibcVersion>,
     is_linked_binary: bool,
 ) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
-    let Some(result) = state.action_cache.get(key)? else {
+    let Some(result) = state.action_cache.get_in(hit_ns, key)? else {
         return Ok(None);
     };
     if is_linked_binary && total_output_bytes(&result.outputs) > state.config.max_cached_binary_bytes
@@ -412,8 +526,8 @@ async fn try_lookup_single_key(
             return Ok(None);
         }
     }
-    match verify_and_pin_outputs(&state.cas, &result.outputs) {
-        Ok(_pins) => {
+    match verify_and_pin_outputs_or_live(state, hit_ns, &[], &result.outputs, false) {
+        Ok((_pins, _committed)) => {
             let cas = Arc::clone(&state.cas);
             let hot_cache = Arc::clone(&state.hot_cache);
             let outputs = result.outputs.clone();
@@ -432,14 +546,50 @@ async fn try_lookup_single_key(
             Ok(Some((result, inline_blobs)))
         }
         Err(_) => {
-            let _ = state.action_cache.delete(key);
+            let _ = state.action_cache.delete_in(hit_ns, key);
             Ok(None)
         }
     }
 }
 
+async fn try_lookup_single_key(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    key: &str,
+    omit_output_blobs: bool,
+    max_worker_glibc: Option<&GlibcVersion>,
+    is_linked_binary: bool,
+) -> anyhow::Result<Option<(ActionResult, Vec<InlineBlob>)>> {
+    if let Some(hit) = try_lookup_single_key_in(
+        state,
+        caller_namespace,
+        key,
+        omit_output_blobs,
+        max_worker_glibc,
+        is_linked_binary,
+    )
+    .await?
+    {
+        return Ok(Some(hit));
+    }
+    if state.is_multi_tenant() && caller_namespace != PUBLIC_NAMESPACE {
+        return try_lookup_single_key_in(
+            state,
+            PUBLIC_NAMESPACE,
+            key,
+            omit_output_blobs,
+            max_worker_glibc,
+            is_linked_binary,
+        )
+        .await;
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn lookup_action_cache_entry(
     state: &CoordinatorState,
+    caller_namespace: &str,
     primary_key: &str,
     secondary_key: Option<&str>,
     bitcode_key: Option<&str>,
@@ -453,6 +603,7 @@ async fn lookup_action_cache_entry(
     }
     if let Some(hit) = try_lookup_single_key(
         state,
+        caller_namespace,
         primary_key,
         omit_output_blobs,
         max_worker_glibc,
@@ -468,6 +619,7 @@ async fn lookup_action_cache_entry(
         && sec != primary_key
         && let Some(hit) = try_lookup_single_key(
             state,
+            caller_namespace,
             sec,
             omit_output_blobs,
             max_worker_glibc,
@@ -484,6 +636,7 @@ async fn lookup_action_cache_entry(
         && Some(bc) != secondary_key
         && let Some(hit) = try_lookup_single_key(
             state,
+            caller_namespace,
             bc,
             omit_output_blobs,
             max_worker_glibc,
@@ -546,36 +699,48 @@ fn collect_shard_output_files(
 
 async fn find_missing_and_pin_blobs(
     state: &CoordinatorState,
+    namespace: &str,
+    max_pin_bytes: Option<u64>,
     digests: Vec<String>,
     crates_io_hints: &[CratesIoHint],
     session_id: &str,
 ) -> Vec<String> {
-    let keys: Vec<CasBlobKey> = digests
-        .into_iter()
-        .map(|d| CasBlobKey::new(d, false))
-        .collect();
-    let mut missing_digests: Vec<String> = state
-        .cas
-        .find_missing(&keys)
-        .into_iter()
-        .map(|k| k.digest)
-        .collect();
+    let mut missing_digests: Vec<String> = Vec::new();
+    let mut visible_keys: Vec<CasBlobKey> = Vec::with_capacity(digests.len());
+    for d in &digests {
+        if is_digest_visible_to(state, namespace, d) {
+            visible_keys.push(CasBlobKey::new(d.clone(), false));
+        } else {
+            missing_digests.push(d.clone());
+        }
+    }
+    if !visible_keys.is_empty() {
+        for missing_key in state.cas.find_missing(&visible_keys) {
+            missing_digests.push(missing_key.digest);
+        }
+    }
     if !missing_digests.is_empty()
         && !crates_io_hints.is_empty()
         && let Some(ref fetcher) = state.crates_io_fetcher
     {
         let fetched = fetcher
-            .fetch_missing(&state.cas, &missing_digests, crates_io_hints, CAS_PIN_GRACE)
+            .fetch_missing_with_visibility(
+                &state.cas,
+                &missing_digests,
+                crates_io_hints,
+                CAS_PIN_GRACE,
+                state.cas_visibility.as_ref(),
+            )
             .await;
         missing_digests.retain(|d| !fetched.contains(d));
     }
     if !session_id.is_empty() {
         let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
-        let present = keys
+        let present = digests
             .iter()
-            .map(|k| k.digest.as_str())
+            .map(String::as_str)
             .filter(|d| !missing_set.contains(d));
-        state.pin_digests_for_session(session_id, present);
+        state.pin_digests_for_session_in(namespace, session_id, max_pin_bytes, present);
     }
     missing_digests
 }
@@ -593,8 +758,12 @@ impl CasService for CasServiceImpl {
             "CasService/FindMissingBlobs",
         )?;
         let req = request.into_inner();
+        let ns = principal_namespace(&principal);
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
         let missing_digests = find_missing_and_pin_blobs(
             &self.state,
+            ns,
+            max_pin_bytes,
             req.digests,
             &req.crates_io_hints,
             &req.session_id,
@@ -664,8 +833,27 @@ impl CasService for CasServiceImpl {
         let resp = blocking_handle
             .await
             .map_err(|e| Status::internal(format!("upload_blob task failed: {e}")))??;
-        self.state
-            .pin_digests_for_session(&session_id, [resp.digest.as_str()]);
+        match &principal {
+            AuthPrincipal::Tenant { .. } | AuthPrincipal::Prewarmer { .. } => {
+                let ns = principal_namespace(&principal);
+                record_visibility_blob_status(&self.state, ns, &resp.digest, resp.committed_bytes)?;
+                self.state.pin_digests_for_session_in(
+                    ns,
+                    &session_id,
+                    principal_max_pin_bytes(&principal),
+                    [resp.digest.as_str()],
+                );
+            }
+            AuthPrincipal::Worker { token_id, .. } => {
+                self.state
+                    .record_worker_uploaded_digest(token_id, &resp.digest);
+            }
+            AuthPrincipal::Legacy => {
+                self.state
+                    .pin_digests_for_session(&session_id, [resp.digest.as_str()]);
+            }
+            AuthPrincipal::Admin { .. } => {}
+        }
         Ok(Response::new(resp))
     }
 
@@ -684,6 +872,12 @@ impl CasService for CasServiceImpl {
         let mut stream = request.into_inner();
         let (out_tx, out_rx) = mpsc::channel::<Result<UploadBlobLiveAck, Status>>(4);
         let state = Arc::clone(&self.state);
+        let is_legacy = matches!(principal, AuthPrincipal::Legacy);
+        let worker_token_id: Option<String> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.clone()),
+            _ => None,
+        };
+        let initial_namespace = is_legacy.then(|| LEGACY_NAMESPACE.to_string());
 
         tokio::spawn(async move {
             let first = tokio::select! {
@@ -755,11 +949,13 @@ impl CasService for CasServiceImpl {
                 return;
             }
 
-            let live_entry = state.live_uploads.register(
+            let live_entry = state.live_uploads.register_for_worker(
                 digest.clone(),
                 total_size,
                 tmp_path,
                 first_for_ring,
+                worker_token_id.clone(),
+                initial_namespace,
             );
             let mut abort_guard =
                 LiveAbortOnDrop::new(Arc::clone(&state.live_uploads), Arc::clone(&live_entry));
@@ -781,6 +977,8 @@ impl CasService for CasServiceImpl {
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(4);
             let hot_cache = Arc::clone(&state.hot_cache);
             let live_entry_blocking = Arc::clone(&live_entry);
+            let state_blocking = Arc::clone(&state);
+            let worker_tid_blocking = worker_token_id.clone();
             let blocking_handle = tokio::task::spawn_blocking(move || {
                 loop {
                     match chunk_rx.blocking_recv() {
@@ -793,7 +991,11 @@ impl CasService for CasServiceImpl {
                         None => return Err(Status::cancelled("upload stream aborted")),
                     }
                 }
-                upload.commit(&hot_cache)
+                let resp = upload.commit(&hot_cache)?;
+                if let Some(ref tid) = worker_tid_blocking {
+                    state_blocking.record_worker_uploaded_digest(tid, &resp.digest);
+                }
+                Ok(resp)
             });
 
             let mut stream_err: Option<Status> = None;
@@ -852,9 +1054,26 @@ impl CasService for CasServiceImpl {
                     digest,
                     committed_bytes,
                 })) => {
-                    state.pin_digests_for_session(&session_id, [digest.as_str()]);
+                    let bound_namespaces = live_entry.begin_commit_namespaces();
+                    if let Some(vis) = &state.cas_visibility {
+                        for ns in &bound_namespaces {
+                            if !ns.is_empty()
+                                && let Err(err) = vis.record_blob(ns, &digest, committed_bytes)
+                            {
+                                let status = Status::internal(format!(
+                                    "failed to persist live upload visibility: {err}"
+                                ));
+                                abort_guard.set_reason_and_abort(status.to_string());
+                                let _ = out_tx.send(Err(status)).await;
+                                return;
+                            }
+                        }
+                    }
                     live_entry.mark_committed(&state.live_uploads);
                     abort_guard.disarm();
+                    if is_legacy {
+                        state.pin_digests_for_session(&session_id, [digest.as_str()]);
+                    }
                     let _ = out_tx
                         .send(Ok(UploadBlobLiveAck {
                             stage: UploadBlobLiveStage::Committed as i32,
@@ -900,8 +1119,9 @@ impl CasService for CasServiceImpl {
         let preferred_zstd_level = req.preferred_zstd_level;
         CasStore::validate_digest(&digest).map_err(cas_err_to_status)?;
 
-        let source = prepare_blob_stream_source(&self.state, &digest, preferred_zstd_level)?
-            .ok_or_else(|| cas_err_to_status(CasError::NotFound(digest.clone())))?;
+        let source =
+            prepare_blob_stream_source(&self.state, &principal, &digest, preferred_zstd_level)?
+                .ok_or_else(|| cas_err_to_status(CasError::NotFound(digest.clone())))?;
 
         let state = Arc::clone(&self.state);
         let (tx, rx) = mpsc::channel(16);
@@ -957,6 +1177,18 @@ impl CasService for CasServiceImpl {
         let (uploaded, session_bindings) = blocking_handle
             .await
             .map_err(|e| Status::internal(format!("batch_upload_blobs task failed: {e}")))??;
+        let ns = principal_namespace(&principal);
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
+        if matches!(
+            principal,
+            AuthPrincipal::Tenant { .. } | AuthPrincipal::Prewarmer { .. }
+        ) {
+            let committed_pairs: Vec<(String, u64)> = uploaded
+                .iter()
+                .map(|r| (r.digest.clone(), r.committed_bytes))
+                .collect();
+            record_visibility_blobs_batch_status(&self.state, ns, &committed_pairs)?;
+        }
         let mut by_session: HashMap<&str, Vec<&str>> = HashMap::new();
         for (sid, digest) in &session_bindings {
             by_session
@@ -965,7 +1197,8 @@ impl CasService for CasServiceImpl {
                 .push(digest.as_str());
         }
         for (sid, digests) in by_session {
-            self.state.pin_digests_for_session(sid, digests);
+            self.state
+                .pin_digests_for_session_in(ns, sid, max_pin_bytes, digests);
         }
         Ok(Response::new(BatchUploadBlobsResponse { uploaded }))
     }
@@ -998,7 +1231,8 @@ impl CasService for CasServiceImpl {
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(async move {
             for digest in digests {
-                match prepare_blob_stream_source(&state, &digest, preferred_zstd_level) {
+                match prepare_blob_stream_source(&state, &principal, &digest, preferred_zstd_level)
+                {
                     Ok(Some(source)) => {
                         match stream_blob_source(
                             &state,
@@ -1046,10 +1280,20 @@ impl CasService for CasServiceImpl {
             "CasService/RenewSessionLease",
         )?;
         let req = request.into_inner();
+        let ns = principal_namespace(&principal);
         let ttl_secs = self
             .state
-            .renew_session_lease(&req.session_id, Instant::now())
-            .map_err(Status::invalid_argument)?;
+            .renew_session_lease_in(ns, &req.session_id, Instant::now())
+            .map_err(|err| match err {
+                SessionLeaseError::TenantSessionLimitExceeded => {
+                    Status::resource_exhausted("tenant session lease limit exceeded")
+                }
+                SessionLeaseError::EmptySessionId
+                | SessionLeaseError::TooLongSessionId
+                | SessionLeaseError::InvalidControlChars => {
+                    Status::invalid_argument("invalid session_id")
+                }
+            })?;
         Ok(Response::new(RenewSessionLeaseResponse { ttl_secs }))
     }
 
@@ -1064,8 +1308,9 @@ impl CasService for CasServiceImpl {
             "CasService/ReleaseSessionLease",
         )?;
         let req = request.into_inner();
+        let ns = principal_namespace(&principal);
         if !req.session_id.is_empty() {
-            self.state.release_session_lease(&req.session_id);
+            self.state.release_session_lease_in(ns, &req.session_id);
         }
         Ok(Response::new(ReleaseSessionLeaseResponse {}))
     }
@@ -1241,33 +1486,17 @@ async fn stream_remaining_from_committed_cas(
     Ok(Some(delivered))
 }
 
-fn prepare_blob_stream_source(
+fn try_open_committed_blob_source(
     state: &CoordinatorState,
+    key: &CasBlobKey,
     digest: &str,
     preferred_zstd_level: u32,
 ) -> Result<Option<BlobStreamSource>, Status> {
-    let key = CasBlobKey::new(digest.to_string(), false);
-    let pin_result = match state.cas.pin_with_size(&key, Duration::ZERO) {
-        Ok(found) => Ok(found),
-        Err(CasError::NotFound(_)) => {
-            if let Some(live) = state.live_uploads.get(digest) {
-                return Ok(Some(BlobStreamSource::Live(live)));
-            }
-            // Commit-boundary TOCTOU re-check: upload.commit() may have finished just before
-            // mark_committed() removed digest from live_uploads.
-            match state.cas.pin_with_size(&key, Duration::ZERO) {
-                Ok(found) => Ok(found),
-                Err(CasError::NotFound(_)) => {
-                    state.hot_cache.remove(digest);
-                    return Ok(None);
-                }
-                Err(err) => Err(err),
-            }
-        }
-        Err(err) => Err(err),
+    let (pin, total_size) = match state.cas.pin_with_size(key, Duration::ZERO) {
+        Ok(found) => found,
+        Err(CasError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(cas_err_to_status(err)),
     };
-
-    let (pin, total_size) = pin_result.map_err(cas_err_to_status)?;
     let effective_level = resolve_download_zstd_level(total_size, preferred_zstd_level);
     if let Some(chunks) = state
         .hot_cache
@@ -1276,13 +1505,91 @@ fn prepare_blob_stream_source(
         drop(pin);
         return Ok(Some(BlobStreamSource::Hot(chunks)));
     }
-    let path = state.cas.blob_path(&key).map_err(cas_err_to_status)?;
+    let path = state.cas.blob_path(key).map_err(cas_err_to_status)?;
     Ok(Some(BlobStreamSource::Disk {
         path,
         total_size,
         pin,
         zstd_level: effective_level,
     }))
+}
+
+fn prepare_blob_stream_source(
+    state: &CoordinatorState,
+    principal: &AuthPrincipal,
+    digest: &str,
+    preferred_zstd_level: u32,
+) -> Result<Option<BlobStreamSource>, Status> {
+    let key = CasBlobKey::new(digest.to_string(), false);
+    match principal {
+        AuthPrincipal::Tenant { .. } | AuthPrincipal::Prewarmer { .. } => {
+            let ns = principal_namespace(principal);
+            if is_digest_visible_to(state, ns, digest)
+                && let Some(src) =
+                    try_open_committed_blob_source(state, &key, digest, preferred_zstd_level)?
+            {
+                return Ok(Some(src));
+            }
+            if let Some(live) = state.live_uploads.get_for_namespace(digest, ns) {
+                return Ok(Some(BlobStreamSource::Live(live)));
+            }
+            // Commit-boundary TOCTOU re-check: visibility may have been persisted just as
+            // mark_committed() removed digest from live_uploads.
+            if is_digest_visible_to(state, ns, digest)
+                && let Some(src) =
+                    try_open_committed_blob_source(state, &key, digest, preferred_zstd_level)?
+            {
+                return Ok(Some(src));
+            }
+            if !is_digest_visible_to(state, ns, digest) {
+                return Ok(None);
+            }
+            state.hot_cache.remove(digest);
+            Ok(None)
+        }
+        AuthPrincipal::Worker { token_id, .. } => {
+            if state.is_multi_tenant() && !state.can_worker_download_digest(token_id, digest) {
+                return Ok(None);
+            }
+            if let Some(src) =
+                try_open_committed_blob_source(state, &key, digest, preferred_zstd_level)?
+            {
+                return Ok(Some(src));
+            }
+            if !state.is_multi_tenant() {
+                if let Some(live) = state.live_uploads.get(digest) {
+                    return Ok(Some(BlobStreamSource::Live(live)));
+                }
+                if let Some(src) =
+                    try_open_committed_blob_source(state, &key, digest, preferred_zstd_level)?
+                {
+                    return Ok(Some(src));
+                }
+            }
+            state.hot_cache.remove(digest);
+            Ok(None)
+        }
+        AuthPrincipal::Legacy => {
+            if let Some(src) =
+                try_open_committed_blob_source(state, &key, digest, preferred_zstd_level)?
+            {
+                return Ok(Some(src));
+            }
+            if let Some(live) = state.live_uploads.get(digest) {
+                return Ok(Some(BlobStreamSource::Live(live)));
+            }
+            // Commit-boundary TOCTOU re-check: upload.commit() may have finished just before
+            // mark_committed() removed digest from live_uploads.
+            if let Some(src) =
+                try_open_committed_blob_source(state, &key, digest, preferred_zstd_level)?
+            {
+                return Ok(Some(src));
+            }
+            state.hot_cache.remove(digest);
+            Ok(None)
+        }
+        AuthPrincipal::Admin { .. } => Ok(None),
+    }
 }
 
 async fn stream_blob_source(
@@ -1408,18 +1715,6 @@ async fn stream_blob_source(
                                         disk_file = Some(Arc::new(file));
                                     }
                                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                        if let Some(delivered) =
-                                            stream_remaining_from_committed_cas(
-                                                state,
-                                                &digest,
-                                                next_offset,
-                                                entry.total_size,
-                                                &sink,
-                                            )
-                                            .await?
-                                        {
-                                            return Ok(delivered);
-                                        }
                                         loop {
                                             let term_notified = entry.notified();
                                             tokio::pin!(term_notified);
@@ -1831,7 +2126,8 @@ fn manifest_blob_digests(manifest: &[InputFile]) -> impl Iterator<Item = &str> {
 }
 
 fn pin_manifest_inputs(
-    cas: &Arc<CasStore>,
+    state: &CoordinatorState,
+    caller_namespace: &str,
     manifest: &[InputFile],
 ) -> Result<Vec<PinGuard>, Vec<String>> {
     let mut seen_digests = HashSet::new();
@@ -1845,8 +2141,12 @@ fn pin_manifest_inputs(
         if !seen_digests.insert(entry.digest.clone()) {
             continue;
         }
+        if !is_digest_visible_to(state, caller_namespace, &entry.digest) {
+            missing_digests.push(entry.digest.clone());
+            continue;
+        }
         let key = CasBlobKey::new(entry.digest.clone(), false);
-        match cas.pin(&key, CAS_PIN_GRACE) {
+        match state.cas.pin(&key, CAS_PIN_GRACE) {
             Ok(pin) => input_pins.push(pin),
             Err(_) => missing_digests.push(entry.digest.clone()),
         }
@@ -1861,20 +2161,27 @@ fn pin_manifest_inputs(
 
 async fn pin_manifest_inputs_with_crates_io_fallback(
     state: &CoordinatorState,
+    caller_namespace: &str,
     manifest: &[InputFile],
     crates_io_hints: &[crate::proto::CratesIoHint],
 ) -> Result<Vec<PinGuard>, Vec<String>> {
-    match pin_manifest_inputs(&state.cas, manifest) {
+    match pin_manifest_inputs(state, caller_namespace, manifest) {
         Ok(pins) => Ok(pins),
         Err(missing_digests) => {
             if !crates_io_hints.is_empty()
                 && let Some(ref fetcher) = state.crates_io_fetcher
             {
                 let fetched = fetcher
-                    .fetch_missing(&state.cas, &missing_digests, crates_io_hints, CAS_PIN_GRACE)
+                    .fetch_missing_with_visibility(
+                        &state.cas,
+                        &missing_digests,
+                        crates_io_hints,
+                        CAS_PIN_GRACE,
+                        state.cas_visibility.as_ref(),
+                    )
                     .await;
                 if !fetched.is_empty() {
-                    return pin_manifest_inputs(&state.cas, manifest);
+                    return pin_manifest_inputs(state, caller_namespace, manifest);
                 }
             }
             Err(missing_digests)
@@ -1918,8 +2225,11 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetActionResult",
         )?;
         let req = request.into_inner();
+        let ns = principal_namespace(&principal);
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
         let hit = lookup_action_cache_entry(
             &self.state,
+            ns,
             &req.action_key,
             req.secondary_action_key.as_deref(),
             req.bitcode_action_key.as_deref(),
@@ -1932,8 +2242,10 @@ impl ExecutionService for ExecutionServiceImpl {
 
         match hit {
             Some((result, inline_blobs)) => {
-                self.state.pin_digests_for_session(
+                self.state.pin_digests_for_session_in(
+                    ns,
                     &req.session_id,
+                    max_pin_bytes,
                     result.outputs.iter().map(|o| o.digest.as_str()),
                 );
                 Ok(Response::new(GetActionResultResponse {
@@ -1961,12 +2273,15 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PrepareAction",
         )?;
         let req = request.into_inner();
+        let ns = principal_namespace(&principal);
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
         let mut ac_lookup_ms: u64 = 0;
 
         if !req.skip_action_cache && !req.action_key.is_empty() {
             let ac_started = Instant::now();
             let hit = lookup_action_cache_entry(
                 &self.state,
+                ns,
                 &req.action_key,
                 req.secondary_action_key.as_deref(),
                 req.bitcode_action_key.as_deref(),
@@ -1980,8 +2295,10 @@ impl ExecutionService for ExecutionServiceImpl {
             match hit {
                 Ok(Some((result, inline_blobs))) => {
                     if !req.session_id.is_empty() {
-                        self.state.pin_digests_for_session(
+                        self.state.pin_digests_for_session_in(
+                            ns,
                             &req.session_id,
+                            max_pin_bytes,
                             result.outputs.iter().map(|o| o.digest.as_str()),
                         );
                     }
@@ -2011,6 +2328,8 @@ impl ExecutionService for ExecutionServiceImpl {
         let find_started = Instant::now();
         let missing_digests = find_missing_and_pin_blobs(
             &self.state,
+            ns,
+            max_pin_bytes,
             req.digests,
             &req.crates_io_hints,
             &req.session_id,
@@ -2039,6 +2358,8 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/GetCObjectResult",
         )?;
         let req = request.into_inner();
+        let ns = principal_namespace(&principal);
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
         CasStore::validate_digest(&req.cache_key).map_err(cas_err_to_status)?;
 
         let miss = || {
@@ -2056,14 +2377,17 @@ impl ExecutionService for ExecutionServiceImpl {
         let Some(result) = self
             .state
             .action_cache
-            .get_c_object(&req.cache_key)
+            .get_c_object_in(ns, &req.cache_key)
             .map_err(|e| Status::internal(e.to_string()))?
         else {
             return Ok(miss());
         };
 
         let Some(obj) = result.object_file.as_ref() else {
-            let _ = self.state.action_cache.delete_c_object(&req.cache_key);
+            let _ = self
+                .state
+                .action_cache
+                .delete_c_object_in(ns, &req.cache_key);
             return Ok(miss());
         };
 
@@ -2074,11 +2398,22 @@ impl ExecutionService for ExecutionServiceImpl {
             || !is_safe_filename(&obj.rel_path)
             || CasStore::validate_digest(&obj.digest).is_err()
         {
-            let _ = self.state.action_cache.delete_c_object(&req.cache_key);
+            let _ = self
+                .state
+                .action_cache
+                .delete_c_object_in(ns, &req.cache_key);
             return Ok(miss());
         }
 
         if obj.size_bytes > self.state.config.max_cached_c_object_bytes {
+            return Ok(miss());
+        }
+
+        if !is_digest_visible_to(&self.state, ns, &obj.digest) {
+            let _ = self
+                .state
+                .action_cache
+                .delete_c_object_in(ns, &req.cache_key);
             return Ok(miss());
         }
 
@@ -2089,15 +2424,22 @@ impl ExecutionService for ExecutionServiceImpl {
         {
             Ok((guard, actual_size)) if actual_size == obj.size_bytes => guard,
             Ok(_) | Err(CasError::NotFound(_)) => {
-                let _ = self.state.action_cache.delete_c_object(&req.cache_key);
+                let _ = self
+                    .state
+                    .action_cache
+                    .delete_c_object_in(ns, &req.cache_key);
                 return Ok(miss());
             }
             Err(err) => return Err(cas_err_to_status(err)),
         };
 
         if !req.session_id.is_empty() {
-            self.state
-                .pin_digests_for_session(&req.session_id, std::iter::once(obj.digest.as_str()));
+            self.state.pin_digests_for_session_in(
+                ns,
+                &req.session_id,
+                max_pin_bytes,
+                std::iter::once(obj.digest.as_str()),
+            );
         }
 
         let inline_object = if obj.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
@@ -2141,6 +2483,8 @@ impl ExecutionService for ExecutionServiceImpl {
             "ExecutionService/PutCObjectResult",
         )?;
         let req = request.into_inner();
+        let ns = principal_namespace(&principal);
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
         CasStore::validate_digest(&req.cache_key).map_err(cas_err_to_status)?;
 
         if !self.state.config.allow_client_c_cache_writes
@@ -2239,6 +2583,12 @@ impl ExecutionService for ExecutionServiceImpl {
             })
             .await
             .map_err(|e| Status::internal(format!("inline object store task failed: {e}")))??;
+
+            record_visibility_blob_status(&self.state, ns, &obj.digest, obj.size_bytes)?;
+        } else if !is_digest_visible_to(&self.state, ns, &obj.digest) {
+            return Err(Status::failed_precondition(
+                "object blob missing from CAS",
+            ));
         }
 
         let pin_guard = match self
@@ -2262,12 +2612,16 @@ impl ExecutionService for ExecutionServiceImpl {
 
         self.state
             .action_cache
-            .put_c_object(&req.cache_key, &result)
+            .put_c_object_in(ns, &req.cache_key, &result)
             .map_err(|e| Status::internal(e.to_string()))?;
 
         if !req.session_id.is_empty() {
-            self.state
-                .pin_digests_for_session(&req.session_id, std::iter::once(obj.digest.as_str()));
+            self.state.pin_digests_for_session_in(
+                ns,
+                &req.session_id,
+                max_pin_bytes,
+                std::iter::once(obj.digest.as_str()),
+            );
         }
 
         drop(pin_guard);
@@ -2298,9 +2652,11 @@ impl ExecutionService for ExecutionServiceImpl {
         let action_key = crate::action_key::compute_action_key(&req);
         let (tx, rx) = mpsc::channel(16);
         let state = Arc::clone(&self.state);
+        let caller_namespace = principal_namespace(&principal).to_string();
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
 
         tokio::spawn(async move {
-            run_execute_task(state, req, action_key, tx).await;
+            run_execute_task(state, caller_namespace, max_pin_bytes, req, action_key, tx).await;
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -2332,8 +2688,18 @@ impl ExecutionService for ExecutionServiceImpl {
 
         let (tx, rx) = mpsc::channel(16);
         let state = Arc::clone(&self.state);
+        let caller_namespace = principal_namespace(&principal).to_string();
+        let max_pin_bytes = principal_max_pin_bytes(&principal);
         tokio::spawn(async move {
-            run_execute_shards_task(state, req, base_req, tx).await;
+            run_execute_shards_task(
+                state,
+                caller_namespace,
+                max_pin_bytes,
+                req,
+                base_req,
+                tx,
+            )
+            .await;
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -2342,6 +2708,8 @@ impl ExecutionService for ExecutionServiceImpl {
 
 async fn run_execute_shards_task(
     state: Arc<CoordinatorState>,
+    caller_namespace: String,
+    max_pin_bytes: Option<u64>,
     req: ExecuteShardsRequest,
     base_req: ExecuteRequest,
     tx: mpsc::Sender<Result<ExecuteShardsEvent, Status>>,
@@ -2387,7 +2755,21 @@ async fn run_execute_shards_task(
         match tokio::task::spawn_blocking(move || ingest_inline_blobs_blocking(cas, inline_inputs))
             .await
         {
-            Ok(Ok((pins, _))) => pins,
+            Ok(Ok((pins, verified_bytes))) => {
+                if let Err(err) =
+                    record_ingested_inline_blobs(&state, &caller_namespace, None, &verified_bytes)
+                {
+                    let _ = send_execute_shards_event(
+                        &tx,
+                        execute_shards_event::Event::UnavailableReason(format!(
+                            "failed to persist inline input CAS visibility: {err}"
+                        )),
+                    )
+                    .await;
+                    return;
+                }
+                pins
+            }
             Ok(Err(err)) => {
                 let _ = send_execute_shards_event(
                     &tx,
@@ -2416,6 +2798,7 @@ async fn run_execute_shards_task(
     // 3. Pin all unique Regular and TreeBundle input_manifest digests; try crates.io fetch before MissingBlobs.
     let _input_pins = match pin_manifest_inputs_with_crates_io_fallback(
         &state,
+        &caller_namespace,
         &base_req.input_manifest,
         &base_req.crates_io_hints,
     )
@@ -2434,8 +2817,10 @@ async fn run_execute_shards_task(
         }
     };
     drop(_inline_input_pins);
-    state.pin_digests_for_session(
+    state.pin_digests_for_session_in(
+        &caller_namespace,
         &base_req.session_id,
+        max_pin_bytes,
         manifest_blob_digests(&base_req.input_manifest),
     );
 
@@ -2460,6 +2845,21 @@ async fn run_execute_shards_task(
         .await;
         return;
     };
+
+    // 4b. Authorize each shard worker to download the manifest input digests.
+    let input_digests: Vec<String> = manifest_blob_digests(&base_req.input_manifest)
+        .map(str::to_string)
+        .collect();
+    let mut _shard_input_leases: Vec<WorkerDigestLease> = Vec::with_capacity(shards.len());
+    let mut shard_owner_tokens: HashMap<u32, Option<String>> = HashMap::with_capacity(shards.len());
+    for shard in &shards {
+        let input_lease = state.authorize_worker_digests(
+            shard.owner_token_id.as_deref().unwrap_or(""),
+            &input_digests,
+        );
+        shard_owner_tokens.insert(shard.shard_index, shard.owner_token_id.clone());
+        _shard_input_leases.push(input_lease);
+    }
 
     // 5. Dispatch AssignJob to all M remote workers.
     for shard in &shards {
@@ -2599,6 +2999,10 @@ async fn run_execute_shards_task(
                                     }
                                 };
 
+                                let shard_owner_token = shard_owner_tokens
+                                    .get(&shard_idx)
+                                    .and_then(|o| o.as_deref());
+
                                 let verified_bytes = if !sc.inline_outputs.is_empty() {
                                     let cas = Arc::clone(&state.cas);
                                     let inline_outputs = sc.inline_outputs;
@@ -2608,6 +3012,23 @@ async fn run_execute_shards_task(
                                     .await
                                     {
                                         Ok(Ok((pins, bytes))) => {
+                                            if let Err(err) = record_ingested_inline_blobs(
+                                                &state,
+                                                &caller_namespace,
+                                                shard_owner_token,
+                                                &bytes,
+                                            ) {
+                                                let reason = format!(
+                                                    "shard {shard_idx} worker {remote_worker_id} inline output visibility failed: {err}"
+                                                );
+                                                cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                                let _ = send_execute_shards_event(
+                                                    &tx,
+                                                    execute_shards_event::Event::UnavailableReason(reason),
+                                                )
+                                                .await;
+                                                return;
+                                            }
                                             shard_blob_pins.extend(pins);
                                             bytes
                                         }
@@ -2640,8 +3061,18 @@ async fn run_execute_shards_task(
                                     HashMap::new()
                                 };
 
-                                match verify_and_pin_outputs(&state.cas, &shard_files) {
-                                    Ok(pins) => shard_blob_pins.extend(pins),
+                                let shard_tids: Vec<&str> = shard_owner_token.into_iter().collect();
+                                let committed_outputs = match verify_and_pin_outputs_or_live(
+                                    &state,
+                                    &caller_namespace,
+                                    &shard_tids,
+                                    &shard_files,
+                                    false,
+                                ) {
+                                    Ok((pins, committed)) => {
+                                        shard_blob_pins.extend(pins);
+                                        committed
+                                    }
                                     Err(err) => {
                                         let reason = format!(
                                             "shard {shard_idx} worker {remote_worker_id} outputs missing from CAS: {err}"
@@ -2654,10 +3085,28 @@ async fn run_execute_shards_task(
                                         .await;
                                         return;
                                     }
+                                };
+                                if let Err(err) = record_visibility_blobs_batch_anyhow(
+                                    &state,
+                                    &caller_namespace,
+                                    &committed_outputs,
+                                ) {
+                                    let reason = format!(
+                                        "shard {shard_idx} worker {remote_worker_id} output CAS visibility failed: {err}"
+                                    );
+                                    cancel_remaining_shards(&state, None, &mut pending_remote_shards, &reason).await;
+                                    let _ = send_execute_shards_event(
+                                        &tx,
+                                        execute_shards_event::Event::UnavailableReason(reason),
+                                    )
+                                    .await;
+                                    return;
                                 }
-                                state.pin_digests_for_session(
+                                state.pin_digests_for_session_in(
+                                    &caller_namespace,
                                     &base_req.session_id,
-                                    shard_files.iter().map(|o| o.digest.as_str()),
+                                    max_pin_bytes,
+                                    committed_outputs.iter().map(|(d, _)| d.as_str()),
                                 );
 
                                 let cas = Arc::clone(&state.cas);
@@ -2809,6 +3258,10 @@ async fn cancel_remaining_shards(
 #[allow(clippy::too_many_arguments)]
 async fn handle_w0_terminal_event(
     state: &CoordinatorState,
+    caller_namespace: &str,
+    max_pin_bytes: Option<u64>,
+    w0_owner_token: Option<&str>,
+    all_worker_token_ids: &[String],
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     session_id: &str,
     no_cache: bool,
@@ -2851,7 +3304,25 @@ async fn handle_w0_terminal_event(
                 })
                 .await
                 {
-                    Ok(Ok(pair)) => pair,
+                    Ok(Ok((pins, bytes))) => {
+                        if let Err(err) = record_ingested_inline_blobs(
+                            state,
+                            caller_namespace,
+                            w0_owner_token,
+                            &bytes,
+                        ) {
+                            let reason = format!(
+                                "assembler inline output CAS visibility failed: {err}"
+                            );
+                            tracing::warn!(%action_key, worker_id = %w0_worker_id, error = %err, "assembler inline output CAS visibility failed");
+                            return ShardedAttemptOutcome::FallbackUnsharded {
+                                reason,
+                                failed_worker_id: None,
+                                disable_parallel_frontend: false,
+                            };
+                        }
+                        (pins, bytes)
+                    }
                     Ok(Err(err)) => {
                         let reason =
                             format!("assembler inline output verification failed: {err}");
@@ -2877,8 +3348,15 @@ async fn handle_w0_terminal_event(
                 (Vec::new(), HashMap::new())
             };
 
-            let _output_pins = match verify_and_pin_outputs(&state.cas, &result.outputs) {
-                Ok(pins) => pins,
+            let worker_tids: Vec<&str> = all_worker_token_ids.iter().map(String::as_str).collect();
+            let (_output_pins, committed_outputs) = match verify_and_pin_outputs_or_live(
+                state,
+                caller_namespace,
+                &worker_tids,
+                &result.outputs,
+                false,
+            ) {
+                Ok(pair) => pair,
                 Err(err) => {
                     tracing::warn!(%action_key, worker_id = %w0_worker_id, error = %err, "assembler job outputs missing from CAS");
                     return ShardedAttemptOutcome::FallbackUnsharded {
@@ -2888,9 +3366,21 @@ async fn handle_w0_terminal_event(
                     };
                 }
             };
-            state.pin_digests_for_session(
+            if let Err(err) =
+                record_visibility_blobs_batch_anyhow(state, caller_namespace, &committed_outputs)
+            {
+                tracing::warn!(%action_key, worker_id = %w0_worker_id, error = %err, "failed to persist assembler output CAS visibility");
+                return ShardedAttemptOutcome::FallbackUnsharded {
+                    reason: format!("failed to persist assembler output CAS visibility: {err}"),
+                    failed_worker_id: None,
+                    disable_parallel_frontend: false,
+                };
+            }
+            state.pin_digests_for_session_in(
+                caller_namespace,
                 session_id,
-                result.outputs.iter().map(|o| o.digest.as_str()),
+                max_pin_bytes,
+                committed_outputs.iter().map(|(d, _)| d.as_str()),
             );
 
             if !no_cache {
@@ -2899,7 +3389,10 @@ async fn handle_w0_terminal_event(
                 } else {
                     action_key
                 };
-                if let Err(e) = state.action_cache.put(cache_write_key, &result) {
+                if let Err(e) = state
+                    .action_cache
+                    .put_in(caller_namespace, cache_write_key, &result)
+                {
                     tracing::warn!(cache_key = %cache_write_key, error = %e, "failed to store sharded action cache entry");
                 }
             }
@@ -3002,8 +3495,11 @@ async fn send_local_bitcode_result(
     let _ = tokio::time::timeout(Duration::from_secs(5), shard0_tx.send(Ok(msg))).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bitcode_sharded_attempt(
     state: &Arc<CoordinatorState>,
+    caller_namespace: &str,
+    max_pin_bytes: Option<u64>,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     req: &ExecuteRequest,
     bitcode_key: Option<&str>,
@@ -3014,6 +3510,7 @@ async fn run_bitcode_sharded_attempt(
         job_id: parent_job_id,
         worker_id: shard0_worker_id,
         session_id: shard0_session_id,
+        owner_token_id: shard0_owner_token,
         speed_score: _,
         supports_conditional_overlapped_upload: shard0_supports_conditional_overlapped_upload,
         worker_tx: shard0_tx,
@@ -3025,6 +3522,14 @@ async fn run_bitcode_sharded_attempt(
         state.cancel_job(&parent_job_id, "client disconnected").await;
         return ShardedAttemptOutcome::ClientDisconnected;
     }
+
+    let input_digests: Vec<String> = manifest_blob_digests(&req.input_manifest)
+        .map(str::to_string)
+        .collect();
+    let _shard0_input_lease = state.authorize_worker_digests(
+        shard0_owner_token.as_deref().unwrap_or(""),
+        &input_digests,
+    );
 
     let mut emit_rx = state.register_bitcode_parent(parent_job_id.clone());
     let mut cleanup_guard = BitcodeParentCleanupGuard {
@@ -3094,8 +3599,11 @@ async fn run_bitcode_sharded_attempt(
     let target_arch =
         crate::worker::bitcode::target_arch_from_triple(&req.target_triple).to_string();
     let codegen_spec_proto = analysis.codegen_spec.to_proto();
-    let mut broker_tasks: JoinSet<Option<PinGuard>> = JoinSet::new();
+    let mut broker_tasks: JoinSet<Option<(PinGuard, WorkerDigestLease)>> = JoinSet::new();
     let mut cgu_obj_pins: Vec<PinGuard> = Vec::new();
+    let mut cgu_obj_leases: Vec<WorkerDigestLease> = Vec::new();
+    let participating_peer_token_ids: Arc<std::sync::Mutex<HashSet<String>>> =
+        Arc::new(std::sync::Mutex::new(HashSet::new()));
     let mut emit_closed = false;
 
     loop {
@@ -3107,8 +3615,9 @@ async fn run_bitcode_sharded_attempt(
                 return ShardedAttemptOutcome::ClientDisconnected;
             }
             Some(res) = broker_tasks.join_next(), if !broker_tasks.is_empty() => {
-                if let Ok(Some(pin)) = res {
+                if let Ok(Some((pin, lease))) = res {
                     cgu_obj_pins.push(pin);
+                    cgu_obj_leases.push(lease);
                 }
             }
             maybe_emit = emit_rx.recv(), if !emit_closed => {
@@ -3117,6 +3626,9 @@ async fn run_bitcode_sharded_attempt(
                     continue;
                 };
                 let task_state = Arc::clone(state);
+                let task_caller_namespace = caller_namespace.to_string();
+                let task_shard0_owner_token = shard0_owner_token.clone();
+                let task_participating_peers = Arc::clone(&participating_peer_token_ids);
                 let task_parent_job_id = parent_job_id.clone();
                 let task_shard0_worker_id = shard0_worker_id.clone();
                 let task_shard0_tx = shard0_tx.clone();
@@ -3129,6 +3641,27 @@ async fn run_bitcode_sharded_attempt(
                 broker_tasks.spawn(async move {
                     let _bc_pin = if emit.bc_zstd_inline.is_empty() {
                         if CasStore::validate_digest(&emit.bc_digest).is_err() {
+                            send_local_bitcode_result(
+                                &task_shard0_tx,
+                                &task_parent_job_id,
+                                &emit.cgu_id,
+                            )
+                            .await;
+                            return None;
+                        }
+                        let shard0_tids: Vec<&str> =
+                            task_shard0_owner_token.as_deref().into_iter().collect();
+                        if !task_state.verify_worker_output_provenance(
+                            &shard0_tids,
+                            &task_caller_namespace,
+                            &emit.bc_digest,
+                        ) {
+                            tracing::warn!(
+                                parent_job_id = %task_parent_job_id,
+                                cgu_id = %emit.cgu_id,
+                                bc_digest = %emit.bc_digest,
+                                "bitcode shard0 emitted unverified bc_digest; falling back locally"
+                            );
                             send_local_bitcode_result(
                                 &task_shard0_tx,
                                 &task_parent_job_id,
@@ -3171,6 +3704,17 @@ async fn run_bitcode_sharded_attempt(
                         };
                         let task_id = assigned.task_id;
                         let remote_worker_id = assigned.worker_id;
+                        let peer_owner_token = assigned.owner_token_id;
+                        let _peer_bc_lease = if emit.bc_zstd_inline.is_empty() {
+                            peer_owner_token.as_deref().map(|tid| {
+                                task_state.authorize_worker_digests(
+                                    tid,
+                                    std::slice::from_ref(&emit.bc_digest),
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         let task_msg = CoordinatorToWorker {
                             msg: Some(coordinator_to_worker::Msg::BitcodeCguTask(
                                 BitcodeCguTask {
@@ -3210,13 +3754,37 @@ async fn run_bitcode_sharded_attempt(
                                     exclude = Some(remote_worker_id);
                                     continue;
                                 }
-                                let obj_pin = if done.obj_zstd_inline.is_empty() {
+                                let obj_pin_and_lease = if done.obj_zstd_inline.is_empty() {
+                                    let peer_tids: Vec<&str> =
+                                        peer_owner_token.as_deref().into_iter().collect();
+                                    if !task_state.verify_worker_output_provenance(
+                                        &peer_tids,
+                                        &task_caller_namespace,
+                                        &done.obj_digest,
+                                    ) {
+                                        tracing::warn!(
+                                            parent_job_id = %task_parent_job_id,
+                                            cgu_id = %emit.cgu_id,
+                                            worker_id = %remote_worker_id,
+                                            obj_digest = %done.obj_digest,
+                                            "peer bitcode CGU worker returned unverified obj_digest; retrying"
+                                        );
+                                        exclude = Some(remote_worker_id);
+                                        continue;
+                                    }
                                     match task_state.cas.pin_with_size(
                                         &CasBlobKey::new(done.obj_digest.clone(), false),
                                         CAS_PIN_GRACE,
                                     ) {
                                         Ok((pin, cas_size)) if cas_size == done.obj_raw_size => {
-                                            Some(pin)
+                                            let lease = match task_shard0_owner_token.as_deref() {
+                                                Some(tid) => task_state.authorize_worker_digests(
+                                                    tid,
+                                                    std::slice::from_ref(&done.obj_digest),
+                                                ),
+                                                None => task_state.authorize_worker_digests("", &[]),
+                                            };
+                                            Some((pin, lease))
                                         }
                                         _ => {
                                             exclude = Some(remote_worker_id);
@@ -3226,6 +3794,12 @@ async fn run_bitcode_sharded_attempt(
                                 } else {
                                     None
                                 };
+                                if let Some(ref peer_tid) = peer_owner_token {
+                                    task_participating_peers
+                                        .lock()
+                                        .expect("participating_peer_token_ids lock")
+                                        .insert(peer_tid.clone());
+                                }
                                 let res_msg = CoordinatorToWorker {
                                     msg: Some(coordinator_to_worker::Msg::BitcodeCguResult(
                                         BitcodeCguResult {
@@ -3243,7 +3817,7 @@ async fn run_bitcode_sharded_attempt(
                                     task_shard0_tx.send(Ok(res_msg)),
                                 )
                                 .await;
-                                return obj_pin;
+                                return obj_pin_and_lease;
                             }
                             Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
                                 task_state.cancel_bitcode_cgu_task(
@@ -3317,7 +3891,25 @@ async fn run_bitcode_sharded_attempt(
                             })
                             .await
                             {
-                                Ok(Ok(pair)) => pair,
+                                Ok(Ok((pins, bytes))) => {
+                                    if let Err(err) = record_ingested_inline_blobs(
+                                        state,
+                                        caller_namespace,
+                                        shard0_owner_token.as_deref(),
+                                        &bytes,
+                                    ) {
+                                        let reason = format!(
+                                            "bitcode shard0 inline output CAS visibility failed: {err}"
+                                        );
+                                        tracing::warn!(worker_id = %shard0_worker_id, error = %err, "bitcode shard0 inline output CAS visibility failed");
+                                        return ShardedAttemptOutcome::FallbackUnsharded {
+                                            reason,
+                                            failed_worker_id: None,
+                                            disable_parallel_frontend: false,
+                                        };
+                                    }
+                                    (pins, bytes)
+                                }
                                 Ok(Err(err)) => {
                                     let reason = format!(
                                         "bitcode shard0 inline output verification failed: {err}"
@@ -3351,12 +3943,27 @@ async fn run_bitcode_sharded_attempt(
                             state.config.max_cached_binary_bytes,
                             &result.outputs,
                         );
-                        let _output_pins = match verify_and_pin_outputs_or_live(
+                        let mut worker_tids_owned: Vec<String> = participating_peer_token_ids
+                            .lock()
+                            .expect("participating_peer_token_ids lock")
+                            .iter()
+                            .cloned()
+                            .collect();
+                        if let Some(ref s0_tid) = shard0_owner_token
+                            && !worker_tids_owned.contains(s0_tid)
+                        {
+                            worker_tids_owned.push(s0_tid.clone());
+                        }
+                        let worker_tids: Vec<&str> =
+                            worker_tids_owned.iter().map(String::as_str).collect();
+                        let (_output_pins, committed_outputs) = match verify_and_pin_outputs_or_live(
                             state,
+                            caller_namespace,
+                            &worker_tids,
                             &result.outputs,
                             allow_live,
                         ) {
-                            Ok(pins) => pins,
+                            Ok(pair) => pair,
                             Err(err) => {
                                 tracing::warn!(worker_id = %shard0_worker_id, error = %err, "bitcode shard0 job outputs missing from CAS");
                                 return ShardedAttemptOutcome::FallbackUnsharded {
@@ -3367,18 +3974,47 @@ async fn run_bitcode_sharded_attempt(
                                 };
                             }
                         };
+                        if let Err(err) = record_visibility_blobs_batch_anyhow(
+                            state,
+                            caller_namespace,
+                            &committed_outputs,
+                        ) {
+                            tracing::warn!(worker_id = %shard0_worker_id, error = %err, "failed to persist bitcode shard0 CAS visibility");
+                            return ShardedAttemptOutcome::FallbackUnsharded {
+                                reason: format!(
+                                    "failed to persist bitcode shard0 CAS visibility: {err}"
+                                ),
+                                failed_worker_id: None,
+                                disable_parallel_frontend: false,
+                            };
+                        }
 
                         if should_write_ac
                             && let Some(bk) = bitcode_key
-                            && let Err(e) = state.action_cache.put(bk, &result)
+                            && let Err(e) = state
+                                .action_cache
+                                .put_in(caller_namespace, bk, &result)
                         {
                             tracing::warn!(cache_key = %bk, error = %e, "failed to store bitcode sharded action cache entry");
                         }
 
-                        state.pin_digests_for_session(
+                        let committed_set: HashSet<&str> = committed_outputs
+                            .iter()
+                            .map(|(d, _)| d.as_str())
+                            .collect();
+                        state.pin_digests_for_session_in(
+                            caller_namespace,
                             &req.session_id,
-                            result.outputs.iter().map(|o| o.digest.as_str()),
+                            max_pin_bytes,
+                            committed_outputs.iter().map(|(d, _)| d.as_str()),
                         );
+
+                        let mut inline_skip_digests: HashSet<String> = HashSet::new();
+                        for out in &result.outputs {
+                            if !committed_set.contains(out.digest.as_str()) {
+                                inline_skip_digests.insert(out.digest.clone());
+                            }
+                        }
 
                         let cas = Arc::clone(&state.cas);
                         let hot_cache = Arc::clone(&state.hot_cache);
@@ -3390,7 +4026,7 @@ async fn run_bitcode_sharded_attempt(
                                 hot_cache,
                                 &outputs_clone,
                                 verified_inline_map,
-                                &HashSet::new(),
+                                &inline_skip_digests,
                                 omit_output_blobs,
                             )
                         })
@@ -3466,7 +4102,9 @@ async fn run_bitcode_sharded_attempt(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_sharded_attempt(
-    state: &CoordinatorState,
+    state: &Arc<CoordinatorState>,
+    caller_namespace: &str,
+    max_pin_bytes: Option<u64>,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     req: &ExecuteRequest,
     action_key: &str,
@@ -3480,6 +4118,29 @@ async fn run_sharded_attempt(
         }
         return ShardedAttemptOutcome::ClientDisconnected;
     }
+
+    let input_digests: Vec<String> = manifest_blob_digests(&req.input_manifest)
+        .map(str::to_string)
+        .collect();
+    let mut shard_leases: Vec<WorkerDigestLease> = Vec::with_capacity(assignment.shards.len());
+    let mut shard_owner_tokens: HashMap<u32, Option<String>> =
+        HashMap::with_capacity(assignment.shards.len());
+    for shard in &assignment.shards {
+        let input_lease = state.authorize_worker_digests(
+            shard.owner_token_id.as_deref().unwrap_or(""),
+            &input_digests,
+        );
+        shard_owner_tokens.insert(shard.shard_index, shard.owner_token_id.clone());
+        shard_leases.push(input_lease);
+    }
+    let w0_owner_token: Option<String> = shard_owner_tokens.get(&0).cloned().flatten();
+    let all_worker_token_ids: Vec<String> = shard_owner_tokens
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
 
     for shard in &assignment.shards {
         let role = if shard.shard_index == 0 {
@@ -3567,6 +4228,7 @@ async fn run_sharded_attempt(
         job_id: w0_job_id,
         worker_id: w0_worker_id,
         session_id: w0_session_id,
+        owner_token_id: _,
         worker_tx: w0_tx,
         event_rx: mut w0_rx,
     } = w0;
@@ -3629,6 +4291,10 @@ async fn run_sharded_attempt(
                                     }
                                 };
 
+                                let shard_owner_token = shard_owner_tokens
+                                    .get(&shard_idx)
+                                    .and_then(|o| o.as_deref());
+
                                 let verified_bytes = if !sc.inline_outputs.is_empty() {
                                     let cas = Arc::clone(&state.cas);
                                     let inline_outputs = sc.inline_outputs;
@@ -3638,6 +4304,23 @@ async fn run_sharded_attempt(
                                     .await
                                     {
                                         Ok(Ok((pins, bytes))) => {
+                                            if let Err(err) = record_ingested_inline_blobs(
+                                                state,
+                                                caller_namespace,
+                                                shard_owner_token,
+                                                &bytes,
+                                            ) {
+                                                let reason = format!(
+                                                    "shard {shard_idx} worker {remote_worker_id} inline output CAS visibility failed: {err}"
+                                                );
+                                                send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
+                                                cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                                return ShardedAttemptOutcome::FallbackUnsharded {
+                                                    reason,
+                                                    failed_worker_id: None,
+                                                    disable_parallel_frontend: false,
+                                                };
+                                            }
                                             shard_blob_pins.extend(pins);
                                             bytes
                                         }
@@ -3670,8 +4353,18 @@ async fn run_sharded_attempt(
                                     HashMap::new()
                                 };
 
-                                match verify_and_pin_outputs(&state.cas, &shard_files) {
-                                    Ok(pins) => shard_blob_pins.extend(pins),
+                                let shard_tids: Vec<&str> = shard_owner_token.into_iter().collect();
+                                let committed_outputs = match verify_and_pin_outputs_or_live(
+                                    state,
+                                    caller_namespace,
+                                    &shard_tids,
+                                    &shard_files,
+                                    false,
+                                ) {
+                                    Ok((pins, committed)) => {
+                                        shard_blob_pins.extend(pins);
+                                        committed
+                                    }
                                     Err(err) => {
                                         let reason = format!(
                                             "shard {shard_idx} worker {remote_worker_id} outputs missing from CAS: {err}"
@@ -3684,6 +4377,30 @@ async fn run_sharded_attempt(
                                             disable_parallel_frontend: false,
                                         };
                                     }
+                                };
+                                if let Err(err) = record_visibility_blobs_batch_anyhow(
+                                    state,
+                                    caller_namespace,
+                                    &committed_outputs,
+                                ) {
+                                    let reason = format!(
+                                        "shard {shard_idx} worker {remote_worker_id} output CAS visibility failed: {err}"
+                                    );
+                                    send_w0_abort(&w0_tx, &parent_job_id, shard_idx, &reason).await;
+                                    cancel_remaining_shards(state, Some(&w0_job_id), &mut pending_remote_shards, &reason).await;
+                                    return ShardedAttemptOutcome::FallbackUnsharded {
+                                        reason,
+                                        failed_worker_id: None,
+                                        disable_parallel_frontend: false,
+                                    };
+                                }
+                                if let Some(ref w0_tid) = w0_owner_token {
+                                    let shard_out_digests: Vec<String> = committed_outputs
+                                        .iter()
+                                        .map(|(d, _)| d.clone())
+                                        .collect();
+                                    shard_leases
+                                        .push(state.authorize_worker_digests(w0_tid, &shard_out_digests));
                                 }
 
                                 let cas = Arc::clone(&state.cas);
@@ -3724,6 +4441,10 @@ async fn run_sharded_attempt(
                                     w0_ev = w0_rx.recv() => {
                                         return handle_w0_terminal_event(
                                             state,
+                                            caller_namespace,
+                                            max_pin_bytes,
+                                            w0_owner_token.as_deref(),
+                                            &all_worker_token_ids,
                                             tx,
                                             &req.session_id,
                                             should_skip_action_cache(req),
@@ -3828,6 +4549,10 @@ async fn run_sharded_attempt(
             w0_ev = w0_rx.recv() => {
                 return handle_w0_terminal_event(
                     state,
+                    caller_namespace,
+                    max_pin_bytes,
+                    w0_owner_token.as_deref(),
+                    &all_worker_token_ids,
                     tx,
                     &req.session_id,
                     should_skip_action_cache(req),
@@ -3849,6 +4574,8 @@ async fn run_sharded_attempt(
 
 async fn run_execute_task(
     state: Arc<CoordinatorState>,
+    caller_namespace: String,
+    max_pin_bytes: Option<u64>,
     req: ExecuteRequest,
     action_key: String,
     tx: mpsc::Sender<Result<ExecuteEvent, Status>>,
@@ -3866,6 +4593,7 @@ async fn run_execute_task(
         };
         match lookup_action_cache_entry(
             &state,
+            &caller_namespace,
             &action_key,
             secondary_key.as_deref(),
             bitcode_key.as_deref(),
@@ -3876,8 +4604,10 @@ async fn run_execute_task(
         .await
         {
             Ok(Some((cached, inline_blobs))) => {
-                state.pin_digests_for_session(
+                state.pin_digests_for_session_in(
+                    &caller_namespace,
                     &req.session_id,
+                    max_pin_bytes,
                     cached.outputs.iter().map(|o| o.digest.as_str()),
                 );
                 let _ = send_completed_event(
@@ -3905,7 +4635,21 @@ async fn run_execute_task(
         match tokio::task::spawn_blocking(move || ingest_inline_blobs_blocking(cas, inline_inputs))
             .await
         {
-            Ok(Ok((pins, _))) => pins,
+            Ok(Ok((pins, verified_bytes))) => {
+                if let Err(err) =
+                    record_ingested_inline_blobs(&state, &caller_namespace, None, &verified_bytes)
+                {
+                    let _ = send_execute_event(
+                        &tx,
+                        execute_event::Event::UnavailableReason(format!(
+                            "failed to persist inline input CAS visibility: {err}"
+                        )),
+                    )
+                    .await;
+                    return;
+                }
+                pins
+            }
             Ok(Err(err)) => {
                 let _ = send_execute_event(
                     &tx,
@@ -3933,6 +4677,7 @@ async fn run_execute_task(
 
     let _pins_guard = match pin_manifest_inputs_with_crates_io_fallback(
         &state,
+        &caller_namespace,
         &req.input_manifest,
         &req.crates_io_hints,
     )
@@ -3951,7 +4696,12 @@ async fn run_execute_task(
         }
     };
     drop(_inline_input_pins);
-    state.pin_digests_for_session(&req.session_id, manifest_blob_digests(&req.input_manifest));
+    state.pin_digests_for_session_in(
+        &caller_namespace,
+        &req.session_id,
+        max_pin_bytes,
+        manifest_blob_digests(&req.input_manifest),
+    );
 
     let mut exclude_worker_id: Option<String> = None;
     let mut last_failure_reason: Option<String> = None;
@@ -3965,6 +4715,8 @@ async fn run_execute_task(
     {
         match run_bitcode_sharded_attempt(
             &state,
+            &caller_namespace,
+            max_pin_bytes,
             &tx,
             &req,
             bitcode_key.as_deref(),
@@ -3997,6 +4749,8 @@ async fn run_execute_task(
     {
         match run_sharded_attempt(
             &state,
+            &caller_namespace,
+            max_pin_bytes,
             &tx,
             &req,
             &action_key,
@@ -4026,6 +4780,9 @@ async fn run_execute_task(
         }
     }
 
+    let input_digests: Vec<String> = manifest_blob_digests(&req.input_manifest)
+        .map(str::to_string)
+        .collect();
     let mut _pipelined_pins: Vec<PinGuard> = Vec::new();
     let start_attempt = if attempted_sharded { 1 } else { 0 };
     let mut allow_parallel_frontend = !disable_parallel_frontend_from_sharded;
@@ -4164,12 +4921,18 @@ async fn run_execute_task(
             job_id,
             worker_id,
             session_id: worker_session_id,
+            owner_token_id: worker_owner_token,
             speed_score: assigned_speed_score,
             supports_conditional_overlapped_upload,
             worker_tx,
             mut event_rx,
             parallel_frontend_threads: assigned_parallel_frontend_threads,
         } = assigned;
+
+        let _worker_input_lease = state.authorize_worker_digests(
+            worker_owner_token.as_deref().unwrap_or(""),
+            &input_digests,
+        );
 
         let assign_msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
@@ -4259,6 +5022,18 @@ async fn run_execute_task(
                                     );
                                     continue;
                                 }
+                                if let Some(ref tid) = worker_owner_token {
+                                    state.record_worker_uploaded_digest(tid, &meta.digest);
+                                }
+                                if let Err(err) = record_visibility_blob_anyhow(
+                                    &state,
+                                    &caller_namespace,
+                                    &meta.digest,
+                                    data.len() as u64,
+                                ) {
+                                    tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined inline metadata CAS visibility");
+                                    continue;
+                                }
                                 _pipelined_pins.extend(pins);
                                 if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
                                     let blob = encode_inline_blob(meta.digest.clone(), data);
@@ -4284,13 +5059,35 @@ async fn run_execute_task(
                             }
                         }
                     } else {
+                        let worker_tids: Vec<&str> =
+                            worker_owner_token.as_deref().into_iter().collect();
+                        if !state.verify_worker_output_provenance(
+                            &worker_tids,
+                            &caller_namespace,
+                            &meta.digest,
+                        ) {
+                            tracing::warn!(%action_key, %worker_id, digest = %meta.digest, "worker pipelined metadata failed CAS provenance check");
+                            continue;
+                        }
                         let key = CasBlobKey::new(meta.digest.clone(), false);
-                        match state.cas.pin(&key, CAS_PIN_GRACE) {
-                            Ok(pin) => _pipelined_pins.push(pin),
+                        let actual_size = match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
+                            Ok((pin, actual_size)) => {
+                                _pipelined_pins.push(pin);
+                                actual_size
+                            }
                             Err(err) => {
                                 tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "worker pipelined metadata missing from CAS");
                                 continue;
                             }
+                        };
+                        if let Err(err) = record_visibility_blob_anyhow(
+                            &state,
+                            &caller_namespace,
+                            &meta.digest,
+                            actual_size,
+                        ) {
+                            tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined metadata CAS visibility");
+                            continue;
                         }
                         if !omit_this_inline
                             && meta.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
@@ -4336,7 +5133,12 @@ async fn run_execute_task(
                         }
                     }
 
-                    state.pin_digests_for_session(&req.session_id, [meta.digest.as_str()]);
+                    state.pin_digests_for_session_in(
+                        &caller_namespace,
+                        &req.session_id,
+                        max_pin_bytes,
+                        [meta.digest.as_str()],
+                    );
 
                     let inlined_digest = (!out_inline.is_empty()).then(|| meta.digest.clone());
                     if !send_execute_event_with_blobs(
@@ -4370,7 +5172,25 @@ async fn run_execute_task(
                             })
                             .await
                             {
-                                Ok(Ok(pair)) => pair,
+                                Ok(Ok((pins, bytes))) => {
+                                    if let Err(err) = record_ingested_inline_blobs(
+                                        &state,
+                                        &caller_namespace,
+                                        worker_owner_token.as_deref(),
+                                        &bytes,
+                                    ) {
+                                        tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist inline output CAS visibility");
+                                        let _ = send_execute_event(
+                                            &tx,
+                                            execute_event::Event::UnavailableReason(format!(
+                                                "failed to persist inline output CAS visibility: {err}"
+                                            )),
+                                        )
+                                        .await;
+                                        return;
+                                    }
+                                    (pins, bytes)
+                                }
                                 Ok(Err(err)) => {
                                     tracing::warn!(%action_key, %worker_id, error = %err, "worker inline output verification failed");
                                     if attempt == 0 && !pipelined_emitted {
@@ -4419,14 +5239,47 @@ async fn run_execute_task(
                             state.config.max_cached_binary_bytes,
                             &result.outputs,
                         );
-                        match verify_and_pin_outputs_or_live(&state, &result.outputs, allow_live) {
-                            Ok(_output_pins) => {
-                                state.pin_digests_for_session(
+                        let worker_tids: Vec<&str> =
+                            worker_owner_token.as_deref().into_iter().collect();
+                        match verify_and_pin_outputs_or_live(
+                            &state,
+                            &caller_namespace,
+                            &worker_tids,
+                            &result.outputs,
+                            allow_live,
+                        ) {
+                            Ok((_output_pins, committed_outputs)) => {
+                                if let Err(err) = record_visibility_blobs_batch_anyhow(
+                                    &state,
+                                    &caller_namespace,
+                                    &committed_outputs,
+                                ) {
+                                    tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist completed job CAS visibility");
+                                    let _ = send_execute_event(
+                                        &tx,
+                                        execute_event::Event::UnavailableReason(format!(
+                                            "failed to persist job CAS visibility: {err}"
+                                        )),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let committed_set: HashSet<&str> = committed_outputs
+                                    .iter()
+                                    .map(|(d, _)| d.as_str())
+                                    .collect();
+                                state.pin_digests_for_session_in(
+                                    &caller_namespace,
                                     &req.session_id,
-                                    result.outputs.iter().map(|o| o.digest.as_str()),
+                                    max_pin_bytes,
+                                    committed_outputs.iter().map(|(d, _)| d.as_str()),
                                 );
                                 if should_write_ac
-                                    && let Err(e) = state.action_cache.put(&action_key, &result)
+                                    && let Err(e) = state.action_cache.put_in(
+                                        &caller_namespace,
+                                        &action_key,
+                                        &result,
+                                    )
                                 {
                                     tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
                                 }
@@ -4434,6 +5287,12 @@ async fn run_execute_task(
                                 let hot_cache = Arc::clone(&state.hot_cache);
                                 let outputs = result.outputs.clone();
                                 let omit_output_blobs = req.omit_output_blobs;
+                                let mut inline_skip_digests = pipelined_inlined_digests.clone();
+                                for out in &result.outputs {
+                                    if !committed_set.contains(out.digest.as_str()) {
+                                        inline_skip_digests.insert(out.digest.clone());
+                                    }
+                                }
                                 let mut skip_digests = pipelined_inlined_digests.clone();
                                 let out_inline_blobs = tokio::task::spawn_blocking(move || {
                                     collect_inline_outputs_blocking(
@@ -4441,7 +5300,7 @@ async fn run_execute_task(
                                         hot_cache,
                                         &outputs,
                                         verified_inline_map,
-                                        &pipelined_inlined_digests,
+                                        &inline_skip_digests,
                                         omit_output_blobs,
                                     )
                                 })
@@ -11015,7 +11874,9 @@ mod tests {
             PathBuf::from("/tmp/nonexistent-shadow.tmp"),
             shadow_chunk,
         );
-        match prepare_blob_stream_source(&coord.state, &cas_digest, 0).unwrap() {
+        match prepare_blob_stream_source(&coord.state, &AuthPrincipal::Legacy, &cas_digest, 0)
+            .unwrap()
+        {
             Some(BlobStreamSource::Hot(_)) | Some(BlobStreamSource::Disk { .. }) => {}
             other => panic!(
                 "committed CAS must win over live entry, got {}",
@@ -11062,19 +11923,37 @@ mod tests {
 
         // allow_live = false -> NotFound
         assert!(matches!(
-            verify_and_pin_outputs_or_live(&coord.state, std::slice::from_ref(&live_out), false),
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                LEGACY_NAMESPACE,
+                &[],
+                std::slice::from_ref(&live_out),
+                false,
+            ),
             Err(CasError::NotFound(_))
         ));
         // allow_live = true with matching size -> Ok
         assert!(
-            verify_and_pin_outputs_or_live(&coord.state, std::slice::from_ref(&live_out), true)
-                .is_ok()
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                LEGACY_NAMESPACE,
+                &[],
+                std::slice::from_ref(&live_out),
+                true,
+            )
+            .is_ok()
         );
         // allow_live = true with size mismatch -> NotFound
         let mut bad_size_out = live_out.clone();
         bad_size_out.size_bytes += 1;
         assert!(matches!(
-            verify_and_pin_outputs_or_live(&coord.state, &[bad_size_out], true),
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                LEGACY_NAMESPACE,
+                &[],
+                &[bad_size_out],
+                true,
+            ),
             Err(CasError::NotFound(_))
         ));
 
@@ -11091,8 +11970,16 @@ mod tests {
             .unwrap();
         live_only_entry.mark_committed(&coord.state.live_uploads);
         assert!(coord.state.live_uploads.get(&live_only_digest).is_none());
-        let pins = verify_and_pin_outputs_or_live(&coord.state, &[live_out], true).unwrap();
+        let (pins, committed) = verify_and_pin_outputs_or_live(
+            &coord.state,
+            LEGACY_NAMESPACE,
+            &[],
+            &[live_out],
+            true,
+        )
+        .unwrap();
         assert_eq!(pins.len(), 1);
+        assert_eq!(committed.len(), 1);
 
         // Aborted live entry (never committed to CAS) -> NotFound.
         let abort_bytes = b"aborted live output".to_vec();
@@ -11115,7 +12002,13 @@ mod tests {
             is_executable: false,
         };
         assert!(matches!(
-            verify_and_pin_outputs_or_live(&coord.state, &[abort_out], true),
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                LEGACY_NAMESPACE,
+                &[],
+                &[abort_out],
+                true,
+            ),
             Err(CasError::NotFound(_))
         ));
     }
@@ -14643,5 +15536,807 @@ mod tests {
         );
 
         drop(w_tx);
+    }
+
+    #[tokio::test]
+    async fn multitenant_cas_pop_c_ac_oracle_and_provenance() {
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.queue_wait_ms = 500;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let globex_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("globex".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "globex".to_string(),
+            })
+            .unwrap();
+        let pw_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw".to_string(),
+            })
+            .unwrap();
+        let w1_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: Some("w1-".to_string()),
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w1".to_string(),
+            })
+            .unwrap();
+        let w2_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: Some("w2-".to_string()),
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w2".to_string(),
+            })
+            .unwrap();
+
+        let interceptor_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+        let mut acme_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&acme_tok.plaintext_token),
+        ));
+        let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&acme_tok.plaintext_token),
+        ));
+        let mut globex_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&globex_tok.plaintext_token),
+        ));
+        let mut globex_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&globex_tok.plaintext_token),
+        ));
+        let mut pw_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&pw_tok.plaintext_token),
+        ));
+        let mut w1_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&w1_tok.plaintext_token),
+        ));
+        let mut w1_wrk = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&w1_tok.plaintext_token),
+        ));
+        let mut w2_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&w2_tok.plaintext_token),
+        ));
+        let mut w2_wrk = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&w2_tok.plaintext_token),
+        ));
+
+        // 1. Tenant A uploads private blob D_secret.
+        let secret_bytes = b"tenant-a-confidential-payload-data".to_vec();
+        let secret_digest = blake3::hash(&secret_bytes).to_hex().to_string();
+        let secret_chunks = encode_blob_chunks(&secret_digest, &secret_bytes).unwrap();
+        acme_cas
+            .upload_blob(tokio_stream::iter(secret_chunks.clone()))
+            .await
+            .unwrap();
+        let missing_digest = blake3::hash(b"never-uploaded-blob").to_hex().to_string();
+
+        // 2. FindMissingBlobs isolation.
+        let acme_fmb = acme_cas
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![secret_digest.clone()],
+                crates_io_hints: Vec::new(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(acme_fmb.missing_digests.is_empty());
+
+        let globex_fmb = globex_cas
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: vec![secret_digest.clone()],
+                crates_io_hints: Vec::new(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(globex_fmb.missing_digests, vec![secret_digest.clone()]);
+
+        // 3. DownloadBlob & BatchDownloadBlobs isolation.
+        let dl_err = globex_cas
+            .download_blob(DownloadBlobRequest {
+                digest: secret_digest.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dl_err.code(), Code::NotFound);
+
+        let mut bdl = globex_cas
+            .batch_download_blobs(BatchDownloadBlobsRequest {
+                digests: vec![secret_digest.clone()],
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let bev = bdl.message().await.unwrap().unwrap();
+        assert!(matches!(
+            bev.event,
+            Some(batch_download_blob_event::Event::NotFoundDigest(ref d)) if d == &secret_digest
+        ));
+
+        let pw_dl_err = pw_cas
+            .download_blob(DownloadBlobRequest {
+                digest: secret_digest.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(pw_dl_err.code(), Code::NotFound);
+
+        // 4. PutCObjectResult anti-oracle & GetCObjectResult stale/invisible eviction.
+        let c_key = blake3::hash(b"c-object-key-1").to_hex().to_string();
+        let acme_obj_result = CObjectResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            object_file: Some(OutputFile {
+                rel_path: "foo.o".to_string(),
+                digest: secret_digest.clone(),
+                size_bytes: secret_bytes.len() as u64,
+                is_executable: false,
+            }),
+        };
+        assert!(
+            acme_exec
+                .put_c_object_result(PutCObjectResultRequest {
+                    cache_key: c_key.clone(),
+                    result: Some(acme_obj_result.clone()),
+                    inline_object: None,
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+
+        let err_missing = globex_exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: c_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        rel_path: "foo.o".to_string(),
+                        digest: missing_digest.clone(),
+                        size_bytes: 123,
+                        is_executable: false,
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        let err_wrong_size = globex_exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: c_key.clone(),
+                result: Some(CObjectResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    object_file: Some(OutputFile {
+                        rel_path: "foo.o".to_string(),
+                        digest: secret_digest.clone(),
+                        size_bytes: secret_bytes.len() as u64 + 99,
+                        is_executable: false,
+                    }),
+                }),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        let err_exact_size = globex_exec
+            .put_c_object_result(PutCObjectResultRequest {
+                cache_key: c_key.clone(),
+                result: Some(acme_obj_result.clone()),
+                inline_object: None,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_missing.code(), Code::FailedPrecondition);
+        assert_eq!(err_missing.message(), "object blob missing from CAS");
+        assert_eq!(err_wrong_size.code(), err_missing.code());
+        assert_eq!(err_wrong_size.message(), err_missing.message());
+        assert_eq!(err_exact_size.code(), err_missing.code());
+        assert_eq!(err_exact_size.message(), err_missing.message());
+
+        let gco_miss = globex_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: c_key.clone(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gco_miss.hit);
+
+        // Stale/invisible C-AC row in globex's partition is evicted on GetCObjectResult.
+        coord
+            .state
+            .action_cache
+            .put_c_object_in("globex", &c_key, &acme_obj_result)
+            .unwrap();
+        let gco_stale = globex_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: c_key.clone(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!gco_stale.hit);
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_c_object_in("globex", &c_key)
+                .unwrap()
+                .is_none()
+        );
+
+        // 5. Execute missing-blob enforcement for invisible digest.
+        let mut req_missing = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "src/lib.rs".to_string(),
+                kind: InputKind::Regular as i32,
+                digest: secret_digest.clone(),
+                is_executable: false,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        req_missing.rustc_commit_hash = "commit-w2".to_string();
+        let mut ex_missing_stream = globex_exec.execute(req_missing).await.unwrap().into_inner();
+        let ev_missing = ex_missing_stream.message().await.unwrap().unwrap();
+        assert!(matches!(
+            ev_missing.event,
+            Some(execute_event::Event::MissingBlobs(MissingBlobsEvent { ref digests }))
+                if digests == &vec![secret_digest.clone()]
+        ));
+
+        // 6. Worker download scoping & output provenance attacks.
+        let mut w2_tc = sample_toolchain();
+        w2_tc.commit_hash = "commit-w2".to_string();
+        let (w2_tx, w2_rx) = mpsc::channel::<WorkerToCoordinator>(16);
+        w2_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w2-1".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![w2_tc],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score: 1.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: true,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                })),
+            })
+            .await
+            .unwrap();
+        let mut w2_in = w2_wrk
+            .worker_session(ReceiverStream::new(w2_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w2_in.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        // Idle worker cannot download Tenant A's private blob, but can download "public" blobs.
+        let w2_priv_err = w2_cas
+            .download_blob(DownloadBlobRequest {
+                digest: secret_digest.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(w2_priv_err.code(), Code::NotFound);
+
+        let pub_bytes = b"public-shared-blob".to_vec();
+        let pub_digest = blake3::hash(&pub_bytes).to_hex().to_string();
+        pw_cas
+            .upload_blob(tokio_stream::iter(
+                encode_blob_chunks(&pub_digest, &pub_bytes).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let mut w2_pub_dl = w2_cas
+            .download_blob(DownloadBlobRequest {
+                digest: pub_digest.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_pub = Vec::new();
+        while let Some(c) = w2_pub_dl.message().await.unwrap() {
+            got_pub.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_pub, pub_bytes);
+
+        let make_bin_req = |commit: &str| {
+            let mut req = sample_execute_request(Vec::new(), None);
+            req.rustc_commit_hash = commit.to_string();
+            req.link_mode = LinkMode::WorkerNativeLibc as i32;
+            req.max_worker_glibc = Some(GlibcVersion {
+                major: 2,
+                minor: 39,
+            });
+            req.normalized_args = vec![
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "/__many_rusts__/src/main.rs".to_string(),
+            ];
+            req
+        };
+        let make_garbage_chunk0 = |digest: &str, total_size: u64, byte: u8| BlobChunk {
+            digest: digest.to_string(),
+            total_size,
+            offset: 0,
+            zstd_data: zstd::bulk::compress(&[byte], 1).unwrap(),
+            raw_len: 1,
+            session_id: String::new(),
+        };
+
+        // 6a. Aborted UploadBlobLive attack must NOT grant output provenance.
+        let (abort_up_tx, abort_up_rx) = mpsc::channel::<BlobChunk>(4);
+        abort_up_tx
+            .send(make_garbage_chunk0(
+                &secret_digest,
+                secret_bytes.len() as u64,
+                0xFF,
+            ))
+            .await
+            .unwrap();
+        let mut abort_ack = w2_cas
+            .upload_blob_live(ReceiverStream::new(abort_up_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let reg_ack = abort_ack.message().await.unwrap().unwrap();
+        assert_eq!(reg_ack.stage, UploadBlobLiveStage::Registered as i32);
+        drop(abort_up_tx);
+        while matches!(abort_ack.message().await, Ok(Some(_))) {}
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut ex_abort_stream = globex_exec
+            .execute(make_bin_req("commit-w2"))
+            .await
+            .unwrap()
+            .into_inner();
+        let job_id_abort = match tokio::time::timeout(Duration::from_secs(5), w2_in.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w2_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: job_id_abort,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: secret_digest.clone(),
+                            size_bytes: secret_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 10,
+                })),
+            })
+            .await
+            .unwrap();
+        let mut saw_unavailable = false;
+        while let Some(ev) = ex_abort_stream.message().await.unwrap() {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => {}
+                Some(execute_event::Event::UnavailableReason(_)) => {
+                    saw_unavailable = true;
+                    break;
+                }
+                other => panic!("expected UnavailableReason on aborted live attack, got {other:?}"),
+            }
+        }
+        assert!(saw_unavailable);
+        assert_eq!(
+            globex_cas
+                .download_blob(DownloadBlobRequest {
+                    digest: secret_digest.clone(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+
+        // 6b. Open garbage UploadBlobLive (supports_conditional_overlapped_upload = false)
+        // must NOT exfiltrate <= 4 MiB Tenant-A blob via ExecuteEvent.inline_blobs.
+        let (open_up_tx, open_up_rx) = mpsc::channel::<BlobChunk>(4);
+        open_up_tx
+            .send(make_garbage_chunk0(
+                &secret_digest,
+                secret_bytes.len() as u64,
+                0xAA,
+            ))
+            .await
+            .unwrap();
+        let mut open_ack = w2_cas
+            .upload_blob_live(ReceiverStream::new(open_up_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let open_reg = open_ack.message().await.unwrap().unwrap();
+        assert_eq!(open_reg.stage, UploadBlobLiveStage::Registered as i32);
+
+        let exfil_req = make_bin_req("commit-w2");
+        let exfil_key = compute_action_key(&exfil_req);
+        let mut ex_exfil_stream = globex_exec.execute(exfil_req).await.unwrap().into_inner();
+        let job_id_exfil = match w2_in.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w2_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: job_id_exfil,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: secret_digest.clone(),
+                            size_bytes: secret_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 10,
+                })),
+            })
+            .await
+            .unwrap();
+        let mut saw_completed_exfil = false;
+        while let Some(ev) = ex_exfil_stream.message().await.unwrap() {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => {}
+                Some(execute_event::Event::Completed(_)) => {
+                    assert!(
+                        ev.inline_blobs.is_empty(),
+                        "open live-only output must NOT be inlined from CAS: {:?}",
+                        ev.inline_blobs
+                    );
+                    saw_completed_exfil = true;
+                    break;
+                }
+                other => panic!("unexpected event during open-live exfil test: {other:?}"),
+            }
+        }
+        assert!(saw_completed_exfil);
+        drop(open_up_tx);
+        while matches!(open_ack.message().await, Ok(Some(_))) {}
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            globex_cas
+                .download_blob(DownloadBlobRequest {
+                    digest: secret_digest.clone(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        assert!(
+            !globex_exec
+                .get_action_result(GetActionResultRequest {
+                    action_key: exfil_key,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .hit
+        );
+
+        // 6c. Concurrent W2 live-upload piggyback onto W1's legitimate live upload.
+        let mut w1_tc = sample_toolchain();
+        w1_tc.commit_hash = "commit-w1".to_string();
+        let (w1_tx, w1_rx) = mpsc::channel::<WorkerToCoordinator>(16);
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w1-1".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![w1_tc],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score: 1.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: true,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                })),
+            })
+            .await
+            .unwrap();
+        let mut w1_in = w1_wrk
+            .worker_session(ReceiverStream::new(w1_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w1_in.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let live_bytes = b"legitimate-w1-live-payload-12345".to_vec();
+        let live_digest = blake3::hash(&live_bytes).to_hex().to_string();
+        let w1_chunk0 = BlobChunk {
+            digest: live_digest.clone(),
+            total_size: live_bytes.len() as u64,
+            offset: 0,
+            zstd_data: zstd::bulk::compress(&live_bytes[..8], 1).unwrap(),
+            raw_len: 8,
+            session_id: String::new(),
+        };
+        let w1_chunk1 = BlobChunk {
+            digest: live_digest.clone(),
+            total_size: live_bytes.len() as u64,
+            offset: 8,
+            zstd_data: zstd::bulk::compress(&live_bytes[8..], 1).unwrap(),
+            raw_len: (live_bytes.len() - 8) as u32,
+            session_id: String::new(),
+        };
+        let (w1_live_tx, w1_live_rx) = mpsc::channel::<BlobChunk>(4);
+        w1_live_tx.send(w1_chunk0).await.unwrap();
+        let mut w1_live_ack = w1_cas
+            .upload_blob_live(ReceiverStream::new(w1_live_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            w1_live_ack.message().await.unwrap().unwrap().stage,
+            UploadBlobLiveStage::Registered as i32
+        );
+
+        let (w2_piggy_tx, w2_piggy_rx) = mpsc::channel::<BlobChunk>(4);
+        w2_piggy_tx
+            .send(make_garbage_chunk0(
+                &live_digest,
+                live_bytes.len() as u64,
+                0x55,
+            ))
+            .await
+            .unwrap();
+        let mut w2_piggy_ack = w2_cas
+            .upload_blob_live(ReceiverStream::new(w2_piggy_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            w2_piggy_ack.message().await.unwrap().unwrap().stage,
+            UploadBlobLiveStage::Registered as i32
+        );
+
+        let mut globex_piggy_stream = globex_exec
+            .execute(make_bin_req("commit-w2"))
+            .await
+            .unwrap()
+            .into_inner();
+        let job_id_piggy = match w2_in.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+        w2_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: job_id_piggy,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: live_digest.clone(),
+                            size_bytes: live_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 10,
+                })),
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = globex_piggy_stream.message().await.unwrap() {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                break;
+            }
+        }
+        // W2 aborts; Tenant B cannot piggyback on W1's still-open or later-committed stream.
+        drop(w2_piggy_tx);
+        while matches!(w2_piggy_ack.message().await, Ok(Some(_))) {}
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            globex_cas
+                .download_blob(DownloadBlobRequest {
+                    digest: live_digest.clone(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+
+        // Tenant A uses W1's legitimate live upload to completion.
+        let mut acme_live_stream = acme_exec
+            .execute(make_bin_req("commit-w1"))
+            .await
+            .unwrap()
+            .into_inner();
+        let job_id_w1 = match w1_in.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on W1, got {other:?}"),
+        };
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: job_id_w1,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "app".to_string(),
+                            digest: live_digest.clone(),
+                            size_bytes: live_bytes.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: None,
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 10,
+                })),
+            })
+            .await
+            .unwrap();
+        while let Some(ev) = acme_live_stream.message().await.unwrap() {
+            if matches!(ev.event, Some(execute_event::Event::Completed(_))) {
+                break;
+            }
+        }
+        w1_live_tx.send(w1_chunk1).await.unwrap();
+        drop(w1_live_tx);
+        let w1_commit_ack = w1_live_ack.message().await.unwrap().unwrap();
+        assert_eq!(w1_commit_ack.stage, UploadBlobLiveStage::Committed as i32);
+
+        let mut acme_dl = acme_cas
+            .download_blob(DownloadBlobRequest {
+                digest: live_digest.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_live = Vec::new();
+        while let Some(c) = acme_dl.message().await.unwrap() {
+            got_live.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_live, live_bytes);
+        assert_eq!(
+            globex_cas
+                .download_blob(DownloadBlobRequest {
+                    digest: live_digest.clone(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+
+        // 7. Proof-of-Possession deduplication: Tenant B uploads real bytes of D_secret, then can download it.
+        globex_cas
+            .upload_blob(tokio_stream::iter(secret_chunks))
+            .await
+            .unwrap();
+        let mut globex_dl_ok = globex_cas
+            .download_blob(DownloadBlobRequest {
+                digest: secret_digest.clone(),
+                preferred_zstd_level: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut got_secret = Vec::new();
+        while let Some(c) = globex_dl_ok.message().await.unwrap() {
+            got_secret.extend_from_slice(&decompress_chunk(&c.zstd_data, c.raw_len as usize).unwrap());
+        }
+        assert_eq!(got_secret, secret_bytes);
+
+        drop(w1_tx);
+        drop(w2_tx);
     }
 }

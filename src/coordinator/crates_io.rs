@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
+use crate::action_cache::PUBLIC_NAMESPACE;
 use crate::cas::{CasBlobKey, CasStore};
+use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::proto::CratesIoHint;
 use crate::tree_bundle::{
     MAX_TREE_BUNDLE_ENTRIES, TreeEntry, TreeEntryKind, encode_tree_bundle,
@@ -254,6 +256,23 @@ impl CratesIoFetcher {
         hints: &[CratesIoHint],
         pin_grace: Duration,
     ) -> HashSet<String> {
+        self.fetch_missing_with_visibility(cas, missing_digests, hints, pin_grace, None)
+            .await
+    }
+
+    /// Visibility-aware variant of [`Self::fetch_missing`].
+    ///
+    /// When `cas_visibility` is `Some`, pre-fetch short-circuits occur only if the digest is
+    /// already tracked in `"public"`, preventing cross-tenant physical-CAS existence oracles,
+    /// and newly verified `crates.io` bundles are durably recorded in `"public"`.
+    pub async fn fetch_missing_with_visibility(
+        self: &Arc<Self>,
+        cas: &Arc<CasStore>,
+        missing_digests: &[String],
+        hints: &[CratesIoHint],
+        pin_grace: Duration,
+        cas_visibility: Option<&Arc<CasVisibilityStore>>,
+    ) -> HashSet<String> {
         let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
         if missing_set.is_empty() || hints.is_empty() {
             return HashSet::new();
@@ -314,9 +333,11 @@ impl CratesIoFetcher {
                 continue;
             }
 
-            if cas
-                .pin(&CasBlobKey::new(&digest, false), pin_grace)
-                .is_ok()
+            let already_public = cas_visibility.is_none_or(|v| v.is_public(&digest));
+            if already_public
+                && cas
+                    .pin(&CasBlobKey::new(&digest, false), pin_grace)
+                    .is_ok()
             {
                 drop(in_flight);
                 fetched.insert(digest);
@@ -336,6 +357,7 @@ impl CratesIoFetcher {
 
             let fetcher = Arc::clone(self);
             let cas_cloned = Arc::clone(cas);
+            let vis_cloned = cas_visibility.cloned();
             tokio::spawn(async move {
                 let guard = InFlightFetchGuard {
                     fetcher: Arc::clone(&fetcher),
@@ -343,7 +365,7 @@ impl CratesIoFetcher {
                     tx: Some(tx),
                 };
                 let ok = fetcher
-                    .run_single_fetch(&cas_cloned, &hint, url, pin_grace)
+                    .run_single_fetch(&cas_cloned, &hint, url, pin_grace, vis_cloned)
                     .await;
                 guard.finish(ok);
             });
@@ -376,14 +398,19 @@ impl CratesIoFetcher {
         hint: &CratesIoHint,
         url: reqwest::Url,
         pin_grace: Duration,
+        cas_visibility: Option<Arc<CasVisibilityStore>>,
     ) -> bool {
         let Ok(_permit) = Arc::clone(&self.semaphore).acquire_owned().await else {
             return false;
         };
 
-        if cas
-            .pin(&CasBlobKey::new(&hint.bundle_digest, false), pin_grace)
-            .is_ok()
+        let already_public = cas_visibility
+            .as_ref()
+            .is_none_or(|v| v.is_public(&hint.bundle_digest));
+        if already_public
+            && cas
+                .pin(&CasBlobKey::new(&hint.bundle_digest, false), pin_grace)
+                .is_ok()
         {
             return true;
         }
@@ -470,6 +497,7 @@ impl CratesIoFetcher {
         self.record_network_alive();
 
         let cas_cloned = Arc::clone(cas);
+        let vis_cloned = cas_visibility;
         let crate_name = hint.crate_name.clone();
         let crate_version = hint.crate_version.clone();
         let expected_sha256 = hint.package_sha256.clone();
@@ -488,6 +516,21 @@ impl CratesIoFetcher {
             cas_cloned
                 .put_bytes(Some(&expected_bundle_digest), false, &bundle_bytes, pin_grace)
                 .context("failed to commit fetched TreeBundle to CAS")?;
+            if let Some(vis) = vis_cloned {
+                vis.record_blob(
+                    PUBLIC_NAMESPACE,
+                    &expected_bundle_digest,
+                    bundle_bytes.len() as u64,
+                )
+                .map_err(|err| {
+                    tracing::warn!(
+                        digest = %expected_bundle_digest,
+                        error = %err,
+                        "failed to record fetched crates.io blob in cas_visibility"
+                    );
+                    err
+                })?;
+            }
             Ok::<(), anyhow::Error>(())
         })
         .await;
@@ -1266,5 +1309,112 @@ mod tests {
         assert!(!fetcher.is_circuit_open());
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_missing_with_visibility_never_short_circuits_private_cas_blob() {
+        let (tarball_gz, sha256, digest, bundle_bytes) =
+            build_sample_crate_tarball("priv-oracle", "0.1.0");
+
+        let cas_dir = TempDir::new().unwrap();
+        let cas = CasStore::open(cas_dir.path().to_path_buf(), CasKeyMode::DigestOnly, 64 * 1024 * 1024)
+            .unwrap();
+        let vis_dir = TempDir::new().unwrap();
+        let vis = CasVisibilityStore::open(&vis_dir.path().join("cas-visibility.db")).unwrap();
+
+        let grace = Duration::from_secs(60);
+        cas.put_bytes(Some(&digest), false, &bundle_bytes, grace)
+            .unwrap();
+        vis.record_blob("tenant-a", &digest, bundle_bytes.len() as u64)
+            .unwrap();
+
+        // Mock server returning 404 for forged/unfetchable hint.
+        let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = fail_listener.local_addr().unwrap();
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits_srv = Arc::clone(&fail_hits);
+        let fail_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = fail_listener.accept().await {
+                fail_hits_srv.fetch_add(1, Ordering::SeqCst);
+                read_http_headers(&mut sock).await;
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let fail_fetcher =
+            Arc::new(CratesIoFetcher::new(&format!("http://{fail_addr}"), 1024 * 1024).unwrap());
+        let hint = make_hint(digest.clone(), "priv-oracle", "0.1.0", sha256.clone());
+
+        // Must NOT short-circuit on physical CAS when blob is not in "public".
+        let fetched = fail_fetcher
+            .fetch_missing_with_visibility(
+                &cas,
+                std::slice::from_ref(&digest),
+                std::slice::from_ref(&hint),
+                grace,
+                Some(&vis),
+            )
+            .await;
+        assert!(fetched.is_empty());
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 1);
+        assert!(!vis.is_public(&digest));
+        assert!(!vis.is_visible("tenant-b", &digest));
+
+        fail_task.abort();
+
+        // When the upstream actually serves the verified tarball, it IS recorded in "public",
+        // and subsequent calls short-circuit without hitting HTTP.
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let ok_hits_srv = Arc::clone(&ok_hits);
+        let ok_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = ok_listener.accept().await {
+                ok_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body = tarball_gz.clone();
+                tokio::spawn(async move {
+                    read_http_headers(&mut sock).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let ok_fetcher =
+            Arc::new(CratesIoFetcher::new(&format!("http://{ok_addr}"), 1024 * 1024).unwrap());
+        let fetched2 = ok_fetcher
+            .fetch_missing_with_visibility(
+                &cas,
+                std::slice::from_ref(&digest),
+                std::slice::from_ref(&hint),
+                grace,
+                Some(&vis),
+            )
+            .await;
+        assert!(fetched2.contains(&digest));
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+        assert!(vis.is_public(&digest));
+        assert!(vis.is_visible("tenant-b", &digest));
+
+        let fetched3 = ok_fetcher
+            .fetch_missing_with_visibility(
+                &cas,
+                std::slice::from_ref(&digest),
+                &[hint],
+                grace,
+                Some(&vis),
+            )
+            .await;
+        assert!(fetched3.contains(&digest));
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
+
+        ok_task.abort();
     }
 }

@@ -9,11 +9,12 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::action_cache::ActionCache;
+use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{request_has_tree_bundles, request_needs_glibc, request_requires_host_abi};
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
 use crate::config::{Config, CoordinatorConfig, normalize_tenant_pool, validate_pool_name};
 use crate::coordinator::auth::{AuthPrincipal, TokenStore};
+use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
 use crate::direct_fetch::{
     DIRECT_FETCH_TOKEN_TTL_SECS, DirectFetchSecret, current_unix_secs, generate_session_secret,
@@ -32,6 +33,8 @@ const MAX_PIPELINED_EVENTS_PER_JOB: u8 = 8;
 pub(crate) const CAS_PIN_GRACE: Duration = Duration::from_secs(60);
 const MAX_SESSION_ID_LEN: usize = 128;
 pub const LIVE_UPLOAD_RING_MAX_BYTES: usize = 8 * 1024 * 1024;
+const WORKER_UPLOAD_PROVENANCE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN: usize = 65_536;
 
 #[derive(Debug, Clone)]
 pub enum LiveUploadTerminal {
@@ -63,6 +66,8 @@ struct LiveUploadInner {
     ring_start_offset: u64,
     written_bytes: u64,
     terminal: Option<LiveUploadTerminal>,
+    authorized_namespaces: HashSet<String>,
+    committing: bool,
 }
 
 pub struct LiveUploadEntry {
@@ -70,6 +75,7 @@ pub struct LiveUploadEntry {
     pub digest: String,
     pub total_size: u64,
     pub tmp_path: PathBuf,
+    pub uploader_token_id: Option<String>,
     inner: Mutex<LiveUploadInner>,
     notify: Notify,
 }
@@ -80,13 +86,16 @@ impl std::fmt::Debug for LiveUploadEntry {
         ds.field("upload_id", &self.upload_id)
             .field("digest", &self.digest)
             .field("total_size", &self.total_size)
-            .field("tmp_path", &self.tmp_path);
+            .field("tmp_path", &self.tmp_path)
+            .field("uploader_token_id", &self.uploader_token_id);
         if let Ok(inner) = self.inner.lock() {
             ds.field("ring_chunks", &inner.ring.len())
                 .field("ring_bytes", &inner.ring_bytes)
                 .field("ring_start_offset", &inner.ring_start_offset)
                 .field("written_bytes", &inner.written_bytes)
-                .field("terminal", &inner.terminal);
+                .field("terminal", &inner.terminal)
+                .field("authorized_namespaces_count", &inner.authorized_namespaces.len())
+                .field("committing", &inner.committing);
         }
         ds.finish()
     }
@@ -103,6 +112,14 @@ impl LiveUploadEntry {
 
     pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.notify.notified()
+    }
+
+    /// Marks this entry as committing (blocking further namespace authorizations) and
+    /// returns the snapshot of namespaces authorized to observe its committed blob.
+    pub fn begin_commit_namespaces(&self) -> Vec<String> {
+        let mut guard = self.inner.lock().expect("live_upload inner lock");
+        guard.committing = true;
+        guard.authorized_namespaces.iter().cloned().collect()
     }
 
     pub fn push_chunk(&self, mut chunk: BlobChunk, new_written_bytes: u64) {
@@ -131,15 +148,7 @@ impl LiveUploadEntry {
             let mut guard = self.inner.lock().expect("live_upload inner lock");
             guard.terminal = Some(LiveUploadTerminal::Committed);
         }
-        {
-            let mut active = registry.active.lock().expect("live_uploads lock");
-            if active
-                .get(&self.digest)
-                .is_some_and(|e| e.upload_id == self.upload_id)
-            {
-                active.remove(&self.digest);
-            }
-        }
+        registry.remove_entry(&self.digest, self.upload_id);
         self.notify.notify_waiters();
     }
 
@@ -150,15 +159,7 @@ impl LiveUploadEntry {
                 guard.terminal = Some(LiveUploadTerminal::Aborted(reason));
             }
         }
-        {
-            let mut active = registry.active.lock().expect("live_uploads lock");
-            if active
-                .get(&self.digest)
-                .is_some_and(|e| e.upload_id == self.upload_id)
-            {
-                active.remove(&self.digest);
-            }
-        }
+        registry.remove_entry(&self.digest, self.upload_id);
         self.notify.notify_waiters();
     }
 
@@ -217,12 +218,16 @@ impl LiveUploadEntry {
 #[derive(Default)]
 pub struct LiveUploadRegistry {
     next_id: AtomicU64,
-    active: Mutex<HashMap<String, Arc<LiveUploadEntry>>>,
+    active: Mutex<HashMap<String, Vec<Arc<LiveUploadEntry>>>>,
 }
 
 impl std::fmt::Debug for LiveUploadRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let active_count = self.active.lock().map(|m| m.len()).unwrap_or(0);
+        let active_count = self
+            .active
+            .lock()
+            .map(|m| m.values().map(Vec::len).sum::<usize>())
+            .unwrap_or(0);
         f.debug_struct("LiveUploadRegistry")
             .field("next_id", &self.next_id.load(Ordering::Relaxed))
             .field("active_count", &active_count)
@@ -231,35 +236,72 @@ impl std::fmt::Debug for LiveUploadRegistry {
 }
 
 impl LiveUploadRegistry {
+    fn remove_entry(&self, digest: &str, upload_id: u64) {
+        let mut active = self.active.lock().expect("live_uploads lock");
+        if let Some(entries) = active.get_mut(digest) {
+            entries.retain(|e| e.upload_id != upload_id);
+            if entries.is_empty() {
+                active.remove(digest);
+            }
+        }
+    }
+
     pub fn register(
         &self,
         digest: String,
         total_size: u64,
         tmp_path: PathBuf,
+        chunk0: BlobChunk,
+    ) -> Arc<LiveUploadEntry> {
+        self.register_for_worker(
+            digest,
+            total_size,
+            tmp_path,
+            chunk0,
+            None,
+            Some(LEGACY_NAMESPACE.to_string()),
+        )
+    }
+
+    /// Registers an isolated live-upload stream owned by `worker_token_id` with optional
+    /// `initial_namespace` visibility.
+    pub fn register_for_worker(
+        &self,
+        digest: String,
+        total_size: u64,
+        tmp_path: PathBuf,
         mut chunk0: BlobChunk,
+        worker_token_id: Option<String>,
+        initial_namespace: Option<String>,
     ) -> Arc<LiveUploadEntry> {
         let upload_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         chunk0.session_id.clear();
         let chunk0_zstd_len = chunk0.zstd_data.len();
         let chunk0_raw_len = chunk0.raw_len as u64;
+        let authorized_namespaces = initial_namespace.into_iter().collect();
         let entry = Arc::new(LiveUploadEntry {
             upload_id,
             digest: digest.clone(),
             total_size,
             tmp_path,
+            uploader_token_id: worker_token_id,
             inner: Mutex::new(LiveUploadInner {
                 ring: VecDeque::from([chunk0]),
                 ring_bytes: chunk0_zstd_len,
                 ring_start_offset: 0,
                 written_bytes: chunk0_raw_len,
                 terminal: None,
+                authorized_namespaces,
+                committing: false,
             }),
             notify: Notify::new(),
         });
         self.active
             .lock()
             .expect("live_uploads lock")
-            .insert(digest, Arc::clone(&entry));
+            .entry(digest)
+            .or_default()
+            .push(Arc::clone(&entry));
         entry
     }
 
@@ -268,7 +310,7 @@ impl LiveUploadRegistry {
             .lock()
             .expect("live_uploads lock")
             .get(digest)
-            .cloned()
+            .and_then(|entries| entries.last().cloned())
     }
 
     pub fn verify_active(&self, digest: &str, expected_size: u64) -> bool {
@@ -277,6 +319,65 @@ impl LiveUploadRegistry {
                 && !matches!(e.terminal_state(), Some(LiveUploadTerminal::Aborted(_)))
         })
     }
+
+    /// Verifies that an active, non-committing live upload owned by one of `worker_token_ids`
+    /// matches `(digest, expected_size)` and authorizes `namespace` on that entry alone.
+    pub fn verify_and_authorize_for_worker(
+        &self,
+        digest: &str,
+        expected_size: u64,
+        worker_token_ids: &[&str],
+        namespace: &str,
+        multi_tenant: bool,
+    ) -> bool {
+        let active = self.active.lock().expect("live_uploads lock");
+        let Some(entries) = active.get(digest) else {
+            return false;
+        };
+        for entry in entries.iter().rev() {
+            if entry.total_size != expected_size {
+                continue;
+            }
+            let owner_ok = !multi_tenant
+                || entry
+                    .uploader_token_id
+                    .as_deref()
+                    .is_some_and(|tid| worker_token_ids.contains(&tid));
+            if !owner_ok {
+                continue;
+            }
+            let mut inner = entry.inner.lock().expect("live_upload inner lock");
+            if !inner.committing && inner.terminal.is_none() {
+                inner.authorized_namespaces.insert(namespace.to_string());
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns an active live upload for `digest` authorized for `namespace`.
+    pub fn get_for_namespace(&self, digest: &str, namespace: &str) -> Option<Arc<LiveUploadEntry>> {
+        if namespace.is_empty() {
+            return None;
+        }
+        let active = self.active.lock().expect("live_uploads lock");
+        let entries = active.get(digest)?;
+        for entry in entries.iter().rev() {
+            let inner = entry.inner.lock().expect("live_upload inner lock");
+            if inner.terminal.is_none() && inner.authorized_namespaces.contains(namespace) {
+                return Some(Arc::clone(entry));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLeaseError {
+    EmptySessionId,
+    TooLongSessionId,
+    InvalidControlChars,
+    TenantSessionLimitExceeded,
 }
 
 #[derive(Debug)]
@@ -294,9 +395,11 @@ struct PinnedSessionBlob {
 
 #[derive(Debug, Default)]
 struct SessionLeaseInner {
-    sessions: HashMap<String, ActiveSessionLease>,
+    sessions: HashMap<(String, String), ActiveSessionLease>,
     pinned_blobs: HashMap<String, PinnedSessionBlob>,
     total_pinned_bytes: u64,
+    ns_pinned_blobs: HashMap<String, HashMap<String, (u64, usize)>>,
+    ns_pinned_bytes: HashMap<String, u64>,
     last_cap_warn: Option<Instant>,
 }
 
@@ -322,6 +425,7 @@ pub struct AssignedJob {
     pub job_id: String,
     pub worker_id: String,
     pub session_id: u64,
+    pub owner_token_id: Option<String>,
     pub speed_score: f64,
     pub supports_conditional_overlapped_upload: bool,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
@@ -333,6 +437,8 @@ pub struct AssignedJob {
 pub struct AssignedBitcodeCguTask {
     pub task_id: String,
     pub worker_id: String,
+    pub session_id: u64,
+    pub owner_token_id: Option<String>,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub done_rx: oneshot::Receiver<BitcodeCguDone>,
 }
@@ -343,6 +449,7 @@ pub struct AssignedShard {
     pub job_id: String,
     pub worker_id: String,
     pub session_id: u64,
+    pub owner_token_id: Option<String>,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
 }
@@ -568,6 +675,52 @@ struct RegistryInner {
     next_waiter_seq: u64,
 }
 
+#[derive(Debug, Default)]
+struct TokenUploadedDigests {
+    entries: HashMap<String, Instant>,
+    order: VecDeque<(Instant, String)>,
+}
+
+#[derive(Debug, Default)]
+struct WorkerCasAuthInner {
+    active_digests: HashMap<String, HashMap<String, usize>>,
+    uploaded_digests: HashMap<String, TokenUploadedDigests>,
+}
+
+/// RAII lease authorizing a worker token to download a set of job CAS digests until dropped.
+#[derive(Debug)]
+pub struct WorkerDigestLease {
+    state: Arc<CoordinatorState>,
+    worker_token_id: String,
+    digests: Vec<String>,
+}
+
+impl Drop for WorkerDigestLease {
+    fn drop(&mut self) {
+        if self.digests.is_empty() || self.worker_token_id.is_empty() {
+            return;
+        }
+        let mut cas_auth = self
+            .state
+            .worker_cas_auth
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = cas_auth.active_digests.get_mut(&self.worker_token_id) {
+            for digest in &self.digests {
+                if let Some(count) = map.get_mut(digest) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        map.remove(digest);
+                    }
+                }
+            }
+            if map.is_empty() {
+                cas_auth.active_digests.remove(&self.worker_token_id);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CoordinatorState {
     pub cas: Arc<CasStore>,
@@ -575,9 +728,11 @@ pub struct CoordinatorState {
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
     pub auth_store: Option<Arc<TokenStore>>,
+    pub cas_visibility: Option<Arc<CasVisibilityStore>>,
     pub crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
     pub live_uploads: Arc<LiveUploadRegistry>,
     inner: Mutex<RegistryInner>,
+    worker_cas_auth: Mutex<WorkerCasAuthInner>,
     session_leases: Mutex<SessionLeaseInner>,
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
@@ -609,7 +764,7 @@ impl CoordinatorState {
         config: CoordinatorConfig,
     ) -> Arc<Self> {
         let crates_io_fetcher = build_crates_io_fetcher(&config);
-        Self::with_crates_io_fetcher_and_auth_store(cas, action_cache, config, crates_io_fetcher, None)
+        Self::with_auth_and_visibility(cas, action_cache, config, crates_io_fetcher, None, None)
     }
 
     pub fn with_crates_io_fetcher(
@@ -618,7 +773,7 @@ impl CoordinatorState {
         config: CoordinatorConfig,
         crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
     ) -> Arc<Self> {
-        Self::with_crates_io_fetcher_and_auth_store(cas, action_cache, config, crates_io_fetcher, None)
+        Self::with_auth_and_visibility(cas, action_cache, config, crates_io_fetcher, None, None)
     }
 
     pub fn with_auth_store(
@@ -628,32 +783,56 @@ impl CoordinatorState {
         auth_store: Option<Arc<TokenStore>>,
     ) -> Arc<Self> {
         let crates_io_fetcher = build_crates_io_fetcher(&config);
-        Self::with_crates_io_fetcher_and_auth_store(
+        Self::with_auth_and_visibility(
             cas,
             action_cache,
             config,
             crates_io_fetcher,
             auth_store,
+            None,
         )
     }
 
-    fn with_crates_io_fetcher_and_auth_store(
+    pub fn with_auth_and_visibility(
         cas: Arc<CasStore>,
         action_cache: Arc<ActionCache>,
         config: CoordinatorConfig,
         crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
         auth_store: Option<Arc<TokenStore>>,
+        cas_visibility: Option<Arc<CasVisibilityStore>>,
     ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
+        if let Some(vis) = &cas_visibility {
+            let vis_p = Arc::clone(vis);
+            cas.set_protected_policy(
+                Arc::new(move |d| vis_p.is_public(d)),
+                config.cas_public_reserved_bytes.min(config.cas_max_bytes),
+            );
+            let vis_e = Arc::clone(vis);
+            let hot_e = Arc::clone(&hot_cache);
+            cas.set_eviction_hook(Arc::new(move |digests| {
+                if let Err(err) = vis_e.remove_evicted_digests(digests) {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to prune evicted digests from cas_visibility"
+                    );
+                }
+                for d in digests {
+                    hot_e.remove(d);
+                }
+            }));
+        }
         Arc::new(Self {
             cas,
             hot_cache,
             action_cache,
             config,
             auth_store,
+            cas_visibility,
             crates_io_fetcher,
             live_uploads: Arc::new(LiveUploadRegistry::default()),
             inner: Mutex::new(RegistryInner::default()),
+            worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
@@ -685,11 +864,21 @@ impl CoordinatorState {
             config.coordinator.action_cache_max_entries,
             config.coordinator.action_cache_max_bytes,
         )?);
-        Ok(Self::with_auth_store(
+        let cas_visibility = if config.coordinator.multi_tenant {
+            let vis = CasVisibilityStore::open(&config.coordinator_cas_visibility_path())?;
+            vis.reconcile_with_cas(&cas.all_digests())?;
+            Some(vis)
+        } else {
+            None
+        };
+        let crates_io_fetcher = build_crates_io_fetcher(&config.coordinator);
+        Ok(Self::with_auth_and_visibility(
             cas,
             action_cache,
             config.coordinator.clone(),
+            crates_io_fetcher,
             auth_store,
+            cas_visibility,
         ))
     }
 
@@ -919,6 +1108,154 @@ impl CoordinatorState {
         }
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker session replaced");
         Ok(returned_secret)
+    }
+
+    /// Grants `worker_token_id` temporary CAS download authorization for `digests` until dropped.
+    pub fn authorize_worker_digests(
+        self: &Arc<Self>,
+        worker_token_id: &str,
+        digests: &[String],
+    ) -> WorkerDigestLease {
+        if worker_token_id.is_empty() || digests.is_empty() {
+            return WorkerDigestLease {
+                state: Arc::clone(self),
+                worker_token_id: String::new(),
+                digests: Vec::new(),
+            };
+        }
+        let mut seen = HashSet::with_capacity(digests.len());
+        let mut unique = Vec::with_capacity(digests.len());
+        for d in digests {
+            if !d.is_empty() && seen.insert(d.as_str()) {
+                unique.push(d.clone());
+            }
+        }
+        if unique.is_empty() {
+            return WorkerDigestLease {
+                state: Arc::clone(self),
+                worker_token_id: String::new(),
+                digests: Vec::new(),
+            };
+        }
+        {
+            let mut cas_auth = self
+                .worker_cas_auth
+                .lock()
+                .expect("worker_cas_auth mutex poisoned");
+            let map = cas_auth
+                .active_digests
+                .entry(worker_token_id.to_string())
+                .or_default();
+            for d in &unique {
+                *map.entry(d.clone()).or_insert(0) += 1;
+            }
+        }
+        WorkerDigestLease {
+            state: Arc::clone(self),
+            worker_token_id: worker_token_id.to_string(),
+            digests: unique,
+        }
+    }
+
+    /// Returns `true` iff `worker_token_id` holds an active job lease for `digest`, OR `digest`
+    /// is tracked in `"public"`.
+    pub fn can_worker_download_digest(&self, worker_token_id: &str, digest: &str) -> bool {
+        if !worker_token_id.is_empty() && !digest.is_empty() {
+            let cas_auth = self
+                .worker_cas_auth
+                .lock()
+                .expect("worker_cas_auth mutex poisoned");
+            if cas_auth
+                .active_digests
+                .get(worker_token_id)
+                .is_some_and(|map| map.get(digest).copied().unwrap_or(0) > 0)
+            {
+                return true;
+            }
+        }
+        self.cas_visibility
+            .as_ref()
+            .is_some_and(|vis| vis.is_public(digest))
+    }
+
+    /// Records that `worker_token_id` uploaded verified bytes for `digest` (post-BLAKE3 PoP).
+    pub fn record_worker_uploaded_digest(&self, worker_token_id: &str, digest: &str) {
+        if worker_token_id.is_empty() || digest.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut cas_auth = self
+            .worker_cas_auth
+            .lock()
+            .expect("worker_cas_auth mutex poisoned");
+        let tracker = cas_auth
+            .uploaded_digests
+            .entry(worker_token_id.to_string())
+            .or_default();
+        if tracker.entries.get(digest) != Some(&now) {
+            let digest_owned = digest.to_string();
+            tracker.entries.insert(digest_owned.clone(), now);
+            tracker.order.push_back((now, digest_owned));
+        }
+        while let Some((ts, _)) = tracker.order.front() {
+            let expired = now.saturating_duration_since(*ts) >= WORKER_UPLOAD_PROVENANCE_TTL;
+            let over_cap = tracker.entries.len() > MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN;
+            if !expired && !over_cap {
+                break;
+            }
+            let (ts, d) = tracker.order.pop_front().expect("checked front");
+            if tracker.entries.get(&d) == Some(&ts) {
+                tracker.entries.remove(&d);
+            }
+        }
+        if tracker.order.len() > MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN * 2 {
+            tracker
+                .order
+                .retain(|(ts, d)| tracker.entries.get(d) == Some(ts));
+        }
+    }
+
+    /// Returns `true` in non-multi-tenant mode, OR when `digest` is already visible to
+    /// `caller_namespace`, OR when any token in `worker_token_ids` uploaded `digest` via PoP
+    /// within the provenance TTL.
+    pub fn verify_worker_output_provenance(
+        &self,
+        worker_token_ids: &[&str],
+        caller_namespace: &str,
+        digest: &str,
+    ) -> bool {
+        if !self.is_multi_tenant() {
+            return true;
+        }
+        if self
+            .cas_visibility
+            .as_ref()
+            .is_some_and(|vis| vis.is_visible(caller_namespace, digest))
+        {
+            return true;
+        }
+        if worker_token_ids.is_empty() || digest.is_empty() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut cas_auth = self
+            .worker_cas_auth
+            .lock()
+            .expect("worker_cas_auth mutex poisoned");
+        for &tid in worker_token_ids {
+            if tid.is_empty() {
+                continue;
+            }
+            if let Some(tracker) = cas_auth.uploaded_digests.get_mut(tid)
+                && let Some(&uploaded_at) = tracker.entries.get(digest)
+            {
+                if now.saturating_duration_since(uploaded_at) < WORKER_UPLOAD_PROVENANCE_TTL {
+                    return true;
+                }
+                tracker.entries.remove(digest);
+            }
+        }
+        false
     }
 
     pub fn mint_direct_blob_hints(
@@ -1208,6 +1545,7 @@ impl CoordinatorState {
             let worker_id = worker.worker_id.clone();
             let speed_score = effective_worker_speed(worker.last_speed_score);
             let session_id = worker.session_id;
+            let owner_token_id = worker.owner_token_id.clone();
             let supports_conditional_overlapped_upload =
                 worker.supports_conditional_overlapped_upload;
             let worker_tx = worker.tx.clone();
@@ -1225,6 +1563,7 @@ impl CoordinatorState {
                 job_id,
                 worker_id,
                 session_id,
+                owner_token_id,
                 speed_score,
                 supports_conditional_overlapped_upload,
                 worker_tx,
@@ -1391,6 +1730,7 @@ impl CoordinatorState {
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
+            let owner_token_id = worker.owner_token_id.clone();
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
                 job_id.clone(),
@@ -1406,6 +1746,7 @@ impl CoordinatorState {
                 job_id,
                 worker_id,
                 session_id,
+                owner_token_id,
                 worker_tx,
                 event_rx,
             });
@@ -1489,6 +1830,7 @@ impl CoordinatorState {
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
+            let owner_token_id = worker.owner_token_id.clone();
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
                 job_id.clone(),
@@ -1504,6 +1846,7 @@ impl CoordinatorState {
                 job_id,
                 worker_id,
                 session_id,
+                owner_token_id,
                 worker_tx,
                 event_rx,
             });
@@ -1606,6 +1949,7 @@ impl CoordinatorState {
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
         let session_id = worker.session_id;
+        let owner_token_id = worker.owner_token_id.clone();
         let supports_conditional_overlapped_upload =
             worker.supports_conditional_overlapped_upload;
         let worker_tx = worker.tx.clone();
@@ -1622,6 +1966,7 @@ impl CoordinatorState {
             job_id,
             worker_id,
             session_id,
+            owner_token_id,
             speed_score,
             supports_conditional_overlapped_upload,
             worker_tx,
@@ -1705,6 +2050,7 @@ impl CoordinatorState {
         worker.active_bitcode_tasks.insert(task_id.clone());
         let worker_id = worker.worker_id.clone();
         let session_id = worker.session_id;
+        let owner_token_id = worker.owner_token_id.clone();
         let worker_tx = worker.tx.clone();
         inner.bitcode_tasks.insert(
             task_id.clone(),
@@ -1719,6 +2065,8 @@ impl CoordinatorState {
         Some(AssignedBitcodeCguTask {
             task_id,
             worker_id,
+            session_id,
+            owner_token_id,
             worker_tx,
             done_rx,
         })
@@ -2191,13 +2539,25 @@ impl CoordinatorState {
                     None => u32::try_from(matching_raw_slots).unwrap_or(u32::MAX),
                 };
 
+                let ns = match principal {
+                    AuthPrincipal::Tenant { tenant_id, .. } => tenant_id.as_str(),
+                    AuthPrincipal::Prewarmer { .. } => PUBLIC_NAMESPACE,
+                    _ => "",
+                };
+                let (cas_blob_count, cas_total_bytes) = self
+                    .cas_visibility
+                    .as_ref()
+                    .map(|v| v.namespace_stats(ns))
+                    .unwrap_or((0, 0));
+                let action_cache_entries = self.action_cache.entry_count_in(ns).unwrap_or(0);
+
                 Ok(ClusterStatus {
                     workers,
                     cluster_cores,
                     total_active_jobs: 0,
-                    cas_blob_count: 0,
-                    cas_total_bytes: 0,
-                    action_cache_entries: 0,
+                    cas_blob_count,
+                    cas_total_bytes,
+                    action_cache_entries,
                     action_cache_hits: 0,
                     action_cache_misses: 0,
                     supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
@@ -2207,41 +2567,114 @@ impl CoordinatorState {
     }
 
     pub fn renew_session_lease(&self, session_id: &str, now: Instant) -> Result<u64, &'static str> {
-        if session_id.is_empty()
-            || session_id.len() > MAX_SESSION_ID_LEN
-            || session_id.chars().any(|c| c.is_ascii_control())
-        {
-            return Err("invalid session_id");
+        self.renew_session_lease_in(LEGACY_NAMESPACE, session_id, now)
+            .map_err(|err| match err {
+                SessionLeaseError::EmptySessionId
+                | SessionLeaseError::TooLongSessionId
+                | SessionLeaseError::InvalidControlChars => "invalid session_id",
+                SessionLeaseError::TenantSessionLimitExceeded => {
+                    "tenant session lease limit exceeded"
+                }
+            })
+    }
+
+    pub fn renew_session_lease_in(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        now: Instant,
+    ) -> Result<u64, SessionLeaseError> {
+        if session_id.is_empty() {
+            return Err(SessionLeaseError::EmptySessionId);
+        }
+        if session_id.len() > MAX_SESSION_ID_LEN {
+            return Err(SessionLeaseError::TooLongSessionId);
+        }
+        if session_id.chars().any(|c| c.is_ascii_control()) {
+            return Err(SessionLeaseError::InvalidControlChars);
         }
         let ttl_secs = self.config.session_lease_ttl_secs.max(1);
         let expires_at = now + Duration::from_secs(ttl_secs);
-        let mut leases = self
-            .session_leases
-            .lock()
-            .expect("session leases mutex poisoned");
-        match leases.sessions.entry(session_id.to_string()) {
-            Entry::Occupied(mut occ) => {
-                occ.get_mut().expires_at = expires_at;
+        let mut freed_guards: Vec<PinnedSessionBlob> = Vec::new();
+        let result = {
+            let mut leases = self
+                .session_leases
+                .lock()
+                .expect("session leases mutex poisoned");
+            let expired_keys: Vec<(String, String)> = leases
+                .sessions
+                .iter()
+                .filter(|((ns, _), lease)| ns == namespace && lease.expires_at <= now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in expired_keys {
+                if let Some(removed) = leases.sessions.remove(&key) {
+                    release_session_digests_locked(
+                        &mut leases,
+                        &key.0,
+                        removed.digests,
+                        &mut freed_guards,
+                    );
+                }
             }
-            Entry::Vacant(vac) => {
-                vac.insert(ActiveSessionLease {
-                    expires_at,
-                    digests: HashSet::new(),
-                });
+
+            let key = (namespace.to_string(), session_id.to_string());
+            if let Some(existing) = leases.sessions.get_mut(&key) {
+                existing.expires_at = expires_at;
+                Ok(ttl_secs)
+            } else {
+                let limit_exceeded = if self.is_multi_tenant() {
+                    let active_for_ns = leases
+                        .sessions
+                        .keys()
+                        .filter(|(ns, _)| ns == namespace)
+                        .count();
+                    active_for_ns >= self.config.max_sessions_per_tenant
+                } else {
+                    false
+                };
+                if limit_exceeded {
+                    Err(SessionLeaseError::TenantSessionLimitExceeded)
+                } else {
+                    leases.sessions.insert(
+                        key,
+                        ActiveSessionLease {
+                            expires_at,
+                            digests: HashSet::new(),
+                        },
+                    );
+                    Ok(ttl_secs)
+                }
             }
+        };
+        let had_freed = !freed_guards.is_empty();
+        // Drop PinGuards outside the session_leases mutex before triggering CAS eviction.
+        drop(freed_guards);
+        if had_freed {
+            self.cas.evict_if_needed();
         }
-        Ok(ttl_secs)
+        result
     }
 
     pub fn release_session_lease(&self, session_id: &str) -> bool {
+        self.release_session_lease_in(LEGACY_NAMESPACE, session_id)
+    }
+
+    pub fn release_session_lease_in(&self, namespace: &str, session_id: &str) -> bool {
         let mut freed_guards: Vec<PinnedSessionBlob> = Vec::new();
         let existed = {
             let mut leases = self
                 .session_leases
                 .lock()
                 .expect("session leases mutex poisoned");
-            if let Some(removed) = leases.sessions.remove(session_id) {
-                release_session_digests_locked(&mut leases, removed.digests, &mut freed_guards);
+            let key = (namespace.to_string(), session_id.to_string());
+            if let Some(removed) = leases.sessions.remove(&key) {
+                release_session_digests_locked(
+                    &mut leases,
+                    namespace,
+                    removed.digests,
+                    &mut freed_guards,
+                );
                 true
             } else {
                 false
@@ -2263,17 +2696,18 @@ impl CoordinatorState {
                 .session_leases
                 .lock()
                 .expect("session leases mutex poisoned");
-            let expired_ids: Vec<String> = leases
+            let expired_keys: Vec<(String, String)> = leases
                 .sessions
                 .iter()
                 .filter(|(_, lease)| lease.expires_at <= now)
-                .map(|(id, _)| id.clone())
+                .map(|(k, _)| k.clone())
                 .collect();
-            let count = expired_ids.len();
-            for id in expired_ids {
-                if let Some(removed) = leases.sessions.remove(&id) {
+            let count = expired_keys.len();
+            for key in expired_keys {
+                if let Some(removed) = leases.sessions.remove(&key) {
                     release_session_digests_locked(
                         &mut leases,
+                        &key.0,
                         removed.digests,
                         &mut freed_guards,
                     );
@@ -2293,7 +2727,19 @@ impl CoordinatorState {
     where
         I: IntoIterator<Item = &'a str>,
     {
-        if session_id.is_empty() {
+        self.pin_digests_for_session_in(LEGACY_NAMESPACE, session_id, None, digests);
+    }
+
+    pub fn pin_digests_for_session_in<'a, I>(
+        &self,
+        namespace: &str,
+        session_id: &str,
+        max_ns_pin_bytes: Option<u64>,
+        digests: I,
+    ) where
+        I: IntoIterator<Item = &'a str>,
+    {
+        if namespace.is_empty() || session_id.is_empty() {
             return;
         }
         let cas_max_bytes = self.cas.max_bytes();
@@ -2314,6 +2760,7 @@ impl CoordinatorState {
             return;
         }
 
+        let key = (namespace.to_string(), session_id.to_string());
         let now = Instant::now();
         let need_pin = {
             let mut leases = self
@@ -2321,7 +2768,7 @@ impl CoordinatorState {
                 .lock()
                 .expect("session leases mutex poisoned");
             let leases = &mut *leases;
-            let Some(lease) = leases.sessions.get_mut(session_id) else {
+            let Some(lease) = leases.sessions.get(&key) else {
                 return;
             };
             if lease.expires_at <= now {
@@ -2329,12 +2776,39 @@ impl CoordinatorState {
             }
             let mut need_pin = Vec::new();
             for d in unique_digests {
-                if lease.digests.contains(&d) {
+                if leases
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|l| l.digests.contains(&d))
+                {
                     continue;
                 }
-                if let Some(existing) = leases.pinned_blobs.get_mut(&d) {
-                    existing.ref_count += 1;
-                    lease.digests.insert(d);
+                if let Some(existing_size) = leases.pinned_blobs.get(&d).map(|b| b.size_bytes) {
+                    if ns_allows_pin_locked(leases, namespace, &d, existing_size, max_ns_pin_bytes)
+                    {
+                        leases
+                            .pinned_blobs
+                            .get_mut(&d)
+                            .expect("checked above")
+                            .ref_count += 1;
+                        record_ns_pin_locked(leases, namespace, &d, existing_size);
+                        leases
+                            .sessions
+                            .get_mut(&key)
+                            .expect("checked above")
+                            .digests
+                            .insert(d);
+                    } else {
+                        maybe_warn_session_pin_cap(
+                            leases,
+                            now,
+                            session_id,
+                            &d,
+                            existing_size,
+                            max_ns_pin_bytes.unwrap_or(max_pin_bytes),
+                            true,
+                        );
+                    }
                 } else {
                     need_pin.push(d);
                 }
@@ -2357,42 +2831,93 @@ impl CoordinatorState {
                     .lock()
                     .expect("session leases mutex poisoned");
                 let leases = &mut *leases_guard;
-                if let Some(lease) = leases.sessions.get_mut(session_id)
-                    && lease.expires_at > check_now
+                if leases
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|lease| lease.expires_at > check_now)
                 {
-                    if lease.digests.contains(&d) {
-                        unused_guards.push(guard);
-                    } else if let Some(existing) = leases.pinned_blobs.get_mut(&d) {
-                        existing.ref_count += 1;
-                        lease.digests.insert(d);
-                        unused_guards.push(guard);
-                    } else if leases.total_pinned_bytes.saturating_add(size_bytes) <= max_pin_bytes
+                    if leases
+                        .sessions
+                        .get(&key)
+                        .is_some_and(|l| l.digests.contains(&d))
                     {
-                        leases.pinned_blobs.insert(
-                            d.clone(),
-                            PinnedSessionBlob {
-                                _guard: guard,
-                                size_bytes,
-                                ref_count: 1,
-                            },
-                        );
-                        leases.total_pinned_bytes =
-                            leases.total_pinned_bytes.saturating_add(size_bytes);
-                        lease.digests.insert(d);
-                    } else {
                         unused_guards.push(guard);
-                        let should_warn = leases.last_cap_warn.is_none_or(|prev| {
-                            check_now.saturating_duration_since(prev) >= Duration::from_secs(30)
-                        });
-                        if should_warn {
-                            leases.last_cap_warn = Some(check_now);
-                            tracing::warn!(
-                                session_id = %session_id,
-                                digest = %d,
+                    } else if let Some(existing_size) =
+                        leases.pinned_blobs.get(&d).map(|b| b.size_bytes)
+                    {
+                        if ns_allows_pin_locked(
+                            leases,
+                            namespace,
+                            &d,
+                            existing_size,
+                            max_ns_pin_bytes,
+                        ) {
+                            leases
+                                .pinned_blobs
+                                .get_mut(&d)
+                                .expect("checked above")
+                                .ref_count += 1;
+                            record_ns_pin_locked(leases, namespace, &d, existing_size);
+                            leases
+                                .sessions
+                                .get_mut(&key)
+                                .expect("checked above")
+                                .digests
+                                .insert(d);
+                        } else {
+                            maybe_warn_session_pin_cap(
+                                leases,
+                                check_now,
+                                session_id,
+                                &d,
+                                existing_size,
+                                max_ns_pin_bytes.unwrap_or(max_pin_bytes),
+                                true,
+                            );
+                        }
+                        unused_guards.push(guard);
+                    } else {
+                        let global_ok =
+                            leases.total_pinned_bytes.saturating_add(size_bytes) <= max_pin_bytes;
+                        let ns_ok = ns_allows_pin_locked(
+                            leases,
+                            namespace,
+                            &d,
+                            size_bytes,
+                            max_ns_pin_bytes,
+                        );
+                        if global_ok && ns_ok {
+                            leases.pinned_blobs.insert(
+                                d.clone(),
+                                PinnedSessionBlob {
+                                    _guard: guard,
+                                    size_bytes,
+                                    ref_count: 1,
+                                },
+                            );
+                            leases.total_pinned_bytes =
+                                leases.total_pinned_bytes.saturating_add(size_bytes);
+                            record_ns_pin_locked(leases, namespace, &d, size_bytes);
+                            leases
+                                .sessions
+                                .get_mut(&key)
+                                .expect("checked above")
+                                .digests
+                                .insert(d);
+                        } else {
+                            unused_guards.push(guard);
+                            maybe_warn_session_pin_cap(
+                                leases,
+                                check_now,
+                                session_id,
+                                &d,
                                 size_bytes,
-                                total_pinned_bytes = leases.total_pinned_bytes,
-                                max_pin_bytes,
-                                "session CAS lease pin cap reached; leaving blob with grace TTL only"
+                                if !ns_ok {
+                                    max_ns_pin_bytes.unwrap_or(max_pin_bytes)
+                                } else {
+                                    max_pin_bytes
+                                },
+                                !ns_ok,
                             );
                         }
                     }
@@ -2425,12 +2950,103 @@ impl CoordinatorState {
     }
 }
 
+fn ns_allows_pin_locked(
+    leases: &SessionLeaseInner,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+    max_ns_pin_bytes: Option<u64>,
+) -> bool {
+    let Some(cap) = max_ns_pin_bytes else {
+        return true;
+    };
+    if leases
+        .ns_pinned_blobs
+        .get(namespace)
+        .is_some_and(|m| m.contains_key(digest))
+    {
+        return true;
+    }
+    let current = leases.ns_pinned_bytes.get(namespace).copied().unwrap_or(0);
+    current.saturating_add(size_bytes) <= cap
+}
+
+fn record_ns_pin_locked(
+    leases: &mut SessionLeaseInner,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) {
+    let ns_map = leases
+        .ns_pinned_blobs
+        .entry(namespace.to_string())
+        .or_default();
+    match ns_map.entry(digest.to_string()) {
+        Entry::Occupied(mut occ) => {
+            occ.get_mut().1 += 1;
+        }
+        Entry::Vacant(vac) => {
+            vac.insert((size_bytes, 1));
+            let total = leases
+                .ns_pinned_bytes
+                .entry(namespace.to_string())
+                .or_insert(0);
+            *total = total.saturating_add(size_bytes);
+        }
+    }
+}
+
+fn maybe_warn_session_pin_cap(
+    leases: &mut SessionLeaseInner,
+    now: Instant,
+    session_id: &str,
+    digest: &str,
+    size_bytes: u64,
+    cap_bytes: u64,
+    is_ns_cap: bool,
+) {
+    let should_warn = leases
+        .last_cap_warn
+        .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(30));
+    if should_warn {
+        leases.last_cap_warn = Some(now);
+        tracing::warn!(
+            session_id = %session_id,
+            digest = %digest,
+            size_bytes,
+            total_pinned_bytes = leases.total_pinned_bytes,
+            cap_bytes,
+            is_ns_cap,
+            "session CAS lease pin cap reached; leaving blob with grace TTL only"
+        );
+    }
+}
+
 fn release_session_digests_locked(
     leases: &mut SessionLeaseInner,
+    namespace: &str,
     digests: HashSet<String>,
     freed_guards: &mut Vec<PinnedSessionBlob>,
 ) {
     for digest in digests {
+        if let Some(ns_map) = leases.ns_pinned_blobs.get_mut(namespace)
+            && let Some((size_bytes, ns_ref)) = ns_map.get_mut(&digest)
+        {
+            *ns_ref = ns_ref.saturating_sub(1);
+            if *ns_ref == 0 {
+                let sz = *size_bytes;
+                ns_map.remove(&digest);
+                if let Some(total) = leases.ns_pinned_bytes.get_mut(namespace) {
+                    *total = total.saturating_sub(sz);
+                    if *total == 0 {
+                        leases.ns_pinned_bytes.remove(namespace);
+                    }
+                }
+            }
+            if ns_map.is_empty() {
+                leases.ns_pinned_blobs.remove(namespace);
+            }
+        }
         if let Some(blob) = leases.pinned_blobs.get_mut(&digest) {
             blob.ref_count = blob.ref_count.saturating_sub(1);
             if blob.ref_count == 0
@@ -4996,5 +5612,371 @@ mod tests {
         let sum_slots: u32 = scaled_status.workers.iter().map(|g| g.max_concurrent_jobs).sum();
         assert_eq!(sum_slots, 16);
         assert_eq!(scaled_status.cluster_cores, 16);
+    }
+
+    #[test]
+    fn worker_cas_auth_provenance_live_upload_and_scoped_session_leases() {
+        use crate::cas::CasBlobKey;
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cas_max_bytes: 4096,
+                cas_public_reserved_bytes: 2048,
+                max_sessions_per_tenant: 2,
+                session_lease_ttl_secs: 60,
+                session_lease_max_fraction: 1.0,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let vis = state.cas_visibility.as_ref().expect("vis enabled");
+
+        // 1. WorkerDigestLease refcounts, Drop cleanup, and public visibility download check.
+        let d_priv = "1".repeat(64);
+        let d_pub = "2".repeat(64);
+        let d_other = "3".repeat(64);
+        vis.record_blob(PUBLIC_NAMESPACE, &d_pub, 64).unwrap();
+
+        assert!(!state.can_worker_download_digest("tok_w1", &d_priv));
+        assert!(state.can_worker_download_digest("tok_w1", &d_pub));
+        {
+            let lease1 = state.authorize_worker_digests("tok_w1", &[d_priv.clone(), d_priv.clone()]);
+            assert!(state.can_worker_download_digest("tok_w1", &d_priv));
+            assert!(!state.can_worker_download_digest("tok_w2", &d_priv));
+            {
+                let lease2 = state.authorize_worker_digests("tok_w1", std::slice::from_ref(&d_priv));
+                assert!(state.can_worker_download_digest("tok_w1", &d_priv));
+                drop(lease1);
+                // lease2 still holds refcount = 1.
+                assert!(state.can_worker_download_digest("tok_w1", &d_priv));
+                drop(lease2);
+            }
+            assert!(!state.can_worker_download_digest("tok_w1", &d_priv));
+        }
+
+        // 2. Output provenance & disconnect-safe assigned.owner_token_id.
+        assert!(!state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_priv));
+        state.record_worker_uploaded_digest("tok_w1", &d_priv);
+        assert!(state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_priv));
+        assert!(!state.verify_worker_output_provenance(&["tok_w2"], "tenant-a", &d_priv));
+        // Visible in caller namespace or public satisfies provenance even without worker upload.
+        assert!(state.verify_worker_output_provenance(&["tok_w2"], "tenant-a", &d_pub));
+        vis.record_blob("tenant-a", &d_other, 32).unwrap();
+        assert!(state.verify_worker_output_provenance(&["tok_w2"], "tenant-a", &d_other));
+        assert!(!state.verify_worker_output_provenance(&["tok_w2"], "tenant-b", &d_other));
+
+        // Expired provenance entry (> 15 min) is pruned on subsequent insert and rejected on lookup.
+        {
+            let mut cas_auth = state.worker_cas_auth.lock().unwrap();
+            let stale_ts = Instant::now() - Duration::from_secs(16 * 60);
+            let stale_digest = "4".repeat(64);
+            let tracker = cas_auth
+                .uploaded_digests
+                .entry("tok_w1".to_string())
+                .or_default();
+            tracker.entries.insert(stale_digest.clone(), stale_ts);
+            tracker.order.push_front((stale_ts, stale_digest));
+            // Also verify a refreshed entry whose older timestamp is at the front of `order` is NOT dropped.
+            tracker.order.push_front((stale_ts, d_priv.clone()));
+        }
+        let d_fresh = "6".repeat(64);
+        state.record_worker_uploaded_digest("tok_w1", &d_fresh);
+        assert!(!state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &"4".repeat(64)));
+        assert!(state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_priv));
+        assert!(state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_fresh));
+
+        // Worker registration sets worker.owner_token_id, anti-hijack keeps original owner, and
+        // assigned.owner_token_id survives worker disconnect cleanly.
+        let s1 = state.alloc_session_id();
+        let w1_principal = AuthPrincipal::Worker {
+            token_id: "tok_w1".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let w2_principal = AuthPrincipal::Worker {
+            token_id: "tok_w2".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (sd1, _sdr1) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &w1_principal,
+                s1,
+                WorkerRegister {
+                    worker_id: "w-prov-1".to_string(),
+                    cpu_cores: 2,
+                    max_concurrent_jobs: 2,
+                    toolchains: vec![sharding_toolchain(false)],
+                    tenant_pool: "default".to_string(),
+                    ..Default::default()
+                },
+                tx1,
+                sd1,
+            )
+            .unwrap();
+        // Anti-hijack rejection must NOT replace the registered worker's owner_token_id.
+        let s_hijack = state.alloc_session_id();
+        let (tx_h, _rx_h) = mpsc::channel(4);
+        let (sd_h, _sdr_h) = oneshot::channel();
+        assert!(
+            state
+                .register_worker_for_principal(
+                    &w2_principal,
+                    s_hijack,
+                    WorkerRegister {
+                        worker_id: "w-prov-1".to_string(),
+                        cpu_cores: 2,
+                        max_concurrent_jobs: 2,
+                        toolchains: vec![sharding_toolchain(false)],
+                        tenant_pool: "default".to_string(),
+                        ..Default::default()
+                    },
+                    tx_h,
+                    sd_h,
+                )
+                .is_err()
+        );
+        let assigned = match state.try_assign_job(&sharding_request(), None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(assigned.owner_token_id.as_deref(), Some("tok_w1"));
+        state.unregister_worker_session("w-prov-1", s1);
+        assert_eq!(assigned.owner_token_id.as_deref(), Some("tok_w1"));
+
+        // 3. Per-uploader isolated LiveUploadRegistry + begin_commit_namespaces.
+        let live_digest = "5".repeat(64);
+        let make_chunk0 = || BlobChunk {
+            digest: live_digest.clone(),
+            session_id: String::new(),
+            offset: 0,
+            raw_len: 4,
+            total_size: 8,
+            zstd_data: vec![1, 2, 3, 4],
+        };
+        let e_w1 = state.live_uploads.register_for_worker(
+            live_digest.clone(),
+            8,
+            PathBuf::from("/tmp/w1.tmp"),
+            make_chunk0(),
+            Some("tok_w1".to_string()),
+            None,
+        );
+        let e_w2 = state.live_uploads.register_for_worker(
+            live_digest.clone(),
+            8,
+            PathBuf::from("/tmp/w2.tmp"),
+            make_chunk0(),
+            Some("tok_w2".to_string()),
+            None,
+        );
+        assert_ne!(e_w1.upload_id, e_w2.upload_id);
+        assert!(state.live_uploads.get_for_namespace(&live_digest, "tenant-a").is_none());
+        assert!(state.live_uploads.get_for_namespace(&live_digest, "tenant-b").is_none());
+
+        // Size mismatch or wrong worker token rejected.
+        assert!(!state.live_uploads.verify_and_authorize_for_worker(
+            &live_digest,
+            99,
+            &["tok_w2"],
+            "tenant-b",
+            true
+        ));
+        assert!(!state.live_uploads.verify_and_authorize_for_worker(
+            &live_digest,
+            8,
+            &["tok_w3"],
+            "tenant-b",
+            true
+        ));
+
+        // Authorize W2 for tenant-b; W1 cannot be read by tenant-b or tenant-a.
+        assert!(state.live_uploads.verify_and_authorize_for_worker(
+            &live_digest,
+            8,
+            &["tok_w2"],
+            "tenant-b",
+            true
+        ));
+        assert_eq!(
+            state
+                .live_uploads
+                .get_for_namespace(&live_digest, "tenant-b")
+                .unwrap()
+                .upload_id,
+            e_w2.upload_id
+        );
+        assert!(state.live_uploads.get_for_namespace(&live_digest, "tenant-a").is_none());
+
+        // W1 aborting does NOT affect W2.
+        e_w1.mark_aborted(&state.live_uploads, "w1 aborted".to_string());
+        assert_eq!(
+            state
+                .live_uploads
+                .get_for_namespace(&live_digest, "tenant-b")
+                .unwrap()
+                .upload_id,
+            e_w2.upload_id
+        );
+
+        // begin_commit_namespaces blocks further authorizations on W2.
+        let ns_list = e_w2.begin_commit_namespaces();
+        assert_eq!(ns_list, vec!["tenant-b".to_string()]);
+        assert!(!state.live_uploads.verify_and_authorize_for_worker(
+            &live_digest,
+            8,
+            &["tok_w2"],
+            "tenant-c",
+            true
+        ));
+        e_w2.mark_committed(&state.live_uploads);
+        assert!(state.live_uploads.get_for_namespace(&live_digest, "tenant-b").is_none());
+
+        // 4. Scoped session leases: validation, isolation, expiry reaping, and max_ns_pin_bytes.
+        let t0 = Instant::now();
+        assert_eq!(
+            state.renew_session_lease_in("tenant-a", "", t0),
+            Err(SessionLeaseError::EmptySessionId)
+        );
+        assert_eq!(
+            state.renew_session_lease_in("tenant-a", &"x".repeat(MAX_SESSION_ID_LEN + 1), t0),
+            Err(SessionLeaseError::TooLongSessionId)
+        );
+        assert_eq!(
+            state.renew_session_lease_in("tenant-a", &"x".repeat(MAX_SESSION_ID_LEN), t0),
+            Ok(60)
+        );
+        assert_eq!(
+            state.renew_session_lease_in("tenant-a", "bad\nsess", t0),
+            Err(SessionLeaseError::InvalidControlChars)
+        );
+
+        // Tenant A has 1 active (128-char) + "sess-1" = 2 (at max_sessions_per_tenant = 2).
+        assert_eq!(state.renew_session_lease_in("tenant-a", "sess-1", t0), Ok(60));
+        assert_eq!(
+            state.renew_session_lease_in("tenant-a", "sess-2", t0),
+            Err(SessionLeaseError::TenantSessionLimitExceeded)
+        );
+        // Tenant B can still renew identical "sess-1" independently.
+        assert_eq!(state.renew_session_lease_in("tenant-b", "sess-1", t0), Ok(60));
+        // Releasing Tenant A's "sess-1" does not release Tenant B's "sess-1".
+        assert!(state.release_session_lease_in("tenant-a", "sess-1"));
+        assert!(!state.release_session_lease_in("tenant-a", "sess-1"));
+        assert!(state.release_session_lease_in("tenant-b", "sess-1"));
+
+        // Reaping expired sessions before enforcing max_sessions_per_tenant.
+        let t1 = t0 + Duration::from_secs(61);
+        assert_eq!(state.renew_session_lease_in("tenant-a", "sess-new-1", t1), Ok(60));
+        assert_eq!(state.renew_session_lease_in("tenant-a", "sess-new-2", t1), Ok(60));
+        assert_eq!(
+            state.renew_session_lease_in("tenant-a", "sess-new-3", t1),
+            Err(SessionLeaseError::TenantSessionLimitExceeded)
+        );
+
+        // max_ns_pin_bytes enforced on BOTH new CAS blobs and shared global pinned blobs.
+        let payload_pub = vec![0xAAu8; 100];
+        let digest_pub = state
+            .cas
+            .put_bytes(None, false, &payload_pub, Duration::from_secs(60))
+            .unwrap();
+        let payload_priv = vec![0xBBu8; 80];
+        let digest_priv = state
+            .cas
+            .put_bytes(None, false, &payload_priv, Duration::from_secs(60))
+            .unwrap();
+        assert!(state.cas.pin(&CasBlobKey::new(&digest_pub, false), Duration::from_secs(60)).is_ok());
+        vis.record_blob(PUBLIC_NAMESPACE, &digest_pub, 100).unwrap();
+
+        let t2 = t1 + Duration::from_secs(61);
+        assert_eq!(state.renew_session_lease_in("tenant-a", "pin-a", t2), Ok(60));
+        assert_eq!(state.renew_session_lease_in("tenant-b", "pin-b1", t2), Ok(60));
+        assert_eq!(state.renew_session_lease_in("tenant-b", "pin-b2", t2), Ok(60));
+
+        // Tenant A pins 100-byte shared blob into global pinned_blobs.
+        state.pin_digests_for_session_in("tenant-a", "pin-a", Some(200), [digest_pub.as_str()]);
+        assert_eq!(state.session_lease_pinned_bytes(), 100);
+        // Tenant B with cap 50 cannot pin already-globally-pinned 100-byte blob!
+        state.pin_digests_for_session_in("tenant-b", "pin-b1", Some(50), [digest_pub.as_str()]);
+        {
+            let leases = state.session_leases.lock().unwrap();
+            assert_eq!(leases.ns_pinned_bytes.get("tenant-b").copied().unwrap_or(0), 0);
+            assert_eq!(leases.pinned_blobs.get(&digest_pub).unwrap().ref_count, 1);
+        }
+        // Tenant B with cap 150 CAN pin digest_pub, then 80-byte digest_priv (total 180 > 150) is skipped!
+        state.pin_digests_for_session_in(
+            "tenant-b",
+            "pin-b1",
+            Some(150),
+            [digest_pub.as_str(), digest_priv.as_str()],
+        );
+        // Second session in Tenant B pinning digest_pub succeeds without double-counting ns_pinned_bytes.
+        state.pin_digests_for_session_in("tenant-b", "pin-b2", Some(150), [digest_pub.as_str()]);
+        {
+            let leases = state.session_leases.lock().unwrap();
+            assert_eq!(leases.ns_pinned_bytes.get("tenant-a").copied(), Some(100));
+            assert_eq!(leases.ns_pinned_bytes.get("tenant-b").copied(), Some(100));
+            assert!(!leases.pinned_blobs.contains_key(&digest_priv));
+            assert_eq!(leases.pinned_blobs.get(&digest_pub).unwrap().ref_count, 3);
+        }
+        assert!(state.release_session_lease_in("tenant-a", "pin-a"));
+        assert!(state.release_session_lease_in("tenant-b", "pin-b1"));
+        assert!(state.release_session_lease_in("tenant-b", "pin-b2"));
+        assert_eq!(state.session_lease_pinned_bytes(), 0);
+
+        // ClusterStatus reflects per-tenant cas_visibility & partitioned action_cache counts.
+        vis.record_blob("acme", &digest_priv, 80).unwrap();
+        state
+            .action_cache
+            .put_in("acme", "k1", &ActionResult::default())
+            .unwrap();
+        let acme = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 4,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+            },
+        };
+        let status = state.cluster_status_for_principal(&acme, None).unwrap();
+        assert_eq!(status.cas_blob_count, 1);
+        assert_eq!(status.cas_total_bytes, 80);
+        assert_eq!(status.action_cache_entries, 1);
+
+        // Eviction hook + protected "public" policy wired in with_auth_and_visibility:
+        // evicting to 0 bytes past CAS_PIN_GRACE evicts digest_priv (and prunes vis) while
+        // keeping digest_pub protected within cas_public_reserved_bytes.
+        let evicted_count = state
+            .cas
+            .evict_to_bytes_at(0, Instant::now() + Duration::from_secs(120));
+        assert_eq!(evicted_count, 1);
+        assert!(!vis.is_visible("acme", &digest_priv));
+        assert!(vis.is_public(&digest_pub));
+
+        // 5. Legacy LAN mode (multi_tenant = false) keeps LEGACY_NAMESPACE sessions unbounded.
+        let lan_dir = TempDir::new().unwrap();
+        let lan_cfg = Config {
+            data_dir: Some(lan_dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: false,
+                max_sessions_per_tenant: 1,
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let lan_state = CoordinatorState::open(&lan_cfg).unwrap();
+        assert_eq!(lan_state.renew_session_lease("lan-s1", t0), Ok(60));
+        assert_eq!(lan_state.renew_session_lease("lan-s2", t0), Ok(60));
+        assert_eq!(lan_state.renew_session_lease("lan-s3", t0), Ok(60));
     }
 }
