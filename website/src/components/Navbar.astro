@@ -3,10 +3,11 @@ import { BRAND } from "../config/brand";
 import BrandMark from "./BrandMark.astro";
 
 const navLinks = [
-  { label: "Benchmarks", href: "#benchmarks" },
-  { label: "How It Works", href: "#how-it-works" },
-  { label: "Pricing", href: "#pricing" },
-  { label: "FAQ", href: "#faq" },
+  { label: "Benchmarks", href: "/#benchmarks" },
+  { label: "How It Works", href: "/#how-it-works" },
+  { label: "Pricing", href: "/#pricing" },
+  { label: "FAQ", href: "/#faq" },
+  { label: "Dashboard", href: "/dashboard" },
 ];
 ---
 
@@ -15,7 +16,7 @@ const navLinks = [
 >
   <div class="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6 lg:px-8">
     <a
-      href="#"
+      href="/"
       class="group flex items-center gap-2.5 text-zinc-100 transition-colors hover:text-white"
     >
       <BrandMark class="h-7 w-7 transition-transform duration-200 group-hover:scale-105" />
@@ -57,7 +58,7 @@ const navLinks = [
         <span>GitHub</span>
       </a>
       <a
-        href="#pricing"
+        href="/#pricing"
         class="inline-flex items-center rounded-md bg-orange-500 px-3.5 py-1.5 text-sm font-semibold text-zinc-950 shadow-sm transition-colors hover:bg-orange-400"
       >
         Get Started
@@ -103,7 +104,7 @@ const navLinks = [
           GitHub
         </a>
         <a
-          href="#pricing"
+          href="/#pricing"
           class="mobile-nav-link flex-1 rounded-md bg-orange-500 px-3 py-2 text-center text-sm font-semibold text-zinc-950 hover:bg-orange-400"
         >
           Get Started
