@@ -12,7 +12,8 @@ use uuid::Uuid;
 use crate::action_cache::ActionCache;
 use crate::action_key::{request_has_tree_bundles, request_needs_glibc, request_requires_host_abi};
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
-use crate::config::{Config, CoordinatorConfig};
+use crate::config::{Config, CoordinatorConfig, normalize_tenant_pool, validate_pool_name};
+use crate::coordinator::auth::{AuthPrincipal, TokenStore};
 use crate::coordinator::crates_io::CratesIoFetcher;
 use crate::direct_fetch::{
     DIRECT_FETCH_TOKEN_TTL_SECS, DirectFetchSecret, current_unix_secs, generate_session_secret,
@@ -373,6 +374,8 @@ pub enum AssignDecision {
 struct WorkerSessionEntry {
     worker_id: String,
     session_id: u64,
+    owner_token_id: Option<String>,
+    tenant_pool: String,
     cpu_cores: u32,
     max_concurrent_jobs: u32,
     toolchains: Vec<ToolchainInfo>,
@@ -571,6 +574,7 @@ pub struct CoordinatorState {
     pub hot_cache: Arc<HotChunkCache>,
     pub action_cache: Arc<ActionCache>,
     pub config: CoordinatorConfig,
+    pub auth_store: Option<Arc<TokenStore>>,
     pub crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
     pub live_uploads: Arc<LiveUploadRegistry>,
     inner: Mutex<RegistryInner>,
@@ -580,28 +584,32 @@ pub struct CoordinatorState {
     next_session_id: AtomicU64,
 }
 
+fn build_crates_io_fetcher(config: &CoordinatorConfig) -> Option<Arc<CratesIoFetcher>> {
+    if config.crates_io_fetch {
+        match CratesIoFetcher::new(&config.crates_io_base_url, config.max_source_bytes) {
+            Ok(fetcher) => Some(Arc::new(fetcher)),
+            Err(err) => {
+                tracing::warn!(
+                    base_url = %config.crates_io_base_url,
+                    error = %err,
+                    "disabling crates.io direct fetch due to invalid configuration"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
 impl CoordinatorState {
     pub fn new(
         cas: Arc<CasStore>,
         action_cache: Arc<ActionCache>,
         config: CoordinatorConfig,
     ) -> Arc<Self> {
-        let crates_io_fetcher = if config.crates_io_fetch {
-            match CratesIoFetcher::new(&config.crates_io_base_url, config.max_source_bytes) {
-                Ok(fetcher) => Some(Arc::new(fetcher)),
-                Err(err) => {
-                    tracing::warn!(
-                        base_url = %config.crates_io_base_url,
-                        error = %err,
-                        "disabling crates.io direct fetch due to invalid configuration"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Self::with_crates_io_fetcher(cas, action_cache, config, crates_io_fetcher)
+        let crates_io_fetcher = build_crates_io_fetcher(&config);
+        Self::with_crates_io_fetcher_and_auth_store(cas, action_cache, config, crates_io_fetcher, None)
     }
 
     pub fn with_crates_io_fetcher(
@@ -610,12 +618,39 @@ impl CoordinatorState {
         config: CoordinatorConfig,
         crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
     ) -> Arc<Self> {
+        Self::with_crates_io_fetcher_and_auth_store(cas, action_cache, config, crates_io_fetcher, None)
+    }
+
+    pub fn with_auth_store(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        auth_store: Option<Arc<TokenStore>>,
+    ) -> Arc<Self> {
+        let crates_io_fetcher = build_crates_io_fetcher(&config);
+        Self::with_crates_io_fetcher_and_auth_store(
+            cas,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            auth_store,
+        )
+    }
+
+    fn with_crates_io_fetcher_and_auth_store(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+        auth_store: Option<Arc<TokenStore>>,
+    ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
         Arc::new(Self {
             cas,
             hot_cache,
             action_cache,
             config,
+            auth_store,
             crates_io_fetcher,
             live_uploads: Arc::new(LiveUploadRegistry::default()),
             inner: Mutex::new(RegistryInner::default()),
@@ -627,8 +662,18 @@ impl CoordinatorState {
     }
 
     pub fn open(config: &Config) -> anyhow::Result<Arc<Self>> {
-        let _ = crate::transport::CoordinatorServerTransport::from_coordinator_config(
+        anyhow::ensure!(
+            !(config.coordinator.multi_tenant && config.coordinator.auth_token_file.is_some()),
+            "coordinator.auth_token_file cannot be combined with coordinator.multi_tenant = true; use the Coordinator token registry instead"
+        );
+        let auth_store = if config.coordinator.multi_tenant {
+            Some(TokenStore::open(&config.coordinator_auth_db_path())?)
+        } else {
+            None
+        };
+        let _ = crate::transport::CoordinatorServerTransport::from_coordinator_config_with_auth_store(
             &config.coordinator,
+            auth_store.clone(),
         )?;
         let cas = CasStore::open(
             config.coordinator_cas_dir(),
@@ -640,7 +685,16 @@ impl CoordinatorState {
             config.coordinator.action_cache_max_entries,
             config.coordinator.action_cache_max_bytes,
         )?);
-        Ok(Self::new(cas, action_cache, config.coordinator.clone()))
+        Ok(Self::with_auth_store(
+            cas,
+            action_cache,
+            config.coordinator.clone(),
+            auth_store,
+        ))
+    }
+
+    pub fn is_multi_tenant(&self) -> bool {
+        self.config.multi_tenant || self.auth_store.is_some()
     }
 
     pub fn alloc_session_id(&self) -> u64 {
@@ -720,6 +774,54 @@ impl CoordinatorState {
         tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
         shutdown_tx: oneshot::Sender<()>,
     ) -> Option<DirectFetchSecret> {
+        self.register_worker_for_principal(&AuthPrincipal::Legacy, session_id, reg, tx, shutdown_tx)
+            .expect("legacy worker registration cannot fail")
+    }
+
+    /// Validates role, pool affinity, `worker_id_prefix`, and anti-hijack ownership before
+    /// registering a worker session, and suppresses direct-fetch secrets in multi-tenant mode.
+    pub fn register_worker_for_principal(
+        &self,
+        principal: &AuthPrincipal,
+        session_id: u64,
+        reg: WorkerRegister,
+        tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
+        shutdown_tx: oneshot::Sender<()>,
+    ) -> Result<Option<DirectFetchSecret>, Status> {
+        if reg.worker_id.is_empty() {
+            return Err(Status::invalid_argument("worker_id must not be empty"));
+        }
+        let pool = normalize_tenant_pool(&reg.tenant_pool);
+        validate_pool_name(pool).map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let (owner_token_id, tenant_pool) = match principal {
+            AuthPrincipal::Legacy => (None, pool.to_string()),
+            AuthPrincipal::Worker {
+                token_id,
+                allowed_pools,
+                worker_id_prefix,
+            } => {
+                if !allowed_pools.iter().any(|p| p == pool) {
+                    return Err(Status::permission_denied(format!(
+                        "worker token is not authorized for tenant_pool {pool:?}"
+                    )));
+                }
+                if let Some(prefix) = worker_id_prefix
+                    && !reg.worker_id.starts_with(prefix.as_str())
+                {
+                    return Err(Status::permission_denied(
+                        "worker_id does not match token worker_id_prefix",
+                    ));
+                }
+                (Some(token_id.clone()), pool.to_string())
+            }
+            _ => {
+                return Err(Status::permission_denied(
+                    "only Worker principals may register workers",
+                ));
+            }
+        };
+
         let initial_speed = if reg.speed_score.is_finite() && reg.speed_score > 0.0 {
             reg.speed_score
         } else {
@@ -730,36 +832,50 @@ impl CoordinatorState {
         } else {
             0.0
         };
-        let (cas_advertise_url, direct_fetch_hmac_secret) = if reg.cas_advertise_url.is_empty() {
-            (None, None)
-        } else {
-            match validate_direct_cas_url(&reg.cas_advertise_url) {
-                Ok(canonical_url) => {
-                    let secret = generate_session_secret();
-                    (Some(canonical_url), Some(secret))
+        let suppress_direct_fetch =
+            self.is_multi_tenant() && !self.config.allow_direct_fetch_in_multi_tenant;
+        let (cas_advertise_url, direct_fetch_hmac_secret) =
+            if suppress_direct_fetch || reg.cas_advertise_url.is_empty() {
+                (None, None)
+            } else {
+                match validate_direct_cas_url(&reg.cas_advertise_url) {
+                    Ok(canonical_url) => {
+                        let secret = generate_session_secret();
+                        (Some(canonical_url), Some(secret))
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            worker_id = %reg.worker_id,
+                            session_id,
+                            cas_advertise_url = %reg.cas_advertise_url,
+                            error = %err,
+                            "invalid worker cas_advertise_url; disabling direct fetch for session"
+                        );
+                        (None, None)
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!(
-                        worker_id = %reg.worker_id,
-                        session_id,
-                        cas_advertise_url = %reg.cas_advertise_url,
-                        error = %err,
-                        "invalid worker cas_advertise_url; disabling direct fetch for session"
-                    );
-                    (None, None)
-                }
-            }
-        };
+            };
         let returned_secret = direct_fetch_hmac_secret.clone();
 
         let (orphaned_senders, orphaned_bitcode, old_shutdown_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            if self.is_multi_tenant()
+                && let Some(existing) = inner.workers.get(&reg.worker_id)
+                && (existing.owner_token_id != owner_token_id
+                    || existing.tenant_pool != tenant_pool)
+            {
+                return Err(Status::permission_denied(
+                    "worker_id is already owned by another worker token or tenant_pool",
+                ));
+            }
             inner
                 .auto_install_history
                 .retain(|(wid, _, _), _| wid != &reg.worker_id);
             let new_entry = WorkerSessionEntry {
                 worker_id: reg.worker_id.clone(),
                 session_id,
+                owner_token_id,
+                tenant_pool,
                 cpu_cores: reg.cpu_cores,
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 toolchains: reg.toolchains,
@@ -795,7 +911,7 @@ impl CoordinatorState {
             let _ = old_tx.send(());
         }
         notify_worker_orphans(orphaned_senders, orphaned_bitcode, "worker session replaced");
-        returned_secret
+        Ok(returned_secret)
     }
 
     pub fn mint_direct_blob_hints(
@@ -806,6 +922,9 @@ impl CoordinatorState {
         skip_digests: &HashSet<String>,
         omit_stub_eligible: bool,
     ) -> Vec<DirectBlobHint> {
+        if self.is_multi_tenant() && !self.config.allow_direct_fetch_in_multi_tenant {
+            return Vec::new();
+        }
         if outputs.is_empty() {
             return Vec::new();
         }
@@ -1839,6 +1958,245 @@ impl CoordinatorState {
             action_cache_misses: self.cache_misses(),
             supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
         })
+    }
+
+    /// Returns a role-appropriate `ClusterStatus`: full fleet view for `Legacy`/`Admin`,
+    /// or an anonymized, quota-capped capability-grouped summary for `Tenant`/`Prewarmer`.
+    pub fn cluster_status_for_principal(
+        &self,
+        principal: &AuthPrincipal,
+        host_triple: Option<&str>,
+    ) -> anyhow::Result<ClusterStatus> {
+        match principal {
+            AuthPrincipal::Legacy | AuthPrincipal::Admin { .. } => self.cluster_status(host_triple),
+            AuthPrincipal::Worker { .. } => {
+                anyhow::bail!("worker principals are not permitted to query cluster status")
+            }
+            AuthPrincipal::Tenant { allowed_pools, .. }
+            | AuthPrincipal::Prewarmer { allowed_pools, .. } => {
+                let slot_cap = principal.quotas().map(|q| q.max_concurrent_jobs.max(1));
+
+                #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+                struct CanonicalToolchainKey {
+                    rustc_release: String,
+                    commit_hash: String,
+                    commit_date: String,
+                    host_triple: String,
+                    llvm_version: String,
+                    target_triples: Vec<String>,
+                    cgu_sharding_supported: bool,
+                    supports_sysroot_lld_linking: bool,
+                    bitcode_sharding_supported: bool,
+                    llvm_targets: Vec<String>,
+                    parallel_frontend_supported: bool,
+                }
+
+                impl CanonicalToolchainKey {
+                    fn from_proto(tc: &ToolchainInfo) -> Self {
+                        let mut target_triples = tc.target_triples.clone();
+                        target_triples.sort();
+                        let mut llvm_targets = tc.llvm_targets.clone();
+                        llvm_targets.sort();
+                        Self {
+                            rustc_release: tc.rustc_release.clone(),
+                            commit_hash: tc.commit_hash.clone(),
+                            commit_date: tc.commit_date.clone(),
+                            host_triple: tc.host_triple.clone(),
+                            llvm_version: tc.llvm_version.clone(),
+                            target_triples,
+                            cgu_sharding_supported: tc.cgu_sharding_supported,
+                            supports_sysroot_lld_linking: tc.supports_sysroot_lld_linking,
+                            bitcode_sharding_supported: tc.bitcode_sharding_supported,
+                            llvm_targets,
+                            parallel_frontend_supported: tc.parallel_frontend_supported,
+                        }
+                    }
+
+                    fn to_proto(&self) -> ToolchainInfo {
+                        ToolchainInfo {
+                            rustc_release: self.rustc_release.clone(),
+                            commit_hash: self.commit_hash.clone(),
+                            commit_date: self.commit_date.clone(),
+                            host_triple: self.host_triple.clone(),
+                            llvm_version: self.llvm_version.clone(),
+                            target_triples: self.target_triples.clone(),
+                            cgu_sharding_supported: self.cgu_sharding_supported,
+                            supports_sysroot_lld_linking: self.supports_sysroot_lld_linking,
+                            bitcode_sharding_supported: self.bitcode_sharding_supported,
+                            llvm_targets: self.llvm_targets.clone(),
+                            parallel_frontend_supported: self.parallel_frontend_supported,
+                        }
+                    }
+                }
+
+                #[derive(Default)]
+                struct GroupAcc {
+                    raw_slots: u32,
+                    raw_cpu_cores: u32,
+                    speed_score: f64,
+                }
+
+                type GroupKey = (Vec<CanonicalToolchainKey>, Option<(u32, u32)>, bool, bool);
+
+                let grouped: BTreeMap<GroupKey, GroupAcc> = {
+                    let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+                    let mut map: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
+                    for w in inner.workers.values() {
+                        if !allowed_pools.iter().any(|p| p == &w.tenant_pool) {
+                            continue;
+                        }
+                        let mut canonical_toolchains: Vec<CanonicalToolchainKey> = w
+                            .toolchains
+                            .iter()
+                            .map(CanonicalToolchainKey::from_proto)
+                            .collect();
+                        canonical_toolchains.sort();
+                        let glibc_key = w.glibc_version.map(|g| (g.major, g.minor));
+                        let key: GroupKey = (
+                            canonical_toolchains,
+                            glibc_key,
+                            w.supports_tree_bundles,
+                            w.supports_native_linking,
+                        );
+                        let acc = map.entry(key).or_default();
+                        acc.raw_slots = acc.raw_slots.saturating_add(w.max_concurrent_jobs);
+                        acc.raw_cpu_cores = acc.raw_cpu_cores.saturating_add(w.cpu_cores);
+                        if w.last_speed_score.is_finite()
+                            && w.last_speed_score > acc.speed_score
+                        {
+                            acc.speed_score = w.last_speed_score;
+                        }
+                    }
+                    map
+                };
+
+                let mut raw_slots_per_group = Vec::with_capacity(grouped.len());
+                let mut raw_cores_per_group = Vec::with_capacity(grouped.len());
+                let mut workers = Vec::with_capacity(grouped.len());
+                for (idx, ((tcs, glibc_key, supports_tree_bundles, supports_native_linking), acc)) in
+                    grouped.into_iter().enumerate()
+                {
+                    let raw_slots = acc.raw_slots.max(1);
+                    let raw_cpu_cores = acc.raw_cpu_cores.max(1);
+                    let max_concurrent_jobs = match slot_cap {
+                        Some(cap) => raw_slots.min(cap).max(1),
+                        None => raw_slots,
+                    };
+                    raw_slots_per_group.push(raw_slots);
+                    raw_cores_per_group.push(raw_cpu_cores);
+                    workers.push(WorkerSummary {
+                        worker_id: format!("pool-{idx}"),
+                        cpu_cores: raw_cpu_cores,
+                        max_concurrent_jobs,
+                        active_jobs: 0,
+                        toolchains: tcs.iter().map(CanonicalToolchainKey::to_proto).collect(),
+                        glibc_version: glibc_key.map(|(major, minor)| GlibcVersion { major, minor }),
+                        speed_score: acc.speed_score,
+                        auto_install_toolchains: false,
+                        last_heartbeat_ms_ago: 0,
+                        rtt_ms: 0.0,
+                        supports_tree_bundles,
+                        supports_native_linking,
+                    });
+                }
+
+                let matching_indices: Vec<usize> = workers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, w)| {
+                        let matches = match host_triple {
+                            Some(ht) => w.toolchains.iter().any(|tc| tc.host_triple == ht),
+                            None => true,
+                        };
+                        matches.then_some(i)
+                    })
+                    .collect();
+
+                if let Some(cap) = slot_cap {
+                    let matching_sum: u64 = matching_indices
+                        .iter()
+                        .map(|&i| workers[i].max_concurrent_jobs as u64)
+                        .sum();
+                    if matching_sum > cap as u64 {
+                        let pre_scaled: Vec<u32> = matching_indices
+                            .iter()
+                            .map(|&i| workers[i].max_concurrent_jobs)
+                            .collect();
+                        for (pos, &i) in matching_indices.iter().enumerate() {
+                            workers[i].max_concurrent_jobs = ((pre_scaled[pos] as u64
+                                * cap as u64)
+                                / matching_sum)
+                                .max(1)
+                                as u32;
+                        }
+                        let mut current_sum: u64 = matching_indices
+                            .iter()
+                            .map(|&i| workers[i].max_concurrent_jobs as u64)
+                            .sum();
+                        if current_sum < cap as u64 && matching_indices.len() <= cap as usize {
+                            loop {
+                                let mut progressed = false;
+                                for (pos, &i) in matching_indices.iter().enumerate() {
+                                    if current_sum >= cap as u64 {
+                                        break;
+                                    }
+                                    if workers[i].max_concurrent_jobs < pre_scaled[pos] {
+                                        workers[i].max_concurrent_jobs += 1;
+                                        current_sum += 1;
+                                        progressed = true;
+                                    }
+                                }
+                                if current_sum >= cap as u64 || !progressed {
+                                    break;
+                                }
+                            }
+                        } else if current_sum > cap as u64 {
+                            loop {
+                                let mut progressed = false;
+                                for &i in matching_indices.iter().rev() {
+                                    if current_sum <= cap as u64 {
+                                        break;
+                                    }
+                                    if workers[i].max_concurrent_jobs > 1 {
+                                        workers[i].max_concurrent_jobs -= 1;
+                                        current_sum -= 1;
+                                        progressed = true;
+                                    }
+                                }
+                                if current_sum <= cap as u64 || !progressed {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (i, w) in workers.iter_mut().enumerate() {
+                    w.cpu_cores = raw_cores_per_group[i].min(w.max_concurrent_jobs).max(1);
+                }
+
+                let matching_raw_slots: u64 = matching_indices
+                    .iter()
+                    .map(|&i| raw_slots_per_group[i] as u64)
+                    .sum();
+                let cluster_cores = match slot_cap {
+                    Some(cap) => matching_raw_slots.min(cap as u64) as u32,
+                    None => u32::try_from(matching_raw_slots).unwrap_or(u32::MAX),
+                };
+
+                Ok(ClusterStatus {
+                    workers,
+                    cluster_cores,
+                    total_active_jobs: 0,
+                    cas_blob_count: 0,
+                    cas_total_bytes: 0,
+                    action_cache_entries: 0,
+                    action_cache_hits: 0,
+                    action_cache_misses: 0,
+                    supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
+                })
+            }
+        }
     }
 
     pub fn renew_session_lease(&self, session_id: &str, now: Instant) -> Result<u64, &'static str> {
@@ -4207,6 +4565,8 @@ mod tests {
             WorkerSessionEntry {
                 session_id: 1,
                 worker_id: "w".to_string(),
+                owner_token_id: None,
+                tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
                 cpu_cores: 8,
                 max_concurrent_jobs: 8,
                 active_jobs: HashSet::new(),
@@ -4250,5 +4610,382 @@ mod tests {
         // Only cross-host present and !requires_host_abi -> falls back to cross-host.
         let w_cross_only = make_worker(vec![base_tc]);
         assert!(worker_supports_parallel_frontend(&w_cross_only, &req, None));
+    }
+
+    #[test]
+    fn register_worker_for_principal_enforces_pool_prefix_anti_hijack_and_suppresses_direct_fetch() {
+        use crate::coordinator::auth::{TenantQuotas, TokenStore};
+        use tonic::Code;
+
+        let dir = TempDir::new().unwrap();
+        let auth_db_path = dir.path().join("coordinator").join("auth.db");
+        let conflict_cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                auth_token_file: Some(dir.path().join("legacy.token")),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(CoordinatorState::open(&conflict_cfg).is_err());
+        assert!(
+            !auth_db_path.exists(),
+            "misconfigured CoordinatorState::open must not create orphan auth.db"
+        );
+
+        let mt_cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                crates_io_fetch: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&mt_cfg).unwrap();
+        assert!(state.is_multi_tenant());
+        assert!(state.auth_store.is_some());
+        assert!(state.crates_io_fetcher.is_some());
+        assert!(TokenStore::open(&auth_db_path).is_ok());
+
+        let worker_a = AuthPrincipal::Worker {
+            token_id: "tok_worker_a".to_string(),
+            allowed_pools: vec!["enterprise".to_string(), "default".to_string()],
+            worker_id_prefix: Some("ent-".to_string()),
+        };
+        let worker_b = AuthPrincipal::Worker {
+            token_id: "tok_worker_b".to_string(),
+            allowed_pools: vec!["default".to_string(), "enterprise".to_string()],
+            worker_id_prefix: None,
+        };
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_tenant".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+        };
+
+        let make_reg = |worker_id: &str, pool: &str, url: &str| WorkerRegister {
+            worker_id: worker_id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            toolchains: vec![sharding_toolchain(false)],
+            glibc_version: None,
+            auto_install_toolchains: false,
+            speed_score: 2.0,
+            rtt_ms: 1.5,
+            supports_tree_bundles: true,
+            supports_native_linking: true,
+            cas_advertise_url: url.to_string(),
+            supports_conditional_overlapped_upload: false,
+            tenant_pool: pool.to_string(),
+        };
+
+        // Non-worker principal is rejected.
+        let (tx, _rx) = mpsc::channel(4);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let err = state
+            .register_worker_for_principal(
+                &tenant,
+                state.alloc_session_id(),
+                make_reg("ent-1", "default", ""),
+                tx,
+                sd_tx,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        // Disallowed pool is rejected.
+        let (tx, _rx) = mpsc::channel(4);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let err = state
+            .register_worker_for_principal(
+                &worker_a,
+                state.alloc_session_id(),
+                make_reg("ent-1", "gpu-other", ""),
+                tx,
+                sd_tx,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        // Invalid pool syntax is rejected with InvalidArgument.
+        let (tx, _rx) = mpsc::channel(4);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let err = state
+            .register_worker_for_principal(
+                &worker_a,
+                state.alloc_session_id(),
+                make_reg("ent-1", "bad pool!", ""),
+                tx,
+                sd_tx,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Disallowed worker_id_prefix is rejected.
+        let (tx, _rx) = mpsc::channel(4);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let err = state
+            .register_worker_for_principal(
+                &worker_a,
+                state.alloc_session_id(),
+                make_reg("other-1", "enterprise", ""),
+                tx,
+                sd_tx,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Code::PermissionDenied);
+
+        // Valid registration succeeds and suppresses direct_fetch_hmac_secret in multi-tenant mode.
+        let s1 = state.alloc_session_id();
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (sd_tx1, mut sd_rx1) = oneshot::channel();
+        let secret1 = state
+            .register_worker_for_principal(
+                &worker_a,
+                s1,
+                make_reg("ent-1", "enterprise", "http://192.168.1.50:9900"),
+                tx1,
+                sd_tx1,
+            )
+            .unwrap();
+        assert!(
+            secret1.is_none(),
+            "multi-tenant mode must suppress direct_fetch_hmac_secret"
+        );
+        let outputs = vec![OutputFile {
+            rel_path: "bin_app".to_string(),
+            digest: "a".repeat(64),
+            size_bytes: 128,
+            is_executable: true,
+        }];
+        assert!(
+            state
+                .mint_direct_blob_hints("ent-1", s1, &outputs, &HashSet::new(), false)
+                .is_empty(),
+            "multi-tenant mode must suppress DirectBlobHint minting"
+        );
+
+        // Anti-hijack: different token trying to register same worker_id is rejected and does NOT
+        // displace or disconnect the active session.
+        let (tx_hijack, _rx_hijack) = mpsc::channel(4);
+        let (sd_hijack, _sd_rx_hijack) = oneshot::channel();
+        let hijack_err = state
+            .register_worker_for_principal(
+                &worker_b,
+                state.alloc_session_id(),
+                make_reg("ent-1", "enterprise", ""),
+                tx_hijack,
+                sd_hijack,
+            )
+            .unwrap_err();
+        assert_eq!(hijack_err.code(), Code::PermissionDenied);
+        assert!(sd_rx1.try_recv().is_err(), "existing worker must stay alive");
+
+        // Anti-hijack: same token in a DIFFERENT pool cannot hijack its own active worker_id.
+        let (tx_pool_hijack, _rx_pool_hijack) = mpsc::channel(4);
+        let (sd_pool_hijack, _sd_rx_pool_hijack) = oneshot::channel();
+        let pool_hijack_err = state
+            .register_worker_for_principal(
+                &worker_a,
+                state.alloc_session_id(),
+                make_reg("ent-1", "default", ""),
+                tx_pool_hijack,
+                sd_pool_hijack,
+            )
+            .unwrap_err();
+        assert_eq!(pool_hijack_err.code(), Code::PermissionDenied);
+        assert!(sd_rx1.try_recv().is_err(), "existing worker must stay alive");
+
+        // Same token + same pool reconnect succeeds cleanly and replaces old session.
+        let s2 = state.alloc_session_id();
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (sd_tx2, _sd_rx2) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_a,
+                s2,
+                make_reg("ent-1", "enterprise", ""),
+                tx2,
+                sd_tx2,
+            )
+            .unwrap();
+        assert!(sd_rx1.try_recv().is_ok(), "old session must be shut down on same-owner reconnect");
+    }
+
+    #[test]
+    fn cluster_status_for_principal_anonymizes_and_caps_tenant_view() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        // Populate CAS and action cache stats so Admin sees non-zero stats while Tenant sees zeros.
+        let digest = state
+            .cas
+            .put_bytes(None, false, b"hello cas", Duration::from_secs(60))
+            .unwrap();
+        state.record_cache_hit();
+        state.record_cache_miss();
+        assert!(!digest.is_empty());
+
+        let worker_default_token = AuthPrincipal::Worker {
+            token_id: "tok_w_def".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let worker_ent_token = AuthPrincipal::Worker {
+            token_id: "tok_w_ent".to_string(),
+            allowed_pools: vec!["enterprise".to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_worker_reg = |id: &str, pool: &str, cores: u32, slots: u32, speed: f64| {
+            WorkerRegister {
+                worker_id: id.to_string(),
+                cpu_cores: cores,
+                max_concurrent_jobs: slots,
+                toolchains: vec![sharding_toolchain(true)],
+                glibc_version: Some(GlibcVersion {
+                    major: 2,
+                    minor: 35,
+                }),
+                auto_install_toolchains: true,
+                speed_score: speed,
+                rtt_ms: 12.5,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+                tenant_pool: pool.to_string(),
+            }
+        };
+
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (sd1, _sdr1) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_default_token,
+                state.alloc_session_id(),
+                make_worker_reg("real-def-1", "default", 32, 32, 4.0),
+                tx1,
+                sd1,
+            )
+            .unwrap();
+
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (sd2, _sdr2) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_default_token,
+                state.alloc_session_id(),
+                make_worker_reg("real-def-2", "default", 32, 32, 6.5),
+                tx2,
+                sd2,
+            )
+            .unwrap();
+
+        let (tx3, _rx3) = mpsc::channel(4);
+        let (sd3, _sdr3) = oneshot::channel();
+        state
+            .register_worker_for_principal(
+                &worker_ent_token,
+                state.alloc_session_id(),
+                make_worker_reg("real-ent-1", "enterprise", 64, 64, 9.0),
+                tx3,
+                sd3,
+            )
+            .unwrap();
+
+        // Admin sees all 3 real worker IDs and global CAS/AC stats.
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let admin_status = state.cluster_status_for_principal(&admin, None).unwrap();
+        assert_eq!(admin_status.workers.len(), 3);
+        let admin_ids: Vec<&str> = admin_status
+            .workers
+            .iter()
+            .map(|w| w.worker_id.as_str())
+            .collect();
+        assert_eq!(admin_ids, vec!["real-def-1", "real-def-2", "real-ent-1"]);
+        assert_eq!(admin_status.cas_blob_count, 1);
+        assert_eq!(admin_status.action_cache_hits, 1);
+        assert_eq!(admin_status.action_cache_misses, 1);
+
+        // Worker principal is denied.
+        assert!(
+            state
+                .cluster_status_for_principal(&worker_default_token, None)
+                .is_err()
+        );
+
+        // Tenant in ["default"] with max_concurrent_jobs=16 sees only anonymized "pool-0"
+        // collapsed from the two identical default workers, capped to 16 slots and 16 cpu_cores.
+        let tenant = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas {
+                fair_share_weight: 1,
+                max_concurrent_jobs: 16,
+                max_private_cas_bytes: 1024,
+                max_session_pin_bytes: 512,
+            },
+        };
+        let tenant_status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(tenant_status.workers.len(), 1);
+        let w = &tenant_status.workers[0];
+        assert_eq!(w.worker_id, "pool-0");
+        assert_eq!(w.max_concurrent_jobs, 16);
+        assert_eq!(w.cpu_cores, 16);
+        assert!(!w.auto_install_toolchains);
+        assert_eq!(w.rtt_ms, 0.0);
+        assert_eq!(w.active_jobs, 0);
+        assert_eq!(w.speed_score, 6.5);
+        assert_eq!(tenant_status.cluster_cores, 16);
+        assert_eq!(tenant_status.total_active_jobs, 0);
+        assert_eq!(tenant_status.cas_blob_count, 0);
+        assert_eq!(tenant_status.cas_total_bytes, 0);
+        assert_eq!(tenant_status.action_cache_entries, 0);
+        assert_eq!(tenant_status.action_cache_hits, 0);
+        assert_eq!(tenant_status.action_cache_misses, 0);
+
+        // Multi-group proportional scaling + floor-1 check:
+        // Add a distinct capability group in "default" (cgu_sharding_supported = false)
+        // and verify Tenant with max_concurrent_jobs = 16 scales across both groups with floor >= 1.
+        let (tx4, _rx4) = mpsc::channel(4);
+        let (sd4, _sdr4) = oneshot::channel();
+        let mut distinct_reg = make_worker_reg("real-def-3", "default", 32, 32, 3.0);
+        distinct_reg.toolchains = vec![sharding_toolchain(false)];
+        state
+            .register_worker_for_principal(
+                &worker_default_token,
+                state.alloc_session_id(),
+                distinct_reg,
+                tx4,
+                sd4,
+            )
+            .unwrap();
+
+        let scaled_status = state.cluster_status_for_principal(&tenant, None).unwrap();
+        assert_eq!(scaled_status.workers.len(), 2);
+        assert_eq!(scaled_status.workers[0].worker_id, "pool-0");
+        assert_eq!(scaled_status.workers[1].worker_id, "pool-1");
+        assert!(scaled_status.workers.iter().all(|g| g.max_concurrent_jobs >= 1));
+        assert!(scaled_status.workers.iter().all(|g| g.cpu_cores >= 1 && g.cpu_cores <= g.max_concurrent_jobs));
+        let sum_slots: u32 = scaled_status.workers.iter().map(|g| g.max_concurrent_jobs).sum();
+        assert_eq!(sum_slots, 16);
+        assert_eq!(scaled_status.cluster_cores, 16);
     }
 }
