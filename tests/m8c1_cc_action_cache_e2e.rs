@@ -103,6 +103,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "DEPENDENCIES_OUTPUT",
     "SUNPRO_DEPENDENCIES",
     "MANY_RUSTS_CLIENT_CACHE_C_COMPILES",
+    "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS",
     "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES",
     "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES",
 ];
@@ -1022,6 +1023,8 @@ async fn m8c1_e2e_cc_warm_ac_hit_across_clean_target_dirs_and_isolated_from_rust
     let bin1 = target1.join("debug/app_bin");
     assert_eq!(run_binary_stdout(&bin1).await, "m8c1-ok:40");
 
+    env1.shutdown_daemon().await;
+
     let gets1 = proxy.recorded_get_c_objects().await;
     let puts1 = proxy.recorded_put_c_objects().await;
     assert_eq!(gets1.len(), 1, "expected 1 GetCObjectResult on cold build, got {gets1:?}");
@@ -1088,7 +1091,6 @@ async fn m8c1_e2e_cc_warm_ac_hit_across_clean_target_dirs_and_isolated_from_rust
     assert_eq!(coord.state.action_cache.c_entry_count().unwrap(), 1);
     assert_eq!(coord.state.action_cache.entry_count().unwrap(), 0);
 
-    env1.shutdown_daemon().await;
     env2.shutdown_daemon().await;
 }
 
@@ -1153,6 +1155,8 @@ async fn m8c1_e2e_large_c_object_over_256kib_streams_via_cas() {
     );
     let obj_digest = blake3_file_digest(&objs1[0]);
 
+    env1.shutdown_daemon().await;
+
     let puts1 = proxy.recorded_put_c_objects().await;
     assert_eq!(puts1.len(), 1);
     assert!(puts1[0].stored);
@@ -1198,7 +1202,6 @@ async fn m8c1_e2e_large_c_object_over_256kib_streams_via_cas() {
     assert_eq!(blake3_file_digest(&objs2[0]), obj_digest);
     assert_eq!(run_binary_stdout(&target2.join("debug/app_bin")).await, expected_stdout);
 
-    env1.shutdown_daemon().await;
     env2.shutdown_daemon().await;
 }
 
@@ -1295,6 +1298,8 @@ fn main() {
         "m8c1-edge-ok:true:0x12345678:100"
     );
 
+    env1.shutdown_daemon().await;
+
     let gets1 = proxy.recorded_get_c_objects().await;
     let puts1 = proxy.recorded_put_c_objects().await;
     assert_eq!(
@@ -1365,7 +1370,6 @@ fn main() {
         "warm depfile missing source/header dependencies:\n{dep2_text}"
     );
 
-    env1.shutdown_daemon().await;
     env2.shutdown_daemon().await;
 }
 
@@ -1400,6 +1404,8 @@ async fn m8c1_e2e_policy_caps_client_opt_out_and_user_cc_preserved() {
             "m8c1-pol-ok:42"
         );
 
+        env.shutdown_daemon().await;
+
         let puts = proxy.recorded_put_c_objects().await;
         assert_eq!(puts.len(), 1);
         assert!(
@@ -1407,7 +1413,6 @@ async fn m8c1_e2e_policy_caps_client_opt_out_and_user_cc_preserved() {
             "expected PutCObjectResult stored=false when writes disabled, got {puts:?}"
         );
         assert_eq!(coord.state.action_cache.c_entry_count().unwrap(), 0);
-        env.shutdown_daemon().await;
     }
 
     // 4b. max_cached_c_object_bytes = 64 (smaller than .o)
@@ -1436,6 +1441,8 @@ async fn m8c1_e2e_policy_caps_client_opt_out_and_user_cc_preserved() {
             "m8c1-pol-ok:42"
         );
 
+        env.shutdown_daemon().await;
+
         let puts = proxy.recorded_put_c_objects().await;
         assert_eq!(puts.len(), 1);
         assert!(!puts[0].stored);
@@ -1445,7 +1452,6 @@ async fn m8c1_e2e_policy_caps_client_opt_out_and_user_cc_preserved() {
             "expected Coordinator to reject oversized .o with InvalidArgument, got {puts:?}"
         );
         assert_eq!(coord.state.action_cache.c_entry_count().unwrap(), 0);
-        env.shutdown_daemon().await;
     }
 
     // 4c. MANY_RUSTS_CLIENT_CACHE_C_COMPILES=0 & 4d. User-set CC=<custom_wrapper>
@@ -1574,6 +1580,8 @@ fn main() {
         "m8c1-legacy-ok:42"
     );
 
+    env.shutdown_daemon().await;
+
     let gets = proxy.recorded_get_c_objects().await;
     let puts = proxy.recorded_put_c_objects().await;
     assert_eq!(
@@ -1587,6 +1595,4 @@ fn main() {
         "PutCObjectResult should short-circuit once GetCObjectResult marks channel unsupported, got {puts:?}"
     );
     assert_eq!(coord.state.action_cache.c_entry_count().unwrap(), 0);
-
-    env.shutdown_daemon().await;
 }

@@ -1149,7 +1149,7 @@ pub async fn run_cc_wrapper(
         && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
         && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
         && let Err(err) = dc
-            .put_c_object(
+            .put_c_object_with_mode(
                 &config.client.coordinator_url,
                 &cache_key,
                 0,
@@ -1157,6 +1157,7 @@ pub async fn run_cc_wrapper(
                 out.stderr,
                 &abs_obj_path,
                 rel_path,
+                config.client.async_c_cache_puts,
             )
             .await
     {
