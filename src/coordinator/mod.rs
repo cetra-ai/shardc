@@ -4,6 +4,7 @@ pub mod cas_visibility;
 pub mod crates_io;
 pub mod service;
 pub mod state;
+pub mod usage;
 pub mod validate;
 
 pub use service::{run_coordinator, serve_coordinator_on_listener};
