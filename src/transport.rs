@@ -855,6 +855,7 @@ mod tests {
                 token_id: tenant_tok.record.token_id.clone(),
                 allowed_pools: vec!["default".to_string()],
                 quotas: TenantQuotas::pro(),
+                suspended: false,
             }
         );
 

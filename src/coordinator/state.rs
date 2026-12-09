@@ -1,7 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -651,6 +651,7 @@ struct QueuedWaiter {
     seq: u64,
     access: DispatchAccess,
     notify: Arc<Notify>,
+    canceled: Arc<AtomicBool>,
     woken: bool,
 }
 
@@ -659,11 +660,16 @@ pub struct QueueWaiterGuard {
     state: Arc<CoordinatorState>,
     key: u64,
     notify: Arc<Notify>,
+    canceled: Arc<AtomicBool>,
 }
 
 impl QueueWaiterGuard {
     pub fn notified_owned(&self) -> tokio::sync::futures::OwnedNotified {
         Arc::clone(&self.notify).notified_owned()
+    }
+
+    pub fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Acquire)
     }
 }
 
@@ -885,6 +891,18 @@ impl CoordinatorState {
                 }
             }));
         }
+        let mut initial_quotas = HashMap::new();
+        if let Some(store) = &auth_store {
+            for policy in store.all_tenant_policies() {
+                if !policy.tenant_id.is_empty()
+                    && policy.tenant_id != PUBLIC_NAMESPACE
+                    && policy.tenant_id != LEGACY_NAMESPACE
+                    && policy.quotas.max_private_cas_bytes > 0
+                {
+                    initial_quotas.insert(policy.tenant_id, policy.quotas.max_private_cas_bytes);
+                }
+            }
+        }
         Arc::new(Self {
             cas,
             hot_cache,
@@ -898,7 +916,7 @@ impl CoordinatorState {
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
-            tenant_cas_quotas: Mutex::new(HashMap::new()),
+            tenant_cas_quotas: Mutex::new(initial_quotas),
             metrics_local_addr: OnceLock::new(),
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
@@ -972,6 +990,38 @@ impl CoordinatorState {
 
     pub fn cache_misses(&self) -> u64 {
         self.action_cache_misses.load(Ordering::Relaxed)
+    }
+
+    pub fn is_tenant_suspended(&self, tenant_id: &str) -> bool {
+        self.auth_store
+            .as_ref()
+            .is_some_and(|store| store.is_tenant_suspended(tenant_id))
+    }
+
+    pub fn cancel_tenant_queued_waiters(&self, tenant_id: &str) -> usize {
+        if tenant_id.is_empty() {
+            return 0;
+        }
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let keys: Vec<u64> = inner
+            .wait_queue
+            .iter()
+            .filter(|(_, w)| w.access.namespace == tenant_id)
+            .map(|(&k, _)| k)
+            .collect();
+        let count = keys.len();
+        let mut any_woken = false;
+        for key in keys {
+            if let Some(w) = remove_waiter_locked(&mut inner, key) {
+                w.canceled.store(true, Ordering::Release);
+                w.notify.notify_one();
+                any_woken |= w.woken;
+            }
+        }
+        if any_woken && !inner.wait_queue.is_empty() {
+            wake_eligible_waiters_locked(&mut inner);
+        }
+        count
     }
 
     pub fn queued_waiter_count(&self) -> usize {
@@ -1050,6 +1100,7 @@ impl CoordinatorState {
             .estimated_duration_ms
             .min(self.config.max_estimated_duration_ms);
         let notify = Arc::new(Notify::new());
+        let canceled = Arc::new(AtomicBool::new(false));
         let seq = inner.next_waiter_seq;
         inner.next_waiter_seq = inner.next_waiter_seq.wrapping_add(1);
         if !access.namespace.is_empty() {
@@ -1077,6 +1128,7 @@ impl CoordinatorState {
                 seq,
                 access,
                 notify: Arc::clone(&notify),
+                canceled: Arc::clone(&canceled),
                 woken: false,
             },
         );
@@ -1084,6 +1136,7 @@ impl CoordinatorState {
             state: Arc::clone(self),
             key: seq,
             notify,
+            canceled,
         }
     }
 
@@ -3171,6 +3224,44 @@ impl CoordinatorState {
             self.cas.evict_if_needed();
         }
         existed
+    }
+
+    pub fn release_all_session_leases_in(&self, namespace: &str) -> usize {
+        if namespace.is_empty() {
+            return 0;
+        }
+        let mut freed_guards: Vec<PinnedSessionBlob> = Vec::new();
+        let released_count = {
+            let mut leases = self
+                .session_leases
+                .lock()
+                .expect("session leases mutex poisoned");
+            let keys: Vec<(String, String)> = leases
+                .sessions
+                .keys()
+                .filter(|(ns, _)| ns == namespace)
+                .cloned()
+                .collect();
+            let count = keys.len();
+            for key in keys {
+                if let Some(removed) = leases.sessions.remove(&key) {
+                    release_session_digests_locked(
+                        &mut leases,
+                        &key.0,
+                        removed.digests,
+                        &mut freed_guards,
+                    );
+                }
+            }
+            count
+        };
+        let had_freed = !freed_guards.is_empty();
+        // Drop PinGuards outside the session_leases mutex before triggering CAS eviction.
+        drop(freed_guards);
+        if had_freed {
+            self.cas.evict_if_needed();
+        }
+        released_count
     }
 
     pub fn expire_stale_session_leases(&self, now: Instant) -> usize {
@@ -6169,6 +6260,7 @@ mod tests {
             token_id: "tok_tenant".to_string(),
             allowed_pools: vec!["default".to_string()],
             quotas: TenantQuotas::starter(),
+            suspended: false,
         };
 
         let make_reg = |worker_id: &str, pool: &str, url: &str| WorkerRegister {
@@ -6449,6 +6541,7 @@ mod tests {
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
             },
+            suspended: false,
         };
         let tenant_status = state.cluster_status_for_principal(&tenant, None).unwrap();
         assert_eq!(tenant_status.workers.len(), 1);
@@ -6830,6 +6923,7 @@ mod tests {
                 max_private_cas_bytes: 1024,
                 max_session_pin_bytes: 512,
             },
+            suspended: false,
         };
         let status = state.cluster_status_for_principal(&acme, None).unwrap();
         assert_eq!(status.cas_blob_count, 1);
@@ -6949,6 +7043,7 @@ mod tests {
             token_id: "tok_acme".to_string(),
             allowed_pools: vec!["default".to_string()],
             quotas: TenantQuotas::starter(),
+            suspended: false,
         };
         let prewarmer_def = AuthPrincipal::Prewarmer {
             token_id: "tok_pw".to_string(),
@@ -7243,12 +7338,14 @@ mod tests {
             token_id: "tok-s".to_string(),
             allowed_pools: vec!["default".to_string()],
             quotas: TenantQuotas::starter(),
+            suspended: false,
         };
         let pro_principal = AuthPrincipal::Tenant {
             tenant_id: "pro-co".to_string(),
             token_id: "tok-p".to_string(),
             allowed_pools: vec!["default".to_string()],
             quotas: TenantQuotas::pro(),
+            suspended: false,
         };
         let starter_access = state.dispatch_access_for_principal(&starter_principal);
         let pro_access = state.dispatch_access_for_principal(&pro_principal);
@@ -7720,5 +7817,139 @@ mod tests {
                 .is_ok()
         );
         drop(pin_guards);
+    }
+
+    #[test]
+    fn startup_seeds_tenant_cas_quotas_and_cancel_waiters_and_release_leases() {
+        use crate::coordinator::auth::TenantQuotas;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+
+        // Pre-populate durable tenant_policies before CoordinatorState::open().
+        {
+            let auth_store = TokenStore::open(&cfg.coordinator_auth_db_path()).unwrap();
+            auth_store
+                .update_tenant_quotas(
+                    "acme",
+                    TenantQuotas {
+                        fair_share_weight: 3,
+                        max_concurrent_jobs: 16,
+                        max_private_cas_bytes: 123_456,
+                        max_session_pin_bytes: 32_768,
+                    },
+                )
+                .unwrap();
+            auth_store.set_tenant_suspended("beta", true).unwrap();
+        }
+
+        let state = CoordinatorState::open(&cfg).unwrap();
+        assert_eq!(state.tenant_cas_quota("acme"), Some(123_456));
+        assert_eq!(
+            state.tenant_cas_quota("beta"),
+            Some(TenantQuotas::starter().max_private_cas_bytes)
+        );
+        assert!(!state.is_tenant_suspended("acme"));
+        assert!(state.is_tenant_suspended("beta"));
+
+        // Waiter cancellation marks is_canceled, removes only the target tenant's waiters,
+        // wakes them, and stays idempotent when their QueueWaiterGuards drop.
+        let acme_principal = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok-acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let other_principal = AuthPrincipal::Tenant {
+            tenant_id: "other".to_string(),
+            token_id: "tok-other".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+            suspended: false,
+        };
+        let req = sharding_request();
+        let acme_w1 = state
+            .try_register_queue_waiter_with_access(
+                &req,
+                None,
+                state.dispatch_access_for_principal(&acme_principal),
+            )
+            .unwrap();
+        let acme_w2 = state
+            .try_register_queue_waiter_with_access(
+                &req,
+                None,
+                state.dispatch_access_for_principal(&acme_principal),
+            )
+            .unwrap();
+        let other_w = state
+            .try_register_queue_waiter_with_access(
+                &req,
+                None,
+                state.dispatch_access_for_principal(&other_principal),
+            )
+            .unwrap();
+        let acme_notified = acme_w1.notified_owned();
+
+        assert_eq!(state.queued_waiter_count(), 3);
+        assert!(!acme_w1.is_canceled());
+        assert!(!acme_w2.is_canceled());
+        assert!(!other_w.is_canceled());
+
+        assert_eq!(state.cancel_tenant_queued_waiters("acme"), 2);
+        assert!(acme_w1.is_canceled());
+        assert!(acme_w2.is_canceled());
+        assert!(!other_w.is_canceled());
+        assert_eq!(state.queued_waiter_count(), 1);
+        assert_eq!(state.cancel_tenant_queued_waiters("acme"), 0);
+
+        // Notified future resolves immediately after cancellation.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), acme_notified)
+                .await
+                .expect("canceled waiter notify should resolve immediately");
+        });
+
+        drop(acme_w1);
+        drop(acme_w2);
+        assert_eq!(state.queued_waiter_count(), 1);
+        drop(other_w);
+        assert_eq!(state.queued_waiter_count(), 0);
+
+        // Session lease release frees only the target tenant's leases and drops PinGuards cleanly.
+        let payload = b"lease-release-test-blob";
+        let digest = state
+            .cas
+            .put_bytes(None, false, payload, Duration::from_secs(60))
+            .unwrap();
+        let t0 = Instant::now();
+        assert_eq!(state.renew_session_lease_in("acme", "s1", t0), Ok(60));
+        assert_eq!(state.renew_session_lease_in("acme", "s2", t0), Ok(60));
+        assert_eq!(state.renew_session_lease_in("other", "s3", t0), Ok(60));
+        state.pin_digests_for_session_in("acme", "s1", Some(4096), [digest.as_str()]);
+        state.pin_digests_for_session_in("acme", "s2", Some(4096), [digest.as_str()]);
+        state.pin_digests_for_session_in("other", "s3", Some(4096), [digest.as_str()]);
+        assert!(state.session_lease_pinned_bytes_in("acme") > 0);
+        assert!(state.session_lease_pinned_bytes_in("other") > 0);
+
+        assert_eq!(state.release_all_session_leases_in("acme"), 2);
+        assert_eq!(state.session_lease_pinned_bytes_in("acme"), 0);
+        assert!(state.session_lease_pinned_bytes_in("other") > 0);
+        assert_eq!(state.release_all_session_leases_in("acme"), 0);
+        assert_eq!(state.release_all_session_leases_in("other"), 1);
+        assert_eq!(state.session_lease_pinned_bytes_in("other"), 0);
     }
 }

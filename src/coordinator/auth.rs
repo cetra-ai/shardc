@@ -23,6 +23,8 @@ pub const PRO_MAX_CONCURRENT_JOBS: u32 = 128;
 pub const PRO_MAX_PRIVATE_CAS_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const PRO_MAX_SESSION_PIN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+pub const LAST_USED_DEBOUNCE_SECS: u64 = 60;
+
 const MAX_TENANT_ID_BYTES: usize = 64;
 const MAX_WORKER_PREFIX_BYTES: usize = 64;
 const MAX_LABEL_BYTES: usize = 128;
@@ -185,6 +187,15 @@ impl TenantQuotas {
     }
 }
 
+/// Durable per-tenant scheduling, storage, and suspension policy stored in `tenant_policies`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantPolicy {
+    pub tenant_id: String,
+    pub quotas: TenantQuotas,
+    pub suspended: bool,
+    pub updated_at_unix_secs: u64,
+}
+
 /// Authenticated caller identity attached to incoming gRPC `tonic::Request` extensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthPrincipal {
@@ -194,6 +205,7 @@ pub enum AuthPrincipal {
         token_id: String,
         allowed_pools: Vec<String>,
         quotas: TenantQuotas,
+        suspended: bool,
     },
     Prewarmer {
         token_id: String,
@@ -257,6 +269,20 @@ impl AuthPrincipal {
             _ => None,
         }
     }
+
+    /// Returns `true` if this principal is a suspended `Tenant`.
+    pub fn is_suspended(&self) -> bool {
+        matches!(self, Self::Tenant { suspended: true, .. })
+    }
+}
+
+/// Formats a non-secret display hint from a plaintext bearer token (e.g. `sc_live_8f3a••••9c12`).
+pub fn format_token_hint(plaintext: &str) -> String {
+    if plaintext.is_ascii() && plaintext.len() >= 16 {
+        format!("{}••••{}", &plaintext[..12], &plaintext[plaintext.len() - 4..])
+    } else {
+        String::new()
+    }
 }
 
 /// Persistent metadata record for a token stored in `TokenStore` (never includes the secret).
@@ -272,6 +298,8 @@ pub struct TokenRecord {
     pub expires_at_unix_secs: Option<u64>,
     pub revoked_at_unix_secs: Option<u64>,
     pub label: String,
+    pub token_hint: String,
+    pub last_used_unix_secs: Option<u64>,
 }
 
 impl TokenRecord {
@@ -288,8 +316,8 @@ impl TokenRecord {
             expires_at_unix_secs: self.expires_at_unix_secs,
             revoked_at_unix_secs: self.revoked_at_unix_secs,
             label: self.label.clone(),
-            token_hint: String::new(),
-            last_used_unix_secs: None,
+            token_hint: self.token_hint.clone(),
+            last_used_unix_secs: self.last_used_unix_secs,
         }
     }
 
@@ -320,10 +348,12 @@ impl TokenRecord {
             expires_at_unix_secs: proto.expires_at_unix_secs,
             revoked_at_unix_secs: proto.revoked_at_unix_secs,
             label: proto.label.clone(),
+            token_hint: proto.token_hint.clone(),
+            last_used_unix_secs: proto.last_used_unix_secs,
         })
     }
 
-    fn to_principal(&self) -> Result<AuthPrincipal, TokenStoreError> {
+    fn to_principal(&self, suspended: bool) -> Result<AuthPrincipal, TokenStoreError> {
         match self.role {
             AuthRole::Tenant => {
                 let tenant_id = self.tenant_id.clone().ok_or_else(|| {
@@ -343,6 +373,7 @@ impl TokenRecord {
                     token_id: self.token_id.clone(),
                     allowed_pools: self.allowed_pools.clone(),
                     quotas,
+                    suspended,
                 })
             }
             AuthRole::Prewarmer => Ok(AuthPrincipal::Prewarmer {
@@ -418,10 +449,25 @@ struct CachedToken {
     principal: AuthPrincipal,
 }
 
+#[derive(Default)]
+struct LastUsedState {
+    recorded: HashMap<String, u64>,
+    pending: HashMap<String, u64>,
+}
+
 /// Durable SQLite-backed hashed bearer token registry with an in-memory `RwLock` lookup cache.
+/// Strict lock order across held locks: `db` -> `policies` -> `cache` (and `db` -> `last_used_state`).
 pub struct TokenStore {
     db: Mutex<Connection>,
+    policies: RwLock<HashMap<String, TenantPolicy>>,
     cache: RwLock<HashMap<[u8; 32], CachedToken>>,
+    last_used_state: Mutex<LastUsedState>,
+}
+
+impl Drop for TokenStore {
+    fn drop(&mut self) {
+        let _ = self.flush_last_used();
+    }
 }
 
 impl fmt::Debug for TokenStore {
@@ -580,7 +626,7 @@ fn validate_create_params(params: CreateTokenParams) -> Result<ValidatedCreatePa
                 .map_err(|err| TokenStoreError::InvalidArgument(err.to_string()))?;
             Some(q)
         }
-        (AuthRole::Tenant, None) => Some(TenantQuotas::starter()),
+        (AuthRole::Tenant, None) => None,
         (_, Some(_)) => {
             return Err(TokenStoreError::InvalidArgument(format!(
                 "quotas are only allowed for tenant tokens, not '{}'",
@@ -659,7 +705,60 @@ fn sql_i64_to_u32(val: i64, field: &str) -> anyhow::Result<u32> {
 
 const SELECT_TOKEN_COLUMNS: &str = "token_id, token_sha256, role, tenant_id, allowed_pools_json, \
     worker_id_prefix, fair_share_weight, max_concurrent_jobs, max_private_cas_bytes, \
-    max_session_pin_bytes, created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs, label";
+    max_session_pin_bytes, created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs, \
+    label, token_hint, last_used_unix_secs";
+
+fn to_sql_err(msg: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+}
+
+fn decode_quotas_from_i64(
+    fair_share_weight: i64,
+    max_concurrent_jobs: i64,
+    max_private_cas_bytes: i64,
+    max_session_pin_bytes: i64,
+) -> rusqlite::Result<TenantQuotas> {
+    Ok(TenantQuotas {
+        fair_share_weight: sql_i64_to_u32(fair_share_weight, "fair_share_weight")
+            .map_err(|e| to_sql_err(format!("{e:#}")))?,
+        max_concurrent_jobs: sql_i64_to_u32(max_concurrent_jobs, "max_concurrent_jobs")
+            .map_err(|e| to_sql_err(format!("{e:#}")))?,
+        max_private_cas_bytes: sql_i64_to_u64(max_private_cas_bytes, "max_private_cas_bytes")
+            .map_err(|e| to_sql_err(format!("{e:#}")))?,
+        max_session_pin_bytes: sql_i64_to_u64(max_session_pin_bytes, "max_session_pin_bytes")
+            .map_err(|e| to_sql_err(format!("{e:#}")))?,
+    })
+}
+
+fn decode_tenant_policy_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TenantPolicy> {
+    let tenant_id: String = row.get(0)?;
+    let suspended_raw: i64 = row.get(1)?;
+    let quotas = decode_quotas_from_i64(row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)?;
+    let updated_at_raw: i64 = row.get(6)?;
+    let updated_at_unix_secs = sql_i64_to_u64(updated_at_raw, "updated_at_unix_secs")
+        .map_err(|e| to_sql_err(format!("{e:#}")))?;
+    Ok(TenantPolicy {
+        tenant_id,
+        quotas,
+        suspended: suspended_raw != 0,
+        updated_at_unix_secs,
+    })
+}
+
+fn read_tenant_policy_row(
+    conn: &Connection,
+    tenant_id: &str,
+) -> Result<Option<TenantPolicy>, TokenStoreError> {
+    conn.query_row(
+        "SELECT tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
+                max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
+         FROM tenant_policies WHERE tenant_id = ?1",
+        params![tenant_id],
+        decode_tenant_policy_row,
+    )
+    .optional()
+    .map_err(|e| TokenStoreError::Internal(e.into()))
+}
 
 fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], TokenRecord)> {
     let token_id: String = row.get(0)?;
@@ -676,10 +775,8 @@ fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Toke
     let expires_at_raw: Option<i64> = row.get(11)?;
     let revoked_at_raw: Option<i64> = row.get(12)?;
     let label: String = row.get(13)?;
-
-    let to_sql_err = |msg: String| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
-    };
+    let token_hint: String = row.get(14)?;
+    let last_used_raw: Option<i64> = row.get(15)?;
 
     let token_sha256: [u8; 32] = sha_blob
         .try_into()
@@ -699,16 +796,7 @@ fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Toke
         max_private_cas_bytes,
         max_session_pin_bytes,
     ) {
-        (Some(w), Some(j), Some(c), Some(p)) => Some(TenantQuotas {
-            fair_share_weight: sql_i64_to_u32(w, "fair_share_weight")
-                .map_err(|e| to_sql_err(format!("{e:#}")))?,
-            max_concurrent_jobs: sql_i64_to_u32(j, "max_concurrent_jobs")
-                .map_err(|e| to_sql_err(format!("{e:#}")))?,
-            max_private_cas_bytes: sql_i64_to_u64(c, "max_private_cas_bytes")
-                .map_err(|e| to_sql_err(format!("{e:#}")))?,
-            max_session_pin_bytes: sql_i64_to_u64(p, "max_session_pin_bytes")
-                .map_err(|e| to_sql_err(format!("{e:#}")))?,
-        }),
+        (Some(w), Some(j), Some(c), Some(p)) => Some(decode_quotas_from_i64(w, j, c, p)?),
         (None, None, None, None) => None,
         _ => {
             return Err(to_sql_err(format!(
@@ -727,6 +815,10 @@ fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Toke
         .map(|v| sql_i64_to_u64(v, "revoked_at_unix_secs"))
         .transpose()
         .map_err(|e| to_sql_err(format!("{e:#}")))?;
+    let last_used_unix_secs = last_used_raw
+        .map(|v| sql_i64_to_u64(v, "last_used_unix_secs"))
+        .transpose()
+        .map_err(|e| to_sql_err(format!("{e:#}")))?;
 
     Ok((
         token_sha256,
@@ -741,6 +833,8 @@ fn decode_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<([u8; 32], Toke
             expires_at_unix_secs,
             revoked_at_unix_secs,
             label,
+            token_hint,
+            last_used_unix_secs,
         },
     ))
 }
@@ -755,6 +849,7 @@ fn insert_token_row(
     let created_at = u64_to_sql_i64(record.created_at_unix_secs, "created_at_unix_secs")?;
     let expires_at = opt_u64_to_sql_i64(record.expires_at_unix_secs, "expires_at_unix_secs")?;
     let revoked_at = opt_u64_to_sql_i64(record.revoked_at_unix_secs, "revoked_at_unix_secs")?;
+    let last_used = opt_u64_to_sql_i64(record.last_used_unix_secs, "last_used_unix_secs")?;
 
     let (w, j, c, p) = match record.quotas {
         Some(q) => (
@@ -776,8 +871,9 @@ fn insert_token_row(
         "INSERT INTO auth_tokens (
             token_id, token_sha256, role, tenant_id, allowed_pools_json, worker_id_prefix,
             fair_share_weight, max_concurrent_jobs, max_private_cas_bytes, max_session_pin_bytes,
-            created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs, label
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs, label,
+            token_hint, last_used_unix_secs
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             record.token_id,
             token_sha256.as_slice(),
@@ -793,6 +889,8 @@ fn insert_token_row(
             expires_at,
             revoked_at,
             record.label,
+            record.token_hint,
+            last_used,
         ],
     )
     .map_err(|e| TokenStoreError::Internal(e.into()))?;
@@ -849,12 +947,58 @@ impl TokenStore {
                  created_at_unix_secs INTEGER NOT NULL,
                  expires_at_unix_secs INTEGER,
                  revoked_at_unix_secs INTEGER,
-                 label TEXT NOT NULL
+                 label TEXT NOT NULL,
+                 token_hint TEXT NOT NULL DEFAULT '',
+                 last_used_unix_secs INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_auth_tokens_role ON auth_tokens(role);
-             CREATE INDEX IF NOT EXISTS idx_auth_tokens_tenant ON auth_tokens(tenant_id);",
+             CREATE INDEX IF NOT EXISTS idx_auth_tokens_tenant ON auth_tokens(tenant_id);
+
+             CREATE TABLE IF NOT EXISTS tenant_policies (
+                 tenant_id TEXT PRIMARY KEY,
+                 suspended INTEGER NOT NULL DEFAULT 0,
+                 fair_share_weight INTEGER NOT NULL,
+                 max_concurrent_jobs INTEGER NOT NULL,
+                 max_private_cas_bytes INTEGER NOT NULL,
+                 max_session_pin_bytes INTEGER NOT NULL,
+                 updated_at_unix_secs INTEGER NOT NULL
+             );",
         )
         .with_context(|| format!("failed to initialize auth_tokens schema in {}", path.display()))?;
+
+        // Migrate pre-M10a auth_tokens schemas before querying SELECT_TOKEN_COLUMNS.
+        {
+            let mut pragma_stmt = conn.prepare("PRAGMA table_info(auth_tokens)")?;
+            let existing_cols: HashSet<String> = pragma_stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            if !existing_cols.contains("token_hint") {
+                conn.execute(
+                    "ALTER TABLE auth_tokens ADD COLUMN token_hint TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if !existing_cols.contains("last_used_unix_secs") {
+                conn.execute(
+                    "ALTER TABLE auth_tokens ADD COLUMN last_used_unix_secs INTEGER",
+                    [],
+                )?;
+            }
+        }
+
+        let mut policies_map = HashMap::new();
+        {
+            let mut pol_stmt = conn.prepare(
+                "SELECT tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
+                        max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
+                 FROM tenant_policies",
+            )?;
+            let pol_rows = pol_stmt.query_map([], decode_tenant_policy_row)?;
+            for row in pol_rows {
+                let policy = row?;
+                policies_map.insert(policy.tenant_id.clone(), policy);
+            }
+        }
 
         let sql = format!(
             "SELECT {SELECT_TOKEN_COLUMNS} FROM auth_tokens WHERE revoked_at_unix_secs IS NULL"
@@ -862,9 +1006,18 @@ impl TokenStore {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], decode_token_row)?;
         let mut cache = HashMap::new();
+        let mut recorded_last_used = HashMap::new();
         for row in rows {
             let (sha, record) = row?;
-            let principal = record.to_principal()?;
+            let suspended = record
+                .tenant_id
+                .as_deref()
+                .and_then(|tid| policies_map.get(tid))
+                .is_some_and(|p| p.suspended);
+            let principal = record.to_principal(suspended)?;
+            if let Some(ts) = record.last_used_unix_secs {
+                recorded_last_used.insert(record.token_id.clone(), ts);
+            }
             cache.insert(
                 sha,
                 CachedToken {
@@ -879,26 +1032,95 @@ impl TokenStore {
 
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
+            policies: RwLock::new(policies_map),
             cache: RwLock::new(cache),
+            last_used_state: Mutex::new(LastUsedState {
+                recorded: recorded_last_used,
+                pending: HashMap::new(),
+            }),
         }))
     }
 
-    /// Synchronously verifies a presented plaintext bearer token against the in-memory cache.
+    /// Synchronously verifies a presented plaintext bearer token against the in-memory cache
+    /// and records debounced `last_used_unix_secs` updates.
     pub fn authenticate(&self, presented_token: &str, now_unix_secs: u64) -> Option<AuthPrincipal> {
         let actual: [u8; 32] = Sha256::digest(presented_token.as_bytes()).into();
-        let cache = self.cache.read().ok()?;
-        let entry = cache.get(&actual)?;
-        if !constant_time_eq_32(&entry.token_sha256, &actual) {
-            return None;
-        }
-        if entry.revoked_at_unix_secs.is_some()
-            || entry
-                .expires_at_unix_secs
-                .is_some_and(|exp| now_unix_secs >= exp)
+        let principal = {
+            let cache = self.cache.read().ok()?;
+            let entry = cache.get(&actual)?;
+            if !constant_time_eq_32(&entry.token_sha256, &actual) {
+                return None;
+            }
+            if entry.revoked_at_unix_secs.is_some()
+                || entry
+                    .expires_at_unix_secs
+                    .is_some_and(|exp| now_unix_secs >= exp)
+            {
+                return None;
+            }
+            entry.principal.clone()
+        };
+        if let Some(token_id) = principal.token_id()
+            && let Ok(mut state) = self.last_used_state.lock()
         {
-            return None;
+            let should_record = match state.recorded.get(token_id) {
+                None => true,
+                Some(&prev) => now_unix_secs >= prev.saturating_add(LAST_USED_DEBOUNCE_SECS),
+            };
+            if should_record {
+                state.recorded.insert(token_id.to_string(), now_unix_secs);
+                state.pending.insert(token_id.to_string(), now_unix_secs);
+            }
         }
-        Some(entry.principal.clone())
+        Some(principal)
+    }
+
+    /// Flushes debounced `last_used_unix_secs` updates to SQLite in a single `IMMEDIATE` transaction.
+    pub fn flush_last_used(&self) -> anyhow::Result<usize> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("auth db mutex poisoned"))?;
+        let drained = {
+            let mut state = self
+                .last_used_state
+                .lock()
+                .map_err(|_| anyhow::anyhow!("auth last_used_state mutex poisoned"))?;
+            if state.pending.is_empty() {
+                return Ok(0);
+            }
+            std::mem::take(&mut state.pending)
+        };
+        let count = drained.len();
+        let res: anyhow::Result<()> = (|| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE auth_tokens
+                     SET last_used_unix_secs = MAX(COALESCE(last_used_unix_secs, 0), ?1)
+                     WHERE token_id = ?2",
+                )?;
+                for (token_id, ts) in &drained {
+                    let ts_sql = i64::try_from(*ts).unwrap_or(i64::MAX);
+                    stmt.execute(params![ts_sql, token_id])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            if let Ok(mut state) = self.last_used_state.lock() {
+                for (token_id, ts) in drained {
+                    state
+                        .pending
+                        .entry(token_id)
+                        .and_modify(|cur| *cur = (*cur).max(ts))
+                        .or_insert(ts);
+                }
+            }
+            return Err(err);
+        }
+        Ok(count)
     }
 
     /// Mints and persists a new hashed bearer token, updating the lookup cache synchronously.
@@ -906,6 +1128,31 @@ impl TokenStore {
         let validated = validate_create_params(params)?;
         let secret = generate_token_secret(validated.role)?;
         let created_at_unix_secs = now_unix_secs();
+        let token_hint = format_token_hint(secret.plaintext_token.as_str());
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| TokenStoreError::Internal(e.into()))?;
+
+        let (quotas, suspended) = if validated.role == AuthRole::Tenant {
+            let tid = validated.tenant_id.as_deref().ok_or_else(|| {
+                TokenStoreError::Internal(anyhow::anyhow!("validated tenant token missing tenant_id"))
+            })?;
+            let policy = read_tenant_policy_row(&tx, tid)?;
+            let suspended = policy.as_ref().is_some_and(|p| p.suspended);
+            let quotas = match (validated.quotas, &policy) {
+                (Some(q), _) => q,
+                (None, Some(p)) => p.quotas,
+                (None, None) => TenantQuotas::starter(),
+            };
+            (Some(quotas), suspended)
+        } else {
+            (validated.quotas, false)
+        };
 
         let record = TokenRecord {
             token_id: secret.token_id,
@@ -913,19 +1160,17 @@ impl TokenStore {
             tenant_id: validated.tenant_id,
             allowed_pools: validated.allowed_pools,
             worker_id_prefix: validated.worker_id_prefix,
-            quotas: validated.quotas,
+            quotas,
             created_at_unix_secs,
             expires_at_unix_secs: validated.expires_at_unix_secs,
             revoked_at_unix_secs: None,
             label: validated.label,
+            token_hint,
+            last_used_unix_secs: None,
         };
-        let principal = record.to_principal()?;
-
-        let db = self
-            .db
-            .lock()
-            .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
-        insert_token_row(&db, &secret.token_sha256, &record)?;
+        let principal = record.to_principal(suspended)?;
+        insert_token_row(&tx, &secret.token_sha256, &record)?;
+        tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
 
         let mut cache = self
             .cache
@@ -986,6 +1231,16 @@ impl TokenStore {
         for row in rows {
             let (_sha, record) = row.map_err(|e| TokenStoreError::Internal(e.into()))?;
             records.push(record);
+        }
+        if let Ok(state) = self.last_used_state.lock() {
+            for rec in &mut records {
+                if let Some(&pending_ts) = state.pending.get(&rec.token_id) {
+                    rec.last_used_unix_secs = Some(
+                        rec.last_used_unix_secs
+                            .map_or(pending_ts, |db_ts| db_ts.max(pending_ts)),
+                    );
+                }
+            }
         }
         Ok(records)
     }
@@ -1095,19 +1350,37 @@ impl TokenStore {
             )));
         }
 
+        let token_hint = format_token_hint(secret.plaintext_token.as_str());
+        let (quotas, suspended) = if old_record.role == AuthRole::Tenant {
+            let tid = old_record.tenant_id.as_deref().ok_or_else(|| {
+                TokenStoreError::Internal(anyhow::anyhow!(
+                    "tenant token {} is missing tenant_id",
+                    old_record.token_id
+                ))
+            })?;
+            let policy = read_tenant_policy_row(&tx, tid)?;
+            let quotas = policy.as_ref().map(|p| p.quotas).or(old_record.quotas);
+            let suspended = policy.as_ref().is_some_and(|p| p.suspended);
+            (quotas, suspended)
+        } else {
+            (old_record.quotas, false)
+        };
+
         let new_record = TokenRecord {
             token_id: secret.token_id,
             role: old_record.role,
             tenant_id: old_record.tenant_id,
             allowed_pools: old_record.allowed_pools,
             worker_id_prefix: old_record.worker_id_prefix,
-            quotas: old_record.quotas,
+            quotas,
             created_at_unix_secs: now,
             expires_at_unix_secs,
             revoked_at_unix_secs: None,
             label: old_record.label,
+            token_hint,
+            last_used_unix_secs: None,
         };
-        let new_principal = new_record.to_principal()?;
+        let new_principal = new_record.to_principal(suspended)?;
         insert_token_row(&tx, &secret.token_sha256, &new_record)?;
         tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
 
@@ -1130,6 +1403,223 @@ impl TokenStore {
             record: new_record,
             plaintext_token: secret.plaintext_token,
         })
+    }
+
+    /// Durably updates a tenant's policy quotas and propagates them to all active `Tenant` tokens
+    /// (works even when the tenant has 0 active tokens).
+    pub fn update_tenant_quotas(
+        &self,
+        tenant_id: &str,
+        quotas: TenantQuotas,
+    ) -> Result<(TenantPolicy, u64), TokenStoreError> {
+        validate_tenant_id(tenant_id)?;
+        quotas
+            .validate()
+            .map_err(|e| TokenStoreError::InvalidArgument(e.to_string()))?;
+
+        let updated_at_unix_secs = now_unix_secs();
+        let updated_at_sql = u64_to_sql_i64(updated_at_unix_secs, "updated_at_unix_secs")?;
+        let w = i64::from(quotas.fair_share_weight);
+        let j = i64::from(quotas.max_concurrent_jobs);
+        let c = u64_to_sql_i64(quotas.max_private_cas_bytes, "quotas.max_private_cas_bytes")?;
+        let p = u64_to_sql_i64(quotas.max_session_pin_bytes, "quotas.max_session_pin_bytes")?;
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| TokenStoreError::Internal(e.into()))?;
+
+        tx.execute(
+            "INSERT INTO tenant_policies (
+                tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
+                max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
+            ) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(tenant_id) DO UPDATE SET
+                fair_share_weight = excluded.fair_share_weight,
+                max_concurrent_jobs = excluded.max_concurrent_jobs,
+                max_private_cas_bytes = excluded.max_private_cas_bytes,
+                max_session_pin_bytes = excluded.max_session_pin_bytes,
+                updated_at_unix_secs = excluded.updated_at_unix_secs",
+            params![tenant_id, w, j, c, p, updated_at_sql],
+        )
+        .map_err(|e| TokenStoreError::Internal(e.into()))?;
+
+        let suspended_raw: i64 = tx
+            .query_row(
+                "SELECT suspended FROM tenant_policies WHERE tenant_id = ?1",
+                params![tenant_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| TokenStoreError::Internal(e.into()))?;
+        let suspended = suspended_raw != 0;
+
+        let updated_active_tokens = tx
+            .execute(
+                "UPDATE auth_tokens
+                 SET fair_share_weight = ?1,
+                     max_concurrent_jobs = ?2,
+                     max_private_cas_bytes = ?3,
+                     max_session_pin_bytes = ?4
+                 WHERE tenant_id = ?5
+                   AND role = 'tenant'
+                   AND revoked_at_unix_secs IS NULL",
+                params![w, j, c, p, tenant_id],
+            )
+            .map_err(|e| TokenStoreError::Internal(e.into()))? as u64;
+
+        tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
+
+        let policy = TenantPolicy {
+            tenant_id: tenant_id.to_string(),
+            quotas,
+            suspended,
+            updated_at_unix_secs,
+        };
+
+        // Strict lock order: db -> policies -> cache.
+        let mut policies = self.policies.write().map_err(|_| {
+            TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
+        })?;
+        policies.insert(tenant_id.to_string(), policy.clone());
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth cache lock poisoned")))?;
+        for entry in cache.values_mut() {
+            if let AuthPrincipal::Tenant {
+                tenant_id: ref tid,
+                quotas: ref mut q,
+                ..
+            } = entry.principal
+                && tid == tenant_id
+            {
+                *q = quotas;
+            }
+        }
+
+        Ok((policy, updated_active_tokens))
+    }
+
+    /// Durably sets or clears a tenant's suspension flag and updates all cached `Tenant` principals.
+    pub fn set_tenant_suspended(
+        &self,
+        tenant_id: &str,
+        suspended: bool,
+    ) -> Result<TenantPolicy, TokenStoreError> {
+        validate_tenant_id(tenant_id)?;
+        let updated_at_unix_secs = now_unix_secs();
+        let updated_at_sql = u64_to_sql_i64(updated_at_unix_secs, "updated_at_unix_secs")?;
+        let suspended_sql = i64::from(suspended);
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| TokenStoreError::Internal(e.into()))?;
+
+        let policy = if let Some(mut existing) = read_tenant_policy_row(&tx, tenant_id)? {
+            tx.execute(
+                "UPDATE tenant_policies
+                 SET suspended = ?1, updated_at_unix_secs = ?2
+                 WHERE tenant_id = ?3",
+                params![suspended_sql, updated_at_sql, tenant_id],
+            )
+            .map_err(|e| TokenStoreError::Internal(e.into()))?;
+            existing.suspended = suspended;
+            existing.updated_at_unix_secs = updated_at_unix_secs;
+            existing
+        } else {
+            let token_quotas: Option<TenantQuotas> = tx
+                .query_row(
+                    "SELECT fair_share_weight, max_concurrent_jobs,
+                            max_private_cas_bytes, max_session_pin_bytes
+                     FROM auth_tokens
+                     WHERE tenant_id = ?1
+                       AND role = 'tenant'
+                       AND revoked_at_unix_secs IS NULL
+                       AND (expires_at_unix_secs IS NULL OR expires_at_unix_secs > ?2)
+                     ORDER BY created_at_unix_secs DESC
+                     LIMIT 1",
+                    params![tenant_id, updated_at_sql],
+                    |row| decode_quotas_from_i64(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
+                )
+                .optional()
+                .map_err(|e| TokenStoreError::Internal(e.into()))?;
+            let quotas = token_quotas.unwrap_or_else(TenantQuotas::starter);
+            let w = i64::from(quotas.fair_share_weight);
+            let j = i64::from(quotas.max_concurrent_jobs);
+            let c = u64_to_sql_i64(quotas.max_private_cas_bytes, "quotas.max_private_cas_bytes")?;
+            let p = u64_to_sql_i64(quotas.max_session_pin_bytes, "quotas.max_session_pin_bytes")?;
+
+            tx.execute(
+                "INSERT INTO tenant_policies (
+                    tenant_id, suspended, fair_share_weight, max_concurrent_jobs,
+                    max_private_cas_bytes, max_session_pin_bytes, updated_at_unix_secs
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![tenant_id, suspended_sql, w, j, c, p, updated_at_sql],
+            )
+            .map_err(|e| TokenStoreError::Internal(e.into()))?;
+            TenantPolicy {
+                tenant_id: tenant_id.to_string(),
+                quotas,
+                suspended,
+                updated_at_unix_secs,
+            }
+        };
+
+        tx.commit().map_err(|e| TokenStoreError::Internal(e.into()))?;
+
+        // Strict lock order: db -> policies -> cache.
+        let mut policies = self.policies.write().map_err(|_| {
+            TokenStoreError::Internal(anyhow::anyhow!("auth policies lock poisoned"))
+        })?;
+        policies.insert(tenant_id.to_string(), policy.clone());
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth cache lock poisoned")))?;
+        for entry in cache.values_mut() {
+            if let AuthPrincipal::Tenant {
+                tenant_id: ref tid,
+                suspended: ref mut s,
+                ..
+            } = entry.principal
+                && tid == tenant_id
+            {
+                *s = suspended;
+            }
+        }
+
+        Ok(policy)
+    }
+
+    /// Returns the durable policy for `tenant_id`, if one has been configured.
+    pub fn get_tenant_policy(&self, tenant_id: &str) -> Option<TenantPolicy> {
+        self.policies.read().ok()?.get(tenant_id).cloned()
+    }
+
+    /// Returns `true` if `tenant_id` currently has `suspended = true` in `tenant_policies`.
+    pub fn is_tenant_suspended(&self, tenant_id: &str) -> bool {
+        self.policies
+            .read()
+            .ok()
+            .and_then(|p| p.get(tenant_id).map(|pol| pol.suspended))
+            .unwrap_or(false)
+    }
+
+    /// Returns a snapshot of all configured durable tenant policies.
+    pub fn all_tenant_policies(&self) -> Vec<TenantPolicy> {
+        self.policies
+            .read()
+            .map(|p| p.values().cloned().collect())
+            .unwrap_or_default()
     }
 }
 
@@ -1230,6 +1720,7 @@ mod tests {
                 token_id: tenant.record.token_id.clone(),
                 allowed_pools: vec!["default".to_string(), "gpu-a".to_string()],
                 quotas: TenantQuotas::pro(),
+                suspended: false,
             })
         );
         assert_eq!(
@@ -1305,6 +1796,7 @@ mod tests {
                 token_id: rotated_tenant.record.token_id.clone(),
                 allowed_pools: vec!["default".to_string(), "gpu-a".to_string()],
                 quotas: TenantQuotas::pro(),
+                suspended: false,
             })
         );
 
@@ -1351,6 +1843,7 @@ mod tests {
                 token_id: rotated_tenant.record.token_id.clone(),
                 allowed_pools: vec!["default".to_string(), "gpu-a".to_string()],
                 quotas: TenantQuotas::pro(),
+                suspended: false,
             })
         );
 
@@ -1486,5 +1979,330 @@ mod tests {
         assert!(validate_tenant_id("acme").is_ok());
         assert!(validate_tenant_id("legacy-team").is_ok());
         assert!(validate_tenant_id("public_2").is_ok());
+    }
+
+    #[test]
+    fn tenant_policies_zero_tokens_quota_upgrade_suspension_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+
+        assert!(store.get_tenant_policy("acme").is_none());
+        assert!(!store.is_tenant_suspended("acme"));
+        assert!(store.all_tenant_policies().is_empty());
+
+        // Invalid tenant_id and invalid quotas map to InvalidArgument (never Internal).
+        assert!(matches!(
+            store.update_tenant_quotas("public", TenantQuotas::pro()),
+            Err(TokenStoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.update_tenant_quotas(
+                "acme",
+                TenantQuotas {
+                    fair_share_weight: 0,
+                    ..TenantQuotas::starter()
+                }
+            ),
+            Err(TokenStoreError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            store.update_tenant_quotas(
+                "acme",
+                TenantQuotas {
+                    max_private_cas_bytes: (i64::MAX as u64) + 1,
+                    ..TenantQuotas::starter()
+                }
+            ),
+            Err(TokenStoreError::InvalidArgument(_))
+        ));
+
+        // 0 active tokens: update_tenant_quotas persists policy and returns updated_active_tokens = 0.
+        let (policy, updated) = store
+            .update_tenant_quotas("acme", TenantQuotas::pro())
+            .unwrap();
+        assert_eq!(updated, 0);
+        assert_eq!(policy.tenant_id, "acme");
+        assert_eq!(policy.quotas, TenantQuotas::pro());
+        assert!(!policy.suspended);
+        assert_eq!(store.get_tenant_policy("acme"), Some(policy.clone()));
+        assert_eq!(store.all_tenant_policies(), vec![policy]);
+
+        // Creating a token with quotas = None inherits the stored tenant_policies quotas.
+        let t1 = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec![],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "t1".to_string(),
+            })
+            .unwrap();
+        assert_eq!(t1.record.quotas, Some(TenantQuotas::pro()));
+        let p1 = store.authenticate(t1.plaintext_token.as_str(), 1000).unwrap();
+        assert_eq!(p1.quotas(), Some(TenantQuotas::pro()));
+        assert!(!p1.is_suspended());
+
+        // Suspending updates cached principals immediately and applies to new & rotated tokens.
+        let susp = store.set_tenant_suspended("acme", true).unwrap();
+        assert!(susp.suspended);
+        assert_eq!(susp.quotas, TenantQuotas::pro());
+        assert!(store.is_tenant_suspended("acme"));
+        assert!(
+            store
+                .authenticate(t1.plaintext_token.as_str(), 1001)
+                .unwrap()
+                .is_suspended()
+        );
+
+        let t2 = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec![],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "t2".to_string(),
+            })
+            .unwrap();
+        assert!(
+            store
+                .authenticate(t2.plaintext_token.as_str(), 1002)
+                .unwrap()
+                .is_suspended()
+        );
+
+        let t1_rot = store.rotate_token(&t1.record.token_id, None).unwrap();
+        assert_eq!(t1_rot.record.quotas, Some(TenantQuotas::pro()));
+        assert!(
+            store
+                .authenticate(t1_rot.plaintext_token.as_str(), 1003)
+                .unwrap()
+                .is_suspended()
+        );
+
+        // Updating quotas while suspended preserves suspended = true and updates all active tokens.
+        let custom = TenantQuotas {
+            fair_share_weight: 7,
+            max_concurrent_jobs: 42,
+            max_private_cas_bytes: 65_536,
+            max_session_pin_bytes: 16_384,
+        };
+        let (policy2, updated2) = store.update_tenant_quotas("acme", custom).unwrap();
+        assert_eq!(updated2, 2);
+        assert!(policy2.suspended);
+        assert_eq!(policy2.quotas, custom);
+        let p_rot = store
+            .authenticate(t1_rot.plaintext_token.as_str(), 1004)
+            .unwrap();
+        assert!(p_rot.is_suspended());
+        assert_eq!(p_rot.quotas(), Some(custom));
+
+        // Fallback when suspending a tenant without a tenant_policies row:
+        // skips expired tokens and falls back to Starter; uses non-expired active token when present.
+        store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("beta-expired".to_string()),
+                allowed_pools: vec![],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro()),
+                expires_at_unix_secs: Some(1),
+                label: "expired".to_string(),
+            })
+            .unwrap();
+        let beta_pol = store.set_tenant_suspended("beta-expired", true).unwrap();
+        assert!(beta_pol.suspended);
+        assert_eq!(beta_pol.quotas, TenantQuotas::starter());
+
+        store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("gamma-active".to_string()),
+                allowed_pools: vec![],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro()),
+                expires_at_unix_secs: None,
+                label: "active".to_string(),
+            })
+            .unwrap();
+        let gamma_pol = store.set_tenant_suspended("gamma-active", true).unwrap();
+        assert!(gamma_pol.suspended);
+        assert_eq!(gamma_pol.quotas, TenantQuotas::pro());
+
+        // Reload from disk and verify durable policies + suspension + resumption.
+        drop(store);
+        let reloaded = TokenStore::open(&db_path).unwrap();
+        assert!(reloaded.is_tenant_suspended("acme"));
+        let reloaded_pol = reloaded.get_tenant_policy("acme").unwrap();
+        assert_eq!(reloaded_pol.quotas, custom);
+        assert!(reloaded_pol.suspended);
+        let p_reloaded = reloaded
+            .authenticate(t1_rot.plaintext_token.as_str(), 1005)
+            .unwrap();
+        assert!(p_reloaded.is_suspended());
+        assert_eq!(p_reloaded.quotas(), Some(custom));
+
+        let resumed = reloaded.set_tenant_suspended("acme", false).unwrap();
+        assert!(!resumed.suspended);
+        assert!(!reloaded.is_tenant_suspended("acme"));
+        assert!(
+            !reloaded
+                .authenticate(t1_rot.plaintext_token.as_str(), 1006)
+                .unwrap()
+                .is_suspended()
+        );
+    }
+
+    #[test]
+    fn token_hint_debounced_last_used_and_legacy_auth_db_migration() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Legacy auth.db without token_hint, last_used_unix_secs, or tenant_policies.
+        let legacy_path = dir.path().join("legacy-auth.db");
+        let legacy_plaintext = format!("sc_live_{}", "a".repeat(64));
+        let legacy_sha: [u8; 32] = Sha256::digest(legacy_plaintext.as_bytes()).into();
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE auth_tokens (
+                     token_id TEXT PRIMARY KEY,
+                     token_sha256 BLOB NOT NULL UNIQUE,
+                     role TEXT NOT NULL,
+                     tenant_id TEXT,
+                     allowed_pools_json TEXT NOT NULL,
+                     worker_id_prefix TEXT,
+                     fair_share_weight INTEGER,
+                     max_concurrent_jobs INTEGER,
+                     max_private_cas_bytes INTEGER,
+                     max_session_pin_bytes INTEGER,
+                     created_at_unix_secs INTEGER NOT NULL,
+                     expires_at_unix_secs INTEGER,
+                     revoked_at_unix_secs INTEGER,
+                     label TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO auth_tokens (
+                     token_id, token_sha256, role, tenant_id, allowed_pools_json,
+                     worker_id_prefix, fair_share_weight, max_concurrent_jobs,
+                     max_private_cas_bytes, max_session_pin_bytes,
+                     created_at_unix_secs, expires_at_unix_secs, revoked_at_unix_secs, label
+                 ) VALUES (
+                     'tok_legacy', ?1, 'tenant', 'legacy-co', '[\"default\"]',
+                     NULL, 1, 32, 1024, 512, 100, NULL, NULL, 'migrated'
+                 )",
+                params![legacy_sha.as_slice()],
+            )
+            .unwrap();
+        }
+
+        let migrated = TokenStore::open(&legacy_path).unwrap();
+        let legacy_recs = migrated.list_tokens(false, None, None).unwrap();
+        assert_eq!(legacy_recs.len(), 1);
+        assert_eq!(legacy_recs[0].token_id, "tok_legacy");
+        assert_eq!(legacy_recs[0].token_hint, "");
+        assert_eq!(legacy_recs[0].last_used_unix_secs, None);
+        assert_eq!(
+            migrated.authenticate(&legacy_plaintext, 500),
+            Some(AuthPrincipal::Tenant {
+                tenant_id: "legacy-co".to_string(),
+                token_id: "tok_legacy".to_string(),
+                allowed_pools: vec!["default".to_string()],
+                quotas: TenantQuotas {
+                    fair_share_weight: 1,
+                    max_concurrent_jobs: 32,
+                    max_private_cas_bytes: 1024,
+                    max_session_pin_bytes: 512,
+                },
+                suspended: false,
+            })
+        );
+        let after_legacy_auth = migrated.list_tokens(false, None, None).unwrap();
+        assert_eq!(after_legacy_auth[0].last_used_unix_secs, Some(500));
+        drop(migrated);
+
+        // 2. format_token_hint, debounced last_used_unix_secs, list_tokens merge, and Drop flush.
+        assert_eq!(format_token_hint("short"), "");
+        assert_eq!(
+            format_token_hint("sc_live_1234567890abcd"),
+            "sc_live_1234••••abcd"
+        );
+
+        let db_path = dir.path().join("auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+        let created = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec![],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "ci".to_string(),
+            })
+            .unwrap();
+        assert!(created.record.token_hint.starts_with("sc_live_"));
+        assert!(created.record.token_hint.contains("••••"));
+        assert_eq!(
+            created.record.token_hint,
+            format_token_hint(created.plaintext_token.as_str())
+        );
+        assert_eq!(created.record.last_used_unix_secs, None);
+
+        // First use ALWAYS records, even at timestamp 0 or before flush.
+        assert!(store.authenticate(created.plaintext_token.as_str(), 1000).is_some());
+        let listed = store.list_tokens(false, Some("acme"), None).unwrap();
+        assert_eq!(listed[0].last_used_unix_secs, Some(1000));
+
+        // Within LAST_USED_DEBOUNCE_SECS (60s): debounced, stays 1000.
+        assert!(
+            store
+                .authenticate(created.plaintext_token.as_str(), 1000 + LAST_USED_DEBOUNCE_SECS - 1)
+                .is_some()
+        );
+        let listed2 = store.list_tokens(false, Some("acme"), None).unwrap();
+        assert_eq!(listed2[0].last_used_unix_secs, Some(1000));
+
+        // At +LAST_USED_DEBOUNCE_SECS: updates to 1060.
+        let t_next = 1000 + LAST_USED_DEBOUNCE_SECS;
+        assert!(store.authenticate(created.plaintext_token.as_str(), t_next).is_some());
+        let listed3 = store.list_tokens(false, Some("acme"), None).unwrap();
+        assert_eq!(listed3[0].last_used_unix_secs, Some(t_next));
+        assert_eq!(store.flush_last_used().unwrap(), 1);
+        assert_eq!(store.flush_last_used().unwrap(), 0);
+
+        // Rotate produces fresh hint and resets last_used_unix_secs to None; Drop flushes pending.
+        let rotated = store.rotate_token(&created.record.token_id, None).unwrap();
+        assert_ne!(rotated.record.token_hint, created.record.token_hint);
+        assert_eq!(rotated.record.last_used_unix_secs, None);
+        assert!(store.authenticate(rotated.plaintext_token.as_str(), 2000).is_some());
+        // Drop without calling flush_last_used() manually.
+        drop(store);
+
+        let reopened = TokenStore::open(&db_path).unwrap();
+        let active = reopened.list_tokens(false, Some("acme"), None).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].token_id, rotated.record.token_id);
+        assert_eq!(active[0].token_hint, rotated.record.token_hint);
+        assert_eq!(active[0].last_used_unix_secs, Some(2000));
+        // Proto round-trip preserves token_hint and last_used_unix_secs.
+        let roundtrip = TokenRecord::from_proto(&active[0].to_proto()).unwrap();
+        assert_eq!(roundtrip.token_hint, rotated.record.token_hint);
+        assert_eq!(roundtrip.last_used_unix_secs, Some(2000));
+
+        // Reopened store seeded `recorded`, so auth within 60s of 2000 is debounced.
+        assert!(reopened.authenticate(rotated.plaintext_token.as_str(), 2010).is_some());
+        assert_eq!(reopened.flush_last_used().unwrap(), 0);
+        assert!(
+            reopened
+                .authenticate(rotated.plaintext_token.as_str(), 2000 + LAST_USED_DEBOUNCE_SECS)
+                .is_some()
+        );
+        assert_eq!(reopened.flush_last_used().unwrap(), 1);
     }
 }
