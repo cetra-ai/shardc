@@ -111,6 +111,11 @@ pub const DEFAULT_CRATES_IO_BASE_URL: &str = "https://static.crates.io/crates";
 pub const DEFAULT_COORDINATOR_MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CAS_PUBLIC_RESERVED_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 pub const DEFAULT_MAX_SESSIONS_PER_TENANT: usize = 64;
+pub const DEFAULT_MAX_QUEUED_JOBS_PER_TENANT: usize = 128;
+pub const DEFAULT_MAX_ESTIMATED_DURATION_MS: u64 = 600_000;
+pub const DEFAULT_MAX_PRIVATE_AC_ENTRIES_PER_TENANT: u64 = 50_000;
+pub const DEFAULT_CRATES_IO_MAX_CONCURRENT_PER_TENANT: usize = 4;
+pub const DEFAULT_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT: u32 = 120;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -148,6 +153,12 @@ pub struct CoordinatorConfig {
     pub require_sandboxed_workers: Option<bool>,
     pub cas_public_reserved_bytes: u64,
     pub max_sessions_per_tenant: usize,
+    pub max_queued_jobs_per_tenant: usize,
+    pub max_estimated_duration_ms: u64,
+    pub max_private_ac_entries_per_tenant: u64,
+    pub crates_io_max_concurrent_per_tenant: usize,
+    pub crates_io_max_fetches_per_min_per_tenant: u32,
+    pub metrics_listen_addr: Option<String>,
 }
 
 impl Default for CoordinatorConfig {
@@ -185,6 +196,12 @@ impl Default for CoordinatorConfig {
             require_sandboxed_workers: None,
             cas_public_reserved_bytes: DEFAULT_CAS_PUBLIC_RESERVED_BYTES,
             max_sessions_per_tenant: DEFAULT_MAX_SESSIONS_PER_TENANT,
+            max_queued_jobs_per_tenant: DEFAULT_MAX_QUEUED_JOBS_PER_TENANT,
+            max_estimated_duration_ms: DEFAULT_MAX_ESTIMATED_DURATION_MS,
+            max_private_ac_entries_per_tenant: DEFAULT_MAX_PRIVATE_AC_ENTRIES_PER_TENANT,
+            crates_io_max_concurrent_per_tenant: DEFAULT_CRATES_IO_MAX_CONCURRENT_PER_TENANT,
+            crates_io_max_fetches_per_min_per_tenant: DEFAULT_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT,
+            metrics_listen_addr: None,
         }
     }
 }
@@ -548,6 +565,39 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT") {
+            config.coordinator.max_queued_jobs_per_tenant = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS") {
+            config.coordinator.max_estimated_duration_ms = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT") {
+            config.coordinator.max_private_ac_entries_per_tenant = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT") {
+            config.coordinator.crates_io_max_concurrent_per_tenant = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT") {
+            config.coordinator.crates_io_max_fetches_per_min_per_tenant = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_METRICS_LISTEN").filter(|s| !s.is_empty()) {
+            config.coordinator.metrics_listen_addr = Some(val);
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_TENANT_POOL") {
             config.worker.tenant_pool = val.trim().to_string();
         }
@@ -692,6 +742,33 @@ impl Config {
                 format!("invalid worker.cas_listen socket address {listen:?}")
             })?;
         }
+        config.coordinator.metrics_listen_addr = config
+            .coordinator
+            .metrics_listen_addr
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref addr) = config.coordinator.metrics_listen_addr {
+            addr.parse::<std::net::SocketAddr>().with_context(|| {
+                format!("invalid coordinator.metrics_listen_addr socket address {addr:?}")
+            })?;
+        }
+        anyhow::ensure!(
+            config.coordinator.max_queued_jobs_per_tenant >= 1,
+            "coordinator.max_queued_jobs_per_tenant must be >= 1"
+        );
+        anyhow::ensure!(
+            config.coordinator.max_estimated_duration_ms >= 1_000,
+            "coordinator.max_estimated_duration_ms must be >= 1000"
+        );
+        anyhow::ensure!(
+            config.coordinator.crates_io_max_concurrent_per_tenant >= 1,
+            "coordinator.crates_io_max_concurrent_per_tenant must be >= 1"
+        );
+        anyhow::ensure!(
+            config.coordinator.crates_io_max_fetches_per_min_per_tenant >= 1,
+            "coordinator.crates_io_max_fetches_per_min_per_tenant must be >= 1"
+        );
         if let Some(advertise) = &config.worker.cas_advertise {
             crate::direct_fetch::validate_direct_cas_url(advertise)?;
         }
@@ -736,6 +813,12 @@ impl Config {
         self.resolved_data_dir()
             .join("coordinator")
             .join("cas-visibility.db")
+    }
+
+    pub fn coordinator_usage_db_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("coordinator")
+            .join("usage.db")
     }
 
     pub fn worker_cas_dir(&self) -> PathBuf {
@@ -2900,5 +2983,160 @@ async_c_cache_puts = false
         assert!(!needs_check);
         assert_eq!(resolved_custom, custom_sock);
         assert!(!custom_parent.exists());
+    }
+
+    #[test]
+    fn m9d_quota_and_metrics_config_defaults_env_and_validation() {
+        let mut default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.coordinator.max_queued_jobs_per_tenant,
+            DEFAULT_MAX_QUEUED_JOBS_PER_TENANT
+        );
+        assert_eq!(
+            default_cfg.coordinator.max_estimated_duration_ms,
+            DEFAULT_MAX_ESTIMATED_DURATION_MS
+        );
+        assert_eq!(
+            default_cfg.coordinator.max_private_ac_entries_per_tenant,
+            DEFAULT_MAX_PRIVATE_AC_ENTRIES_PER_TENANT
+        );
+        assert_eq!(
+            default_cfg.coordinator.crates_io_max_concurrent_per_tenant,
+            DEFAULT_CRATES_IO_MAX_CONCURRENT_PER_TENANT
+        );
+        assert_eq!(
+            default_cfg.coordinator.crates_io_max_fetches_per_min_per_tenant,
+            DEFAULT_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT
+        );
+        assert!(default_cfg.coordinator.metrics_listen_addr.is_none());
+
+        default_cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        assert_eq!(
+            default_cfg.coordinator_usage_db_path(),
+            PathBuf::from("/var/lib/many-rusts/coordinator/usage.db")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\n\
+             max_queued_jobs_per_tenant = 64\n\
+             max_estimated_duration_ms = 300000\n\
+             max_private_ac_entries_per_tenant = 0\n\
+             crates_io_max_concurrent_per_tenant = 2\n\
+             crates_io_max_fetches_per_min_per_tenant = 30\n\
+             metrics_listen_addr = \"  127.0.0.1:9100  \"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.max_queued_jobs_per_tenant, 64);
+        assert_eq!(toml_cfg.coordinator.max_estimated_duration_ms, 300_000);
+        assert_eq!(toml_cfg.coordinator.max_private_ac_entries_per_tenant, 0);
+        assert_eq!(toml_cfg.coordinator.crates_io_max_concurrent_per_tenant, 2);
+        assert_eq!(
+            toml_cfg.coordinator.crates_io_max_fetches_per_min_per_tenant,
+            30
+        );
+        assert_eq!(
+            toml_cfg.coordinator.metrics_listen_addr.as_deref(),
+            Some("127.0.0.1:9100")
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT", "256");
+        vars.insert("MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS", "90000");
+        vars.insert(
+            "MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
+            "12345",
+        );
+        vars.insert(
+            "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
+            "8",
+        );
+        vars.insert(
+            "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
+            "240",
+        );
+        vars.insert("MANY_RUSTS_COORDINATOR_METRICS_LISTEN", " 0.0.0.0:9095 ");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.max_queued_jobs_per_tenant, 256);
+        assert_eq!(env_cfg.coordinator.max_estimated_duration_ms, 90_000);
+        assert_eq!(
+            env_cfg.coordinator.max_private_ac_entries_per_tenant,
+            12_345
+        );
+        assert_eq!(env_cfg.coordinator.crates_io_max_concurrent_per_tenant, 8);
+        assert_eq!(
+            env_cfg.coordinator.crates_io_max_fetches_per_min_per_tenant,
+            240
+        );
+        assert_eq!(
+            env_cfg.coordinator.metrics_listen_addr.as_deref(),
+            Some("0.0.0.0:9095")
+        );
+
+        // Empty or whitespace metrics_listen_addr normalizes to None in both TOML and env.
+        std::fs::write(&cfg_path, "[coordinator]\nmetrics_listen_addr = \"   \"\n").unwrap();
+        let empty_metrics = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(empty_metrics.coordinator.metrics_listen_addr.is_none());
+        let ws_env_metrics = Config::load_with_env(None, &|k| {
+            (k == "MANY_RUSTS_COORDINATOR_METRICS_LISTEN").then(|| "  ".to_string())
+        })
+        .unwrap();
+        assert!(ws_env_metrics.coordinator.metrics_listen_addr.is_none());
+
+        // Invalid SocketAddr fails in both TOML and env.
+        std::fs::write(&cfg_path, "[coordinator]\nmetrics_listen_addr = \"not-a-sock\"\n").unwrap();
+        assert!(Config::load_with_env(Some(&cfg_path), &|_| None).is_err());
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "MANY_RUSTS_COORDINATOR_METRICS_LISTEN").then(|| "bad:addr".to_string())
+            })
+            .is_err()
+        );
+
+        // Bounds checks on both TOML and env.
+        for (env_key, bad_val, expected_msg) in [
+            (
+                "MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
+                "0",
+                "max_queued_jobs_per_tenant must be >= 1",
+            ),
+            (
+                "MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
+                "999",
+                "max_estimated_duration_ms must be >= 1000",
+            ),
+            (
+                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
+                "0",
+                "crates_io_max_concurrent_per_tenant must be >= 1",
+            ),
+            (
+                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
+                "0",
+                "crates_io_max_fetches_per_min_per_tenant must be >= 1",
+            ),
+        ] {
+            let err =
+                Config::load_with_env(None, &|k| (k == env_key).then(|| bad_val.to_string()))
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_msg),
+                "unexpected error for {env_key}: {err:#}"
+            );
+        }
+
+        std::fs::write(&cfg_path, "[coordinator]\nmax_estimated_duration_ms = 500\n").unwrap();
+        let toml_err = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap_err();
+        assert!(
+            toml_err
+                .to_string()
+                .contains("max_estimated_duration_ms must be >= 1000")
+        );
     }
 }

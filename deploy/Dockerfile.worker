@@ -1,0 +1,59 @@
+ARG RUST_BUILDER_IMAGE=rust:1-bookworm
+ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_BUILDER_IMAGE} AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /usr/src/many-rusts
+
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY proto ./proto
+COPY src ./src
+
+RUN cargo build --release --locked --bin many-rusts
+
+FROM ${RUNTIME_BASE_IMAGE} AS runtime
+
+ARG RUST_TOOLCHAIN=stable
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bubblewrap \
+        ca-certificates \
+        curl \
+        gcc \
+        libc6-dev \
+        binutils \
+        lld \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 worker \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/worker --shell /usr/sbin/nologin worker \
+    && install -d -m 0700 -o 1000 -g 1000 /var/lib/many-rusts \
+    && install -d -m 0755 -o 1000 -g 1000 /opt/rustup /opt/cargo
+
+COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/many-rusts/target/release/many-rusts /usr/local/bin/many-rusts
+
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/opt/cargo \
+    PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    MANY_RUSTS_DATA_DIR=/var/lib/many-rusts \
+    MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns
+
+USER 1000:1000
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}" --profile minimal --no-modify-path \
+    && bwrap --version \
+    && rustc -vV \
+    && /usr/bin/cc --version
+
+WORKDIR /var/lib/many-rusts
+VOLUME ["/var/lib/many-rusts"]
+
+ENTRYPOINT ["/usr/local/bin/many-rusts", "worker"]
+CMD ["--data-dir", "/var/lib/many-rusts", "--sandbox-mode", "linux-ns"]

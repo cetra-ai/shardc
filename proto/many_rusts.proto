@@ -720,3 +720,45 @@ service AdminService {
   rpc RevokeToken(RevokeTokenRequest) returns (RevokeTokenResponse);
   rpc RotateToken(RotateTokenRequest) returns (RotateTokenResponse);
 }
+
+// --- Usage Service (M9d) ---
+
+message GetUsageRequest {
+  // Admin may specify any tenant_id; Tenant omits or must match own tenant_id.
+  optional string tenant_id = 1;
+  // Inclusive UTC epoch seconds filter on bucket_start_unix_secs (must be <= i64::MAX).
+  optional uint64 from_unix_secs = 2;
+  optional uint64 to_unix_secs = 3;
+  // Max hourly buckets to return (0 = server default 168 = 7 days; capped at 2160 = 90 days).
+  uint32 limit_buckets = 4;
+}
+
+message UsageBucketProto {
+  uint64 bucket_start_unix_secs = 1;
+  uint64 jobs_executed = 2;
+  uint64 jobs_failed = 3;
+  uint64 remote_cpu_ms = 4;
+  uint64 remote_wall_ms = 5;
+  uint64 private_ac_hits = 6;
+  uint64 public_ac_hits = 7;
+  uint64 ac_misses = 8;
+  uint64 c_ac_hits = 9;
+  uint64 cas_upload_bytes = 10;
+  uint64 cas_download_bytes = 11;
+  uint64 peak_private_cas_bytes = 12;
+}
+
+message GetUsageResponse {
+  string tenant_id = 1;
+  UsageBucketProto totals = 2;
+  repeated UsageBucketProto buckets = 3;
+  uint64 current_private_cas_bytes = 4;
+  uint64 current_private_cas_blobs = 5;
+  uint64 current_session_pinned_bytes = 6;
+  uint32 current_active_jobs = 7;
+  optional TenantQuotasProto quotas = 8;
+}
+
+service UsageService {
+  rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+}

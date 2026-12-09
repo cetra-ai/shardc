@@ -64,6 +64,8 @@ pub enum Command {
         auth_db: Option<PathBuf>,
         #[arg(long)]
         require_sandboxed_workers: Option<bool>,
+        #[arg(long)]
+        metrics_listen: Option<String>,
     },
     Worker {
         #[arg(long)]
@@ -166,6 +168,20 @@ pub enum Command {
         tls_ca_cert: Option<PathBuf>,
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Usage {
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        tenant_id: Option<String>,
+        #[arg(long)]
+        days: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -272,6 +288,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "doctor",
     "token",
     "whoami",
+    "usage",
     "help",
 ];
 
@@ -782,6 +799,7 @@ mod tests {
                     multi_tenant,
                     auth_db,
                     require_sandboxed_workers,
+                    metrics_listen,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
@@ -791,6 +809,7 @@ mod tests {
                     assert!(!multi_tenant);
                     assert!(auth_db.is_none());
                     assert!(require_sandboxed_workers.is_none());
+                    assert!(metrics_listen.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },
@@ -1155,6 +1174,93 @@ mod tests {
                     assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/tok")));
                 }
                 other => panic!("expected Whoami, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_usage_and_coordinator_metrics_listen() {
+        let coord_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "coordinator",
+                "--metrics-listen",
+                "127.0.0.1:9090",
+            ]),
+            false,
+        )
+        .unwrap();
+        match coord_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator { metrics_listen, .. } => {
+                    assert_eq!(metrics_listen.as_deref(), Some("127.0.0.1:9090"));
+                }
+                other => panic!("expected Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let usage_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "usage",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/tok",
+                "--tenant-id",
+                "acme",
+                "--days",
+                "14",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match usage_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Usage {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                    tenant_id,
+                    days,
+                    json,
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/tok")));
+                    assert_eq!(tenant_id.as_deref(), Some("acme"));
+                    assert_eq!(days, Some(14));
+                    assert!(json);
+                }
+                other => panic!("expected Usage, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let usage_default = parse_invocation(&args(&["many-rusts", "usage"]), false).unwrap();
+        match usage_default {
+            Invocation::Command(cli) => match cli.command {
+                Command::Usage {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                    tenant_id,
+                    days,
+                    json,
+                } => {
+                    assert!(coordinator.is_none());
+                    assert!(tls_ca_cert.is_none());
+                    assert!(auth_token_file.is_none());
+                    assert!(tenant_id.is_none());
+                    assert!(days.is_none());
+                    assert!(!json);
+                }
+                other => panic!("expected Usage, got {other:?}"),
             },
             other => panic!("expected Command, got {other:?}"),
         }

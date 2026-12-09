@@ -966,7 +966,10 @@ async fn m9a1_e2e_multitenant_https_build_with_separate_worker_and_tenant_tokens
     assert!(tenant_status.cas_total_bytes <= admin_status.cas_total_bytes);
     assert!(tenant_status.action_cache_entries <= admin_status.action_cache_entries);
     assert_eq!(tenant_status.action_cache_hits, 0);
-    assert_eq!(tenant_status.action_cache_misses, 0);
+    assert!(
+        tenant_status.action_cache_misses > 0
+            && tenant_status.action_cache_misses <= admin_status.action_cache_misses
+    );
 
     canary_task.abort();
     env.shutdown_daemon().await;

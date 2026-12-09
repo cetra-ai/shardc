@@ -8,9 +8,11 @@ use crate::coordinator::auth::{
 };
 use crate::proto::admin_service_client::AdminServiceClient;
 use crate::proto::identity_service_client::IdentityServiceClient;
+use crate::proto::usage_service_client::UsageServiceClient;
 use crate::proto::{
-    CreateTokenRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, ListTokensRequest,
-    MAX_GRPC_MESSAGE_BYTES, RevokeTokenRequest, RotateTokenRequest, TokenRole, WhoAmIRequest,
+    CreateTokenRequest, GetUsageRequest, GetUsageResponse, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, ListTokensRequest, MAX_GRPC_MESSAGE_BYTES, RevokeTokenRequest,
+    RotateTokenRequest, TenantQuotasProto, TokenRole, UsageBucketProto, WhoAmIRequest,
     WhoAmIResponse,
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport, is_https_url};
@@ -170,6 +172,64 @@ impl From<&TenantQuotas> for TenantQuotasJson {
             max_session_pin_bytes: q.max_session_pin_bytes,
         }
     }
+}
+
+impl From<&TenantQuotasProto> for TenantQuotasJson {
+    fn from(q: &TenantQuotasProto) -> Self {
+        Self {
+            fair_share_weight: q.fair_share_weight,
+            max_concurrent_jobs: q.max_concurrent_jobs,
+            max_private_cas_bytes: q.max_private_cas_bytes,
+            max_session_pin_bytes: q.max_session_pin_bytes,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct UsageBucketJson {
+    bucket_start_unix_secs: u64,
+    jobs_executed: u64,
+    jobs_failed: u64,
+    remote_cpu_ms: u64,
+    remote_wall_ms: u64,
+    private_ac_hits: u64,
+    public_ac_hits: u64,
+    ac_misses: u64,
+    c_ac_hits: u64,
+    cas_upload_bytes: u64,
+    cas_download_bytes: u64,
+    peak_private_cas_bytes: u64,
+}
+
+impl From<&UsageBucketProto> for UsageBucketJson {
+    fn from(b: &UsageBucketProto) -> Self {
+        Self {
+            bucket_start_unix_secs: b.bucket_start_unix_secs,
+            jobs_executed: b.jobs_executed,
+            jobs_failed: b.jobs_failed,
+            remote_cpu_ms: b.remote_cpu_ms,
+            remote_wall_ms: b.remote_wall_ms,
+            private_ac_hits: b.private_ac_hits,
+            public_ac_hits: b.public_ac_hits,
+            ac_misses: b.ac_misses,
+            c_ac_hits: b.c_ac_hits,
+            cas_upload_bytes: b.cas_upload_bytes,
+            cas_download_bytes: b.cas_download_bytes,
+            peak_private_cas_bytes: b.peak_private_cas_bytes,
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct UsageResponseJson {
+    tenant_id: String,
+    totals: UsageBucketJson,
+    buckets: Vec<UsageBucketJson>,
+    current_private_cas_bytes: u64,
+    current_private_cas_blobs: u64,
+    current_session_pinned_bytes: u64,
+    current_active_jobs: u32,
+    quotas: Option<TenantQuotasJson>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -601,6 +661,146 @@ pub async fn run_whoami(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn resolve_usage_query_params(
+    now: u64,
+    days: Option<u64>,
+) -> anyhow::Result<(Option<u64>, Option<u64>, u32)> {
+    let days = days.unwrap_or(7);
+    anyhow::ensure!(
+        (1..=90).contains(&days),
+        "--days must be between 1 and 90, got {days}"
+    );
+    let from_unix_secs = Some(now.saturating_sub(days * SECONDS_PER_DAY));
+    let limit_buckets = (days * 24) as u32;
+    Ok((from_unix_secs, None, limit_buckets))
+}
+
+/// Formats a `GetUsageResponse` into deterministic human-readable lines.
+pub fn format_usage_response(resp: &GetUsageResponse) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let tenant_id = if resp.tenant_id.is_empty() {
+        "(none)"
+    } else {
+        resp.tenant_id.as_str()
+    };
+    let _ = writeln!(out, "Tenant ID: {tenant_id}");
+    let _ = writeln!(out, "Current active jobs: {}", resp.current_active_jobs);
+    let _ = writeln!(
+        out,
+        "Current private CAS: {} bytes ({} blobs)",
+        resp.current_private_cas_bytes, resp.current_private_cas_blobs
+    );
+    let _ = writeln!(
+        out,
+        "Current session pinned: {} bytes",
+        resp.current_session_pinned_bytes
+    );
+    if let Some(q) = &resp.quotas {
+        let _ = writeln!(
+            out,
+            "Quotas: weight={}, max_jobs={}, max_private_cas_bytes={}, max_session_pin_bytes={}",
+            q.fair_share_weight,
+            q.max_concurrent_jobs,
+            q.max_private_cas_bytes,
+            q.max_session_pin_bytes
+        );
+    }
+    if let Some(t) = &resp.totals {
+        let _ = writeln!(
+            out,
+            "Jobs executed: {} (failed: {})",
+            t.jobs_executed, t.jobs_failed
+        );
+        let _ = writeln!(
+            out,
+            "Remote CPU: {} ms (wall: {} ms)",
+            t.remote_cpu_ms, t.remote_wall_ms
+        );
+        let _ = writeln!(
+            out,
+            "Action cache: {} private hits, {} public hits, {} misses, {} C hits",
+            t.private_ac_hits, t.public_ac_hits, t.ac_misses, t.c_ac_hits
+        );
+        let _ = writeln!(
+            out,
+            "CAS transfer: {} uploaded bytes, {} downloaded bytes",
+            t.cas_upload_bytes, t.cas_download_bytes
+        );
+        let _ = writeln!(out, "Peak private CAS: {} bytes", t.peak_private_cas_bytes);
+    }
+    let _ = writeln!(out, "Hourly buckets: {}", resp.buckets.len());
+    for b in &resp.buckets {
+        let _ = writeln!(
+            out,
+            "  bucket={}  jobs={}  failed={}  cpu_ms={}  wall_ms={}  ac_priv={}  ac_pub={}  ac_miss={}  c_hit={}  up_bytes={}  down_bytes={}  peak_cas={}",
+            b.bucket_start_unix_secs,
+            b.jobs_executed,
+            b.jobs_failed,
+            b.remote_cpu_ms,
+            b.remote_wall_ms,
+            b.private_ac_hits,
+            b.public_ac_hits,
+            b.ac_misses,
+            b.c_ac_hits,
+            b.cas_upload_bytes,
+            b.cas_download_bytes,
+            b.peak_private_cas_bytes,
+        );
+    }
+    out
+}
+
+fn usage_response_to_json(resp: &GetUsageResponse) -> UsageResponseJson {
+    let totals = resp
+        .totals
+        .as_ref()
+        .map(UsageBucketJson::from)
+        .unwrap_or_else(|| UsageBucketJson::from(&UsageBucketProto::default()));
+    UsageResponseJson {
+        tenant_id: resp.tenant_id.clone(),
+        totals,
+        buckets: resp.buckets.iter().map(UsageBucketJson::from).collect(),
+        current_private_cas_bytes: resp.current_private_cas_bytes,
+        current_private_cas_blobs: resp.current_private_cas_blobs,
+        current_session_pinned_bytes: resp.current_session_pinned_bytes,
+        current_active_jobs: resp.current_active_jobs,
+        quotas: resp.quotas.as_ref().map(TenantQuotasJson::from),
+    }
+}
+
+/// Queries `UsageService::GetUsage` on the configured Coordinator and prints usage rollups.
+pub async fn run_usage(
+    config: &Config,
+    tenant_id: Option<String>,
+    days: Option<u64>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let (from_unix_secs, to_unix_secs, limit_buckets) =
+        resolve_usage_query_params(now_unix_secs(), days)?;
+    let channel = connect_coordinator_channel(&config.client).await?;
+    let mut client = UsageServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let resp = client
+        .get_usage(GetUsageRequest {
+            tenant_id,
+            from_unix_secs,
+            to_unix_secs,
+            limit_buckets,
+        })
+        .await?
+        .into_inner();
+
+    if json {
+        let payload = usage_response_to_json(&resp);
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        print!("{}", format_usage_response(&resp));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,7 +809,6 @@ mod tests {
         PRO_MAX_SESSION_PIN_BYTES, STARTER_FAIR_SHARE_WEIGHT, STARTER_MAX_CONCURRENT_JOBS,
         STARTER_MAX_PRIVATE_CAS_BYTES, STARTER_MAX_SESSION_PIN_BYTES,
     };
-    use crate::proto::TenantQuotasProto;
     use crate::transport::AuthTokenSecret;
 
     #[test]
@@ -863,5 +1062,79 @@ Multi-tenant: false
 ActionKey version: 2
 "
         );
+    }
+
+    #[test]
+    fn resolve_usage_query_params_and_format_json() {
+        let now = 1_700_000_000u64;
+        assert_eq!(
+            resolve_usage_query_params(now, None).unwrap(),
+            (Some(now - 7 * 86_400), None, 168)
+        );
+        assert_eq!(
+            resolve_usage_query_params(now, Some(1)).unwrap(),
+            (Some(now - 86_400), None, 24)
+        );
+        assert_eq!(
+            resolve_usage_query_params(now, Some(90)).unwrap(),
+            (Some(now - 90 * 86_400), None, 2160)
+        );
+        assert!(resolve_usage_query_params(now, Some(0)).is_err());
+        assert!(resolve_usage_query_params(now, Some(91)).is_err());
+
+        let resp = GetUsageResponse {
+            tenant_id: "acme".to_string(),
+            totals: Some(UsageBucketProto {
+                bucket_start_unix_secs: 0,
+                jobs_executed: 5,
+                jobs_failed: 1,
+                remote_cpu_ms: 4200,
+                remote_wall_ms: 1500,
+                private_ac_hits: 2,
+                public_ac_hits: 1,
+                ac_misses: 3,
+                c_ac_hits: 4,
+                cas_upload_bytes: 1024,
+                cas_download_bytes: 2048,
+                peak_private_cas_bytes: 4096,
+            }),
+            buckets: vec![UsageBucketProto {
+                bucket_start_unix_secs: 1_700_000_400,
+                jobs_executed: 5,
+                jobs_failed: 1,
+                remote_cpu_ms: 4200,
+                remote_wall_ms: 1500,
+                private_ac_hits: 2,
+                public_ac_hits: 1,
+                ac_misses: 3,
+                c_ac_hits: 4,
+                cas_upload_bytes: 1024,
+                cas_download_bytes: 2048,
+                peak_private_cas_bytes: 4096,
+            }],
+            current_private_cas_bytes: 2048,
+            current_private_cas_blobs: 3,
+            current_session_pinned_bytes: 512,
+            current_active_jobs: 1,
+            quotas: Some(TenantQuotasProto {
+                fair_share_weight: 4,
+                max_concurrent_jobs: 128,
+                max_private_cas_bytes: PRO_MAX_PRIVATE_CAS_BYTES,
+                max_session_pin_bytes: PRO_MAX_SESSION_PIN_BYTES,
+            }),
+        };
+        let text = format_usage_response(&resp);
+        assert!(text.contains("Tenant ID: acme"));
+        assert!(text.contains("Remote CPU: 4200 ms (wall: 1500 ms)"));
+        assert!(text.contains("Hourly buckets: 1"));
+
+        let json_val: serde_json::Value =
+            serde_json::to_value(usage_response_to_json(&resp)).unwrap();
+        assert_eq!(json_val["tenant_id"], "acme");
+        assert_eq!(json_val["totals"]["remote_cpu_ms"], 4200);
+        assert_eq!(json_val["buckets"][0]["bucket_start_unix_secs"], 1_700_000_400);
+        assert_eq!(json_val["current_private_cas_bytes"], 2048);
+        assert_eq!(json_val["current_active_jobs"], 1);
+        assert_eq!(json_val["quotas"]["fair_share_weight"], 4);
     }
 }

@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+SERVER_PID=""
+TMP_DIR="$(mktemp -d)"
+
+cleanup() {
+  if [ -n "${SERVER_PID:-}" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+  fi
+  if [ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "=== Check 1: Shell syntax ==="
+sh -n scripts/install.sh
+bash -n scripts/test_packaging.sh
+echo "PASS: Shell syntax checks passed"
+
+echo "=== Check 2: YAML schema & workflow completeness ==="
+python3 - <<'PY'
+import re
+import yaml
+
+with open(".github/workflows/release.yml", "r", encoding="utf-8") as f:
+    wf = yaml.safe_load(f)
+
+assert isinstance(wf, dict), "release.yml must parse to a mapping"
+
+triggers = wf.get("on") if "on" in wf else wf.get(True)
+assert isinstance(triggers, dict), "release.yml must define 'on' triggers"
+assert "push" in triggers, "release.yml must trigger on push"
+assert "workflow_dispatch" in triggers, "release.yml must trigger on workflow_dispatch"
+
+top_perms = wf.get("permissions")
+assert isinstance(top_perms, dict) and top_perms.get("contents") == "read", (
+    f"release.yml top-level permissions.contents must be 'read', got {top_perms!r}"
+)
+
+jobs = wf.get("jobs", {})
+assert "build-linux" in jobs and "build-macos" in jobs and "publish" in jobs, (
+    f"release.yml must define build-linux, build-macos, and publish jobs; got {list(jobs.keys())}"
+)
+
+publish = jobs["publish"]
+pub_perms = publish.get("permissions")
+assert isinstance(pub_perms, dict) and pub_perms.get("contents") == "write", (
+    f"publish.permissions.contents must be 'write', got {pub_perms!r}"
+)
+assert set(publish.get("needs", [])) == {"build-linux", "build-macos"}, (
+    f"publish must need [build-linux, build-macos], got {publish.get('needs')!r}"
+)
+
+build_linux = jobs["build-linux"]
+container = build_linux.get("container")
+container_image = container.get("image") if isinstance(container, dict) else container
+assert container_image == "rust:1-bookworm", (
+    f"build-linux container must be rust:1-bookworm, got {container!r}"
+)
+
+matrix_include = build_linux.get("strategy", {}).get("matrix", {}).get("include", [])
+linux_targets = {item.get("target") for item in matrix_include if isinstance(item, dict)}
+assert {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"} <= linux_targets, (
+    f"build-linux must include both Linux targets, got {linux_targets!r}"
+)
+
+macos_run_text = "\n".join(
+    step.get("run", "") for step in jobs["build-macos"].get("steps", []) if "run" in step
+)
+assert "aarch64-apple-darwin" in macos_run_text, "build-macos must build aarch64-apple-darwin"
+
+publish_run_text = "\n".join(
+    step.get("run", "") for step in publish.get("steps", []) if "run" in step
+)
+assert "gh release create" in publish_run_text and "--repo" in publish_run_text, (
+    "publish job must invoke 'gh release create ... --repo ...'"
+)
+assert re.search(r"sort\s+.*-k\s*2,2.*SHA256SUMS", publish_run_text), (
+    "publish job must sort checksums with -k2,2 into SHA256SUMS"
+)
+assert "sha256sum -c SHA256SUMS" in publish_run_text, (
+    "publish job must verify SHA256SUMS with 'sha256sum -c SHA256SUMS'"
+)
+
+with open(".github/actions/setup-many-rusts/action.yml", "r", encoding="utf-8") as f:
+    action = yaml.safe_load(f)
+
+assert isinstance(action, dict), "action.yml must parse to a mapping"
+inputs = action.get("inputs", {})
+for req_input in ("coordinator-url", "token"):
+    assert req_input in inputs and inputs[req_input].get("required") is True, (
+        f"action.yml must require input {req_input!r}"
+    )
+
+outputs = action.get("outputs", {})
+for req_output in ("binary-path", "config-path", "token-file"):
+    assert req_output in outputs and isinstance(outputs[req_output].get("value"), str) and outputs[req_output]["value"].strip(), (
+        f"action.yml output {req_output!r} must define a non-empty 'value'"
+    )
+
+runs = action.get("runs", {})
+assert runs.get("using") == "composite", (
+    f"action.yml runs.using must be 'composite', got {runs.get('using')!r}"
+)
+steps = runs.get("steps", [])
+assert len(steps) >= 1, "action.yml must define steps"
+for idx, step in enumerate(steps):
+    if "run" in step:
+        assert step.get("shell"), f"action.yml step {idx} with 'run' must declare 'shell'"
+PY
+echo "PASS: YAML schema & workflow completeness checks passed"
+
+echo "=== Check 3: D16 GitHub Action & Release Workflow injection/secret invariants ==="
+python3 - <<'PY'
+import re
+import yaml
+
+with open(".github/actions/setup-many-rusts/action.yml", "r", encoding="utf-8") as f:
+    action_raw = f.read()
+action = yaml.safe_load(action_raw)
+
+assert "MANY_RUSTS_AUTH_TOKEN" not in action_raw, (
+    "action.yml must never reference MANY_RUSTS_AUTH_TOKEN"
+)
+assert "::add-mask::" in action_raw, "action.yml must mask token via ::add-mask::"
+assert "--token-stdin" in action_raw, "action.yml must pass token via --token-stdin"
+
+for idx, step in enumerate(action.get("runs", {}).get("steps", [])):
+    run_script = step.get("run")
+    if run_script is not None:
+        assert "${{" not in run_script, (
+            f"action.yml step {idx} ({step.get('id')}) must not contain '${{{{' in run: block"
+        )
+
+with open(".github/workflows/release.yml", "r", encoding="utf-8") as f:
+    wf = yaml.safe_load(f)
+
+forbidden_expr = re.compile(r"\$\{\{\s*(inputs\.|github\.event\.)")
+for job_name, job in wf.get("jobs", {}).items():
+    for idx, step in enumerate(job.get("steps", [])):
+        run_script = step.get("run")
+        if run_script is not None:
+            m = forbidden_expr.search(run_script)
+            assert not m, (
+                f"release.yml job {job_name!r} step {idx} must not interpolate {m.group(0)!r} in run:"
+            )
+PY
+echo "PASS: D16 secret-handling & injection checks passed"
+
+echo "=== Check 4: Live local HTTP install.sh happy path + fail-closed negative tests ==="
+unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+case "$OS" in
+  Linux)
+    case "$ARCH" in
+      x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
+      aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+      *)
+        echo "Unsupported Linux architecture for smoke test: $ARCH" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  Darwin)
+    case "$ARCH" in
+      arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
+      *)
+        echo "Unsupported macOS architecture for smoke test: $ARCH" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    echo "Unsupported OS for smoke test: $OS" >&2
+    exit 1
+    ;;
+esac
+
+PKG_DIR="$TMP_DIR/pkg"
+WWW_DIR="$TMP_DIR/www"
+mkdir -p "$PKG_DIR" "$WWW_DIR"
+
+cat > "$PKG_DIR/many-rusts" <<'EOF'
+#!/bin/sh
+echo "many-rusts 0.1.0-smoke"
+EOF
+chmod 0755 "$PKG_DIR/many-rusts"
+
+ARCHIVE="many-rusts-v0.1.0-${TARGET}.tar.gz"
+tar -czf "$WWW_DIR/$ARCHIVE" -C "$PKG_DIR" many-rusts
+
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$WWW_DIR" && sha256sum "$ARCHIVE" > SHA256SUMS)
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "$WWW_DIR" && shasum -a 256 "$ARCHIVE" > SHA256SUMS)
+else
+  echo "Neither sha256sum nor shasum found on test host" >&2
+  exit 1
+fi
+cp "$WWW_DIR/SHA256SUMS" "$TMP_DIR/SHA256SUMS.valid"
+
+PORT_FILE="$TMP_DIR/port"
+python3 - "$WWW_DIR" "$PORT_FILE" >"$TMP_DIR/http.log" 2>&1 <<'PY' &
+import functools
+import http.server
+import os
+import sys
+
+directory = sys.argv[1]
+port_file = sys.argv[2]
+tmp_port_file = port_file + ".tmp"
+
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+
+with open(tmp_port_file, "w", encoding="utf-8") as f:
+    f.write(str(httpd.server_port))
+os.replace(tmp_port_file, port_file)
+
+httpd.serve_forever()
+PY
+SERVER_PID=$!
+
+for _ in $(seq 1 50); do
+  if [ -s "$PORT_FILE" ]; then
+    break
+  fi
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "Local HTTP test server exited unexpectedly:" >&2
+    cat "$TMP_DIR/http.log" >&2 || true
+    exit 1
+  fi
+  sleep 0.1
+done
+
+if [ ! -s "$PORT_FILE" ]; then
+  echo "Timed out waiting for local HTTP server port file" >&2
+  cat "$TMP_DIR/http.log" >&2 || true
+  exit 1
+fi
+
+PORT="$(cat "$PORT_FILE")"
+BASE_URL="http://127.0.0.1:${PORT}"
+
+# 4a. Happy path
+HAPPY_DIR="$TMP_DIR/bin"
+MANY_RUSTS_DOWNLOAD_BASE_URL="$BASE_URL" \
+MANY_RUSTS_VERSION="v0.1.0" \
+MANY_RUSTS_INSTALL_DIR="$HAPPY_DIR" \
+  sh scripts/install.sh
+
+if [ ! -x "$HAPPY_DIR/many-rusts" ]; then
+  echo "Expected installed binary to be executable: $HAPPY_DIR/many-rusts" >&2
+  exit 1
+fi
+
+INSTALLED_OUT="$("$HAPPY_DIR/many-rusts" --version)"
+if [ "$INSTALLED_OUT" != "many-rusts 0.1.0-smoke" ]; then
+  echo "Unexpected --version output: $INSTALLED_OUT" >&2
+  exit 1
+fi
+echo "PASS: Happy-path install and binary verification succeeded"
+
+# 4b. Tampered checksum
+python3 - "$WWW_DIR/SHA256SUMS" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    content = f.read()
+first = "1" if content[0] != "1" else "0"
+with open(path, "w", encoding="utf-8") as f:
+    f.write(first + content[1:])
+PY
+
+BAD_DIR="$TMP_DIR/bin-bad"
+if MANY_RUSTS_DOWNLOAD_BASE_URL="$BASE_URL" \
+   MANY_RUSTS_VERSION="v0.1.0" \
+   MANY_RUSTS_INSTALL_DIR="$BAD_DIR" \
+   sh scripts/install.sh >/dev/null 2>&1; then
+  echo "ERROR: install.sh succeeded despite tampered SHA256SUMS!" >&2
+  exit 1
+fi
+if [ -e "$BAD_DIR/many-rusts" ]; then
+  echo "ERROR: $BAD_DIR/many-rusts should not exist after checksum failure!" >&2
+  exit 1
+fi
+cp "$TMP_DIR/SHA256SUMS.valid" "$WWW_DIR/SHA256SUMS"
+echo "PASS: Tampered checksum rejected fail-closed"
+
+# 4c. Negative security tests (URL bypass, custom base URL + latest, path traversal)
+NEG_DIR="$TMP_DIR/bin-neg"
+run_negative_case() {
+  _desc="$1"
+  _url="$2"
+  _ver="$3"
+  if MANY_RUSTS_DOWNLOAD_BASE_URL="$_url" \
+     MANY_RUSTS_VERSION="$_ver" \
+     MANY_RUSTS_INSTALL_DIR="$NEG_DIR" \
+     sh scripts/install.sh >/dev/null 2>&1; then
+    echo "ERROR: Negative security test unexpectedly succeeded: $_desc" >&2
+    exit 1
+  fi
+  if [ -e "$NEG_DIR/many-rusts" ]; then
+    echo "ERROR: $NEG_DIR/many-rusts created during rejected case: $_desc" >&2
+    exit 1
+  fi
+  echo "PASS: Rejected $_desc"
+}
+
+run_negative_case "non-localhost plaintext HTTP" "http://example.com" "v0.1.0"
+run_negative_case "localhost prefix bypass" "http://127.0.0.1.evil.com" "v0.1.0"
+run_negative_case "userinfo authority bypass" "http://localhost@evil.com" "v0.1.0"
+run_negative_case "custom base URL with latest" "$BASE_URL" "latest"
+run_negative_case "path traversal version" "$BASE_URL" "../v0.1.0"
+
+echo "=== Check 5: Dockerfile, .dockerignore & docs/DEPLOY_CLOUD.md structural checks ==="
+python3 - <<'PY'
+import os
+import re
+
+required_files = [
+    "deploy/Dockerfile.coordinator",
+    "deploy/Dockerfile.worker",
+    ".dockerignore",
+    "docs/DEPLOY_CLOUD.md",
+]
+for p in required_files:
+    assert os.path.isfile(p) and os.path.getsize(p) > 0, f"Missing or empty required file: {p}"
+
+def logical_lines(path):
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    # Join Dockerfile backslash line continuations for accurate instruction inspection
+    joined = re.sub(r"\\\r?\n[ \t]*", " ", raw)
+    return raw, [line.strip() for line in joined.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+for df in ("deploy/Dockerfile.coordinator", "deploy/Dockerfile.worker"):
+    raw, lines = logical_lines(df)
+    assert any(l == "USER 1000:1000" for l in lines), f"{df} must run as USER 1000:1000"
+
+    from_indices = [i for i, l in enumerate(lines) if l.startswith("FROM ")]
+    assert len(from_indices) >= 2, f"{df} must be multi-stage (at least 2 FROM instructions)"
+    builder_lines = lines[from_indices[0]:from_indices[1]]
+    assert any("protobuf-compiler" in l for l in builder_lines), (
+        f"{df} builder stage must install protobuf-compiler"
+    )
+
+    env_lines = [l for l in lines if l.startswith("ENV ")]
+    assert any("MANY_RUSTS_DATA_DIR=/var/lib/many-rusts" in l for l in env_lines), (
+        f"{df} must set ENV MANY_RUSTS_DATA_DIR=/var/lib/many-rusts"
+    )
+
+worker_raw, worker_lines = logical_lines("deploy/Dockerfile.worker")
+worker_from_indices = [i for i, l in enumerate(worker_lines) if l.startswith("FROM ")]
+runtime_from_idx = None
+for idx in worker_from_indices:
+    if "${RUNTIME_BASE_IMAGE}" in worker_lines[idx]:
+        runtime_from_idx = idx
+        break
+assert runtime_from_idx is not None, "Dockerfile.worker must have FROM ${RUNTIME_BASE_IMAGE}"
+runtime_lines = worker_lines[runtime_from_idx:]
+
+for pkg in ("bubblewrap", "gcc", "libc6-dev", "binutils", "lld"):
+    assert any(pkg in l for l in runtime_lines), (
+        f"Dockerfile.worker runtime stage must install {pkg}"
+    )
+
+assert any(re.match(r"^ARG\s+RUST_TOOLCHAIN\b", l) for l in runtime_lines), (
+    "Dockerfile.worker must declare ARG RUST_TOOLCHAIN AFTER FROM ${RUNTIME_BASE_IMAGE}"
+)
+
+worker_env_lines = [l for l in runtime_lines if l.startswith("ENV ")]
+assert any("MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns" in l for l in worker_env_lines), (
+    "Dockerfile.worker must set ENV MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns"
+)
+
+cmd_lines = [l for l in runtime_lines if l.startswith("CMD ")]
+assert cmd_lines and '"--sandbox-mode"' in cmd_lines[-1] and '"linux-ns"' in cmd_lines[-1], (
+    f"Dockerfile.worker CMD must default to --sandbox-mode linux-ns, got {cmd_lines!r}"
+)
+
+with open(".dockerignore", "r", encoding="utf-8") as f:
+    ignore_entries = {line.strip() for line in f if line.strip() and not line.strip().startswith("#")}
+for entry in ("target", ".claude", "tests", "deploy"):
+    assert entry in ignore_entries, f".dockerignore must exclude {entry!r}"
+PY
+echo "PASS: Dockerfile, .dockerignore & docs/DEPLOY_CLOUD.md checks passed"
+
+echo "ALL 5 PACKAGING SMOKE CHECKS PASSED"

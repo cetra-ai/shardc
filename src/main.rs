@@ -59,6 +59,7 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Login { .. }
                     | Command::Init { .. }
                     | Command::Doctor { .. }
+                    | Command::Usage { .. }
                     | Command::Whoami { .. }
                     | Command::Token { .. },
                 ..
@@ -183,6 +184,7 @@ fn run() -> anyhow::Result<i32> {
                     multi_tenant,
                     auth_db,
                     require_sandboxed_workers,
+                    metrics_listen,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -211,6 +213,17 @@ fn run() -> anyhow::Result<i32> {
                     }
                     if let Some(val) = require_sandboxed_workers {
                         config.coordinator.require_sandboxed_workers = Some(val);
+                    }
+                    if let Some(addr) = metrics_listen {
+                        let trimmed = addr.trim();
+                        if trimmed.is_empty() {
+                            config.coordinator.metrics_listen_addr = None;
+                        } else {
+                            trimmed.parse::<std::net::SocketAddr>().map_err(|e| {
+                                anyhow::anyhow!("invalid --metrics-listen {trimmed:?}: {e}")
+                            })?;
+                            config.coordinator.metrics_listen_addr = Some(trimmed.to_string());
+                        }
                     }
                     anyhow::ensure!(
                         !(config.coordinator.multi_tenant
@@ -348,6 +361,29 @@ fn run() -> anyhow::Result<i32> {
                         config.client.auth_token_env = None;
                     }
                     rt.block_on(many_rusts::coordinator::admin_cli::run_whoami(&config))?;
+                    Ok(0)
+                }
+                Command::Usage {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                    tenant_id,
+                    days,
+                    json,
+                } => {
+                    if let Some(c) = coordinator {
+                        config.client.coordinator_url = c;
+                    }
+                    if let Some(ca) = tls_ca_cert {
+                        config.client.tls_ca_cert = Some(ca);
+                    }
+                    if let Some(tf) = auth_token_file {
+                        config.client.auth_token_file = Some(tf);
+                        config.client.auth_token_env = None;
+                    }
+                    rt.block_on(many_rusts::coordinator::admin_cli::run_usage(
+                        &config, tenant_id, days, json,
+                    ))?;
                     Ok(0)
                 }
                 Command::Token { action } => {
