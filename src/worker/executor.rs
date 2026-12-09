@@ -1324,6 +1324,7 @@ fn handle_bitcode_cgu_result(
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn handle_cgu_bg_outcome(
     drv: &mut BitcodeDriverState,
     outcome: CguBgOutcome,
@@ -1514,6 +1515,7 @@ enum CollectedEmitFile {
     },
 }
 
+#[allow(clippy::result_large_err)]
 fn inspect_opened_elf(
     file: &std::fs::File,
     rel_path: &str,
@@ -2863,6 +2865,8 @@ impl Executor for LocalProcessExecutor {
                     stderr,
                     outputs: Vec::new(),
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
                 inline_outputs: Vec::new(),
             };
@@ -3234,6 +3238,7 @@ impl Executor for LocalProcessExecutor {
             let link_mode = ctx.link_mode;
             let is_depfile = rel_path.ends_with(".d");
 
+            #[allow(clippy::result_large_err)]
             let collected_res = tokio::task::spawn_blocking(
                 move || -> Result<CollectedEmitFile, ExecutionOutcome> {
                     let mut file =
@@ -3452,6 +3457,8 @@ impl Executor for LocalProcessExecutor {
                     LinkMode::ClientVirtualSysroot => sysroot_client_glibc,
                     LinkMode::None => None,
                 },
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
             },
             inline_outputs,
         }

@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS tenant_usage_hourly (
     public_ac_hits INTEGER NOT NULL DEFAULT 0,
     ac_misses INTEGER NOT NULL DEFAULT 0,
     c_ac_hits INTEGER NOT NULL DEFAULT 0,
+    c_ac_misses INTEGER NOT NULL DEFAULT 0,
     cas_upload_bytes INTEGER NOT NULL DEFAULT 0,
     cas_download_bytes INTEGER NOT NULL DEFAULT 0,
     peak_private_cas_bytes INTEGER NOT NULL DEFAULT 0,
@@ -48,10 +49,11 @@ INSERT INTO tenant_usage_hourly (
     public_ac_hits,
     ac_misses,
     c_ac_hits,
+    c_ac_misses,
     cas_upload_bytes,
     cas_download_bytes,
     peak_private_cas_bytes
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
 ON CONFLICT(tenant_id, bucket_start_unix_secs) DO UPDATE SET
     jobs_executed = CASE WHEN tenant_usage_hourly.jobs_executed > 9223372036854775807 - excluded.jobs_executed THEN 9223372036854775807 ELSE tenant_usage_hourly.jobs_executed + excluded.jobs_executed END,
     jobs_failed = CASE WHEN tenant_usage_hourly.jobs_failed > 9223372036854775807 - excluded.jobs_failed THEN 9223372036854775807 ELSE tenant_usage_hourly.jobs_failed + excluded.jobs_failed END,
@@ -61,6 +63,7 @@ ON CONFLICT(tenant_id, bucket_start_unix_secs) DO UPDATE SET
     public_ac_hits = CASE WHEN tenant_usage_hourly.public_ac_hits > 9223372036854775807 - excluded.public_ac_hits THEN 9223372036854775807 ELSE tenant_usage_hourly.public_ac_hits + excluded.public_ac_hits END,
     ac_misses = CASE WHEN tenant_usage_hourly.ac_misses > 9223372036854775807 - excluded.ac_misses THEN 9223372036854775807 ELSE tenant_usage_hourly.ac_misses + excluded.ac_misses END,
     c_ac_hits = CASE WHEN tenant_usage_hourly.c_ac_hits > 9223372036854775807 - excluded.c_ac_hits THEN 9223372036854775807 ELSE tenant_usage_hourly.c_ac_hits + excluded.c_ac_hits END,
+    c_ac_misses = CASE WHEN tenant_usage_hourly.c_ac_misses > 9223372036854775807 - excluded.c_ac_misses THEN 9223372036854775807 ELSE tenant_usage_hourly.c_ac_misses + excluded.c_ac_misses END,
     cas_upload_bytes = CASE WHEN tenant_usage_hourly.cas_upload_bytes > 9223372036854775807 - excluded.cas_upload_bytes THEN 9223372036854775807 ELSE tenant_usage_hourly.cas_upload_bytes + excluded.cas_upload_bytes END,
     cas_download_bytes = CASE WHEN tenant_usage_hourly.cas_download_bytes > 9223372036854775807 - excluded.cas_download_bytes THEN 9223372036854775807 ELSE tenant_usage_hourly.cas_download_bytes + excluded.cas_download_bytes END,
     peak_private_cas_bytes = MAX(tenant_usage_hourly.peak_private_cas_bytes, excluded.peak_private_cas_bytes)
@@ -76,6 +79,7 @@ pub struct UsageCounters {
     pub public_ac_hits: u64,
     pub ac_misses: u64,
     pub c_ac_hits: u64,
+    pub c_ac_misses: u64,
     pub cas_upload_bytes: u64,
     pub cas_download_bytes: u64,
     pub peak_private_cas_bytes: u64,
@@ -91,6 +95,7 @@ impl UsageCounters {
         self.public_ac_hits = self.public_ac_hits.saturating_add(other.public_ac_hits);
         self.ac_misses = self.ac_misses.saturating_add(other.ac_misses);
         self.c_ac_hits = self.c_ac_hits.saturating_add(other.c_ac_hits);
+        self.c_ac_misses = self.c_ac_misses.saturating_add(other.c_ac_misses);
         self.cas_upload_bytes = self.cas_upload_bytes.saturating_add(other.cas_upload_bytes);
         self.cas_download_bytes = self
             .cas_download_bytes
@@ -148,6 +153,20 @@ fn nonneg_i64_to_u64(val: i64, field: &str) -> anyhow::Result<u64> {
     u64::try_from(val).with_context(|| format!("negative {field} ({val}) in tenant_usage_hourly"))
 }
 
+fn migrate_usage_schema(conn: &Connection) -> anyhow::Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tenant_usage_hourly)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !cols.iter().any(|c| c == "c_ac_misses") {
+        conn.execute(
+            "ALTER TABLE tenant_usage_hourly ADD COLUMN c_ac_misses INTEGER NOT NULL DEFAULT 0;",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn flush_drained_to_db(
     conn: &mut Connection,
     drained: &HashMap<(String, u64), UsageCounters>,
@@ -167,6 +186,7 @@ fn flush_drained_to_db(
                 clamp_u64_to_i64(c.public_ac_hits),
                 clamp_u64_to_i64(c.ac_misses),
                 clamp_u64_to_i64(c.c_ac_hits),
+                clamp_u64_to_i64(c.c_ac_misses),
                 clamp_u64_to_i64(c.cas_upload_bytes),
                 clamp_u64_to_i64(c.cas_download_bytes),
                 clamp_u64_to_i64(c.peak_private_cas_bytes),
@@ -214,6 +234,8 @@ impl UsageStore {
         conn.execute_batch(USAGE_SCHEMA_SQL).with_context(|| {
             format!("failed to initialize usage schema in {}", path.display())
         })?;
+        migrate_usage_schema(&conn)
+            .with_context(|| format!("failed to migrate usage schema in {}", path.display()))?;
 
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
@@ -286,6 +308,12 @@ impl UsageStore {
     pub fn record_c_ac_hit(&self, tenant_id: &str) {
         self.apply_update(tenant_id, current_hour_bucket_unix_secs(), |c| {
             c.c_ac_hits = c.c_ac_hits.saturating_add(1);
+        });
+    }
+
+    pub fn record_c_ac_miss(&self, tenant_id: &str) {
+        self.apply_update(tenant_id, current_hour_bucket_unix_secs(), |c| {
+            c.c_ac_misses = c.c_ac_misses.saturating_add(1);
         });
     }
 
@@ -388,6 +416,7 @@ impl UsageStore {
                 public_ac_hits,
                 ac_misses,
                 c_ac_hits,
+                c_ac_misses,
                 cas_upload_bytes,
                 cas_download_bytes,
                 peak_private_cas_bytes
@@ -413,6 +442,7 @@ impl UsageStore {
                 row.get::<_, i64>(9)?,
                 row.get::<_, i64>(10)?,
                 row.get::<_, i64>(11)?,
+                row.get::<_, i64>(12)?,
             ))
         })?;
 
@@ -428,6 +458,7 @@ impl UsageStore {
                 public_ac_hits,
                 ac_misses,
                 c_ac_hits,
+                c_ac_misses,
                 cas_upload_bytes,
                 cas_download_bytes,
                 peak_private_cas_bytes,
@@ -441,6 +472,7 @@ impl UsageStore {
                 public_ac_hits: nonneg_i64_to_u64(public_ac_hits, "public_ac_hits")?,
                 ac_misses: nonneg_i64_to_u64(ac_misses, "ac_misses")?,
                 c_ac_hits: nonneg_i64_to_u64(c_ac_hits, "c_ac_hits")?,
+                c_ac_misses: nonneg_i64_to_u64(c_ac_misses, "c_ac_misses")?,
                 cas_upload_bytes: nonneg_i64_to_u64(cas_upload_bytes, "cas_upload_bytes")?,
                 cas_download_bytes: nonneg_i64_to_u64(cas_download_bytes, "cas_download_bytes")?,
                 peak_private_cas_bytes: nonneg_i64_to_u64(
@@ -708,5 +740,64 @@ mod tests {
                 .map(|c| c.jobs_executed),
             Some(7)
         );
+    }
+
+    #[test]
+    fn c_ac_misses_persists_and_migrates_legacy_usage_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_usage.db");
+
+        // Create a pre-M10a `tenant_usage_hourly` table without `c_ac_misses`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE tenant_usage_hourly (
+                    tenant_id TEXT NOT NULL,
+                    bucket_start_unix_secs INTEGER NOT NULL,
+                    jobs_executed INTEGER NOT NULL DEFAULT 0,
+                    jobs_failed INTEGER NOT NULL DEFAULT 0,
+                    remote_cpu_ms INTEGER NOT NULL DEFAULT 0,
+                    remote_wall_ms INTEGER NOT NULL DEFAULT 0,
+                    private_ac_hits INTEGER NOT NULL DEFAULT 0,
+                    public_ac_hits INTEGER NOT NULL DEFAULT 0,
+                    ac_misses INTEGER NOT NULL DEFAULT 0,
+                    c_ac_hits INTEGER NOT NULL DEFAULT 0,
+                    cas_upload_bytes INTEGER NOT NULL DEFAULT 0,
+                    cas_download_bytes INTEGER NOT NULL DEFAULT 0,
+                    peak_private_cas_bytes INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tenant_id, bucket_start_unix_secs)
+                );
+                INSERT INTO tenant_usage_hourly (
+                    tenant_id, bucket_start_unix_secs, c_ac_hits
+                ) VALUES ('acme', 1700002800, 5);
+                ",
+            )
+            .unwrap();
+        }
+
+        // Reopen via UsageStore::open -> runs ALTER TABLE migration.
+        let store = UsageStore::open(&db_path).unwrap();
+        store.record_c_ac_hit("acme");
+        store.record_c_ac_hit("acme");
+        store.record_c_ac_miss("acme");
+        store.record_c_ac_miss("acme");
+        store.record_c_ac_miss("acme");
+        assert!(store.flush().unwrap() >= 1);
+
+        let (totals, buckets) = store.query_usage("acme", None, None, 0).unwrap();
+        assert_eq!(totals.c_ac_hits, 7);
+        assert_eq!(totals.c_ac_misses, 3);
+        assert_eq!(buckets[0].0, 1700002800);
+        assert_eq!(buckets[0].1.c_ac_hits, 5);
+        assert_eq!(buckets[0].1.c_ac_misses, 0);
+
+        drop(store);
+
+        // Reopen again and verify totals persist and migration is idempotent.
+        let reopened = UsageStore::open(&db_path).unwrap();
+        let (reloaded_totals, _) = reopened.query_usage("acme", None, None, 0).unwrap();
+        assert_eq!(reloaded_totals.c_ac_hits, 7);
+        assert_eq!(reloaded_totals.c_ac_misses, 3);
     }
 }

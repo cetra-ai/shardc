@@ -1024,6 +1024,7 @@ mod tests {
             multi_tenant: true,
             action_key_version: 2,
             supports_crates_io_fetch: true,
+            suspended: false,
         };
         let rendered = format_whoami_response(&tenant_resp);
         assert_eq!(
@@ -1049,6 +1050,7 @@ ActionKey version: 2
             multi_tenant: false,
             action_key_version: 2,
             supports_crates_io_fetch: false,
+            suspended: false,
         };
         let rendered_legacy = format_whoami_response(&legacy_resp);
         assert_eq!(
@@ -1094,6 +1096,7 @@ ActionKey version: 2
                 public_ac_hits: 1,
                 ac_misses: 3,
                 c_ac_hits: 4,
+                c_ac_misses: 0,
                 cas_upload_bytes: 1024,
                 cas_download_bytes: 2048,
                 peak_private_cas_bytes: 4096,
@@ -1108,6 +1111,7 @@ ActionKey version: 2
                 public_ac_hits: 1,
                 ac_misses: 3,
                 c_ac_hits: 4,
+                c_ac_misses: 0,
                 cas_upload_bytes: 1024,
                 cas_download_bytes: 2048,
                 peak_private_cas_bytes: 4096,

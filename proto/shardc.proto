@@ -60,6 +60,8 @@ message ActionResult {
   bytes stderr = 3;
   repeated OutputFile outputs = 4;
   optional GlibcVersion linked_glibc = 5;
+  uint64 orig_compile_ms = 6;
+  double orig_worker_speed_score = 7;
 }
 
 message InlineBlob {
@@ -652,6 +654,7 @@ message WhoAmIResponse {
   bool multi_tenant = 6;
   uint32 action_key_version = 7;
   bool supports_crates_io_fetch = 8;
+  bool suspended = 9;
 }
 
 service IdentityService {
@@ -669,6 +672,8 @@ message TokenRecordProto {
   optional uint64 expires_at_unix_secs = 8;
   optional uint64 revoked_at_unix_secs = 9;
   string label = 10;
+  string token_hint = 11;
+  optional uint64 last_used_unix_secs = 12;
 }
 
 message CreateTokenRequest {
@@ -714,11 +719,37 @@ message RotateTokenResponse {
   string plaintext_token = 2;
 }
 
+message UpdateTenantQuotasRequest {
+  string tenant_id = 1;
+  TenantQuotasProto quotas = 2;
+}
+
+message UpdateTenantQuotasResponse {
+  string tenant_id = 1;
+  TenantQuotasProto quotas = 2;
+  uint64 updated_active_tokens = 3;
+  bool suspended = 4;
+}
+
+message SetTenantSuspendedRequest {
+  string tenant_id = 1;
+  bool suspended = 2;
+}
+
+message SetTenantSuspendedResponse {
+  string tenant_id = 1;
+  bool suspended = 2;
+  uint64 canceled_waiters = 3;
+  uint64 released_session_leases = 4;
+}
+
 service AdminService {
   rpc CreateToken(CreateTokenRequest) returns (CreateTokenResponse);
   rpc ListTokens(ListTokensRequest) returns (ListTokensResponse);
   rpc RevokeToken(RevokeTokenRequest) returns (RevokeTokenResponse);
   rpc RotateToken(RotateTokenRequest) returns (RotateTokenResponse);
+  rpc UpdateTenantQuotas(UpdateTenantQuotasRequest) returns (UpdateTenantQuotasResponse);
+  rpc SetTenantSuspended(SetTenantSuspendedRequest) returns (SetTenantSuspendedResponse);
 }
 
 // --- Usage Service (M9d) ---
@@ -746,6 +777,7 @@ message UsageBucketProto {
   uint64 cas_upload_bytes = 10;
   uint64 cas_download_bytes = 11;
   uint64 peak_private_cas_bytes = 12;
+  uint64 c_ac_misses = 13;
 }
 
 message GetUsageResponse {

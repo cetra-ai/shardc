@@ -7138,6 +7138,8 @@ mod tests {
                 },
             ],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let mapping = PathMapping {
             src_root: proj_dir.path().to_path_buf(),
@@ -8055,6 +8057,8 @@ mod tests {
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -8396,6 +8400,8 @@ mod tests {
                 },
             ],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         let mapping = PathMapping {
@@ -8709,6 +8715,8 @@ mod tests {
                 major: 2,
                 minor: 35,
             }),
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         let mapping = PathMapping {
@@ -8825,6 +8833,8 @@ mod tests {
                 major: 2,
                 minor: 35,
             }),
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         let mut output_blobs = HashMap::new();
@@ -9556,6 +9566,8 @@ mod tests {
                 },
             ],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         let mut staged_output_files = HashMap::new();
@@ -9780,6 +9792,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
                 output_blobs,
                 staged_output_files: HashMap::new(),
@@ -9822,6 +9836,8 @@ mod tests {
                         .to_vec(),
                     outputs: Vec::new(),
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
                 output_blobs: HashMap::new(),
                 staged_output_files: HashMap::new(),

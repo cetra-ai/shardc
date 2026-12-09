@@ -288,6 +288,8 @@ impl TokenRecord {
             expires_at_unix_secs: self.expires_at_unix_secs,
             revoked_at_unix_secs: self.revoked_at_unix_secs,
             label: self.label.clone(),
+            token_hint: String::new(),
+            last_used_unix_secs: None,
         }
     }
 

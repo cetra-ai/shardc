@@ -58,11 +58,12 @@ use crate::proto::{
     PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, RevokeTokenRequest, RevokeTokenResponse,
-    RotateTokenRequest, RotateTokenResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole,
-    ShardSpec, ShardsAccepted, TokenRole, UploadBlobLiveAck, UploadBlobLiveStage,
-    UploadBlobResponse, UsageBucketProto, WhoAmIRequest, WhoAmIResponse, WorkerRegistered,
-    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, execute_event,
-    execute_shards_event, worker_to_coordinator,
+    RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
+    SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec,
+    ShardsAccepted, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
+    UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto, WhoAmIRequest,
+    WhoAmIResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
+    coordinator_to_worker, execute_event, execute_shards_event, worker_to_coordinator,
 };
 use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
@@ -4897,6 +4898,8 @@ async fn run_sharded_attempt(
                                         stderr: ce.stderr,
                                         outputs: Vec::new(),
                                         linked_glibc: None,
+                                        orig_compile_ms: 0,
+                                        orig_worker_speed_score: 0.0,
                                     },
                                     Vec::new(),
                                     0,
@@ -6141,6 +6144,7 @@ impl IdentityService for IdentityServiceImpl {
             multi_tenant: self.state.is_multi_tenant(),
             action_key_version: 2,
             supports_crates_io_fetch: self.state.crates_io_fetcher.is_some(),
+            suspended: false,
         }))
     }
 }
@@ -6235,6 +6239,24 @@ impl AdminService for AdminServiceImpl {
             plaintext_token: created.plaintext_token.as_str().to_string(),
         }))
     }
+
+    async fn update_tenant_quotas(
+        &self,
+        _request: Request<UpdateTenantQuotasRequest>,
+    ) -> Result<Response<UpdateTenantQuotasResponse>, Status> {
+        Err(Status::unimplemented(
+            "AdminService/UpdateTenantQuotas not yet implemented",
+        ))
+    }
+
+    async fn set_tenant_suspended(
+        &self,
+        _request: Request<SetTenantSuspendedRequest>,
+    ) -> Result<Response<SetTenantSuspendedResponse>, Status> {
+        Err(Status::unimplemented(
+            "AdminService/SetTenantSuspended not yet implemented",
+        ))
+    }
 }
 
 fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> UsageBucketProto {
@@ -6248,6 +6270,7 @@ fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> Us
         public_ac_hits: c.public_ac_hits,
         ac_misses: c.ac_misses,
         c_ac_hits: c.c_ac_hits,
+        c_ac_misses: c.c_ac_misses,
         cas_upload_bytes: c.cas_upload_bytes,
         cas_download_bytes: c.cas_download_bytes,
         peak_private_cas_bytes: c.peak_private_cas_bytes,
@@ -6949,6 +6972,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         coord.state.action_cache.put(&action_key, &stale_result).unwrap();
@@ -7124,6 +7149,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -7318,6 +7345,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -7623,6 +7652,8 @@ mod tests {
                         stderr: b"error[E0308]: mismatched types".to_vec(),
                         outputs: Vec::new(),
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 4,
                     inline_outputs: Vec::new(),
@@ -8095,6 +8126,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 3,
                 inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
@@ -8252,6 +8285,8 @@ mod tests {
                         },
                     ],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 5,
                 inline_outputs: vec![encode_inline_blob(
@@ -8425,6 +8460,8 @@ mod tests {
                         },
                     ],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 5,
                 inline_outputs: vec![
@@ -8640,6 +8677,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms,
                     inline_outputs: Vec::new(),
@@ -8780,6 +8819,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         coord.state.action_cache.put(&action_key, &result).unwrap();
 
@@ -9394,6 +9435,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let normal_result = ActionResult {
             exit_code: 0,
@@ -9406,6 +9449,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         // 1. Both missing -> miss recorded once.
@@ -11337,6 +11382,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: Some(g239),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -11423,6 +11470,8 @@ mod tests {
                         is_executable: true,
                     }],
                     linked_glibc: Some(g239),
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
@@ -11786,6 +11835,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: Some(g231),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -11855,6 +11906,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: Some(g231),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -12727,6 +12780,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         coord
             .state
@@ -13080,6 +13135,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                     duration_ms: 42,
@@ -13301,6 +13358,8 @@ mod tests {
                         },
                     ],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 55,
                 inline_outputs: Vec::new(),
@@ -13723,6 +13782,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 25,
@@ -13954,6 +14015,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14011,6 +14074,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14093,6 +14158,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14168,6 +14235,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14232,6 +14301,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -14263,6 +14334,8 @@ mod tests {
                         is_executable: true,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -14441,6 +14514,8 @@ mod tests {
                     stderr: b"error: internal compiler error".to_vec(),
                     outputs: Vec::new(),
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
@@ -14468,6 +14543,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                 duration_ms: 20,
@@ -14554,6 +14631,8 @@ mod tests {
                     stderr: b"ice after metadata".to_vec(),
                     outputs: Vec::new(),
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
@@ -14660,6 +14739,8 @@ mod tests {
                         stderr: b"shard0 ICE".to_vec(),
                         outputs: Vec::new(),
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
@@ -14702,6 +14783,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 30,
@@ -14760,6 +14843,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -14848,6 +14933,8 @@ mod tests {
                         is_executable: true,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -16668,6 +16755,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -16740,6 +16829,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -16901,6 +16992,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -16954,6 +17047,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -17615,6 +17710,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 250,
@@ -17664,6 +17761,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 100,
