@@ -1,0 +1,130 @@
+name: 'Setup many-rusts'
+description: 'Install a verified many-rusts binary and authenticate with a coordinator via a 0600 token file'
+
+inputs:
+  coordinator-url:
+    description: 'Coordinator HTTPS URL (e.g., https://build.shardc.dev:9876)'
+    required: true
+  token:
+    description: 'Tenant bearer token (pass from repository or environment secrets)'
+    required: true
+  version:
+    description: 'Release tag (vX.Y.Z) or latest'
+    required: false
+    default: 'latest'
+  repository:
+    description: 'GitHub repository hosting releases'
+    required: false
+    default: 'shardc/many-rusts'
+  download-base-url:
+    description: 'Optional override for MANY_RUSTS_DOWNLOAD_BASE_URL (private mirror or testing)'
+    required: false
+    default: ''
+  tls-ca-cert:
+    description: 'Optional path to custom TLS CA PEM file'
+    required: false
+    default: ''
+  allow-insecure-http-token:
+    description: 'Only for internal non-TLS test Coordinators'
+    required: false
+    default: 'false'
+  configure-cargo:
+    description: 'When true, writes RUSTC_WRAPPER=many-rusts and CARGO_INCREMENTAL=0 to GITHUB_ENV'
+    required: false
+    default: 'true'
+  run-doctor:
+    description: 'When true, runs many-rusts doctor after login to fail fast on connectivity or auth issues'
+    required: false
+    default: 'true'
+
+outputs:
+  binary-path:
+    description: 'Path to the installed many-rusts binary'
+    value: ${{ steps.install.outputs.binary-path }}
+  config-path:
+    description: 'Path to the generated many-rusts config file'
+    value: ${{ steps.auth.outputs.config-path }}
+  token-file:
+    description: 'Path to the 0600 bearer token file'
+    value: ${{ steps.auth.outputs.token-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: install
+      name: Install many-rusts
+      shell: bash
+      env:
+        MANY_RUSTS_VERSION: ${{ inputs.version }}
+        MANY_RUSTS_REPO: ${{ inputs.repository }}
+        MANY_RUSTS_DOWNLOAD_BASE_URL: ${{ inputs.download-base-url }}
+      run: |
+        set -euo pipefail
+        INSTALL_DIR="${RUNNER_TEMP}/many-rusts/bin"
+        MANY_RUSTS_INSTALL_DIR="$INSTALL_DIR" sh "${GITHUB_ACTION_PATH}/../../../scripts/install.sh"
+        printf '%s\n' "$INSTALL_DIR" >> "$GITHUB_PATH"
+        printf 'binary-path=%s/many-rusts\n' "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
+
+    - id: auth
+      name: Authenticate many-rusts
+      shell: bash
+      env:
+        _MANY_RUSTS_INPUT_TOKEN: ${{ inputs.token }}
+        COORDINATOR_URL: ${{ inputs.coordinator-url }}
+        TLS_CA_CERT: ${{ inputs.tls-ca-cert }}
+        ALLOW_INSECURE: ${{ inputs.allow-insecure-http-token }}
+        CONFIGURE_CARGO: ${{ inputs.configure-cargo }}
+        BIN_PATH: ${{ steps.install.outputs.binary-path }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "$_MANY_RUSTS_INPUT_TOKEN" ]; then
+          printf 'error: token input must not be empty\n' >&2
+          exit 1
+        fi
+        case "$_MANY_RUSTS_INPUT_TOKEN" in
+          *$'\n'*|*$'\r'*)
+            printf 'error: token input must not contain newline or carriage-return characters\n' >&2
+            exit 1
+            ;;
+        esac
+
+        printf '::add-mask::%s\n' "$_MANY_RUSTS_INPUT_TOKEN"
+
+        umask 077
+        AUTH_DIR="${RUNNER_TEMP}/many-rusts/auth"
+        mkdir -p "$AUTH_DIR"
+        chmod 0700 "$AUTH_DIR"
+
+        CONFIG_PATH="${AUTH_DIR}/config.toml"
+        TOKEN_PATH="${AUTH_DIR}/token"
+
+        args=(--config "$CONFIG_PATH" login --coordinator "$COORDINATOR_URL" --token-out "$TOKEN_PATH" --token-stdin)
+        if [ -n "$TLS_CA_CERT" ]; then
+          args+=(--tls-ca-cert "$TLS_CA_CERT")
+        fi
+        if [ "$ALLOW_INSECURE" = "true" ]; then
+          args+=(--allow-insecure-http-token)
+        fi
+
+        printf '%s\n' "$_MANY_RUSTS_INPUT_TOKEN" | "$BIN_PATH" "${args[@]}"
+
+        printf 'MANY_RUSTS_CONFIG=%s\n' "$CONFIG_PATH" >> "$GITHUB_ENV"
+        if [ "$CONFIGURE_CARGO" = "true" ]; then
+          printf 'RUSTC_WRAPPER=many-rusts\n' >> "$GITHUB_ENV"
+          printf 'CARGO_INCREMENTAL=0\n' >> "$GITHUB_ENV"
+        fi
+
+        printf 'config-path=%s\n' "$CONFIG_PATH" >> "$GITHUB_OUTPUT"
+        printf 'token-file=%s\n' "$TOKEN_PATH" >> "$GITHUB_OUTPUT"
+
+    - id: doctor
+      name: Run many-rusts doctor
+      if: inputs.run-doctor == 'true'
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.install.outputs.binary-path }}
+        CONFIG_PATH: ${{ steps.auth.outputs.config-path }}
+      run: |
+        set -euo pipefail
+        "$BIN_PATH" --config "$CONFIG_PATH" doctor
