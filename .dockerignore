@@ -1,0 +1,10 @@
+.git
+.claude
+target
+tests
+deploy
+website
+docs
+scripts
+.github
+*.md
