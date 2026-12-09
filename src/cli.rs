@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Invocation {
     Command(Cli),
     Wrapper {
@@ -33,6 +34,10 @@ pub struct Cli {
     pub bwob: bool,
     #[arg(long, global = false, conflicts_with = "bwob")]
     pub no_bwob: bool,
+    #[arg(long, global = false)]
+    pub tls_ca_cert: Option<PathBuf>,
+    #[arg(long, global = false)]
+    pub auth_token_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -44,6 +49,12 @@ pub enum Command {
         listen: Option<String>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
     },
     Worker {
         #[arg(long)]
@@ -64,6 +75,10 @@ pub enum Command {
         cas_listen: Option<String>,
         #[arg(long)]
         cas_advertise: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -73,6 +88,10 @@ pub enum Command {
     Status {
         #[arg(long)]
         coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Cargo {
@@ -396,6 +415,8 @@ mod tests {
                     auto_install_toolchains,
                     cas_listen,
                     cas_advertise,
+                    tls_ca_cert,
+                    auth_token_file,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -406,6 +427,8 @@ mod tests {
                     assert!(auto_install_toolchains);
                     assert_eq!(cas_listen.as_deref(), Some("0.0.0.0:9900"));
                     assert_eq!(cas_advertise.as_deref(), Some("http://10.0.0.5:9900"));
+                    assert!(tls_ca_cert.is_none());
+                    assert!(auth_token_file.is_none());
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -548,6 +571,135 @@ mod tests {
                 assert_eq!(args, vec!["-std=c++17", "-c", "bar.cpp", "-o", "bar.o"]);
             }
             other => panic!("expected Invocation::CcWrapper, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_tls_and_auth_flags_for_coordinator_worker_status_and_cargo() {
+        let coord_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "coordinator",
+                "--listen",
+                "0.0.0.0:9443",
+                "--tls-cert",
+                "/etc/mr/cert.pem",
+                "--tls-key",
+                "/etc/mr/key.pem",
+                "--auth-token-file",
+                "/etc/mr/token",
+            ]),
+            false,
+        )
+        .unwrap();
+        match coord_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    listen,
+                    data_dir,
+                    tls_cert,
+                    tls_key,
+                    auth_token_file,
+                } => {
+                    assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
+                    assert!(data_dir.is_none());
+                    assert_eq!(tls_cert, Some(PathBuf::from("/etc/mr/cert.pem")));
+                    assert_eq!(tls_key, Some(PathBuf::from("/etc/mr/key.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/token")));
+                }
+                other => panic!("expected Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let worker_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "worker",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/worker-token",
+            ]),
+            false,
+        )
+        .unwrap();
+        match worker_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                    ..
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/worker-token")));
+                }
+                other => panic!("expected Worker, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let status_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "status",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/status-token",
+            ]),
+            false,
+        )
+        .unwrap();
+        match status_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Status {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/status-token")));
+                }
+                other => panic!("expected Status, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let cargo_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/client-token",
+                "cargo",
+                "build",
+                "--release",
+            ]),
+            false,
+        )
+        .unwrap();
+        match cargo_inv {
+            Invocation::Command(cli) => {
+                assert_eq!(cli.tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                assert_eq!(
+                    cli.auth_token_file,
+                    Some(PathBuf::from("/etc/mr/client-token"))
+                );
+                match cli.command {
+                    Command::Cargo { args } => assert_eq!(args, vec!["build", "--release"]),
+                    other => panic!("expected Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Command, got {other:?}"),
         }
     }
 }

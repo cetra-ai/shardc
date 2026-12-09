@@ -77,13 +77,39 @@ fn run() -> anyhow::Result<i32> {
             } else if cli.no_bwob {
                 config.client.bwob = Some(false);
             }
+            if let Some(ca_cert) = cli.tls_ca_cert {
+                config.client.tls_ca_cert = Some(ca_cert.clone());
+                config.worker.tls_ca_cert = Some(ca_cert);
+            }
+            if let Some(token_file) = cli.auth_token_file {
+                config.client.auth_token_file = Some(token_file.clone());
+                config.client.auth_token_env = None;
+                config.worker.auth_token_file = Some(token_file.clone());
+                config.worker.auth_token_env = None;
+                config.coordinator.auth_token_file = Some(token_file);
+            }
             match cli.command {
-                Command::Coordinator { listen, data_dir } => {
+                Command::Coordinator {
+                    listen,
+                    data_dir,
+                    tls_cert,
+                    tls_key,
+                    auth_token_file,
+                } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
                     }
                     if let Some(d) = data_dir {
                         config.data_dir = Some(d);
+                    }
+                    if let Some(cert) = tls_cert {
+                        config.coordinator.tls_cert = Some(cert);
+                    }
+                    if let Some(key) = tls_key {
+                        config.coordinator.tls_key = Some(key);
+                    }
+                    if let Some(tf) = auth_token_file {
+                        config.coordinator.auth_token_file = Some(tf);
                     }
                     rt.block_on(run_coordinator(&config))?;
                     Ok(0)
@@ -98,6 +124,8 @@ fn run() -> anyhow::Result<i32> {
                     auto_install_toolchains,
                     cas_listen,
                     cas_advertise,
+                    tls_ca_cert,
+                    auth_token_file,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -126,6 +154,13 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(advertise) = cas_advertise {
                         config.worker.cas_advertise = Some(advertise);
                     }
+                    if let Some(ca) = tls_ca_cert {
+                        config.worker.tls_ca_cert = Some(ca);
+                    }
+                    if let Some(tf) = auth_token_file {
+                        config.worker.auth_token_file = Some(tf);
+                        config.worker.auth_token_env = None;
+                    }
                     many_rusts::direct_fetch::validate_worker_direct_cas_config(
                         &config.worker.cas_listen,
                         &config.worker.cas_advertise,
@@ -139,9 +174,20 @@ fn run() -> anyhow::Result<i32> {
                     };
                     rt.block_on(run_wrap(&config, Path::new(rustc), rest, &cwd))
                 }
-                Command::Status { coordinator } => {
+                Command::Status {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                } => {
                     if let Some(c) = coordinator {
                         config.client.coordinator_url = c;
+                    }
+                    if let Some(ca) = tls_ca_cert {
+                        config.client.tls_ca_cert = Some(ca);
+                    }
+                    if let Some(tf) = auth_token_file {
+                        config.client.auth_token_file = Some(tf);
+                        config.client.auth_token_env = None;
                     }
                     rt.block_on(run_status(&config))?;
                     Ok(0)

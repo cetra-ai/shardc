@@ -11,5 +11,6 @@ pub mod elf_stub;
 pub mod jobserver;
 pub mod proto;
 pub mod stub;
+pub mod transport;
 pub mod tree_bundle;
 pub mod worker;

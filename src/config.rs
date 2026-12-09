@@ -53,6 +53,11 @@ pub struct ClientConfig {
     pub wan_zstd_level: u32,
     pub cache_c_compiles: bool,
     pub async_c_cache_puts: bool,
+    pub tls_ca_cert: Option<PathBuf>,
+    pub auth_token_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub auth_token_env: Option<crate::transport::AuthTokenSecret>,
+    pub allow_insecure_http_token: bool,
 }
 
 impl Default for ClientConfig {
@@ -88,6 +93,10 @@ impl Default for ClientConfig {
             wan_zstd_level: 5,
             cache_c_compiles: true,
             async_c_cache_puts: true,
+            tls_ca_cert: None,
+            auth_token_file: None,
+            auth_token_env: None,
+            allow_insecure_http_token: false,
         }
     }
 }
@@ -121,6 +130,9 @@ pub struct CoordinatorConfig {
     pub parallel_frontend_threads: u32,
     pub max_cached_c_object_bytes: u64,
     pub allow_client_c_cache_writes: bool,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    pub auth_token_file: Option<PathBuf>,
 }
 
 impl Default for CoordinatorConfig {
@@ -149,6 +161,9 @@ impl Default for CoordinatorConfig {
             parallel_frontend_threads: 0,
             max_cached_c_object_bytes: DEFAULT_MAX_CACHED_C_OBJECT_BYTES,
             allow_client_c_cache_writes: true,
+            tls_cert: None,
+            tls_key: None,
+            auth_token_file: None,
         }
     }
 }
@@ -174,6 +189,11 @@ pub struct WorkerConfig {
     pub enable_cgu_sharding: bool,
     pub cas_listen: Option<String>,
     pub cas_advertise: Option<String>,
+    pub tls_ca_cert: Option<PathBuf>,
+    pub auth_token_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub auth_token_env: Option<crate::transport::AuthTokenSecret>,
+    pub allow_insecure_http_token: bool,
 }
 
 impl Default for WorkerConfig {
@@ -190,6 +210,10 @@ impl Default for WorkerConfig {
             enable_cgu_sharding: true,
             cas_listen: None,
             cas_advertise: None,
+            tls_ca_cert: None,
+            auth_token_file: None,
+            auth_token_env: None,
+            allow_insecure_http_token: false,
         }
     }
 }
@@ -450,6 +474,47 @@ impl Config {
         }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_ADVERTISE") {
             config.worker.cas_advertise = Some(val);
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_TLS_CERT").filter(|s| !s.is_empty()) {
+            config.coordinator.tls_cert = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_TLS_KEY").filter(|s| !s.is_empty()) {
+            config.coordinator.tls_key = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+            config.coordinator.auth_token_file = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("MANY_RUSTS_TLS_CA_CERT").filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(val);
+            config.client.tls_ca_cert = Some(path.clone());
+            config.worker.tls_ca_cert = Some(path);
+        }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_TLS_CA_CERT").filter(|s| !s.is_empty()) {
+            config.client.tls_ca_cert = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_TLS_CA_CERT").filter(|s| !s.is_empty()) {
+            config.worker.tls_ca_cert = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("MANY_RUSTS_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+            let path = PathBuf::from(val);
+            config.client.auth_token_file = Some(path.clone());
+            config.worker.auth_token_file = Some(path);
+        }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+            config.client.auth_token_file = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+            config.worker.auth_token_file = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env("MANY_RUSTS_AUTH_TOKEN").filter(|s| !s.is_empty()) {
+            let secret = crate::transport::AuthTokenSecret::new(val)?;
+            config.client.auth_token_env = Some(secret.clone());
+            config.worker.auth_token_env = Some(secret);
+        }
+        if let Some(val) = env("MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN") {
+            let allow = parse_env_bool("MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN", &val)?;
+            config.client.allow_insecure_http_token = allow;
+            config.worker.allow_insecure_http_token = allow;
         }
         if config
             .client
@@ -2067,5 +2132,118 @@ async_c_cache_puts = false
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn tls_and_auth_env_overrides_and_token_not_serialized() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.coordinator.tls_cert.is_none());
+        assert!(default_cfg.coordinator.tls_key.is_none());
+        assert!(default_cfg.coordinator.auth_token_file.is_none());
+        assert!(default_cfg.client.tls_ca_cert.is_none());
+        assert!(default_cfg.client.auth_token_file.is_none());
+        assert!(default_cfg.client.auth_token_env.is_none());
+        assert!(!default_cfg.client.allow_insecure_http_token);
+        assert!(default_cfg.worker.tls_ca_cert.is_none());
+        assert!(default_cfg.worker.auth_token_file.is_none());
+        assert!(default_cfg.worker.auth_token_env.is_none());
+        assert!(!default_cfg.worker.allow_insecure_http_token);
+
+        // Half-configured tls_cert without tls_key is allowed by Config::load_with_env
+        // (so CLI --tls-key can complement it); CoordinatorServerTransport checks the pair.
+        let half_cfg = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_COORDINATOR_TLS_CERT" => Some("/etc/mr/cert.pem".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            half_cfg.coordinator.tls_cert.as_deref(),
+            Some(Path::new("/etc/mr/cert.pem"))
+        );
+        assert!(half_cfg.coordinator.tls_key.is_none());
+
+        // Empty path env vars and empty MANY_RUSTS_AUTH_TOKEN are ignored.
+        let empty_cfg = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_COORDINATOR_TLS_CERT"
+            | "MANY_RUSTS_COORDINATOR_TLS_KEY"
+            | "MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE"
+            | "MANY_RUSTS_TLS_CA_CERT"
+            | "MANY_RUSTS_CLIENT_TLS_CA_CERT"
+            | "MANY_RUSTS_WORKER_TLS_CA_CERT"
+            | "MANY_RUSTS_AUTH_TOKEN_FILE"
+            | "MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE"
+            | "MANY_RUSTS_WORKER_AUTH_TOKEN_FILE"
+            | "MANY_RUSTS_AUTH_TOKEN" => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(empty_cfg.coordinator.tls_cert.is_none());
+        assert!(empty_cfg.coordinator.tls_key.is_none());
+        assert!(empty_cfg.coordinator.auth_token_file.is_none());
+        assert!(empty_cfg.client.tls_ca_cert.is_none());
+        assert!(empty_cfg.worker.tls_ca_cert.is_none());
+        assert!(empty_cfg.client.auth_token_file.is_none());
+        assert!(empty_cfg.worker.auth_token_file.is_none());
+        assert!(empty_cfg.client.auth_token_env.is_none());
+        assert!(empty_cfg.worker.auth_token_env.is_none());
+
+        // Shared vars apply to both client & worker, and role-specific vars override shared.
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_COORDINATOR_TLS_CERT", "/coord/cert.pem");
+        vars.insert("MANY_RUSTS_COORDINATOR_TLS_KEY", "/coord/key.pem");
+        vars.insert("MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE", "/coord/token");
+        vars.insert("MANY_RUSTS_TLS_CA_CERT", "/shared/ca.pem");
+        vars.insert("MANY_RUSTS_CLIENT_TLS_CA_CERT", "/client/ca.pem");
+        vars.insert("MANY_RUSTS_AUTH_TOKEN_FILE", "/shared/token");
+        vars.insert("MANY_RUSTS_WORKER_AUTH_TOKEN_FILE", "/worker/token");
+        vars.insert("MANY_RUSTS_AUTH_TOKEN", "ephemeral-secret-xyz");
+        vars.insert("MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN", "true");
+
+        let cfg = Config::load_with_env(None, &|k| vars.get(k).map(|v| (*v).to_string())).unwrap();
+        assert_eq!(
+            cfg.coordinator.tls_cert.as_deref(),
+            Some(Path::new("/coord/cert.pem"))
+        );
+        assert_eq!(
+            cfg.coordinator.tls_key.as_deref(),
+            Some(Path::new("/coord/key.pem"))
+        );
+        assert_eq!(
+            cfg.coordinator.auth_token_file.as_deref(),
+            Some(Path::new("/coord/token"))
+        );
+        assert_eq!(
+            cfg.client.tls_ca_cert.as_deref(),
+            Some(Path::new("/client/ca.pem"))
+        );
+        assert_eq!(
+            cfg.worker.tls_ca_cert.as_deref(),
+            Some(Path::new("/shared/ca.pem"))
+        );
+        assert_eq!(
+            cfg.client.auth_token_file.as_deref(),
+            Some(Path::new("/shared/token"))
+        );
+        assert_eq!(
+            cfg.worker.auth_token_file.as_deref(),
+            Some(Path::new("/worker/token"))
+        );
+        assert_eq!(
+            cfg.client.auth_token_env.as_ref().map(|s| s.as_str()),
+            Some("ephemeral-secret-xyz")
+        );
+        assert_eq!(
+            cfg.worker.auth_token_env.as_ref().map(|s| s.as_str()),
+            Some("ephemeral-secret-xyz")
+        );
+        assert!(cfg.client.allow_insecure_http_token);
+        assert!(cfg.worker.allow_insecure_http_token);
+
+        let serialized = toml::to_string(&cfg).unwrap();
+        assert!(
+            !serialized.contains("ephemeral-secret-xyz"),
+            "auth_token_env must never be serialized to TOML:\n{serialized}"
+        );
+        assert!(!serialized.contains("auth_token_env"));
     }
 }
