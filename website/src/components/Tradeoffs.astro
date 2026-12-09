@@ -1,0 +1,230 @@
+---
+import { BRAND } from "../config/brand";
+
+const tradeoffCards = [
+  {
+    index: "01",
+    badge: "< 2s local",
+    title: "Tiny 1–10 crate repos",
+    revealDelay: "reveal-d1",
+    description: `If your whole project already compiles in 2 seconds on a laptop, a 45ms WAN roundtrip won't beat local disk. ${BRAND.cli} shines on 50–1,000+ crate workspaces and fresh CI runners.`,
+  },
+  {
+    index: "02",
+    badge: "Local for safety",
+    title: "Uncached custom build.rs logic",
+    revealDelay: "reveal-d2",
+    description:
+      "Arbitrary build.rs scripts execute locally on your machine so your secrets and local tools never run untrusted remotely. (cc-rs C/C++ compiles inside build.rs like ring, sqlite3, and zstd-sys ARE cached remotely!)",
+  },
+  {
+    index: "03",
+    badge: "Incremental local",
+    title: "1-line cargo check micro-edits",
+    revealDelay: "reveal-d3",
+    description: `Single-crate incremental cargo check with warm local target/ is already sub-second. Use ${BRAND.cli} for clean builds, --release, cargo test, branch switches, and every CI run.`,
+  },
+  {
+    index: "04",
+    badge: "Graceful fallback",
+    title: "Air-gapped / offline machines",
+    revealDelay: "reveal-d4",
+    description: `No internet? ${BRAND.cli} detects offline state and falls back to local rustc automatically without breaking your workflow — or self-host the open-source binary on your office LAN for $0.`,
+  },
+];
+
+const timeBreakdown = [
+  {
+    label: "Action Cache lookups (601 crates)",
+    pct: 12,
+    displayPct: "~12%",
+    barClass: "bg-emerald-400",
+    dotClass: "bg-emerald-400",
+    textClass: "text-[#5ef2c2]",
+  },
+  {
+    label: "5 uncached workspace crates + remote link",
+    pct: 64,
+    displayPct: "~64%",
+    barClass: "bg-cyan-400",
+    dotClass: "bg-cyan-400",
+    textClass: "text-cyan-300",
+  },
+  {
+    label: "Local Cargo orchestration & build.rs",
+    pct: 19,
+    displayPct: "~19%",
+    barClass: "bg-orange-500",
+    dotClass: "bg-orange-500",
+    textClass: "text-orange-300",
+  },
+  {
+    label: "Final binary stream (BwoB)",
+    pct: 5,
+    displayPct: "~5%",
+    barClass: "bg-zinc-400",
+    dotClass: "bg-zinc-400",
+    textClass: "text-zinc-200",
+  },
+];
+---
+
+<section
+  id="tradeoffs"
+  data-animate-section
+  class="border-b border-zinc-800/80 bg-[#06070b] py-20 sm:py-24"
+>
+  <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+    <div class="reveal max-w-3xl">
+      <div class="font-mono text-xs font-semibold uppercase tracking-widest text-[#f08a52]">
+        THE HONEST TRADEOFFS
+      </div>
+      <h2 class="mt-2 text-3xl font-bold tracking-tight text-white sm:text-4xl">
+        Where <code class="rounded border border-zinc-800 bg-zinc-900/90 px-2 py-0.5 font-mono text-[0.88em] text-white">{BRAND.cli}</code> won't help.
+        <span class="text-zinc-500">So you know before you pay.</span>
+      </h2>
+    </div>
+
+    <!-- 2x2 Honest Tradeoff Cards -->
+    <div class="mt-12 grid gap-5 md:grid-cols-2">
+      {
+        tradeoffCards.map((card) => (
+          <article
+            class={`reveal ${card.revealDelay} group flex flex-col justify-between rounded-xl border border-zinc-800/90 bg-[#0d0d10] p-6 transition-all duration-300 hover:border-[#f08a52]/40 hover:shadow-[0_0_24px_-10px_rgba(240,138,82,0.22)]`}
+          >
+            <div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-xs font-semibold text-[#f08a52]">
+                  {card.index}
+                </span>
+                <span class="rounded border border-[#f08a52]/30 bg-[#f08a52]/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-[#f08a52]">
+                  {card.badge}
+                </span>
+              </div>
+
+              <h3 class="mt-4 text-base font-semibold tracking-tight text-white">
+                {card.title}
+              </h3>
+
+              <p class="mt-2.5 text-sm leading-relaxed text-zinc-400">
+                {card.description}
+              </p>
+            </div>
+          </article>
+        ))
+      }
+    </div>
+
+    <!-- Scroll-Triggered Breakdown Bar -->
+    <div
+      id="tradeoffs-breakdown"
+      class="reveal reveal-d2 mt-10 rounded-xl border border-zinc-800/90 bg-[#0d0d10] p-6 sm:p-7"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h3 class="text-base font-semibold tracking-tight text-white sm:text-lg">
+          Where Time Actually Goes on a 45.1s Warm
+          <code class="mx-1 rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[0.9em] text-emerald-400 ring-1 ring-zinc-800">uv</code>
+          Build
+        </h3>
+        <span class="rounded border border-zinc-800 bg-zinc-900/90 px-2.5 py-1 font-mono text-xs text-zinc-400">
+          601 crates • 38–49ms WAN RTT
+        </span>
+      </div>
+
+      <!-- Stacked Horizontal Bar -->
+      <div
+        class="mt-5 flex h-5 w-full gap-0.5 overflow-hidden rounded-md bg-zinc-950 p-0.5 ring-1 ring-inset ring-zinc-800"
+        role="img"
+        aria-label="Breakdown of a 45.1s warm uv build: 12% Action Cache lookups, 64% uncached workspace crates and remote link, 19% local Cargo orchestration and build.rs, 5% final binary stream"
+      >
+        {
+          timeBreakdown.map((seg, idx) => (
+            <div
+              class={`tradeoff-bar-segment h-full rounded-[3px] transition-all duration-700 ease-out ${seg.barClass}`}
+              data-target-pct={seg.pct}
+              style={`width: ${seg.pct}%; transition-delay: ${idx * 70}ms;`}
+              title={`${seg.label}: ${seg.displayPct}`}
+            />
+          ))
+        }
+      </div>
+
+      <!-- Legend -->
+      <div class="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {
+          timeBreakdown.map((seg) => (
+            <div class="rounded-lg border border-zinc-800/70 bg-[#09090b]/80 px-3.5 py-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class={`inline-block h-2 w-2 rounded-full ${seg.dotClass}`} aria-hidden="true"></span>
+                <span class={`font-mono text-xs font-semibold ${seg.textClass}`}>
+                  {seg.displayPct}
+                </span>
+              </div>
+              <div class="mt-1.5 text-xs leading-snug text-zinc-300">{seg.label}</div>
+            </div>
+          ))
+        }
+      </div>
+
+      <div class="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-zinc-800/80 pt-4">
+        <p class="font-mono text-xs text-zinc-400 sm:text-[13px]">
+          Zero magic. Zero hidden benchmarks. Just less waiting.
+        </p>
+        <a
+          href="#benchmarks"
+          class="font-mono text-xs font-medium text-emerald-400 transition-colors hover:text-[#5ef2c2]"
+        >
+          Inspect full WAN numbers →
+        </a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script is:inline>
+  (() => {
+    const container = document.getElementById("tradeoffs-breakdown");
+    if (!container) return;
+    const segments = Array.from(container.querySelectorAll(".tradeoff-bar-segment"));
+    if (segments.length === 0) return;
+
+    const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (prefersReducedMotion || typeof IntersectionObserver === "undefined") {
+      return;
+    }
+
+    function setWidths(zero) {
+      segments.forEach((seg) => {
+        const pct = zero ? "0%" : `${seg.getAttribute("data-target-pct") || "0"}%`;
+        seg.style.width = pct;
+      });
+    }
+
+    const rect = container.getBoundingClientRect();
+    const alreadyVisible = rect.top < window.innerHeight * 0.95;
+
+    setWidths(true);
+
+    if (alreadyVisible) {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => setWidths(false));
+      });
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            requestAnimationFrame(() => setWidths(false));
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { threshold: 0.2 }
+    );
+
+    observer.observe(container);
+  })();
+</script>
