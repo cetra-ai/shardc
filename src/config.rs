@@ -106,6 +106,8 @@ impl Default for ClientConfig {
 
 pub const DEFAULT_CRATES_IO_BASE_URL: &str = "https://static.crates.io/crates";
 pub const DEFAULT_COORDINATOR_MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_CAS_PUBLIC_RESERVED_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
+pub const DEFAULT_MAX_SESSIONS_PER_TENANT: usize = 64;
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -139,6 +141,8 @@ pub struct CoordinatorConfig {
     pub multi_tenant: bool,
     pub auth_db_path: Option<PathBuf>,
     pub allow_direct_fetch_in_multi_tenant: bool,
+    pub cas_public_reserved_bytes: u64,
+    pub max_sessions_per_tenant: usize,
 }
 
 impl Default for CoordinatorConfig {
@@ -173,6 +177,8 @@ impl Default for CoordinatorConfig {
             multi_tenant: false,
             auth_db_path: None,
             allow_direct_fetch_in_multi_tenant: false,
+            cas_public_reserved_bytes: DEFAULT_CAS_PUBLIC_RESERVED_BYTES,
+            max_sessions_per_tenant: DEFAULT_MAX_SESSIONS_PER_TENANT,
         }
     }
 }
@@ -515,6 +521,18 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES") {
+            config.coordinator.cas_public_reserved_bytes = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT") {
+            config.coordinator.max_sessions_per_tenant = parse_env_int(
+                "MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT",
+                &val,
+            )?;
+        }
         if let Some(val) = env("MANY_RUSTS_WORKER_TENANT_POOL") {
             config.worker.tenant_pool = val.trim().to_string();
         }
@@ -592,6 +610,10 @@ impl Config {
             "coordinator.session_lease_ttl_secs must be >= 1"
         );
         anyhow::ensure!(
+            config.coordinator.max_sessions_per_tenant >= 1,
+            "coordinator.max_sessions_per_tenant must be >= 1"
+        );
+        anyhow::ensure!(
             config.coordinator.session_lease_max_fraction.is_finite()
                 && (0.0..=1.0).contains(&config.coordinator.session_lease_max_fraction),
             "coordinator.session_lease_max_fraction must be within [0.0, 1.0]"
@@ -664,6 +686,12 @@ impl Config {
                 .join("coordinator")
                 .join("auth.db")
         })
+    }
+
+    pub fn coordinator_cas_visibility_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("coordinator")
+            .join("cas-visibility.db")
     }
 
     pub fn worker_cas_dir(&self) -> PathBuf {
@@ -2536,6 +2564,72 @@ async_c_cache_puts = false
         assert!(
             bad_pool_err.to_string().contains("pool name"),
             "unexpected pool error: {bad_pool_err:#}"
+        );
+    }
+
+    #[test]
+    fn cas_visibility_and_session_limit_config_defaults_env_and_validation() {
+        let mut default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.coordinator.cas_public_reserved_bytes,
+            DEFAULT_CAS_PUBLIC_RESERVED_BYTES
+        );
+        assert_eq!(
+            default_cfg.coordinator.max_sessions_per_tenant,
+            DEFAULT_MAX_SESSIONS_PER_TENANT
+        );
+        default_cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        assert_eq!(
+            default_cfg.coordinator_cas_visibility_path(),
+            PathBuf::from("/var/lib/many-rusts/coordinator/cas-visibility.db")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\ncas_public_reserved_bytes = 2048\nmax_sessions_per_tenant = 16\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.cas_public_reserved_bytes, 2048);
+        assert_eq!(toml_cfg.coordinator.max_sessions_per_tenant, 16);
+
+        let mut vars = HashMap::new();
+        vars.insert(
+            "MANY_RUSTS_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES",
+            "4096",
+        );
+        vars.insert("MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT", "8");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.cas_public_reserved_bytes, 4096);
+        assert_eq!(env_cfg.coordinator.max_sessions_per_tenant, 8);
+
+        let zero_env_err = Config::load_with_env(None, &|k| {
+            (k == "MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT").then(|| "0".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            zero_env_err
+                .to_string()
+                .contains("coordinator.max_sessions_per_tenant must be >= 1"),
+            "unexpected error: {zero_env_err:#}"
+        );
+
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\nmax_sessions_per_tenant = 0\n",
+        )
+        .unwrap();
+        let zero_toml_err = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap_err();
+        assert!(
+            zero_toml_err
+                .to_string()
+                .contains("coordinator.max_sessions_per_tenant must be >= 1"),
+            "unexpected error: {zero_toml_err:#}"
         );
     }
 }
