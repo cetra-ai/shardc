@@ -52,6 +52,7 @@ pub struct ClientConfig {
     pub wan_rtt_threshold_ms: u64,
     pub wan_zstd_level: u32,
     pub cache_c_compiles: bool,
+    pub async_c_cache_puts: bool,
 }
 
 impl Default for ClientConfig {
@@ -86,6 +87,7 @@ impl Default for ClientConfig {
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             cache_c_compiles: true,
+            async_c_cache_puts: true,
         }
     }
 }
@@ -438,6 +440,10 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES") {
             config.client.cache_c_compiles =
                 parse_env_bool("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", &val)?;
+        }
+        if let Some(val) = env("MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS") {
+            config.client.async_c_cache_puts =
+                parse_env_bool("MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS", &val)?;
         }
         if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
@@ -2010,6 +2016,53 @@ allow_client_c_cache_writes = false
         assert!(
             Config::load_with_env(None, &|k| match k {
                 "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("-1".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn async_c_cache_puts_defaults_true_and_env_overrides() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.async_c_cache_puts);
+
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            tmp,
+            r#"
+[client]
+async_c_cache_puts = false
+"#
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(tmp.path()), &|_| None).unwrap();
+        assert!(!toml_cfg.client.async_c_cache_puts);
+
+        let env_zero = Config::load_with_env(None, &|k| match k {
+            "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!env_zero.client.async_c_cache_puts);
+
+        let env_one = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_one.client.async_c_cache_puts);
+
+        let env_true = Config::load_with_env(Some(tmp.path()), &|k| match k {
+            "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("true".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_true.client.async_c_cache_puts);
+
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("not-a-bool".to_string()),
                 _ => None,
             })
             .is_err()

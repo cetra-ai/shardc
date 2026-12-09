@@ -13,7 +13,7 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
@@ -73,6 +73,189 @@ const MAX_BATCH_UPLOAD_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IN_MEMORY_BLOB_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_IN_MEMORY_BLOB_CACHE_ENTRIES: usize = 512;
 const MAX_CLIENT_C_OBJECT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CONCURRENT_BG_C_PUTS: usize = 2;
+const MAX_QUEUED_BG_C_PUTS: usize = 128;
+const BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadPriority {
+    Foreground,
+    Prewarm,
+    BackgroundCacheWrite,
+}
+
+struct UploadScheduler {
+    upload_sem: Arc<Semaphore>,
+    bg_c_put_sem: Arc<Semaphore>,
+    foreground_active: AtomicUsize,
+    prewarm_active: AtomicUsize,
+    notify: Notify,
+}
+
+struct ActiveTierGuard {
+    scheduler: Arc<UploadScheduler>,
+    tier: UploadPriority,
+}
+
+impl Drop for ActiveTierGuard {
+    fn drop(&mut self) {
+        let prev = match self.tier {
+            UploadPriority::Foreground => {
+                self.scheduler.foreground_active.fetch_sub(1, Ordering::AcqRel)
+            }
+            UploadPriority::Prewarm => {
+                self.scheduler.prewarm_active.fetch_sub(1, Ordering::AcqRel)
+            }
+            UploadPriority::BackgroundCacheWrite => return,
+        };
+        if prev == 1 {
+            self.scheduler.notify.notify_waiters();
+        }
+    }
+}
+
+struct UploadPermit {
+    _upload: OwnedSemaphorePermit,
+    _bg: Option<OwnedSemaphorePermit>,
+    _tier_guard: Option<ActiveTierGuard>,
+}
+
+impl UploadScheduler {
+    fn new(max_concurrent_uploads: usize, max_concurrent_bg_c_puts: usize) -> Arc<Self> {
+        Arc::new(Self {
+            upload_sem: Arc::new(Semaphore::new(max_concurrent_uploads)),
+            bg_c_put_sem: Arc::new(Semaphore::new(max_concurrent_bg_c_puts)),
+            foreground_active: AtomicUsize::new(0),
+            prewarm_active: AtomicUsize::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    async fn acquire(self: &Arc<Self>, priority: UploadPriority) -> Option<UploadPermit> {
+        match priority {
+            UploadPriority::Foreground => {
+                self.foreground_active.fetch_add(1, Ordering::AcqRel);
+                let tier_guard = ActiveTierGuard {
+                    scheduler: Arc::clone(self),
+                    tier: UploadPriority::Foreground,
+                };
+                let upload = self.upload_sem.clone().acquire_owned().await.ok()?;
+                Some(UploadPermit {
+                    _upload: upload,
+                    _bg: None,
+                    _tier_guard: Some(tier_guard),
+                })
+            }
+            UploadPriority::Prewarm => {
+                // Register `prewarm_active` BEFORE waiting on `foreground_active` so Tier 2
+                // (`BackgroundCacheWrite`) cannot jump ahead of a waiting Tier 1 (`Prewarm`)
+                // when `foreground_active` drops to 0.
+                self.prewarm_active.fetch_add(1, Ordering::AcqRel);
+                let tier_guard = ActiveTierGuard {
+                    scheduler: Arc::clone(self),
+                    tier: UploadPriority::Prewarm,
+                };
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.foreground_active.load(Ordering::Acquire) == 0 {
+                        let upload = self.upload_sem.clone().acquire_owned().await.ok()?;
+                        if self.foreground_active.load(Ordering::Acquire) == 0 {
+                            return Some(UploadPermit {
+                                _upload: upload,
+                                _bg: None,
+                                _tier_guard: Some(tier_guard),
+                            });
+                        }
+                        drop(upload);
+                        continue;
+                    }
+                    notified.await;
+                }
+            }
+            UploadPriority::BackgroundCacheWrite => {
+                let bg = self.bg_c_put_sem.clone().acquire_owned().await.ok()?;
+                loop {
+                    let notified = self.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.foreground_active.load(Ordering::Acquire) == 0
+                        && self.prewarm_active.load(Ordering::Acquire) == 0
+                    {
+                        let upload = self.upload_sem.clone().acquire_owned().await.ok()?;
+                        if self.foreground_active.load(Ordering::Acquire) == 0
+                            && self.prewarm_active.load(Ordering::Acquire) == 0
+                        {
+                            return Some(UploadPermit {
+                                _upload: upload,
+                                _bg: Some(bg),
+                                _tier_guard: None,
+                            });
+                        }
+                        drop(upload);
+                        continue;
+                    }
+                    notified.await;
+                }
+            }
+        }
+    }
+}
+
+struct UnlinkOnDrop(PathBuf);
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn snapshot_c_object_for_background(
+    object_path: &Path,
+    staging_dir: &Path,
+) -> anyhow::Result<UnlinkOnDrop> {
+    let meta = std::fs::symlink_metadata(object_path)?;
+    anyhow::ensure!(meta.is_file(), "C object path is not a regular file");
+    anyhow::ensure!(
+        meta.len() <= MAX_CLIENT_C_OBJECT_UPLOAD_BYTES,
+        "C object size {} exceeds upload cap {}",
+        meta.len(),
+        MAX_CLIENT_C_OBJECT_UPLOAD_BYTES
+    );
+    std::fs::create_dir_all(staging_dir)?;
+    let snapshot_path = staging_dir.join(format!(
+        "{STAGING_FILE_PREFIX}{}-bg-c-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    if let Err(err) = std::fs::copy(object_path, &snapshot_path) {
+        let _ = std::fs::remove_file(&snapshot_path);
+        return Err(err.into());
+    }
+    Ok(UnlinkOnDrop(snapshot_path))
+}
+
+struct BgCPutInFlightGuard {
+    state: Arc<DaemonState>,
+    _queue_permit: OwnedSemaphorePermit,
+}
+
+impl Drop for BgCPutInFlightGuard {
+    fn drop(&mut self) {
+        // Update `last_activity` BEFORE decrementing `bg_c_puts_in_flight` so `idle_tick`
+        // never observes `bg_c_puts_in_flight == 0` with a stale `last_activity`.
+        *self
+            .state
+            .last_activity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        let prev = self.state.bg_c_puts_in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.state.bg_c_puts_notify.notify_waiters();
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct InMemoryBlobCache {
@@ -253,6 +436,8 @@ pub enum DaemonRequest {
         stderr: Vec<u8>,
         object_path: PathBuf,
         rel_path: String,
+        #[serde(default)]
+        async_mode: bool,
     },
     Shutdown,
 }
@@ -1421,7 +1606,10 @@ struct DaemonState {
     cluster_status_in_flight: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     crate_times: Arc<CrateTimeStore>,
     in_flight_uploads: InFlightUploadMap,
-    upload_sem: Arc<Semaphore>,
+    upload_scheduler: Arc<UploadScheduler>,
+    bg_c_put_queue_sem: Arc<Semaphore>,
+    bg_c_puts_in_flight: AtomicUsize,
+    bg_c_puts_notify: Notify,
     tree_cache: Arc<TreeBundleCache>,
     batch_cas_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     session_leases: Arc<Mutex<HashMap<String, CoordinatorSessionLease>>>,
@@ -1443,6 +1631,21 @@ struct DaemonState {
 }
 
 impl DaemonState {
+    async fn drain_background_c_puts(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.bg_c_puts_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.bg_c_puts_in_flight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
     fn expire_stale_handoff_claims(&self) {
         let now = Instant::now();
         let mut expired = Vec::new();
@@ -2387,6 +2590,7 @@ impl DaemonState {
                 &empty_specs,
                 &missing,
                 &session_id,
+                UploadPriority::Prewarm,
             )
             .await
             {
@@ -2594,7 +2798,13 @@ pub async fn run_daemon_with_shutdown(
         cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
         crate_times: CrateTimeStore::open(config.client_crate_times_path()),
         in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+        upload_scheduler: UploadScheduler::new(
+            MAX_CONCURRENT_CAS_TRANSFERS,
+            MAX_CONCURRENT_BG_C_PUTS,
+        ),
+        bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
+        bg_c_puts_in_flight: AtomicUsize::new(0),
+        bg_c_puts_notify: Notify::new(),
         tree_cache: Arc::new(TreeBundleCache::new(
             TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
             TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -2666,7 +2876,9 @@ pub async fn run_daemon_with_shutdown(
                 }
             }
             _ = idle_tick.tick() => {
-                if state.active_conns.load(Ordering::SeqCst) == 0 {
+                if state.active_conns.load(Ordering::SeqCst) == 0
+                    && state.bg_c_puts_in_flight.load(Ordering::Acquire) == 0
+                {
                     let elapsed = state
                         .last_activity
                         .lock()
@@ -2689,6 +2901,7 @@ pub async fn run_daemon_with_shutdown(
                     .expect("daemon last_activity mutex poisoned")
                     .elapsed();
                 if (state.active_conns.load(Ordering::SeqCst) > 0
+                    || state.bg_c_puts_in_flight.load(Ordering::Acquire) > 0
                     || last_elapsed < Duration::from_secs(60))
                     && lease_renew_in_flight
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2710,6 +2923,10 @@ pub async fn run_daemon_with_shutdown(
             }
         }
     }
+
+    state
+        .drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT)
+        .await;
 
     state.release_all_session_leases().await;
 
@@ -3661,22 +3878,40 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             stderr,
             object_path,
             rel_path,
+            async_mode,
         } => {
-            let resp = handle_put_c_object(
-                &state,
-                &coordinator_url,
-                cache_key,
-                exit_code,
-                stdout,
-                stderr,
-                object_path,
-                rel_path,
-            )
-            .await;
+            let resp = if async_mode {
+                enqueue_async_put_c_object(
+                    &state,
+                    coordinator_url,
+                    cache_key,
+                    exit_code,
+                    stdout,
+                    stderr,
+                    object_path,
+                    rel_path,
+                )
+                .await
+            } else {
+                handle_put_c_object(
+                    &state,
+                    &coordinator_url,
+                    cache_key,
+                    exit_code,
+                    stdout,
+                    stderr,
+                    object_path,
+                    rel_path,
+                )
+                .await
+            };
             write_json_frame(&mut write_half, &resp).await?;
         }
 
         DaemonRequest::Shutdown => {
+            state
+                .drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT)
+                .await;
             let ct = Arc::clone(&state.crate_times);
             let _ = tokio::task::spawn_blocking(move || ct.flush_if_dirty()).await;
             let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
@@ -3685,6 +3920,84 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_async_put_c_object(
+    state: &Arc<DaemonState>,
+    coordinator_url: String,
+    cache_key: String,
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    object_path: PathBuf,
+    rel_path: String,
+) -> DaemonResponse {
+    if exit_code != 0
+        || stdout.len() > MAX_C_OBJECT_STDIO_BYTES
+        || stderr.len() > MAX_C_OBJECT_STDIO_BYTES
+    {
+        return DaemonResponse::CObjectStored { stored: false };
+    }
+
+    let c_cache_unsupported = {
+        let channels = state.channels.lock().await;
+        channels
+            .get(&coordinator_url)
+            .is_some_and(|(channel_gen, _)| {
+                state.is_c_object_cache_unsupported(&coordinator_url, *channel_gen)
+            })
+    };
+    if c_cache_unsupported {
+        return DaemonResponse::CObjectStored { stored: false };
+    }
+
+    let Ok(queue_permit) = state.bg_c_put_queue_sem.clone().try_acquire_owned() else {
+        tracing::debug!("async PutCObject queue saturated; dropping cache write");
+        return DaemonResponse::CObjectStored { stored: false };
+    };
+
+    let staging_dir = state.staging_dir.clone();
+    let snapshot = match tokio::task::spawn_blocking(move || {
+        snapshot_c_object_for_background(&object_path, &staging_dir)
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "async PutCObject snapshot failed");
+            return DaemonResponse::CObjectStored { stored: false };
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "async PutCObject snapshot task panicked");
+            return DaemonResponse::CObjectStored { stored: false };
+        }
+    };
+
+    state.bg_c_puts_in_flight.fetch_add(1, Ordering::AcqRel);
+    let in_flight_guard = BgCPutInFlightGuard {
+        state: Arc::clone(state),
+        _queue_permit: queue_permit,
+    };
+    let bg_state = Arc::clone(state);
+    tokio::spawn(async move {
+        let _in_flight_guard = in_flight_guard;
+        let _snapshot = snapshot;
+        let snapshot_path = _snapshot.0.clone();
+        let _ = handle_put_c_object(
+            &bg_state,
+            &coordinator_url,
+            cache_key,
+            exit_code,
+            stdout,
+            stderr,
+            snapshot_path,
+            rel_path,
+        )
+        .await;
+    });
+
+    DaemonResponse::CObjectStored { stored: true }
 }
 
 async fn handle_get_c_object(
@@ -3894,6 +4207,14 @@ async fn handle_put_c_object(
         return DaemonResponse::CObjectStored { stored: false };
     }
 
+    let Some(_permit) = state
+        .upload_scheduler
+        .acquire(UploadPriority::BackgroundCacheWrite)
+        .await
+    else {
+        return DaemonResponse::CObjectStored { stored: false };
+    };
+
     let hash_path = object_path.clone();
     let (digest, size_bytes) = match tokio::task::spawn_blocking(move || {
         hash_file_streaming(&hash_path)
@@ -3976,9 +4297,6 @@ async fn handle_put_c_object(
         };
 
         if !missing.is_empty() {
-            let Ok(_permit) = state.upload_sem.acquire().await else {
-                return DaemonResponse::CObjectStored { stored: false };
-            };
             let cas_pool = match state.get_or_connect_cas_pool(coordinator_url).await {
                 Ok(pool) => pool,
                 Err(err) => {
@@ -4877,6 +5195,7 @@ async fn execute_remote_pipeline(
             tree_bundle_specs,
             &missing,
             &session_id,
+            UploadPriority::Foreground,
         )
         .await;
         stats.upload_ms = stats
@@ -5302,6 +5621,7 @@ async fn execute_remote_pipeline(
                 tree_bundle_specs,
                 missing_digests,
                 &session_id,
+                UploadPriority::Foreground,
             )
             .await;
             stats.upload_ms = stats
@@ -5760,6 +6080,7 @@ async fn run_execute_shards_uds(
                 tree_bundle_specs,
                 missing_digests,
                 &session_id,
+                UploadPriority::Foreground,
             )
             .await;
             stats.upload_ms = stats
@@ -5888,6 +6209,7 @@ async fn upload_missing_blobs_from_paths(
     tree_bundle_specs: &HashMap<String, TreeBundleSpec>,
     missing_digests: &[String],
     session_id: &str,
+    priority: UploadPriority,
 ) -> Result<u64, UploadError> {
     if missing_digests.is_empty() {
         return Ok(0);
@@ -5986,6 +6308,8 @@ async fn upload_missing_blobs_from_paths(
     }
 
     if !owned.is_empty() {
+        owned.sort_by_key(|item| item.est_bytes);
+
         let uploaded_bytes = Arc::new(AtomicU64::new(0));
         let mut all_receivers: Vec<(String, UploadOutcomeRx)> =
             Vec::with_capacity(waiters.len() + owned.len());
@@ -6020,83 +6344,16 @@ async fn upload_missing_blobs_from_paths(
             batches.push(current_batch);
         }
 
-        for (digest, path, est_bytes, guard) in streaming_files {
-            let upload_sem = Arc::clone(&state.upload_sem);
-            let uploaded_bytes = Arc::clone(&uploaded_bytes);
-            let sid = session_id.to_string();
-            let mut client = cas_pool.next_client();
-
-            tokio::spawn(async move {
-                let Ok(_permit) = upload_sem.acquire_owned().await else {
+        let pool_gen = cas_pool.channel_gen;
+        for batch in batches {
+            let Some(permit) = state.upload_scheduler.acquire(priority).await else {
+                for (_, _, guard) in batch {
                     guard.complete(Err(UploadOutcome::Other(
                         "daemon CAS upload semaphore closed".to_string(),
                     )));
-                    return;
-                };
-
-                let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
-                let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
-                let enc_err: Arc<std::sync::Mutex<Option<String>>> =
-                    Arc::new(std::sync::Mutex::new(None));
-                let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
-                    digest.clone(),
-                    path,
-                    est_bytes,
-                    sid,
-                    None,
-                    res_tx,
-                ));
-                let enc_err_c = Arc::clone(&enc_err);
-                let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
-                    while let Some(res) = res_rx.recv().await {
-                        match res {
-                            Ok(chunk) => {
-                                if chunk_tx.send(chunk).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(e.to_string());
-                                break;
-                            }
-                        }
-                    }
-                    drop(chunk_tx);
-                }));
-
-                let rpc_res = client.upload_blob(ReceiverStream::new(chunk_rx)).await;
-                if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-                    guard.complete(Err(UploadOutcome::Other(format!(
-                        "stream encode failed for {digest}: {err}"
-                    ))));
-                    return;
                 }
-                if let Err(status) = rpc_res {
-                    let outcome = if is_transport_status(&status) {
-                        UploadOutcome::Transport(status.to_string())
-                    } else {
-                        UploadOutcome::Other(format!("UploadBlob failed for {digest}: {status}"))
-                    };
-                    guard.complete(Err(outcome));
-                    return;
-                }
-                let _ = (&mut bridge_guard.0).await;
-                let _ = (&mut enc_guard.0).await;
-                if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-                    guard.complete(Err(UploadOutcome::Other(format!(
-                        "stream encode failed for {digest}: {err}"
-                    ))));
-                    return;
-                }
-                uploaded_bytes.fetch_add(est_bytes, Ordering::Release);
-                guard.complete(Ok(()));
-            });
-        }
-
-        let pool_gen = cas_pool.channel_gen;
-        for batch in batches {
-            let upload_sem = Arc::clone(&state.upload_sem);
+                continue;
+            };
             let tree_cache = Arc::clone(&state.tree_cache);
             let batch_cas_unsupported = Arc::clone(&state.batch_cas_unsupported);
             let uploaded_bytes = Arc::clone(&uploaded_bytes);
@@ -6105,14 +6362,7 @@ async fn upload_missing_blobs_from_paths(
             let mut client = cas_pool.next_client();
 
             tokio::spawn(async move {
-                let Ok(_permit) = upload_sem.acquire_owned().await else {
-                    for (_, _, guard) in batch {
-                        guard.complete(Err(UploadOutcome::Other(
-                            "daemon CAS upload semaphore closed".to_string(),
-                        )));
-                    }
-                    return;
-                };
+                let _permit = permit;
 
                 let mut prep_inputs: Vec<(String, InputSource)> = Vec::with_capacity(batch.len());
                 let mut guards: Vec<(String, InFlightUploadGuard)> = Vec::with_capacity(batch.len());
@@ -6234,6 +6484,80 @@ async fn upload_missing_blobs_from_paths(
                     };
                     guard.complete(outcome);
                 }
+            });
+        }
+
+        for (digest, path, est_bytes, guard) in streaming_files {
+            let Some(permit) = state.upload_scheduler.acquire(priority).await else {
+                guard.complete(Err(UploadOutcome::Other(
+                    "daemon CAS upload semaphore closed".to_string(),
+                )));
+                continue;
+            };
+            let uploaded_bytes = Arc::clone(&uploaded_bytes);
+            let sid = session_id.to_string();
+            let mut client = cas_pool.next_client();
+
+            tokio::spawn(async move {
+                let _permit = permit;
+
+                let (res_tx, mut res_rx) = mpsc::channel::<Result<BlobChunk, CasError>>(8);
+                let (chunk_tx, chunk_rx) = mpsc::channel::<BlobChunk>(8);
+                let enc_err: Arc<std::sync::Mutex<Option<String>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let mut enc_guard = AbortOnDrop(spawn_stream_encode_file_chunks(
+                    digest.clone(),
+                    path,
+                    est_bytes,
+                    sid,
+                    None,
+                    res_tx,
+                ));
+                let enc_err_c = Arc::clone(&enc_err);
+                let mut bridge_guard = AbortOnDrop(tokio::spawn(async move {
+                    while let Some(res) = res_rx.recv().await {
+                        match res {
+                            Ok(chunk) => {
+                                if chunk_tx.send(chunk).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                *enc_err_c.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    drop(chunk_tx);
+                }));
+
+                let rpc_res = client.upload_blob(ReceiverStream::new(chunk_rx)).await;
+                if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                    guard.complete(Err(UploadOutcome::Other(format!(
+                        "stream encode failed for {digest}: {err}"
+                    ))));
+                    return;
+                }
+                if let Err(status) = rpc_res {
+                    let outcome = if is_transport_status(&status) {
+                        UploadOutcome::Transport(status.to_string())
+                    } else {
+                        UploadOutcome::Other(format!("UploadBlob failed for {digest}: {status}"))
+                    };
+                    guard.complete(Err(outcome));
+                    return;
+                }
+                let _ = (&mut bridge_guard.0).await;
+                let _ = (&mut enc_guard.0).await;
+                if let Some(err) = enc_err.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                    guard.complete(Err(UploadOutcome::Other(format!(
+                        "stream encode failed for {digest}: {err}"
+                    ))));
+                    return;
+                }
+                uploaded_bytes.fetch_add(est_bytes, Ordering::Release);
+                guard.complete(Ok(()));
             });
         }
 
@@ -8571,6 +8895,31 @@ impl DaemonClient {
         object_path: &Path,
         rel_path: &str,
     ) -> anyhow::Result<bool> {
+        self.put_c_object_with_mode(
+            coordinator_url,
+            cache_key,
+            exit_code,
+            stdout,
+            stderr,
+            object_path,
+            rel_path,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_c_object_with_mode(
+        &self,
+        coordinator_url: &str,
+        cache_key: &str,
+        exit_code: i32,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        object_path: &Path,
+        rel_path: &str,
+        async_mode: bool,
+    ) -> anyhow::Result<bool> {
         let mut stream = UnixStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -8589,6 +8938,7 @@ impl DaemonClient {
                 stderr,
                 object_path: object_path.to_path_buf(),
                 rel_path: rel_path.to_string(),
+                async_mode,
             },
         )
         .await?;
@@ -9061,6 +9411,7 @@ esac
             &empty_specs,
             &missing_digests,
             "",
+            UploadPriority::Foreground,
         )
         .await
         .map_err(|e| match e {
@@ -9085,6 +9436,7 @@ esac
             &empty_specs,
             &[first_digest],
             "",
+            UploadPriority::Foreground,
         )
         .await;
         assert!(matches!(toctou_res, Err(UploadError::Other(msg)) if msg.contains("TOCTOU")));
@@ -9200,7 +9552,13 @@ esac
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            upload_scheduler: UploadScheduler::new(
+                MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_BG_C_PUTS,
+            ),
+            bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
+            bg_c_puts_in_flight: AtomicUsize::new(0),
+            bg_c_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -9298,7 +9656,13 @@ esac
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            upload_scheduler: UploadScheduler::new(
+                MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_BG_C_PUTS,
+            ),
+            bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
+            bg_c_puts_in_flight: AtomicUsize::new(0),
+            bg_c_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -9470,7 +9834,13 @@ esac
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.path().join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            upload_scheduler: UploadScheduler::new(
+                MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_BG_C_PUTS,
+            ),
+            bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
+            bg_c_puts_in_flight: AtomicUsize::new(0),
+            bg_c_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -10316,7 +10686,13 @@ esac
             cluster_status_in_flight: std::sync::Mutex::new(HashMap::new()),
             crate_times: CrateTimeStore::open(dir.join("crate_times.json")),
             in_flight_uploads: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS)),
+            upload_scheduler: UploadScheduler::new(
+                MAX_CONCURRENT_CAS_TRANSFERS,
+                MAX_CONCURRENT_BG_C_PUTS,
+            ),
+            bg_c_put_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_BG_C_PUTS)),
+            bg_c_puts_in_flight: AtomicUsize::new(0),
+            bg_c_puts_notify: Notify::new(),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -11162,6 +11538,7 @@ esac
                     &empty_specs,
                     &m,
                     "",
+                    UploadPriority::Foreground,
                 )
                     .await
             });
@@ -11639,6 +12016,7 @@ esac
             &empty_specs,
             &batch_digests,
             "",
+            UploadPriority::Foreground,
         )
         .await
         .map_err(|e| match e {
@@ -11688,6 +12066,7 @@ esac
                 &empty,
                 &[d_bad_c, d3_c],
                 "",
+                UploadPriority::Foreground,
             )
             .await
         });
@@ -11699,8 +12078,17 @@ esac
         let d3_c2 = d3.clone();
         let job_b = tokio::spawn(async move {
             let empty = HashMap::new();
-            upload_missing_blobs_from_paths(&st_b, &url_b, &pool_b, &paths_b, &empty, &[d3_c2], "")
-                .await
+            upload_missing_blobs_from_paths(
+                &st_b,
+                &url_b,
+                &pool_b,
+                &paths_b,
+                &empty,
+                &[d3_c2],
+                "",
+                UploadPriority::Foreground,
+            )
+            .await
         });
 
         let res_a = job_a.await.unwrap();
@@ -11727,7 +12115,17 @@ esac
             let d4_c = d4.clone();
             tasks.spawn(async move {
                 let empty = HashMap::new();
-                upload_missing_blobs_from_paths(&st, &url, &pool, &ps, &empty, &[d4_c], "").await
+                upload_missing_blobs_from_paths(
+                    &st,
+                    &url,
+                    &pool,
+                    &ps,
+                    &empty,
+                    &[d4_c],
+                    "",
+                    UploadPriority::Foreground,
+                )
+                .await
             });
         }
         while let Some(res) = tasks.join_next().await {
@@ -11752,6 +12150,7 @@ esac
                 &empty_specs,
                 std::slice::from_ref(&d5),
                 "",
+                UploadPriority::Foreground,
             )
             .await
             .is_ok()
@@ -15503,6 +15902,7 @@ esac
             &empty_specs,
             std::slice::from_ref(&large_digest),
             "",
+            UploadPriority::Foreground,
         )
         .await
         .unwrap_or_else(|e| match e {
@@ -15925,6 +16325,7 @@ esac
             &empty_specs,
             &[reg_digest.clone(), bundle_digest.clone()],
             "",
+            UploadPriority::Foreground,
         )
         .await
         .unwrap_or_else(|e| match e {
@@ -17538,6 +17939,7 @@ esac
             &empty_specs,
             std::slice::from_ref(&digest),
             "test-session-123",
+            UploadPriority::Foreground,
         )
         .await
         .map_err(|e| match e {
@@ -20532,5 +20934,336 @@ esac
         unimpl_task.abort();
         accept_task.abort();
         coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upload_scheduler_enforces_three_tier_priority() {
+        let scheduler = UploadScheduler::new(4, 2);
+
+        // 1. Hold Foreground; spawn Prewarm + BackgroundCacheWrite waiters and wait until both
+        //    have deterministically entered their wait loops.
+        let fg = scheduler
+            .acquire(UploadPriority::Foreground)
+            .await
+            .expect("foreground acquire");
+
+        let s_pre = Arc::clone(&scheduler);
+        let mut prewarm_task =
+            tokio::spawn(async move { s_pre.acquire(UploadPriority::Prewarm).await.unwrap() });
+        let s_bg = Arc::clone(&scheduler);
+        let mut bg_task = tokio::spawn(async move {
+            s_bg.acquire(UploadPriority::BackgroundCacheWrite)
+                .await
+                .unwrap()
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.prewarm_active.load(Ordering::Acquire) != 1
+            || scheduler.bg_c_put_sem.available_permits() != 1
+        {
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for Prewarm and BackgroundCacheWrite tasks to enter wait loops"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut prewarm_task)
+                .await
+                .is_err(),
+            "Prewarm must wait while Foreground is active"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut bg_task)
+                .await
+                .is_err(),
+            "BackgroundCacheWrite must wait while Foreground is active"
+        );
+
+        // 2. Drop Foreground: Prewarm acquires, while BackgroundCacheWrite still waits.
+        drop(fg);
+        let prewarm_permit = tokio::time::timeout(Duration::from_millis(500), prewarm_task)
+            .await
+            .expect("Prewarm must acquire once Foreground drops")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut bg_task)
+                .await
+                .is_err(),
+            "BackgroundCacheWrite must wait while Prewarm is active"
+        );
+
+        // 3. Drop Prewarm: BackgroundCacheWrite acquires.
+        drop(prewarm_permit);
+        let bg_permit = tokio::time::timeout(Duration::from_millis(500), bg_task)
+            .await
+            .expect("BackgroundCacheWrite must acquire once Prewarm drops")
+            .unwrap();
+        drop(bg_permit);
+
+        // 4. Hold 2 BackgroundCacheWrite permits: 3rd waits even though upload_sem has 4 slots,
+        //    while Foreground still acquires immediately.
+        let bg1 = scheduler
+            .acquire(UploadPriority::BackgroundCacheWrite)
+            .await
+            .unwrap();
+        let bg2 = scheduler
+            .acquire(UploadPriority::BackgroundCacheWrite)
+            .await
+            .unwrap();
+        let s_bg3 = Arc::clone(&scheduler);
+        let mut bg3_task = tokio::spawn(async move {
+            s_bg3
+                .acquire(UploadPriority::BackgroundCacheWrite)
+                .await
+                .unwrap()
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut bg3_task)
+                .await
+                .is_err(),
+            "3rd BackgroundCacheWrite must wait on bg_c_put_sem(2)"
+        );
+
+        let fg2 = tokio::time::timeout(
+            Duration::from_millis(200),
+            scheduler.acquire(UploadPriority::Foreground),
+        )
+        .await
+        .expect("Foreground must acquire immediately when upload_sem has free slots")
+        .unwrap();
+        drop(fg2);
+        drop(bg1);
+        let bg3 = tokio::time::timeout(Duration::from_millis(500), bg3_task)
+            .await
+            .expect("3rd BackgroundCacheWrite should acquire after bg1 drops")
+            .unwrap();
+        drop(bg3);
+        drop(bg2);
+    }
+
+    #[tokio::test]
+    async fn upload_missing_blobs_orders_small_batches_before_large_streaming_files() {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            DownloadBlobRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
+            ReleaseSessionLeaseRequest, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        struct OrderRecordingMockCas {
+            arrivals: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for OrderRecordingMockCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Ok(tonic::Response::new(FindMissingBlobsResponse {
+                    missing_digests: Vec::new(),
+                }))
+            }
+
+            async fn upload_blob(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut digest = String::new();
+                let mut total = 0u64;
+                while let Some(chunk) = stream.message().await? {
+                    if digest.is_empty() {
+                        digest = chunk.digest.clone();
+                        total = chunk.total_size;
+                        self.arrivals
+                            .lock()
+                            .unwrap()
+                            .push(format!("stream:{digest}"));
+                    }
+                }
+                Ok(tonic::Response::new(UploadBlobResponse {
+                    digest,
+                    committed_bytes: total,
+                }))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<crate::proto::BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                _request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::not_found("unused"))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                let mut stream = request.into_inner();
+                let mut uploaded = Vec::new();
+                let mut digests = Vec::new();
+                while let Some(chunk) = stream.message().await? {
+                    if !digests.contains(&chunk.digest) {
+                        digests.push(chunk.digest.clone());
+                        uploaded.push(UploadBlobResponse {
+                            digest: chunk.digest,
+                            committed_bytes: chunk.total_size,
+                        });
+                    }
+                }
+                let mut guard = self.arrivals.lock().unwrap();
+                for d in &digests {
+                    guard.push(format!("batch:{d}"));
+                }
+                Ok(tonic::Response::new(BatchUploadBlobsResponse { uploaded }))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().upload_scheduler = UploadScheduler::new(1, 1);
+
+        let arrivals = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas = OrderRecordingMockCas {
+            arrivals: Arc::clone(&arrivals),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let server_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let large_bytes =
+            vec![0x5Au8; (ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES + 4096) as usize];
+        let large_digest = blake3::hash(&large_bytes).to_hex().to_string();
+        let large_path = dir.path().join("large.bin");
+        std::fs::write(&large_path, &large_bytes).unwrap();
+
+        let small1_bytes = vec![0x11u8; 1024];
+        let small1_digest = blake3::hash(&small1_bytes).to_hex().to_string();
+        let small1_path = dir.path().join("small1.bin");
+        std::fs::write(&small1_path, &small1_bytes).unwrap();
+
+        let small2_bytes = vec![0x22u8; 4096];
+        let small2_digest = blake3::hash(&small2_bytes).to_hex().to_string();
+        let small2_path = dir.path().join("small2.bin");
+        std::fs::write(&small2_path, &small2_bytes).unwrap();
+
+        let mut input_paths = HashMap::new();
+        input_paths.insert(large_digest.clone(), large_path);
+        input_paths.insert(small1_digest.clone(), small1_path);
+        input_paths.insert(small2_digest.clone(), small2_path);
+        let empty_specs = HashMap::new();
+
+        // List the large > 8 MiB file FIRST in `missing_digests`.
+        let missing_digests = vec![
+            large_digest.clone(),
+            small1_digest.clone(),
+            small2_digest.clone(),
+        ];
+        let pool = state.get_or_connect_cas_pool(&coord_url).await.unwrap();
+        upload_missing_blobs_from_paths(
+            &state,
+            &coord_url,
+            &pool,
+            &input_paths,
+            &empty_specs,
+            &missing_digests,
+            "",
+            UploadPriority::Foreground,
+        )
+        .await
+        .map_err(|e| match e {
+            UploadError::Transport(s) => anyhow::anyhow!("transport: {s}"),
+            UploadError::Other(s) => anyhow::anyhow!("other: {s}"),
+        })
+        .unwrap();
+
+        let recorded = arrivals.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                format!("batch:{small1_digest}"),
+                format!("batch:{small2_digest}"),
+                format!("stream:{large_digest}"),
+            ],
+            "expected small batch (ordered smallest-first) to upload before > 8 MiB streaming file"
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn snapshot_c_object_protects_against_source_overwrite_and_unlinks_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_path = dir.path().join("unit.o");
+        let staging_dir = dir.path().join("staging");
+        let original_bytes = b"ELF-object-original-content-1234567890";
+        std::fs::write(&orig_path, original_bytes).unwrap();
+
+        let snapshot = snapshot_c_object_for_background(&orig_path, &staging_dir).unwrap();
+        let snapshot_path = snapshot.0.clone();
+        assert!(snapshot_path.exists());
+
+        // Overwrite original in-place (simulating O_TRUNC by subsequent `cc`) and then delete it.
+        std::fs::write(&orig_path, b"corrupted").unwrap();
+        std::fs::remove_file(&orig_path).unwrap();
+
+        assert_eq!(std::fs::read(&snapshot_path).unwrap(), original_bytes);
+
+        drop(snapshot);
+        assert!(
+            !snapshot_path.exists(),
+            "dropping UnlinkOnDrop must remove snapshot file"
+        );
     }
 }
