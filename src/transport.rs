@@ -1,6 +1,7 @@
 use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -14,6 +15,7 @@ use tonic::transport::{
 use tonic::{Request, Status};
 
 use crate::config::{ClientConfig, CoordinatorConfig, WorkerConfig};
+use crate::coordinator::auth::{AuthPrincipal, TokenStore, now_unix_secs};
 use crate::direct_fetch::constant_time_eq_32;
 
 /// Redacted secret wrapper so `Config` / `Debug` formatting never leaks cluster tokens.
@@ -95,55 +97,103 @@ pub fn wrap_unauthenticated_channel(channel: Channel) -> CoordinatorChannel {
 }
 
 #[derive(Clone, Default)]
+enum ServerAuthMode {
+    #[default]
+    Unauthenticated,
+    LegacySingleToken([u8; 32]),
+    MultiTenant(Arc<TokenStore>),
+}
+
+#[derive(Clone, Default)]
 pub struct ServerBearerAuthInterceptor {
-    expected_sha256: Option<[u8; 32]>,
+    mode: ServerAuthMode,
 }
 
 impl ServerBearerAuthInterceptor {
     pub fn none() -> Self {
         Self {
-            expected_sha256: None,
+            mode: ServerAuthMode::Unauthenticated,
         }
     }
 
     pub fn from_token(secret: &AuthTokenSecret) -> Self {
         let digest: [u8; 32] = Sha256::digest(secret.as_str().as_bytes()).into();
         Self {
-            expected_sha256: Some(digest),
+            mode: ServerAuthMode::LegacySingleToken(digest),
+        }
+    }
+
+    pub fn from_token_store(store: Arc<TokenStore>) -> Self {
+        Self {
+            mode: ServerAuthMode::MultiTenant(store),
         }
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.expected_sha256.is_some()
+        !matches!(self.mode, ServerAuthMode::Unauthenticated)
+    }
+
+    pub fn is_multi_tenant(&self) -> bool {
+        matches!(self.mode, ServerAuthMode::MultiTenant(_))
     }
 }
 
+fn extract_bearer_token(req: &Request<()>) -> Result<&str, Status> {
+    let mut headers = req.metadata().get_all("authorization").iter();
+    let Some(raw_header) = headers.next() else {
+        return Err(Status::unauthenticated("missing authorization header"));
+    };
+    if headers.next().is_some() {
+        return Err(Status::unauthenticated("duplicate authorization headers"));
+    }
+    let header_str = raw_header
+        .to_str()
+        .map_err(|_| Status::unauthenticated("invalid authorization header encoding"))?;
+    let Some(presented) = header_str.strip_prefix("Bearer ") else {
+        return Err(Status::unauthenticated("invalid authorization scheme"));
+    };
+    if presented.is_empty() {
+        return Err(Status::unauthenticated("empty bearer token"));
+    }
+    Ok(presented)
+}
+
+/// Extracts the authenticated [`AuthPrincipal`] attached by [`ServerBearerAuthInterceptor`],
+/// failing closed if the extension is missing.
+pub fn extract_principal<T>(req: &Request<T>) -> Result<AuthPrincipal, Status> {
+    req.extensions()
+        .get::<AuthPrincipal>()
+        .cloned()
+        .ok_or_else(|| Status::unauthenticated("missing authenticated principal"))
+}
+
 impl Interceptor for ServerBearerAuthInterceptor {
-    fn call(&mut self, req: Request<()>) -> Result<Request<()>, Status> {
-        let Some(expected) = self.expected_sha256 else {
-            return Ok(req);
-        };
-        let mut headers = req.metadata().get_all("authorization").iter();
-        let Some(raw_header) = headers.next() else {
-            return Err(Status::unauthenticated("missing authorization header"));
-        };
-        if headers.next().is_some() {
-            return Err(Status::unauthenticated("duplicate authorization headers"));
+    fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
+        match &self.mode {
+            ServerAuthMode::Unauthenticated => {
+                req.extensions_mut().insert(AuthPrincipal::Legacy);
+                Ok(req)
+            }
+            ServerAuthMode::LegacySingleToken(expected) => {
+                let presented = extract_bearer_token(&req)?;
+                let actual: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+                if !constant_time_eq_32(expected, &actual) {
+                    return Err(Status::unauthenticated("invalid bearer token"));
+                }
+                req.extensions_mut().insert(AuthPrincipal::Legacy);
+                Ok(req)
+            }
+            ServerAuthMode::MultiTenant(store) => {
+                let presented = extract_bearer_token(&req)?;
+                let principal = store
+                    .authenticate(presented, now_unix_secs())
+                    .ok_or_else(|| {
+                        Status::unauthenticated("invalid, expired, or revoked bearer token")
+                    })?;
+                req.extensions_mut().insert(principal);
+                Ok(req)
+            }
         }
-        let header_str = raw_header
-            .to_str()
-            .map_err(|_| Status::unauthenticated("invalid authorization header encoding"))?;
-        let Some(presented) = header_str.strip_prefix("Bearer ") else {
-            return Err(Status::unauthenticated("invalid authorization scheme"));
-        };
-        if presented.is_empty() {
-            return Err(Status::unauthenticated("empty bearer token"));
-        }
-        let actual: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-        if !constant_time_eq_32(&expected, &actual) {
-            return Err(Status::unauthenticated("invalid bearer token"));
-        }
-        Ok(req)
     }
 }
 
@@ -400,6 +450,21 @@ impl CoordinatorClientTransport {
 
 impl CoordinatorServerTransport {
     pub fn from_coordinator_config(cfg: &CoordinatorConfig) -> anyhow::Result<Self> {
+        Self::from_coordinator_config_with_auth_store(cfg, None)
+    }
+
+    pub fn from_coordinator_config_with_auth_store(
+        cfg: &CoordinatorConfig,
+        auth_store: Option<Arc<TokenStore>>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !((cfg.multi_tenant || auth_store.is_some()) && cfg.auth_token_file.is_some()),
+            "coordinator.auth_token_file cannot be combined with coordinator.multi_tenant / token store"
+        );
+        anyhow::ensure!(
+            !(cfg.multi_tenant && auth_store.is_none()),
+            "coordinator.multi_tenant requires an initialized TokenStore"
+        );
         anyhow::ensure!(
             cfg.tls_cert.is_some() == cfg.tls_key.is_some(),
             "both coordinator.tls_cert and coordinator.tls_key must be set together"
@@ -439,9 +504,12 @@ impl CoordinatorServerTransport {
             _ => unreachable!("checked tls_cert.is_some() == tls_key.is_some()"),
         };
 
-        let auth_interceptor = match &cfg.auth_token_file {
-            Some(path) => ServerBearerAuthInterceptor::from_token(&load_auth_token_file(path)?),
-            None => ServerBearerAuthInterceptor::none(),
+        let auth_interceptor = match auth_store {
+            Some(store) => ServerBearerAuthInterceptor::from_token_store(store),
+            None => match &cfg.auth_token_file {
+                Some(path) => ServerBearerAuthInterceptor::from_token(&load_auth_token_file(path)?),
+                None => ServerBearerAuthInterceptor::none(),
+            },
         };
 
         Ok(Self {
@@ -711,5 +779,146 @@ mod tests {
         let server = CoordinatorServerTransport::from_coordinator_config(&valid).unwrap();
         assert!(server.tls_config.is_some());
         assert!(server.auth_interceptor.is_enabled());
+        assert!(!server.auth_interceptor.is_multi_tenant());
+    }
+
+    #[test]
+    fn server_bearer_interceptor_multi_tenant_attaches_principal_and_rejects_revoked() {
+        use crate::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
+
+        // Fail closed if principal is absent.
+        assert_eq!(
+            extract_principal(&Request::new(())).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        // Unauthenticated interceptor attaches AuthPrincipal::Legacy.
+        let mut unauth = ServerBearerAuthInterceptor::none();
+        assert!(!unauth.is_enabled());
+        assert!(!unauth.is_multi_tenant());
+        let unauth_req = unauth.call(Request::new(())).unwrap();
+        assert_eq!(extract_principal(&unauth_req).unwrap(), AuthPrincipal::Legacy);
+
+        // LegacySingleToken interceptor attaches AuthPrincipal::Legacy on valid token.
+        let legacy_secret = AuthTokenSecret::new("legacy-shared-secret".to_string()).unwrap();
+        let mut legacy = ServerBearerAuthInterceptor::from_token(&legacy_secret);
+        assert!(legacy.is_enabled());
+        assert!(!legacy.is_multi_tenant());
+        let mut legacy_client =
+            BearerAuthInterceptor::from_optional_token(Some(&legacy_secret)).unwrap();
+        let legacy_req = legacy
+            .call(legacy_client.call(Request::new(())).unwrap())
+            .unwrap();
+        assert_eq!(extract_principal(&legacy_req).unwrap(), AuthPrincipal::Legacy);
+
+        // MultiTenant interceptor resolves tokens to exact AuthPrincipal variants.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("auth.db");
+        let store = TokenStore::open(&db_path).unwrap();
+
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro()),
+                expires_at_unix_secs: None,
+                label: "tenant".to_string(),
+            })
+            .unwrap();
+        let expired_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec![],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: Some(1),
+                label: "expired".to_string(),
+            })
+            .unwrap();
+
+        let mut mt = ServerBearerAuthInterceptor::from_token_store(store.clone());
+        assert!(mt.is_enabled());
+        assert!(mt.is_multi_tenant());
+
+        let mut tenant_client =
+            BearerAuthInterceptor::from_optional_token(Some(&tenant_tok.plaintext_token)).unwrap();
+        let tenant_req = mt
+            .call(tenant_client.call(Request::new(())).unwrap())
+            .unwrap();
+        assert_eq!(
+            extract_principal(&tenant_req).unwrap(),
+            AuthPrincipal::Tenant {
+                tenant_id: "acme".to_string(),
+                token_id: tenant_tok.record.token_id.clone(),
+                allowed_pools: vec!["default".to_string()],
+                quotas: TenantQuotas::pro(),
+            }
+        );
+
+        // Missing/wrong/expired tokens fail with Unauthenticated.
+        assert_eq!(
+            mt.call(Request::new(())).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+        let mut wrong_req = Request::new(());
+        wrong_req.metadata_mut().insert(
+            "authorization",
+            MetadataValue::try_from("Bearer mr_live_deadbeef").unwrap(),
+        );
+        assert_eq!(
+            mt.call(wrong_req).unwrap_err().code(),
+            Code::Unauthenticated
+        );
+
+        let mut expired_client =
+            BearerAuthInterceptor::from_optional_token(Some(&expired_tok.plaintext_token)).unwrap();
+        assert_eq!(
+            mt.call(expired_client.call(Request::new(())).unwrap())
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+
+        // Revoked token immediately fails with Unauthenticated.
+        assert!(store.revoke_token(&tenant_tok.record.token_id).unwrap());
+        assert_eq!(
+            mt.call(tenant_client.call(Request::new(())).unwrap())
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+
+        // Fail-closed transport configuration checks.
+        let mt_without_store = CoordinatorConfig {
+            multi_tenant: true,
+            ..Default::default()
+        };
+        assert!(CoordinatorServerTransport::from_coordinator_config(&mt_without_store).is_err());
+
+        let token_file = dir.path().join("legacy-tok");
+        std::fs::write(&token_file, "legacy-secret\n").unwrap();
+        let conflict_cfg = CoordinatorConfig {
+            multi_tenant: true,
+            auth_token_file: Some(token_file),
+            ..Default::default()
+        };
+        assert!(
+            CoordinatorServerTransport::from_coordinator_config_with_auth_store(
+                &conflict_cfg,
+                Some(store.clone())
+            )
+            .is_err()
+        );
+
+        let valid_mt = CoordinatorServerTransport::from_coordinator_config_with_auth_store(
+            &mt_without_store,
+            Some(store),
+        )
+        .unwrap();
+        assert!(valid_mt.auth_interceptor.is_enabled());
+        assert!(valid_mt.auth_interceptor.is_multi_tenant());
     }
 }
