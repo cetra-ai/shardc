@@ -637,14 +637,6 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-struct UnlinkOnDrop(PathBuf);
-
-impl Drop for UnlinkOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 async fn kill_child_pg_and_wait(
     pid: Option<u32>,
     child: &mut tokio::process::Child,
@@ -1801,11 +1793,15 @@ impl Executor for LocalProcessExecutor {
 
         let (bc_lld_sock_path, bc_lld_err_path, _bc_lld_sock_guard, mut bc_lld_listener) =
             if is_bitcode_shard && ctx.link_mode == LinkMode::ClientVirtualSysroot {
-                let sock_path = std::env::temp_dir().join(format!(
-                    "mr-bc-lld-{}.sock",
-                    &uuid::Uuid::new_v4().simple().to_string()[..16]
-                ));
-                let _ = std::fs::remove_file(&sock_path);
+                let sock_dir = match tempfile::Builder::new().prefix("mr-bc-").tempdir() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed creating bitcode lld IPC socket dir: {e}"
+                        ));
+                    }
+                };
+                let sock_path = sock_dir.path().join("s");
                 let listener = match tokio::net::UnixListener::bind(&sock_path) {
                     Ok(l) => l,
                     Err(e) => {
@@ -1825,8 +1821,12 @@ impl Executor for LocalProcessExecutor {
                     ));
                 }
                 let err_path = ctx.sandbox.ctl_dir.join("bc_lld_err.txt");
-                let guard = UnlinkOnDrop(sock_path.clone());
-                (Some(sock_path), Some(err_path), Some(guard), Some(listener))
+                (
+                    Some(sock_path),
+                    Some(err_path),
+                    Some(sock_dir),
+                    Some(listener),
+                )
             } else {
                 (None, None, None, None)
             };

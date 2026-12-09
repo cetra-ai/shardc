@@ -436,6 +436,7 @@ fn validate_rlib_member_name(member_name: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !member_name.is_empty()
             && !member_name.starts_with('-')
+            && !member_name.starts_with('@')
             && !member_name.contains('/')
             && !member_name.contains('\\')
             && !member_name.contains('\0')
@@ -501,6 +502,64 @@ fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> anyhow::Resu
     Ok(buf)
 }
 
+const MAX_AR_LIST_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AR_REPACK_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// Runs `ar` with the given arguments while draining stderr concurrently (capped at
+/// `max_stderr_bytes`) and bounding stdout to `max_stdout_bytes`, killing and reaping the
+/// child process if stdout exceeds `max_stdout_bytes` or reading fails.
+fn run_ar_bounded(
+    args: &[&std::ffi::OsStr],
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = Command::new("ar")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to execute ar")?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+
+    let (stdout_res, stderr_bytes) = std::thread::scope(|s| {
+        let stderr_handle = s.spawn(|| read_capped_to_eof(stderr, max_stderr_bytes));
+        let mut out_buf = Vec::new();
+        let limit = (max_stdout_bytes as u64).saturating_add(1);
+        let read_res = stdout.take(limit).read_to_end(&mut out_buf);
+        let err_bytes = stderr_handle.join().unwrap_or_default();
+        (read_res.map(|_| out_buf), err_bytes)
+    });
+
+    let out_buf = match stdout_res {
+        Ok(buf) => buf,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("failed reading stdout from ar");
+        }
+    };
+
+    if out_buf.len() > max_stdout_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("ar stdout exceeds max size of {max_stdout_bytes} bytes");
+    }
+
+    let status = child.wait().context("failed waiting for ar")?;
+    anyhow::ensure!(
+        status.success(),
+        "ar failed (status={}): {}",
+        status,
+        String::from_utf8_lossy(&stderr_bytes).trim()
+    );
+    Ok(out_buf)
+}
+
 /// Lists member names of an archive via `ar t <rlib_path>` (asserting standard `!<arch>\n` magic
 /// and exit status 0 with stderr context).
 pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
@@ -510,19 +569,10 @@ pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
         .with_context(|| format!("invalid archive magic for {}", rlib_path.display()))?;
     drop(rlib_file);
 
-    let output = Command::new("ar")
-        .arg("t")
-        .arg(rlib_path)
-        .output()
-        .with_context(|| format!("failed to execute ar t {}", rlib_path.display()))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ar t {} failed (status={}): {}",
-        rlib_path.display(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let stdout = String::from_utf8(output.stdout)
+    let args = [std::ffi::OsStr::new("t"), rlib_path.as_os_str()];
+    let stdout_bytes = run_ar_bounded(&args, MAX_AR_LIST_STDOUT_BYTES, MAX_AR_STDERR_BYTES)
+        .with_context(|| format!("ar t {} failed", rlib_path.display()))?;
+    let stdout = String::from_utf8(stdout_bytes)
         .with_context(|| format!("non-UTF-8 member list from ar t {}", rlib_path.display()))?;
     Ok(stdout
         .lines()
@@ -536,9 +586,6 @@ pub fn list_rlib_members(rlib_path: &Path) -> anyhow::Result<Vec<String>> {
 /// verifying `!<arch>\n` magic, draining stderr concurrently (capped at 16 KiB), and bounding
 /// stdout to `MAX_BITCODE_INPUT_BYTES`.
 pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read as _;
-    use std::process::Stdio;
-
     validate_rlib_member_name(member_name)?;
     let mut rlib_file = std::fs::File::open(rlib_path)
         .with_context(|| format!("failed to open rlib {}", rlib_path.display()))?;
@@ -546,69 +593,13 @@ pub fn extract_rlib_member(rlib_path: &Path, member_name: &str) -> anyhow::Resul
         .with_context(|| format!("invalid archive magic for {}", rlib_path.display()))?;
     drop(rlib_file);
 
-    let mut child = Command::new("ar")
-        .arg("p")
-        .arg(rlib_path)
-        .arg(member_name)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!(
-                "failed to execute ar p {} {member_name}",
-                rlib_path.display()
-            )
-        })?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-
-    let (stdout_res, stderr_bytes) = std::thread::scope(|s| {
-        let stderr_handle = s.spawn(|| read_capped_to_eof(stderr, MAX_AR_STDERR_BYTES));
-        let mut out_buf = Vec::new();
-        let limit = (MAX_BITCODE_INPUT_BYTES as u64).saturating_add(1);
-        let read_res = stdout.take(limit).read_to_end(&mut out_buf);
-        let err_bytes = stderr_handle.join().unwrap_or_default();
-        (read_res.map(|_| out_buf), err_bytes)
-    });
-
-    let out_buf = match stdout_res {
-        Ok(buf) => buf,
-        Err(err) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err).with_context(|| {
-                format!(
-                    "failed reading stdout from ar p {} {member_name}",
-                    rlib_path.display()
-                )
-            });
-        }
-    };
-
-    if out_buf.len() > MAX_BITCODE_INPUT_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        anyhow::bail!(
-            "ar p {} {member_name} output exceeds max size of {MAX_BITCODE_INPUT_BYTES} bytes",
-            rlib_path.display()
-        );
-    }
-
-    let status = child.wait().with_context(|| {
-        format!(
-            "failed waiting for ar p {} {member_name}",
-            rlib_path.display()
-        )
-    })?;
-    anyhow::ensure!(
-        status.success(),
-        "ar p {} {member_name} failed (status={}): {}",
-        rlib_path.display(),
-        status,
-        String::from_utf8_lossy(&stderr_bytes).trim()
-    );
-    Ok(out_buf)
+    let args = [
+        std::ffi::OsStr::new("p"),
+        rlib_path.as_os_str(),
+        std::ffi::OsStr::new(member_name),
+    ];
+    run_ar_bounded(&args, MAX_BITCODE_INPUT_BYTES, MAX_AR_STDERR_BYTES)
+        .with_context(|| format!("ar p {} {member_name} failed", rlib_path.display()))
 }
 
 /// Replaces `.rcgu.o` members in `rlib_path` deterministically via `ar rcsD` and verifies zero
@@ -671,19 +662,14 @@ pub fn repack_rlib_with_objects(
             staged_paths.push(dst);
         }
 
-        let output = Command::new("ar")
-            .arg("rcsD")
-            .arg(&tmp_rlib_path)
-            .args(&staged_paths)
-            .output()
-            .with_context(|| format!("failed to execute ar rcsD {}", tmp_rlib_path.display()))?;
-        anyhow::ensure!(
-            output.status.success(),
-            "ar rcsD {} failed (status={}): {}",
-            tmp_rlib_path.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let mut ar_args: Vec<&std::ffi::OsStr> = Vec::with_capacity(2 + staged_paths.len());
+        ar_args.push(std::ffi::OsStr::new("rcsD"));
+        ar_args.push(tmp_rlib_path.as_os_str());
+        for p in &staged_paths {
+            ar_args.push(p.as_os_str());
+        }
+        run_ar_bounded(&ar_args, MAX_AR_REPACK_STDOUT_BYTES, MAX_AR_STDERR_BYTES)
+            .with_context(|| format!("ar rcsD {} failed", tmp_rlib_path.display()))?;
     }
 
     // Unconditional bitcode-leak check, even when `replacements` is empty.
@@ -2124,12 +2110,14 @@ fn main() {
             .unwrap();
         assert!(ar_out.status.success());
 
+        assert!(validate_rlib_member_name("@evil.rsp").is_err());
+        assert!(extract_rlib_member(&rlib_path, "@evil.rsp").is_err());
         assert!(extract_rlib_member(&rlib_path, "-x").is_err());
         assert!(extract_rlib_member(&rlib_path, "../x").is_err());
         assert!(extract_rlib_member(&rlib_path, "a/b").is_err());
         assert!(extract_rlib_member(&rlib_path, "").is_err());
 
-        for bad_key in ["-x", "../x", "a/b", "missing.rcgu.o"] {
+        for bad_key in ["-x", "@evil.rsp", "../x", "a/b", "missing.rcgu.o"] {
             let mut bad_map = HashMap::new();
             bad_map.insert(bad_key.to_string(), clean_o.clone());
             assert!(

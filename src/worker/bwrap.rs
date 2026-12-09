@@ -260,19 +260,43 @@ mod imp {
         }
     }
 
+    fn cleanup_writable_temp_dir(dir: tempfile::TempDir) {
+        let path = dir.keep();
+        crate::worker::sandbox::make_dirs_writable(&path);
+        for attempt in 0..5 {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => return,
+                Err(e) if e.kind() == ErrorKind::NotFound => return,
+                Err(e)
+                    if (e.raw_os_error() == Some(libc::ENOTEMPTY)
+                        || e.kind() == ErrorKind::DirectoryNotEmpty)
+                        && attempt < 4 =>
+                {
+                    crate::worker::sandbox::make_dirs_writable(&path);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     struct WritableTempDirGuard(Option<tempfile::TempDir>);
 
     impl Drop for WritableTempDirGuard {
         fn drop(&mut self) {
             if let Some(dir) = self.0.take() {
-                crate::worker::sandbox::make_dirs_writable(dir.path());
-                drop(dir);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || cleanup_writable_temp_dir(dir));
+                } else {
+                    cleanup_writable_temp_dir(dir);
+                }
             }
         }
     }
 
     struct ProcessGroupKillGuard {
         pgid: Option<i32>,
+        stderr_abort: Option<tokio::task::AbortHandle>,
     }
 
     impl ProcessGroupKillGuard {
@@ -289,6 +313,9 @@ mod imp {
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
                 }
+            }
+            if let Some(abort) = self.stderr_abort.take() {
+                abort.abort();
             }
         }
     }
@@ -399,6 +426,7 @@ mod imp {
             maybe_mount_ro_dir(&mut args, &mut mounted_ro, llvm_lib_dir)?;
         }
         if let Some(orig_llvm_dir) = llvm_lib_path.parent()
+            && orig_llvm_dir.is_absolute()
             && canon_llvm.parent() != Some(orig_llvm_dir)
         {
             maybe_mount_ro_dir(&mut args, &mut mounted_ro, orig_llvm_dir)?;
@@ -460,7 +488,10 @@ mod imp {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .filter(|&id| id > 0);
-        let mut kill_guard = ProcessGroupKillGuard { pgid };
+        let mut kill_guard = ProcessGroupKillGuard {
+            pgid,
+            stderr_abort: None,
+        };
 
         let stderr_pipe = child.stderr.take();
         let stderr_task = tokio::spawn(async move {
@@ -483,13 +514,17 @@ mod imp {
             }
             kept
         });
+        kill_guard.stderr_abort = Some(stderr_task.abort_handle());
 
         let wait_res = tokio::time::timeout(timeout, child.wait()).await;
         let status = match wait_res {
-            Ok(res) => {
+            Ok(Ok(status)) => {
                 // Disarm immediately after reaping to avoid signalling a recycled PID.
                 kill_guard.disarm();
-                res.context("failed waiting for bwrap bitcode helper")?
+                status
+            }
+            Ok(Err(err)) => {
+                return Err(err).context("failed waiting for bwrap bitcode helper");
             }
             Err(_elapsed) => {
                 if let Some(pgid) = pgid
@@ -500,14 +535,19 @@ mod imp {
                     }
                 }
                 let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-                kill_guard.disarm();
+                if tokio::time::timeout(Duration::from_secs(5), child.wait())
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    kill_guard.disarm();
+                }
                 stderr_task.abort();
                 anyhow::bail!("bwrap bitcode helper timed out after {timeout:?}");
             }
         };
 
         let stderr_bytes = stderr_task.await.unwrap_or_default();
+        kill_guard.stderr_abort = None;
         if !status.success() {
             use std::os::unix::process::ExitStatusExt as _;
             let detail = match (status.code(), status.signal()) {

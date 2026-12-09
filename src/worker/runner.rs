@@ -1776,7 +1776,20 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     let helper_exe = driver_target_exe
         .as_deref()
         .and_then(|p| std::fs::canonicalize(p).ok())
-        .filter(|p| p.is_file());
+        .filter(|p| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                p.is_file()
+                    && p.metadata()
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+            }
+            #[cfg(not(unix))]
+            {
+                p.is_file()
+            }
+        });
     let resolved_sandbox_mode = if sandbox_mode == SANDBOX_MODE_LINUX_NS {
         let bwrap_bin = probe_bwrap_sandbox(config.worker.bwrap_path.as_deref())?;
         WorkerSandboxMode::LinuxNs {
