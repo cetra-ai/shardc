@@ -82,7 +82,7 @@ fn resolve_expires_at_unix_secs(expires_in_days: Option<u64>) -> anyhow::Result<
     resolve_expires_at_from(now_unix_secs(), expires_in_days)
 }
 
-async fn connect_coordinator_channel(client_cfg: &ClientConfig) -> anyhow::Result<CoordinatorChannel> {
+pub async fn connect_coordinator_channel(client_cfg: &ClientConfig) -> anyhow::Result<CoordinatorChannel> {
     let transport = CoordinatorClientTransport::from_client_config(client_cfg)?;
     let connect_timeout = if is_https_url(&client_cfg.coordinator_url) {
         Duration::from_secs(10)

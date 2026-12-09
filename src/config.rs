@@ -273,11 +273,8 @@ impl Config {
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
             toml::from_str(&contents)
                 .with_context(|| format!("failed to parse config file {}", path.display()))?
-        } else if let Some(default_path) = env("XDG_CONFIG_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(dirs::config_dir)
-            .map(|d| d.join("many-rusts").join("config.toml"))
+        } else if let Some(default_path) =
+            Self::resolved_config_dir_with_env(env).map(|d| d.join("config.toml"))
         {
             match std::fs::read_to_string(&default_path) {
                 Ok(contents) => toml::from_str(&contents).with_context(|| {
@@ -802,6 +799,87 @@ impl Config {
         self.resolved_data_dir().join("worker").join("worker_id")
     }
 
+    /// Returns `$XDG_CONFIG_HOME/many-rusts` (when non-empty), else `dirs::config_dir()/many-rusts`.
+    pub fn resolved_config_dir_with_env(
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<PathBuf> {
+        env("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .map(|d| d.join("many-rusts"))
+    }
+
+    pub fn default_config_path() -> Option<PathBuf> {
+        Self::resolved_config_dir_with_env(&|k| std::env::var(k).ok())
+            .map(|d| d.join("config.toml"))
+    }
+
+    pub fn default_token_path() -> Option<PathBuf> {
+        Self::resolved_config_dir_with_env(&|k| std::env::var(k).ok()).map(|d| d.join("token"))
+    }
+
+    /// Computes the daemon socket path WITHOUT creating any parent directories.
+    /// Returns `(socket_path, needs_private_dir_check)` where `needs_private_dir_check`
+    /// is `false` when `client.daemon_socket` was explicitly configured, and `true`
+    /// when using the default runtime directory (`$XDG_RUNTIME_DIR/many-rusts` or `/tmp/many-rusts-<uid>`).
+    pub fn daemon_socket_path_readonly(&self) -> anyhow::Result<(PathBuf, bool)> {
+        let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        self.daemon_socket_path_readonly_with_env(xdg_runtime_dir.as_deref(), Path::new("/tmp"))
+    }
+
+    pub fn daemon_socket_path_readonly_with_env(
+        &self,
+        xdg_runtime_dir: Option<&Path>,
+        tmp_base: &Path,
+    ) -> anyhow::Result<(PathBuf, bool)> {
+        if let Some(p) = &self.client.daemon_socket {
+            return Ok((p.clone(), false));
+        }
+
+        let transport =
+            crate::transport::CoordinatorClientTransport::from_client_config(&self.client)?;
+        let default_fp = crate::transport::CoordinatorClientTransport::default();
+        let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
+            "daemon.sock".to_string()
+        } else {
+            format!("daemon-{}.sock", &transport.fingerprint()[..16])
+        };
+
+        let uid = unsafe { libc::geteuid() };
+        let dir = if let Some(dir) = xdg_runtime_dir
+            && !dir.as_os_str().is_empty()
+            && dir.is_dir()
+        {
+            dir.join("many-rusts")
+        } else {
+            tmp_base.join(format!("many-rusts-{uid}"))
+        };
+
+        Ok((dir.join(&sock_name), true))
+    }
+
+    /// Read-only permission/ownership check for a daemon runtime directory.
+    /// Returns `Ok(false)` if `dir` does not exist (`NotFound`), `Ok(true)` if it exists
+    /// as a real directory owned by current `euid` with mode `0o700`, or `Err` if unsafe.
+    pub fn inspect_private_dir_0700(dir: &Path) -> anyhow::Result<bool> {
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to inspect daemon socket directory {}",
+                        dir.display()
+                    )
+                });
+            }
+        };
+        let uid = unsafe { libc::geteuid() };
+        validate_private_dir_0700(dir, &meta, uid)?;
+        Ok(true)
+    }
+
     pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf> {
         let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         self.resolved_daemon_socket_with_env(xdg_runtime_dir.as_deref(), Path::new("/tmp"))
@@ -812,52 +890,33 @@ impl Config {
         xdg_runtime_dir: Option<&Path>,
         tmp_base: &Path,
     ) -> anyhow::Result<PathBuf> {
-        if let Some(p) = &self.client.daemon_socket {
-            if let Some(parent) = p.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!(
-                        "failed to create parent directory {} for daemon socket",
-                        parent.display()
-                    )
-                })?;
-            }
-            return Ok(p.clone());
-        }
-
-        let transport = crate::transport::CoordinatorClientTransport::from_client_config(&self.client)?;
-        let default_fp = crate::transport::CoordinatorClientTransport::default();
-        let sock_name = if transport.fingerprint() == default_fp.fingerprint() {
-            "daemon.sock".to_string()
-        } else {
-            format!("daemon-{}.sock", &transport.fingerprint()[..16])
-        };
-
-        let uid = unsafe { libc::geteuid() };
-        if let Some(dir) = xdg_runtime_dir
-            && !dir.as_os_str().is_empty()
-            && dir.is_dir()
+        let (sock_path, needs_private_dir_check) =
+            self.daemon_socket_path_readonly_with_env(xdg_runtime_dir, tmp_base)?;
+        if needs_private_dir_check {
+            let uid = unsafe { libc::geteuid() };
+            let dir = sock_path
+                .parent()
+                .expect("default daemon socket path always has a parent directory");
+            ensure_private_dir_0700(dir, uid)?;
+        } else if let Some(parent) = sock_path.parent()
+            && !parent.as_os_str().is_empty()
         {
-            let sub = dir.join("many-rusts");
-            ensure_private_dir_0700(&sub, uid)?;
-            return Ok(sub.join(&sock_name));
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory {} for daemon socket",
+                    parent.display()
+                )
+            })?;
         }
-
-        let dir = tmp_base.join(format!("many-rusts-{uid}"));
-        ensure_private_dir_0700(&dir, uid)?;
-        Ok(dir.join(&sock_name))
+        Ok(sock_path)
     }
 }
 
-fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
-    create_dir_0700(dir)?;
-    let meta = std::fs::symlink_metadata(dir).with_context(|| {
-        format!(
-            "failed to inspect daemon socket directory {}",
-            dir.display()
-        )
-    })?;
+fn validate_private_dir_0700(
+    dir: &Path,
+    meta: &std::fs::Metadata,
+    uid: u32,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         meta.file_type().is_dir(),
         "daemon socket directory {} is not a real directory",
@@ -877,6 +936,17 @@ fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
         meta.mode() & 0o777
     );
     Ok(())
+}
+
+fn ensure_private_dir_0700(dir: &Path, uid: u32) -> anyhow::Result<()> {
+    create_dir_0700(dir)?;
+    let meta = std::fs::symlink_metadata(dir).with_context(|| {
+        format!(
+            "failed to inspect daemon socket directory {}",
+            dir.display()
+        )
+    })?;
+    validate_private_dir_0700(dir, &meta, uid)
 }
 
 fn create_dir_0700(dir: &Path) -> anyhow::Result<()> {
@@ -2759,5 +2829,76 @@ async_c_cache_puts = false
                 .contains("coordinator.max_sessions_per_tenant must be >= 1"),
             "unexpected error: {zero_toml_err:#}"
         );
+    }
+
+    #[test]
+    fn resolved_config_dir_with_env_precedence() {
+        let non_empty = Config::resolved_config_dir_with_env(&|k| {
+            (k == "XDG_CONFIG_HOME").then(|| "/custom/xdg-cfg".to_string())
+        });
+        assert_eq!(
+            non_empty,
+            Some(PathBuf::from("/custom/xdg-cfg/many-rusts"))
+        );
+
+        let expected_fallback = dirs::config_dir().map(|d| d.join("many-rusts"));
+        let empty = Config::resolved_config_dir_with_env(&|k| {
+            (k == "XDG_CONFIG_HOME").then(String::new)
+        });
+        assert_eq!(empty, expected_fallback);
+
+        let unset = Config::resolved_config_dir_with_env(&|_| None);
+        assert_eq!(unset, expected_fallback);
+    }
+
+    #[test]
+    fn daemon_socket_path_readonly_does_not_create_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = unsafe { libc::geteuid() };
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let tmp_base = tmp.path().join("tmp");
+        std::fs::create_dir_all(&tmp_base).unwrap();
+
+        let cfg = Config::default();
+        let (xdg_sock, needs_check) = cfg
+            .daemon_socket_path_readonly_with_env(Some(&xdg), &tmp_base)
+            .unwrap();
+        assert!(needs_check);
+        assert_eq!(xdg_sock, xdg.join("many-rusts/daemon.sock"));
+        assert!(!xdg.join("many-rusts").exists());
+        assert!(!Config::inspect_private_dir_0700(&xdg.join("many-rusts")).unwrap());
+
+        let (tmp_sock, needs_check) = cfg
+            .daemon_socket_path_readonly_with_env(None, &tmp_base)
+            .unwrap();
+        assert!(needs_check);
+        let expected_tmp_dir = tmp_base.join(format!("many-rusts-{uid}"));
+        assert_eq!(tmp_sock, expected_tmp_dir.join("daemon.sock"));
+        assert!(!expected_tmp_dir.exists());
+        assert!(!Config::inspect_private_dir_0700(&expected_tmp_dir).unwrap());
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&expected_tmp_dir)
+            .unwrap();
+        assert!(Config::inspect_private_dir_0700(&expected_tmp_dir).unwrap());
+
+        std::fs::set_permissions(&expected_tmp_dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert!(Config::inspect_private_dir_0700(&expected_tmp_dir).is_err());
+
+        let mut explicit_cfg = Config::default();
+        let custom_parent = tmp.path().join("custom-nonexistent");
+        let custom_sock = custom_parent.join("my.sock");
+        explicit_cfg.client.daemon_socket = Some(custom_sock.clone());
+        let (resolved_custom, needs_check) = explicit_cfg
+            .daemon_socket_path_readonly_with_env(Some(&xdg), &tmp_base)
+            .unwrap();
+        assert!(!needs_check);
+        assert_eq!(resolved_custom, custom_sock);
+        assert!(!custom_parent.exists());
     }
 }

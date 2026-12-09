@@ -1,0 +1,2074 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::{IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+
+use crate::client::daemon::DaemonClient;
+use crate::config::{ClientConfig, Config};
+use crate::coordinator::admin_cli::connect_coordinator_channel;
+use crate::coordinator::auth::AuthRole;
+use crate::proto::cas_service_client::CasServiceClient;
+use crate::proto::execution_service_client::ExecutionServiceClient;
+use crate::proto::identity_service_client::IdentityServiceClient;
+use crate::proto::{
+    EMPTY_BLAKE3_HEX, FindMissingBlobsRequest, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES,
+    TokenRole, WhoAmIRequest,
+};
+use crate::transport::{AuthTokenSecret, is_https_url, load_auth_token_file};
+use crate::worker::toolchain::{
+    DiscoveredToolchain, detect_glibc_version, probe_native_linker_available, probe_rustc_binary,
+    probe_rustc_binary_in_dir,
+};
+
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LoginResultJson {
+    pub coordinator_url: String,
+    pub role: String,
+    pub token_id: Option<String>,
+    pub tenant_id: Option<String>,
+    pub allowed_pools: Vec<String>,
+    pub multi_tenant: bool,
+    pub rtt_ms: u64,
+    pub config_path: PathBuf,
+    pub token_file: PathBuf,
+    pub daemons_stopped: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct InitResultJson {
+    pub workspace_root: PathBuf,
+    pub member_crates: Vec<String>,
+    pub rustc_release: Option<String>,
+    pub host_triple: Option<String>,
+    pub glibc_version: Option<String>,
+    pub auto_env_discovery: bool,
+    pub cargo_config_path: Option<PathBuf>,
+    pub cargo_config_written: bool,
+    pub recommended_command: String,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DoctorResultJson {
+    pub ok: bool,
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TomlPatchValue {
+    String(String),
+    Bool(bool),
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiStringState {
+    None,
+    BasicMulti,
+    LiteralMulti,
+}
+
+struct LineScan {
+    first_comment_idx: Option<usize>,
+    first_eq_idx: Option<usize>,
+}
+
+fn scan_toml_line(
+    line: &str,
+    state: &mut MultiStringState,
+    bracket_depth: &mut usize,
+    brace_depth: &mut usize,
+) -> LineScan {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut first_comment_idx = None;
+    let mut first_eq_idx = None;
+
+    while i < bytes.len() {
+        match *state {
+            MultiStringState::BasicMulti => {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                } else if bytes[i..].starts_with(b"\"\"\"") {
+                    let mut q = 0;
+                    while i + q < bytes.len() && bytes[i + q] == b'"' {
+                        q += 1;
+                    }
+                    i += q.min(5);
+                    *state = MultiStringState::None;
+                } else {
+                    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+            }
+            MultiStringState::LiteralMulti => {
+                if bytes[i..].starts_with(b"'''") {
+                    let mut q = 0;
+                    while i + q < bytes.len() && bytes[i + q] == b'\'' {
+                        q += 1;
+                    }
+                    i += q.min(5);
+                    *state = MultiStringState::None;
+                } else {
+                    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+            }
+            MultiStringState::None => match bytes[i] {
+                b'#' => {
+                    first_comment_idx = Some(i);
+                    break;
+                }
+                b'"' => {
+                    if bytes[i..].starts_with(b"\"\"\"") {
+                        *state = MultiStringState::BasicMulti;
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i += 1;
+                                if i < bytes.len() {
+                                    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                                    i += ch_len;
+                                }
+                            } else if bytes[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                                i += ch_len;
+                            }
+                        }
+                    }
+                }
+                b'\'' => {
+                    if bytes[i..].starts_with(b"'''") {
+                        *state = MultiStringState::LiteralMulti;
+                        i += 3;
+                    } else {
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\'' {
+                                i += 1;
+                                break;
+                            } else {
+                                let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                                i += ch_len;
+                            }
+                        }
+                    }
+                }
+                b'[' => {
+                    *bracket_depth += 1;
+                    i += 1;
+                }
+                b']' => {
+                    *bracket_depth = bracket_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'{' => {
+                    *brace_depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    *brace_depth = brace_depth.saturating_sub(1);
+                    i += 1;
+                }
+                b'=' => {
+                    if first_eq_idx.is_none() && *bracket_depth == 0 && *brace_depth == 0 {
+                        first_eq_idx = Some(i);
+                    }
+                    i += 1;
+                }
+                _ => {
+                    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+            },
+        }
+    }
+
+    LineScan {
+        first_comment_idx,
+        first_eq_idx,
+    }
+}
+
+fn parse_toml_key_path(raw: &str) -> Option<Vec<String>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut segments = Vec::new();
+
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let seg = if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch_len = raw[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    let ch_len = raw[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+            }
+            if !closed {
+                return None;
+            }
+            let doc = format!("k = {}", &raw[start..i]);
+            let parsed: toml::Value = toml::from_str(&doc).ok()?;
+            parsed.get("k")?.as_str()?.to_string()
+        } else if bytes[i] == b'\'' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\'' {
+                let ch_len = raw[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let s = raw[start..i].to_string();
+            i += 1;
+            s
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            raw[start..i].to_string()
+        };
+        segments.push(seg);
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Some(segments);
+        }
+        if bytes[i] == b'.' {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        toml::Value::String(key.to_string()).to_string()
+    }
+}
+
+fn format_toml_assignment(key: &str, val: &TomlPatchValue) -> Option<String> {
+    let k = format_toml_key(key);
+    match val {
+        TomlPatchValue::String(s) => Some(format!("{k} = {}", toml::Value::String(s.clone()))),
+        TomlPatchValue::Bool(b) => Some(format!("{k} = {b}")),
+        TomlPatchValue::Remove => None,
+    }
+}
+
+/// Comment-preservingly updates, removes, or inserts keys under `[section]` in a TOML document.
+pub fn patch_toml_section_keys(
+    existing: &str,
+    section: &str,
+    updates: &[(&str, TomlPatchValue)],
+) -> anyhow::Result<String> {
+    if !existing.trim().is_empty() {
+        toml::from_str::<toml::Value>(existing)
+            .context("existing TOML configuration is invalid")?;
+    }
+
+    // Deduplicate updates preserving order (last entry wins if repeated).
+    let mut ordered_updates: Vec<(&str, &TomlPatchValue)> = Vec::new();
+    for (k, v) in updates {
+        if let Some(existing_entry) = ordered_updates.iter_mut().find(|(ek, _)| *ek == *k) {
+            existing_entry.1 = v;
+        } else {
+            ordered_updates.push((*k, v));
+        }
+    }
+    let update_map: HashMap<&str, &TomlPatchValue> = ordered_updates.iter().copied().collect();
+
+    let lines: Vec<&str> = existing.lines().collect();
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + ordered_updates.len() + 2);
+    let mut handled_keys: HashSet<String> = HashSet::new();
+
+    let mut state = MultiStringState::None;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    let mut in_root = true;
+    let mut in_target_section = false;
+    let mut section_found = false;
+    let mut section_header_out_idx: Option<usize> = None;
+    let mut section_insert_out_idx: Option<usize> = None;
+
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        let at_top_level =
+            state == MultiStringState::None && bracket_depth == 0 && brace_depth == 0;
+        let scan = scan_toml_line(line, &mut state, &mut bracket_depth, &mut brace_depth);
+
+        if at_top_level {
+            let code_end = scan.first_comment_idx.unwrap_or(line.len());
+            let code = line[..code_end].trim();
+
+            if let Some(eq_idx) = scan.first_eq_idx {
+                let lhs = line[..eq_idx].trim();
+                let rhs = line[eq_idx + 1..code_end].trim();
+                if let Some(segments) = parse_toml_key_path(lhs) {
+                    if in_root
+                        && segments[0] == section
+                        && (segments.len() > 1 || rhs.starts_with('{'))
+                    {
+                        anyhow::bail!(
+                            "config uses inline table or dotted key for [{section}] at line {}; convert it to a standard [{section}] table header before patching",
+                            idx + 1
+                        );
+                    }
+
+                    if in_target_section
+                        && segments.len() == 1
+                        && let Some(new_val) = update_map.get(segments[0].as_str())
+                    {
+                        let matched_key = segments[0].clone();
+                        handled_keys.insert(matched_key.clone());
+
+                        let span_start = idx;
+                        while (state != MultiStringState::None
+                            || bracket_depth > 0
+                            || brace_depth > 0)
+                            && idx + 1 < lines.len()
+                        {
+                            idx += 1;
+                            scan_toml_line(
+                                lines[idx],
+                                &mut state,
+                                &mut bracket_depth,
+                                &mut brace_depth,
+                            );
+                        }
+                        let span_end = idx;
+
+                        if let Some(mut rendered) = format_toml_assignment(&matched_key, new_val) {
+                            if span_start == span_end
+                                && let Some(c_idx) = scan.first_comment_idx
+                            {
+                                rendered.push(' ');
+                                rendered.push_str(&lines[span_start][c_idx..]);
+                            }
+                            out_lines.push(rendered);
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
+            } else if code.starts_with('[') && code.ends_with(']') {
+                in_root = false;
+                let is_target_header = if code.starts_with("[[") && code.ends_with("]]") {
+                    false
+                } else {
+                    let inner = code[1..code.len() - 1].trim();
+                    parse_toml_key_path(inner)
+                        .is_some_and(|segs| segs.len() == 1 && segs[0] == section)
+                };
+
+                if is_target_header {
+                    in_target_section = true;
+                    section_found = true;
+                    section_header_out_idx = Some(out_lines.len());
+                } else {
+                    if in_target_section {
+                        section_insert_out_idx = Some(out_lines.len());
+                    }
+                    in_target_section = false;
+                }
+            }
+        }
+
+        out_lines.push(line.to_string());
+        idx += 1;
+    }
+
+    if in_target_section && section_insert_out_idx.is_none() {
+        section_insert_out_idx = Some(out_lines.len());
+    }
+
+    let missing_lines: Vec<String> = ordered_updates
+        .iter()
+        .filter(|(k, _)| !handled_keys.contains(*k))
+        .filter_map(|(k, v)| format_toml_assignment(k, v))
+        .collect();
+
+    if section_found {
+        if !missing_lines.is_empty() {
+            let header_idx = section_header_out_idx.unwrap_or(0);
+            let mut insert_idx = section_insert_out_idx.unwrap_or(out_lines.len());
+            while insert_idx > header_idx + 1 && out_lines[insert_idx - 1].trim().is_empty() {
+                insert_idx -= 1;
+            }
+            out_lines.splice(insert_idx..insert_idx, missing_lines);
+        }
+    } else if missing_lines.is_empty() {
+        return Ok(existing.to_string());
+    } else {
+        if !out_lines.is_empty() && !out_lines.last().unwrap().trim().is_empty() {
+            out_lines.push(String::new());
+        }
+        out_lines.push(format!("[{}]", format_toml_key(section)));
+        out_lines.extend(missing_lines);
+    }
+
+    let mut result = out_lines.join("\n");
+    if !out_lines.is_empty() {
+        result.push('\n');
+    }
+
+    toml::from_str::<toml::Value>(&result).context("patched TOML failed syntax validation")?;
+    Ok(result)
+}
+
+/// Atomically writes `contents` to `path` via a temp file in the destination directory,
+/// syncing and applying `mode` (e.g. `0o600`) before renaming.
+pub fn atomic_write_file(
+    path: &Path,
+    contents: &[u8],
+    mode: Option<u32>,
+) -> anyhow::Result<()> {
+    let parent_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent_dir
+        && !parent.exists()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        #[cfg(unix)]
+        if mode == Some(0o600) {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| {
+                    format!(
+                        "failed to set 0700 permissions on directory {}",
+                        parent.display()
+                    )
+                })?;
+        }
+    }
+
+    let tmp_dir = parent_dir.unwrap_or_else(|| Path::new("."));
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = tmp_dir.join(format!(".many-rusts-tmp-{}-{seq}", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        opts.mode(m);
+    }
+
+    let mut file = opts.open(&tmp_path).with_context(|| {
+        format!(
+            "failed to create temporary file {} for atomic write",
+            tmp_path.display()
+        )
+    })?;
+
+    let write_res = (|| -> anyhow::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            file.set_permissions(std::fs::Permissions::from_mode(m))?;
+        }
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed writing temporary file {} for {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to atomically rename {} to {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+struct TermiosEchoGuard {
+    fd: libc::c_int,
+    orig: libc::termios,
+}
+
+#[cfg(unix)]
+impl Drop for TermiosEchoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+        }
+    }
+}
+
+fn read_token_from_tty() -> anyhow::Result<String> {
+    let stdin = std::io::stdin();
+    anyhow::ensure!(
+        stdin.is_terminal(),
+        "stdin is not a TTY; pass --token-stdin or --token-file"
+    );
+
+    eprint!("Auth token: ");
+    std::io::stderr().flush()?;
+
+    #[cfg(unix)]
+    let _guard = {
+        let fd = stdin.as_raw_fd();
+        let mut orig = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(fd, orig.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to read terminal attributes for masked token input");
+        }
+        let orig = unsafe { orig.assume_init() };
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to disable terminal echo for masked token input");
+        }
+        TermiosEchoGuard { fd, orig }
+    };
+
+    let mut line = String::new();
+    let read_res = stdin.read_line(&mut line);
+    eprintln!();
+    let bytes_read = read_res.context("failed to read auth token from TTY")?;
+    anyhow::ensure!(bytes_read > 0, "cancelled: no token provided on TTY");
+
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).trim().to_string();
+    anyhow::ensure!(!trimmed.is_empty(), "auth token must not be empty");
+    Ok(trimmed)
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginOptions {
+    pub coordinator_url: Option<String>,
+    pub tls_ca_cert: Option<PathBuf>,
+    pub allow_insecure_http_token: bool,
+    pub token_stdin: bool,
+    pub token_file_in: Option<PathBuf>,
+    pub token_file_out: Option<PathBuf>,
+    pub json: bool,
+}
+
+pub async fn run_login(
+    cli_config_path: Option<&Path>,
+    opts: LoginOptions,
+) -> anyhow::Result<()> {
+    if opts.token_stdin && opts.token_file_in.is_some() {
+        anyhow::bail!("--token-stdin and --token-file cannot be used together");
+    }
+
+    let cwd = std::env::current_dir()?;
+    let config_path = cli_config_path
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("MANY_RUSTS_CONFIG")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(Config::default_config_path)
+        .context("could not determine default config path")?;
+
+    let raw_token_out_path = match opts.token_file_out {
+        Some(p) => p,
+        None => Config::default_token_path().context("could not determine default token path")?,
+    };
+    let token_out_path = if raw_token_out_path.is_relative() {
+        cwd.join(&raw_token_out_path)
+    } else {
+        raw_token_out_path
+    };
+
+    let (existing_raw, file_cfg): (String, Option<Config>) =
+        match std::fs::read_to_string(&config_path) {
+            Ok(contents) => {
+                let parsed: Config = toml::from_str(&contents).with_context(|| {
+                    format!(
+                        "failed to parse existing config file {}",
+                        config_path.display()
+                    )
+                })?;
+                (contents, Some(parsed))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to read existing config file {}",
+                        config_path.display()
+                    )
+                });
+            }
+        };
+    let env_cfg: Option<Config> = Config::load(cli_config_path).ok();
+
+    let default_url = ClientConfig::default().coordinator_url;
+    let coordinator_url = if let Some(u) = opts
+        .coordinator_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        u.to_string()
+    } else if let Some(u) = std::env::var("MANY_RUSTS_COORDINATOR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        u
+    } else if let Some(u) = file_cfg
+        .as_ref()
+        .map(|c| c.client.coordinator_url.clone())
+        .filter(|u| *u != default_url)
+    {
+        u
+    } else if !opts.token_stdin && std::io::stdin().is_terminal() {
+        tokio::task::spawn_blocking(|| -> anyhow::Result<String> {
+            eprint!("Coordinator URL (e.g. https://build.example.com:9876): ");
+            std::io::stderr().flush()?;
+            let mut line = String::new();
+            let bytes = std::io::stdin()
+                .read_line(&mut line)
+                .context("failed to read coordinator URL from TTY")?;
+            anyhow::ensure!(bytes > 0, "cancelled: no coordinator URL provided");
+            let trimmed = line.trim().to_string();
+            anyhow::ensure!(!trimmed.is_empty(), "coordinator URL must not be empty");
+            Ok(trimmed)
+        })
+        .await??
+    } else {
+        anyhow::bail!("missing coordinator URL; pass --coordinator <url>");
+    };
+
+    anyhow::ensure!(
+        coordinator_url.starts_with("https://") || coordinator_url.starts_with("http://"),
+        "invalid coordinator URL {coordinator_url:?}; must start with https:// or http://"
+    );
+
+    let same_url = file_cfg
+        .as_ref()
+        .is_some_and(|c| c.client.coordinator_url == coordinator_url);
+
+    let effective_tls_ca_cert = if let Some(p) = opts.tls_ca_cert {
+        Some(if p.is_relative() { cwd.join(p) } else { p })
+    } else if same_url {
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.client.tls_ca_cert.clone())
+    } else {
+        None
+    };
+
+    let effective_allow_insecure_http_token = if is_https_url(&coordinator_url) {
+        false
+    } else {
+        opts.allow_insecure_http_token
+            || (same_url
+                && file_cfg
+                    .as_ref()
+                    .is_some_and(|c| c.client.allow_insecure_http_token))
+    };
+
+    if !is_https_url(&coordinator_url) && !effective_allow_insecure_http_token {
+        anyhow::bail!(
+            "refusing to send bearer token over plaintext http://; use https:// or pass --allow-insecure-http-token"
+        );
+    }
+
+    let secret: AuthTokenSecret = if opts.token_stdin {
+        let raw = tokio::task::spawn_blocking(|| -> anyhow::Result<String> {
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .take(4097)
+                .read_to_end(&mut buf)
+                .context("failed to read token from stdin")?;
+            anyhow::ensure!(buf.len() <= 4096, "token from stdin exceeds 4096 bytes");
+            let s = String::from_utf8(buf).context("token from stdin is not valid UTF-8")?;
+            Ok(s.trim_end_matches(&['\r', '\n'][..]).to_string())
+        })
+        .await??;
+        AuthTokenSecret::new(raw)?
+    } else if let Some(ref src) = opts.token_file_in {
+        load_auth_token_file(src)?
+    } else {
+        let raw = tokio::task::spawn_blocking(read_token_from_tty).await??;
+        AuthTokenSecret::new(raw)?
+    };
+
+    let probe_cfg = ClientConfig {
+        coordinator_url: coordinator_url.clone(),
+        tls_ca_cert: effective_tls_ca_cert.clone(),
+        allow_insecure_http_token: effective_allow_insecure_http_token,
+        auth_token_env: Some(secret.clone()),
+        auth_token_file: None,
+        ..ClientConfig::default()
+    };
+
+    let t0 = Instant::now();
+    let ch = connect_coordinator_channel(&probe_cfg).await?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        IdentityServiceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .who_am_i(WhoAmIRequest {}),
+    )
+    .await
+    .context("Coordinator WhoAmI request timed out after 10s")??
+    .into_inner();
+    let rtt_ms = t0.elapsed().as_millis() as u64;
+
+    let role = TokenRole::try_from(resp.role)
+        .ok()
+        .and_then(|r| AuthRole::from_proto(r).ok())
+        .map(AuthRole::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+
+    let token_out_str = token_out_path.to_string_lossy().into_owned();
+    let updates = [
+        ("coordinator_url", TomlPatchValue::String(coordinator_url.clone())),
+        ("auth_token_file", TomlPatchValue::String(token_out_str)),
+        (
+            "tls_ca_cert",
+            match &effective_tls_ca_cert {
+                Some(p) => TomlPatchValue::String(p.to_string_lossy().into_owned()),
+                None => TomlPatchValue::Remove,
+            },
+        ),
+        (
+            "allow_insecure_http_token",
+            if effective_allow_insecure_http_token {
+                TomlPatchValue::Bool(true)
+            } else {
+                TomlPatchValue::Remove
+            },
+        ),
+    ];
+    let patched = patch_toml_section_keys(&existing_raw, "client", &updates)?;
+    let new_cfg: Config =
+        toml::from_str(&patched).context("patched config failed validation")?;
+
+    let file_socket = file_cfg
+        .as_ref()
+        .and_then(|c| c.daemon_socket_path_readonly().ok())
+        .map(|(p, _)| p);
+    let env_socket = env_cfg
+        .as_ref()
+        .and_then(|c| c.daemon_socket_path_readonly().ok())
+        .map(|(p, _)| p);
+
+    atomic_write_file(
+        &token_out_path,
+        format!("{}\n", secret.as_str()).as_bytes(),
+        Some(0o600),
+    )?;
+    atomic_write_file(&config_path, patched.as_bytes(), None)?;
+
+    let post_login_socket = new_cfg
+        .daemon_socket_path_readonly()
+        .ok()
+        .map(|(p, _)| p);
+
+    let mut candidate_sockets: Vec<PathBuf> = Vec::new();
+    for sock in [file_socket, env_socket, post_login_socket]
+        .into_iter()
+        .flatten()
+    {
+        if !candidate_sockets.contains(&sock) {
+            candidate_sockets.push(sock);
+        }
+    }
+
+    let mut daemons_stopped = 0usize;
+    for sock in candidate_sockets {
+        if std::fs::symlink_metadata(&sock).is_ok()
+            && let Ok(Ok(())) = tokio::time::timeout(
+                Duration::from_secs(6),
+                DaemonClient::for_socket(sock.clone()).shutdown(),
+            )
+            .await
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while tokio::net::UnixStream::connect(&sock).await.is_ok() {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            daemons_stopped += 1;
+        }
+    }
+
+    let token_id = (!resp.token_id.is_empty()).then_some(resp.token_id);
+    let tenant_id = (!resp.tenant_id.is_empty()).then_some(resp.tenant_id);
+
+    if opts.json {
+        let out = LoginResultJson {
+            coordinator_url,
+            role,
+            token_id,
+            tenant_id,
+            allowed_pools: resp.allowed_pools,
+            multi_tenant: resp.multi_tenant,
+            rtt_ms,
+            config_path,
+            token_file: token_out_path,
+            daemons_stopped,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Logged in to {coordinator_url} ({rtt_ms} ms)");
+        println!("Role: {role}");
+        if let Some(ref tid) = tenant_id {
+            println!("Tenant ID: {tid}");
+        }
+        if let Some(ref tok_id) = token_id {
+            println!("Token ID: {tok_id}");
+        }
+        if !resp.allowed_pools.is_empty() {
+            println!("Allowed pools: {}", resp.allowed_pools.join(", "));
+        }
+        if let Some(ref quotas) = resp.quotas {
+            println!(
+                "Quotas: max_concurrent_jobs={}, fair_share_weight={}",
+                quotas.max_concurrent_jobs, quotas.fair_share_weight
+            );
+        }
+        println!("Config written: {}", config_path.display());
+        println!("Token stored (0600): {}", token_out_path.display());
+        if daemons_stopped > 0 {
+            println!("Stopped stale local daemon(s): {daemons_stopped}");
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct InitOptions {
+    pub dir: Option<PathBuf>,
+    pub write_cargo_config: bool,
+    pub force: bool,
+    pub json: bool,
+}
+
+fn rustflags_mentions_custom_linker(val: &toml::Value) -> bool {
+    match val {
+        toml::Value::String(s) => s.contains("linker=") || s.contains("-fuse-ld"),
+        toml::Value::Array(arr) => arr.iter().any(|item| {
+            item.as_str()
+                .is_some_and(|s| s.contains("linker=") || s.contains("-fuse-ld"))
+        }),
+        _ => false,
+    }
+}
+
+pub async fn run_init(
+    cli_config_path: Option<&Path>,
+    opts: InitOptions,
+) -> anyhow::Result<()> {
+    let dir = match opts.dir {
+        Some(d) => d,
+        None => std::env::current_dir()?,
+    };
+
+    let meta_out = tokio::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .output()
+        .await
+        .with_context(|| format!("failed to run `cargo metadata` in {}", dir.display()))?;
+
+    if !meta_out.status.success() {
+        let stderr = String::from_utf8_lossy(&meta_out.stderr);
+        anyhow::bail!(
+            "not inside a Cargo project (cargo metadata failed in {}): {}",
+            dir.display(),
+            stderr.trim()
+        );
+    }
+
+    let meta_json: serde_json::Value = serde_json::from_slice(&meta_out.stdout)
+        .context("failed to parse `cargo metadata` JSON output")?;
+    let workspace_root = meta_json
+        .get("workspace_root")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .context("cargo metadata output missing workspace_root")?;
+
+    let workspace_members: HashSet<String> = meta_json
+        .get("workspace_members")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut member_crates: Vec<String> = meta_json
+        .get("packages")
+        .and_then(|v| v.as_array())
+        .map(|pkgs| {
+            pkgs.iter()
+                .filter(|pkg| {
+                    pkg.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| workspace_members.contains(id))
+                })
+                .filter_map(|pkg| pkg.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    member_crates.sort();
+
+    let ws_root_for_probe = workspace_root.clone();
+    let (tc_res, glibc_opt) = tokio::task::spawn_blocking(move || {
+        let rustc_bin = std::env::var_os("RUSTC")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        (
+            probe_rustc_binary_in_dir(&rustc_bin, Some(&ws_root_for_probe)),
+            detect_glibc_version(),
+        )
+    })
+    .await?;
+
+    let mut warnings: Vec<String> = Vec::new();
+    let (rustc_release, host_triple) = match tc_res {
+        Ok(Some(tc)) => (Some(tc.info.rustc_release), Some(tc.info.host_triple)),
+        Ok(None) => {
+            warnings.push("failed to probe local rustc toolchain".to_string());
+            (None, None)
+        }
+        Err(e) => {
+            warnings.push(format!("failed to probe local rustc toolchain: {e:#}"));
+            (None, None)
+        }
+    };
+    let glibc_version = glibc_opt.map(|g| format!("{}.{}", g.major, g.minor));
+
+    let cfg = Config::load(cli_config_path).ok();
+    let auto_env_discovery = cfg
+        .as_ref()
+        .map(|c| c.client.auto_env_discovery)
+        .unwrap_or(true);
+    if !auto_env_discovery {
+        warnings.push(
+            "client.auto_env_discovery is disabled; crates using env!/option_env! may require explicit client.forward_env entries".to_string(),
+        );
+    }
+
+    let cargo_dir = workspace_root.join(".cargo");
+    let config_toml_path = cargo_dir.join("config.toml");
+    let legacy_config_path = cargo_dir.join("config");
+    let has_toml = config_toml_path.exists();
+    let has_legacy = legacy_config_path.exists();
+
+    let inspect_path = match (has_toml, has_legacy) {
+        (true, true) => {
+            warnings.push(
+                "both .cargo/config.toml and legacy .cargo/config exist; Cargo ignores .cargo/config when .cargo/config.toml is present".to_string(),
+            );
+            Some(config_toml_path.clone())
+        }
+        (false, true) => {
+            warnings.push(
+                "legacy .cargo/config detected (prefer renaming to .cargo/config.toml)".to_string(),
+            );
+            Some(legacy_config_path.clone())
+        }
+        (true, false) => Some(config_toml_path.clone()),
+        (false, false) => None,
+    };
+
+    let mut existing_rustc_wrapper: Option<String> = None;
+    if let Some(ref p) = inspect_path {
+        let parse_res = std::fs::read_to_string(p)
+            .map_err(anyhow::Error::from)
+            .and_then(|s| toml::from_str::<toml::Value>(&s).map_err(anyhow::Error::from));
+        match parse_res {
+            Err(err) => {
+                if opts.write_cargo_config {
+                    return Err(err)
+                        .with_context(|| format!("failed to parse {}", p.display()));
+                }
+                warnings.push(format!("failed to parse {}: {err}", p.display()));
+            }
+            Ok(val) => {
+                if let Some(build) = val.get("build").and_then(|v| v.as_table()) {
+                    existing_rustc_wrapper = build
+                        .get("rustc-wrapper")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    if let Some(ws_wrapper) =
+                        build.get("rustc-workspace-wrapper").and_then(|v| v.as_str())
+                        && ws_wrapper != "many-rusts"
+                    {
+                        warnings.push(format!(
+                            "[build].rustc-workspace-wrapper is set to {ws_wrapper:?} in {}",
+                            p.display()
+                        ));
+                    }
+                    if let Some(rf) = build.get("rustflags")
+                        && rustflags_mentions_custom_linker(rf)
+                    {
+                        warnings.push(format!(
+                            "[build].rustflags in {} configures a custom linker (linker= or -fuse-ld); verify remote linking compatibility",
+                            p.display()
+                        ));
+                    }
+                }
+                if let Some(env_tbl) = val.get("env").and_then(|v| v.as_table())
+                    && !env_tbl.is_empty()
+                {
+                    warnings.push(format!(
+                        "detected {} [env] entries in {}",
+                        env_tbl.len(),
+                        p.display()
+                    ));
+                }
+                if let Some(targets) = val.get("target").and_then(|v| v.as_table()) {
+                    for (target_key, target_val) in targets {
+                        if let Some(tbl) = target_val.as_table() {
+                            if let Some(linker) = tbl.get("linker").and_then(|v| v.as_str()) {
+                                warnings.push(format!(
+                                    "[target.{target_key}].linker = {linker:?} in {} configures a custom linker; verify remote linking compatibility",
+                                    p.display()
+                                ));
+                            }
+                            if let Some(rf) = tbl.get("rustflags")
+                                && rustflags_mentions_custom_linker(rf)
+                            {
+                                warnings.push(format!(
+                                    "[target.{target_key}].rustflags in {} configures a custom linker (linker= or -fuse-ld); verify remote linking compatibility",
+                                    p.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (cargo_config_path, cargo_config_written) = if opts.write_cargo_config {
+        let target_path = if has_legacy && !has_toml {
+            if !opts.force {
+                anyhow::bail!(
+                    "legacy .cargo/config exists; pass --force to patch .cargo/config in place (or rename it to .cargo/config.toml first)"
+                );
+            }
+            legacy_config_path
+        } else {
+            config_toml_path
+        };
+
+        if let Some(ref other) = existing_rustc_wrapper
+            && other != "many-rusts"
+            && !opts.force
+        {
+            anyhow::bail!(
+                "existing [build].rustc-wrapper = {:?} found in {}; pass --force to overwrite",
+                other,
+                target_path.display()
+            );
+        }
+
+        let existing_raw = if target_path.exists() {
+            std::fs::read_to_string(&target_path).with_context(|| {
+                format!("failed to read {}", target_path.display())
+            })?
+        } else {
+            String::new()
+        };
+
+        let updates = [
+            (
+                "rustc-wrapper",
+                TomlPatchValue::String("many-rusts".to_string()),
+            ),
+            ("incremental", TomlPatchValue::Bool(false)),
+        ];
+        let patched = patch_toml_section_keys(&existing_raw, "build", &updates)?;
+        atomic_write_file(&target_path, patched.as_bytes(), None)?;
+        (Some(target_path), true)
+    } else {
+        (inspect_path, false)
+    };
+
+    let recommended_command = "many-rusts cargo build".to_string();
+
+    if opts.json {
+        let out = InitResultJson {
+            workspace_root,
+            member_crates,
+            rustc_release,
+            host_triple,
+            glibc_version,
+            auto_env_discovery,
+            cargo_config_path,
+            cargo_config_written,
+            recommended_command,
+            warnings,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Workspace root: {}", workspace_root.display());
+        println!("Member crates: {}", member_crates.len());
+        println!(
+            "Toolchain: {} (host: {}, glibc: {})",
+            rustc_release.as_deref().unwrap_or("unknown"),
+            host_triple.as_deref().unwrap_or("unknown"),
+            glibc_version.as_deref().unwrap_or("none")
+        );
+        println!("Auto env discovery: {auto_env_discovery}");
+        if let Some(ref p) = cargo_config_path {
+            if cargo_config_written {
+                println!("Cargo config written: {}", p.display());
+            } else {
+                println!("Cargo config detected: {}", p.display());
+            }
+        }
+        for w in &warnings {
+            println!("Warning: {w}");
+        }
+        println!("Recommended build command: {recommended_command}");
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorOptions {
+    pub coordinator_override: Option<String>,
+    pub tls_ca_cert_override: Option<PathBuf>,
+    pub auth_token_file_override: Option<PathBuf>,
+    pub json: bool,
+}
+
+async fn check_local_daemon(cfg: &Config) -> DoctorCheck {
+    let (sock_path, needs_private_dir_check) = match cfg.daemon_socket_path_readonly() {
+        Ok(v) => v,
+        Err(e) => {
+            return DoctorCheck {
+                name: "local_daemon".to_string(),
+                status: CheckStatus::Skip,
+                detail: format!("cannot compute daemon socket path: {e:#}"),
+            };
+        }
+    };
+
+    if needs_private_dir_check {
+        let parent = sock_path
+            .parent()
+            .expect("default daemon socket path always has a parent directory");
+        match Config::inspect_private_dir_0700(parent) {
+            Err(e) => {
+                return DoctorCheck {
+                    name: "local_daemon".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("unsafe daemon socket directory: {e:#}"),
+                };
+            }
+            Ok(false) => {
+                return DoctorCheck {
+                    name: "local_daemon".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: "no local daemon running (starts automatically on first build)"
+                        .to_string(),
+                };
+            }
+            Ok(true) => {}
+        }
+    }
+
+    match std::fs::symlink_metadata(&sock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DoctorCheck {
+            name: "local_daemon".to_string(),
+            status: CheckStatus::Pass,
+            detail: "no local daemon running (starts automatically on first build)".to_string(),
+        },
+        Err(e) => DoctorCheck {
+            name: "local_daemon".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!("cannot inspect daemon socket {}: {e}", sock_path.display()),
+        },
+        Ok(_) => match tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::net::UnixStream::connect(&sock_path),
+        )
+        .await
+        {
+            Ok(Ok(_)) => DoctorCheck {
+                name: "local_daemon".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!("local daemon reachable at {}", sock_path.display()),
+            },
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => DoctorCheck {
+                name: "local_daemon".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "stale daemon socket at {} (will be cleaned up on next build)",
+                    sock_path.display()
+                ),
+            },
+            Ok(Err(e)) => DoctorCheck {
+                name: "local_daemon".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "daemon socket {} unresponsive: {e}",
+                    sock_path.display()
+                ),
+            },
+            Err(_) => DoctorCheck {
+                name: "local_daemon".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "daemon socket {} unresponsive: timed out",
+                    sock_path.display()
+                ),
+            },
+        },
+    }
+}
+
+/// Runs all 7 diagnostic checks and returns exit code `0` (zero `Fail`) or `1` (any `Fail`).
+pub async fn run_doctor(
+    cli_config_path: Option<&Path>,
+    opts: DoctorOptions,
+) -> anyhow::Result<i32> {
+    let mut checks: Vec<DoctorCheck> = Vec::with_capacity(7);
+
+    // 1. config
+    let env_config_path = std::env::var("MANY_RUSTS_CONFIG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let default_config_path = Config::default_config_path();
+    let explicit_config = cli_config_path.is_some() || env_config_path.is_some();
+    let default_exists = default_config_path.as_ref().is_some_and(|p| p.exists());
+    let display_config_path = cli_config_path
+        .map(PathBuf::from)
+        .or(env_config_path)
+        .or(default_config_path);
+
+    let loaded_cfg = match Config::load(cli_config_path) {
+        Err(e) => {
+            checks.push(DoctorCheck {
+                name: "config".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to load config: {e:#}"),
+            });
+            None
+        }
+        Ok(mut cfg) => {
+            if let Some(url) = opts.coordinator_override {
+                cfg.client.coordinator_url = url;
+            }
+            if let Some(ca) = opts.tls_ca_cert_override {
+                cfg.client.tls_ca_cert = Some(ca);
+            }
+            if let Some(tf) = opts.auth_token_file_override {
+                cfg.client.auth_token_file = Some(tf);
+                cfg.client.auth_token_env = None;
+            }
+            if explicit_config || default_exists {
+                let path_str = display_config_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(unknown)".to_string());
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "loaded {path_str} (coordinator={})",
+                        cfg.client.coordinator_url
+                    ),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "config".to_string(),
+                    status: CheckStatus::Warn,
+                    detail: "no config.toml found (using defaults; run `many-rusts login` to configure)".to_string(),
+                });
+            }
+            Some(cfg)
+        }
+    };
+
+    // 2. token_file
+    let mut token_failed = false;
+    if let Some(ref cfg) = loaded_cfg {
+        if cfg.client.auth_token_env.is_some() {
+            checks.push(DoctorCheck {
+                name: "token_file".to_string(),
+                status: CheckStatus::Pass,
+                detail: "using token from MANY_RUSTS_AUTH_TOKEN env".to_string(),
+            });
+        } else if let Some(ref path) = cfg.client.auth_token_file {
+            match (std::fs::metadata(path), load_auth_token_file(path)) {
+                (Ok(meta), Ok(_)) => {
+                    #[cfg(unix)]
+                    {
+                        let perm = meta.permissions().mode() & 0o7777;
+                        if perm & 0o077 != 0 {
+                            checks.push(DoctorCheck {
+                                name: "token_file".to_string(),
+                                status: CheckStatus::Warn,
+                                detail: format!(
+                                    "token file {} has permissive mode {:04o}; run `chmod 600 {}`",
+                                    path.display(),
+                                    perm,
+                                    path.display()
+                                ),
+                            });
+                        } else {
+                            checks.push(DoctorCheck {
+                                name: "token_file".to_string(),
+                                status: CheckStatus::Pass,
+                                detail: format!(
+                                    "token file {} readable (mode {:04o})",
+                                    path.display(),
+                                    perm
+                                ),
+                            });
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = meta;
+                        checks.push(DoctorCheck {
+                            name: "token_file".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: format!("token file {} readable", path.display()),
+                        });
+                    }
+                }
+                (Err(e), _) => {
+                    token_failed = true;
+                    checks.push(DoctorCheck {
+                        name: "token_file".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "token file {} invalid/unreadable: {e}",
+                            path.display()
+                        ),
+                    });
+                }
+                (Ok(_), Err(e)) => {
+                    token_failed = true;
+                    checks.push(DoctorCheck {
+                        name: "token_file".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "token file {} invalid/unreadable: {e:#}",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        } else {
+            checks.push(DoctorCheck {
+                name: "token_file".to_string(),
+                status: CheckStatus::Pass,
+                detail: "no auth token configured (unauthenticated LAN mode)".to_string(),
+            });
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "token_file".to_string(),
+            status: CheckStatus::Skip,
+            detail: "skipped because config failed to load".to_string(),
+        });
+    }
+
+    // 3. local_toolchain (always runs even if config failed)
+    let tc_probe = tokio::task::spawn_blocking(|| {
+        let rustc_bin = std::env::var_os("RUSTC")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("rustc"));
+        (
+            probe_rustc_binary(&rustc_bin),
+            detect_glibc_version(),
+            probe_native_linker_available(),
+        )
+    })
+    .await;
+
+    let local_tc: Option<DiscoveredToolchain> = match tc_probe {
+        Ok((Ok(Some(tc)), glibc, has_cc)) => {
+            let commit_prefix = tc
+                .info
+                .commit_hash
+                .get(..8)
+                .unwrap_or(&tc.info.commit_hash);
+            let glibc_str = glibc
+                .map(|g| format!("{}.{}", g.major, g.minor))
+                .unwrap_or_else(|| "none".to_string());
+            checks.push(DoctorCheck {
+                name: "local_toolchain".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "rustc {} ({commit_prefix}), host {}, glibc {glibc_str}, native_cc_linker={has_cc}",
+                    tc.info.rustc_release, tc.info.host_triple
+                ),
+            });
+            Some(tc)
+        }
+        Ok((Ok(None), _, _)) => {
+            checks.push(DoctorCheck {
+                name: "local_toolchain".to_string(),
+                status: CheckStatus::Fail,
+                detail: "failed to probe local rustc".to_string(),
+            });
+            None
+        }
+        Ok((Err(e), _, _)) => {
+            checks.push(DoctorCheck {
+                name: "local_toolchain".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to probe local rustc: {e:#}"),
+            });
+            None
+        }
+        Err(e) => {
+            checks.push(DoctorCheck {
+                name: "local_toolchain".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("failed to probe local rustc: {e}"),
+            });
+            None
+        }
+    };
+
+    // 4. coordinator_auth
+    let channel_and_whoami = if let Some(ref cfg) = loaded_cfg
+        && !token_failed
+    {
+        let t0 = Instant::now();
+        match connect_coordinator_channel(&cfg.client).await {
+            Err(e) => {
+                checks.push(DoctorCheck {
+                    name: "coordinator_auth".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("coordinator auth/TLS check failed: {e:#}"),
+                });
+                None
+            }
+            Ok(ch) => {
+                let rpc_res = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    IdentityServiceClient::new(ch.clone())
+                        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                        .who_am_i(WhoAmIRequest {}),
+                )
+                .await;
+                match rpc_res {
+                    Err(_) => {
+                        checks.push(DoctorCheck {
+                            name: "coordinator_auth".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: "coordinator auth/TLS check failed: WhoAmI timed out after 10s"
+                                .to_string(),
+                        });
+                        None
+                    }
+                    Ok(Err(e)) => {
+                        checks.push(DoctorCheck {
+                            name: "coordinator_auth".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: format!("coordinator auth/TLS check failed: {e}"),
+                        });
+                        None
+                    }
+                    Ok(Ok(resp)) => {
+                        let resp = resp.into_inner();
+                        let rtt_ms = t0.elapsed().as_millis() as u64;
+                        let role_res = TokenRole::try_from(resp.role)
+                            .map_err(|_| {
+                                anyhow::anyhow!("unknown protobuf TokenRole {}", resp.role)
+                            })
+                            .and_then(AuthRole::from_proto);
+                        match role_res {
+                            Err(e) => {
+                                checks.push(DoctorCheck {
+                                    name: "coordinator_auth".to_string(),
+                                    status: CheckStatus::Fail,
+                                    detail: format!(
+                                        "coordinator returned invalid role: {e:#}"
+                                    ),
+                                });
+                                None
+                            }
+                            Ok(role) => {
+                                let tenant = if resp.tenant_id.is_empty() {
+                                    "(none)"
+                                } else {
+                                    resp.tenant_id.as_str()
+                                };
+                                checks.push(DoctorCheck {
+                                    name: "coordinator_auth".to_string(),
+                                    status: CheckStatus::Pass,
+                                    detail: format!(
+                                        "role={}, tenant_id={tenant}, multi_tenant={}, rtt={}ms",
+                                        role.as_str(),
+                                        resp.multi_tenant,
+                                        rtt_ms
+                                    ),
+                                });
+                                Some((ch, role, resp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "coordinator_auth".to_string(),
+            status: CheckStatus::Skip,
+            detail: if loaded_cfg.is_none() {
+                "skipped because config failed to load".to_string()
+            } else {
+                "skipped because token_file check failed".to_string()
+            },
+        });
+        None
+    };
+
+    // 5. cluster_workers
+    if let Some((ref ch, role, _)) = channel_and_whoami {
+        if role == AuthRole::Worker {
+            checks.push(DoctorCheck {
+                name: "cluster_workers".to_string(),
+                status: CheckStatus::Skip,
+                detail: "skipped for worker role (GetClusterStatus requires client/admin role)"
+                    .to_string(),
+            });
+        } else {
+            let status_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                ExecutionServiceClient::new(ch.clone())
+                    .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                    .get_cluster_status(GetClusterStatusRequest {
+                        host_triple: local_tc.as_ref().map(|t| t.info.host_triple.clone()),
+                    }),
+            )
+            .await;
+            match status_res {
+                Err(_) => checks.push(DoctorCheck {
+                    name: "cluster_workers".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: "GetClusterStatus failed: timed out after 10s".to_string(),
+                }),
+                Ok(Err(e)) => checks.push(DoctorCheck {
+                    name: "cluster_workers".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("GetClusterStatus failed: {e}"),
+                }),
+                Ok(Ok(resp)) => {
+                    let status = resp.into_inner();
+                    let total = status.workers.len();
+                    if let Some(ref tc) = local_tc {
+                        let matching_cores = crate::client::cargo_cmd::matching_cluster_cores(
+                            &status,
+                            &tc.info.host_triple,
+                        );
+                        let exact_commit_match = status.workers.iter().any(|w| {
+                            w.toolchains.iter().any(|wt| {
+                                wt.commit_hash == tc.info.commit_hash
+                                    && wt
+                                        .target_triples
+                                        .iter()
+                                        .any(|t| t == &tc.info.host_triple)
+                            })
+                        });
+                        if total == 0 || matching_cores == 0 {
+                            checks.push(DoctorCheck {
+                                name: "cluster_workers".to_string(),
+                                status: CheckStatus::Warn,
+                                detail: format!(
+                                    "0 matching workers online for {} ({total} total worker(s))",
+                                    tc.info.host_triple
+                                ),
+                            });
+                        } else if !exact_commit_match {
+                            checks.push(DoctorCheck {
+                                name: "cluster_workers".to_string(),
+                                status: CheckStatus::Warn,
+                                detail: format!(
+                                    "{total} worker(s) ({matching_cores} cores) online for {}, but none advertise exact rustc commit {}",
+                                    tc.info.host_triple, tc.info.commit_hash
+                                ),
+                            });
+                        } else {
+                            checks.push(DoctorCheck {
+                                name: "cluster_workers".to_string(),
+                                status: CheckStatus::Pass,
+                                detail: format!(
+                                    "{total} worker(s), {matching_cores} matching core(s) for {} (rustc {} matched)",
+                                    tc.info.host_triple, tc.info.rustc_release
+                                ),
+                            });
+                        }
+                    } else if total > 0 {
+                        checks.push(DoctorCheck {
+                            name: "cluster_workers".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: format!("{total} worker(s) connected"),
+                        });
+                    } else {
+                        checks.push(DoctorCheck {
+                            name: "cluster_workers".to_string(),
+                            status: CheckStatus::Warn,
+                            detail: "0 workers connected".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "cluster_workers".to_string(),
+            status: CheckStatus::Skip,
+            detail: "skipped because coordinator_auth did not succeed".to_string(),
+        });
+    }
+
+    // 6. cas_access
+    if let Some((ref ch, role, _)) = channel_and_whoami {
+        if matches!(role, AuthRole::Worker | AuthRole::Admin) {
+            checks.push(DoctorCheck {
+                name: "cas_access".to_string(),
+                status: CheckStatus::Skip,
+                detail: format!(
+                    "skipped for {} role (FindMissingBlobs requires tenant/prewarmer/legacy role)",
+                    role.as_str()
+                ),
+            });
+        } else {
+            let cas_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                CasServiceClient::new(ch.clone()).find_missing_blobs(FindMissingBlobsRequest {
+                    digests: vec![EMPTY_BLAKE3_HEX.to_string()],
+                    crates_io_hints: vec![],
+                    session_id: String::new(),
+                }),
+            )
+            .await;
+            match cas_res {
+                Ok(Ok(_)) => checks.push(DoctorCheck {
+                    name: "cas_access".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: "read-only CAS probe succeeded".to_string(),
+                }),
+                Ok(Err(e)) => checks.push(DoctorCheck {
+                    name: "cas_access".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("CAS FindMissingBlobs failed: {e}"),
+                }),
+                Err(_) => checks.push(DoctorCheck {
+                    name: "cas_access".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: "CAS FindMissingBlobs failed: timed out after 10s".to_string(),
+                }),
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "cas_access".to_string(),
+            status: CheckStatus::Skip,
+            detail: "skipped because coordinator_auth did not succeed".to_string(),
+        });
+    }
+
+    // 7. local_daemon (strictly read-only)
+    if let Some(ref cfg) = loaded_cfg {
+        checks.push(check_local_daemon(cfg).await);
+    } else {
+        checks.push(DoctorCheck {
+            name: "local_daemon".to_string(),
+            status: CheckStatus::Skip,
+            detail: "skipped because config failed to load".to_string(),
+        });
+    }
+
+    let ok = checks.iter().all(|c| c.status != CheckStatus::Fail);
+
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&DoctorResultJson { ok, checks })?
+        );
+    } else {
+        for c in &checks {
+            let tag = match c.status {
+                CheckStatus::Pass => "PASS",
+                CheckStatus::Warn => "WARN",
+                CheckStatus::Fail => "FAIL",
+                CheckStatus::Skip => "SKIP",
+            };
+            println!("[{tag}] {}: {}", c.name, c.detail);
+        }
+    }
+
+    Ok(if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_toml_section_keys_preserves_comments_and_other_sections_idempotently() {
+        let initial = "\
+# Top-level comment
+data_dir = \"/var/lib/many-rusts\"
+
+[client]
+# Keep this client comment
+coordinator_url = \"http://old.example.com:9876\"
+no_cache = false # inline comment
+
+[worker]
+coordinator_url = \"http://worker.example.com:9876\"
+max_concurrent_jobs = 8
+";
+        let updates = [
+            (
+                "coordinator_url",
+                TomlPatchValue::String("https://new.example.com:9876".to_string()),
+            ),
+            (
+                "auth_token_file",
+                TomlPatchValue::String("/home/user/.config/many-rusts/token".to_string()),
+            ),
+            ("no_cache", TomlPatchValue::Bool(true)),
+            ("tls_ca_cert", TomlPatchValue::Remove),
+        ];
+
+        let once = patch_toml_section_keys(initial, "client", &updates).unwrap();
+        assert!(once.contains("# Top-level comment"));
+        assert!(once.contains("# Keep this client comment"));
+        assert!(once.contains("no_cache = true # inline comment"));
+        assert!(once.contains("[worker]\ncoordinator_url = \"http://worker.example.com:9876\""));
+        assert!(once.contains("coordinator_url = \"https://new.example.com:9876\""));
+        assert!(
+            once.contains("auth_token_file = \"/home/user/.config/many-rusts/token\"")
+        );
+
+        let parsed: Config = toml::from_str(&once).unwrap();
+        assert_eq!(parsed.client.coordinator_url, "https://new.example.com:9876");
+        assert!(parsed.client.no_cache);
+        assert_eq!(
+            parsed.worker.coordinator_url,
+            "http://worker.example.com:9876"
+        );
+
+        // Idempotency
+        let twice = patch_toml_section_keys(&once, "client", &updates).unwrap();
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn patch_toml_section_keys_handles_spaced_headers_subtables_quoted_keys_and_hash_in_strings() {
+        let initial = "\
+[ \"client\" ] # header comment
+\"coordinator_url\" = \"https://old.example.com#frag\"
+'auth_token_file' = '/tmp/old#token'
+
+[client.extra]
+foo = \"bar\"
+";
+        let updates = [
+            (
+                "coordinator_url",
+                TomlPatchValue::String("https://new.example.com#v2".to_string()),
+            ),
+            ("auth_token_file", TomlPatchValue::Remove),
+            ("allow_insecure_http_token", TomlPatchValue::Bool(false)),
+        ];
+
+        let patched = patch_toml_section_keys(initial, "client", &updates).unwrap();
+        assert!(patched.contains("coordinator_url = \"https://new.example.com#v2\""));
+        assert!(!patched.contains("old#token"));
+        assert!(patched.contains("allow_insecure_http_token = false"));
+        assert!(patched.contains("[client.extra]\nfoo = \"bar\""));
+
+        let val: toml::Value = toml::from_str(&patched).unwrap();
+        let client = val.get("client").unwrap().as_table().unwrap();
+        assert_eq!(
+            client.get("coordinator_url").unwrap().as_str(),
+            Some("https://new.example.com#v2")
+        );
+        assert!(client.get("auth_token_file").is_none());
+        assert_eq!(
+            client.get("allow_insecure_http_token").unwrap().as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            client
+                .get("extra")
+                .unwrap()
+                .get("foo")
+                .unwrap()
+                .as_str(),
+            Some("bar")
+        );
+
+        // Also test array-of-tables [[...]] never matches [client] and terminates [client]
+        let aot = "[client]\ncoordinator_url = \"https://old\"\n\n[[client.items]]\nname = \"item1\"\n";
+        let aot_patched = patch_toml_section_keys(
+            aot,
+            "client",
+            &[("no_cache", TomlPatchValue::Bool(true))],
+        )
+        .unwrap();
+        assert!(aot_patched.contains(
+            "[client]\ncoordinator_url = \"https://old\"\nno_cache = true\n\n[[client.items]]\nname = \"item1\"\n"
+        ));
+    }
+
+    #[test]
+    fn patch_toml_section_keys_handles_multiline_strings_arrays_4_5_quotes_eof_newline_and_noop_remove() {
+        let initial = "\
+[client]
+coordinator_url = \"\"\"
+https://old.example.com
+[not_a_section]
+\"\"\"
+tls_ca_cert = \"\"\"a\"\"\"\"\"
+exclude_crates = [
+  \"foo\",
+  \"[still_in_array]\",
+]
+allow_insecure_http_token = '''
+true\\'''
+
+[other]
+k = 1";
+
+        let updates = [
+            (
+                "coordinator_url",
+                TomlPatchValue::String("https://clean.example.com".to_string()),
+            ),
+            ("tls_ca_cert", TomlPatchValue::Remove),
+            ("exclude_crates", TomlPatchValue::Remove),
+            ("allow_insecure_http_token", TomlPatchValue::Remove),
+        ];
+
+        let patched = patch_toml_section_keys(initial, "client", &updates).unwrap();
+        assert!(patched.contains("coordinator_url = \"https://clean.example.com\""));
+        assert!(!patched.contains("[not_a_section]"));
+        assert!(!patched.contains("[still_in_array]"));
+        assert!(!patched.contains("tls_ca_cert"));
+        assert!(!patched.contains("exclude_crates"));
+        assert!(!patched.contains("allow_insecure_http_token"));
+        assert!(patched.ends_with("[other]\nk = 1\n"));
+
+        let parsed: toml::Value = toml::from_str(&patched).unwrap();
+        assert_eq!(
+            parsed["client"]["coordinator_url"].as_str(),
+            Some("https://clean.example.com")
+        );
+        assert_eq!(parsed["other"]["k"].as_integer(), Some(1));
+
+        // EOF without trailing newline when appending a new section
+        let no_eof_nl = "[other]\nk = 1";
+        let appended = patch_toml_section_keys(
+            no_eof_nl,
+            "client",
+            &[(
+                "coordinator_url",
+                TomlPatchValue::String("https://x".to_string()),
+            )],
+        )
+        .unwrap();
+        assert_eq!(appended, "[other]\nk = 1\n\n[client]\ncoordinator_url = \"https://x\"\n");
+
+        // No-op Remove when section does not exist returns input unchanged
+        let noop = patch_toml_section_keys(
+            no_eof_nl,
+            "client",
+            &[("tls_ca_cert", TomlPatchValue::Remove)],
+        )
+        .unwrap();
+        assert_eq!(noop, no_eof_nl);
+    }
+
+    #[test]
+    fn patch_toml_section_keys_rejects_inline_table_and_dotted_root_keys() {
+        let inline_doc = "client = { coordinator_url = \"http://localhost:9876\" }\n";
+        let err1 = patch_toml_section_keys(
+            inline_doc,
+            "client",
+            &[(
+                "coordinator_url",
+                TomlPatchValue::String("https://new".to_string()),
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            err1.to_string().contains("inline table or dotted key"),
+            "unexpected error: {err1:#}"
+        );
+
+        let dotted_doc = "client.coordinator_url = \"http://localhost:9876\"\n";
+        let err2 = patch_toml_section_keys(
+            dotted_doc,
+            "client",
+            &[(
+                "coordinator_url",
+                TomlPatchValue::String("https://new".to_string()),
+            )],
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("inline table or dotted key"),
+            "unexpected error: {err2:#}"
+        );
+
+        // Dotted key inside an unrelated [other] section is NOT rejected
+        let other_doc = "[other]\nclient.coordinator_url = \"x\"\n";
+        let ok = patch_toml_section_keys(
+            other_doc,
+            "client",
+            &[(
+                "coordinator_url",
+                TomlPatchValue::String("https://new".to_string()),
+            )],
+        )
+        .unwrap();
+        assert!(ok.contains("[client]\ncoordinator_url = \"https://new\"\n"));
+    }
+
+    #[test]
+    fn atomic_write_file_enforces_0600_parent_0700_and_bare_relative_filename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_dir = tmp.path().join("private");
+        let token_path = nested_dir.join("token");
+        atomic_write_file(&token_path, b"secret-token\n", Some(0o600)).unwrap();
+
+        #[cfg(unix)]
+        {
+            let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            let file_mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+        assert_eq!(std::fs::read(&token_path).unwrap(), b"secret-token\n");
+
+        // Overwrite atomically
+        atomic_write_file(&token_path, b"rotated-token\n", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read(&token_path).unwrap(), b"rotated-token\n");
+
+        // Bare relative filename (no parent directory component)
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let bare_name = format!(".many-rusts-atomic-bare-{}.tmp", std::process::id());
+        let bare_path = PathBuf::from(&bare_name);
+        let _cleanup = RemoveOnDrop(bare_path.clone());
+        atomic_write_file(&bare_path, b"bare-contents", Some(0o600)).unwrap();
+        assert_eq!(std::fs::read(&bare_path).unwrap(), b"bare-contents");
+        #[cfg(unix)]
+        {
+            let bare_mode = std::fs::metadata(&bare_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(bare_mode, 0o600);
+        }
+    }
+}

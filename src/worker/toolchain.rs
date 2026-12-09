@@ -125,8 +125,22 @@ fn probe_parallel_frontend_support(rustc_bin: &Path, rustc_release: &str) -> boo
 /// Probes a `rustc` binary with `-vV` and `--print sysroot` to resolve its direct
 /// `<sysroot>/bin/rustc` binary, setting `target_triples = vec![host_triple]`.
 pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredToolchain>> {
-    let vv_out = Command::new(rustc_bin)
-        .arg("-vV")
+    probe_rustc_binary_in_dir(rustc_bin, None)
+}
+
+/// Probes a `rustc` binary in an optional working directory (so `rustup` honors directory
+/// `rust-toolchain.toml` overrides) with `-vV` and `--print sysroot`, resolving its direct
+/// `<sysroot>/bin/rustc` binary and setting `target_triples = vec![host_triple]`.
+pub fn probe_rustc_binary_in_dir(
+    rustc_bin: &Path,
+    dir: Option<&Path>,
+) -> anyhow::Result<Option<DiscoveredToolchain>> {
+    let mut vv_cmd = Command::new(rustc_bin);
+    vv_cmd.arg("-vV");
+    if let Some(d) = dir {
+        vv_cmd.current_dir(d);
+    }
+    let vv_out = vv_cmd
         .output()
         .with_context(|| format!("failed to execute {} -vV", rustc_bin.display()))?;
     if !vv_out.status.success() {
@@ -139,8 +153,12 @@ pub fn probe_rustc_binary(rustc_bin: &Path) -> anyhow::Result<Option<DiscoveredT
         return Ok(None);
     };
 
-    let sysroot_out = Command::new(rustc_bin)
-        .args(["--print", "sysroot"])
+    let mut sysroot_cmd = Command::new(rustc_bin);
+    sysroot_cmd.args(["--print", "sysroot"]);
+    if let Some(d) = dir {
+        sysroot_cmd.current_dir(d);
+    }
+    let sysroot_out = sysroot_cmd
         .output()
         .with_context(|| {
             format!(
