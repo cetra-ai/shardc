@@ -642,6 +642,7 @@ fn sample_worker_register(worker_id: &str, tenant_pool: &str, cas_advertise_url:
         cas_advertise_url: cas_advertise_url.to_string(),
         supports_conditional_overlapped_upload: false,
         tenant_pool: tenant_pool.to_string(),
+        ..Default::default()
     }
 }
 

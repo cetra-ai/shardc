@@ -14243,6 +14243,7 @@ mod tests {
                 cas_advertise_url: "http://192.168.1.99:9900".to_string(),
                 supports_conditional_overlapped_upload: false,
                 tenant_pool: "default".to_string(),
+                ..Default::default()
             })),
         })
         .await

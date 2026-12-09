@@ -59,6 +59,8 @@ pub enum Command {
         multi_tenant: bool,
         #[arg(long)]
         auth_db: Option<PathBuf>,
+        #[arg(long)]
+        require_sandboxed_workers: Option<bool>,
     },
     Worker {
         #[arg(long)]
@@ -85,6 +87,10 @@ pub enum Command {
         auth_token_file: Option<PathBuf>,
         #[arg(long)]
         tenant_pool: Option<String>,
+        #[arg(long)]
+        sandbox_mode: Option<String>,
+        #[arg(long)]
+        bwrap_path: Option<PathBuf>,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -522,6 +528,8 @@ mod tests {
                     tls_ca_cert,
                     auth_token_file,
                     tenant_pool,
+                    sandbox_mode,
+                    bwrap_path,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -535,6 +543,8 @@ mod tests {
                     assert!(tls_ca_cert.is_none());
                     assert!(auth_token_file.is_none());
                     assert!(tenant_pool.is_none());
+                    assert!(sandbox_mode.is_none());
+                    assert!(bwrap_path.is_none());
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -708,6 +718,7 @@ mod tests {
                     auth_token_file,
                     multi_tenant,
                     auth_db,
+                    require_sandboxed_workers,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
@@ -716,6 +727,7 @@ mod tests {
                     assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/token")));
                     assert!(!multi_tenant);
                     assert!(auth_db.is_none());
+                    assert!(require_sandboxed_workers.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },
@@ -842,16 +854,55 @@ mod tests {
         }
 
         let worker_inv = parse_invocation(
-            &args(&["many-rusts", "worker", "--tenant-pool", "org-a"]),
+            &args(&[
+                "many-rusts",
+                "worker",
+                "--tenant-pool",
+                "org-a",
+                "--sandbox-mode",
+                "linux-ns",
+                "--bwrap-path",
+                "/usr/bin/bwrap",
+            ]),
             false,
         )
         .unwrap();
         match worker_inv {
             Invocation::Command(cli) => match cli.command {
-                Command::Worker { tenant_pool, .. } => {
+                Command::Worker {
+                    tenant_pool,
+                    sandbox_mode,
+                    bwrap_path,
+                    ..
+                } => {
                     assert_eq!(tenant_pool.as_deref(), Some("org-a"));
+                    assert_eq!(sandbox_mode.as_deref(), Some("linux-ns"));
+                    assert_eq!(bwrap_path, Some(PathBuf::from("/usr/bin/bwrap")));
                 }
                 other => panic!("expected Worker, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let coord_sandbox_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "coordinator",
+                "--require-sandboxed-workers",
+                "false",
+            ]),
+            false,
+        )
+        .unwrap();
+        match coord_sandbox_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    require_sandboxed_workers,
+                    ..
+                } => {
+                    assert_eq!(require_sandboxed_workers, Some(false));
+                }
+                other => panic!("expected Coordinator, got {other:?}"),
             },
             other => panic!("expected Command, got {other:?}"),
         }

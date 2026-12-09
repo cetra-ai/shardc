@@ -4687,6 +4687,7 @@ mod tests {
             cas_advertise_url: url.to_string(),
             supports_conditional_overlapped_upload: false,
             tenant_pool: pool.to_string(),
+            ..Default::default()
         };
 
         // Non-worker principal is rejected.
@@ -4875,6 +4876,7 @@ mod tests {
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
                 tenant_pool: pool.to_string(),
+                ..Default::default()
             }
         };
 

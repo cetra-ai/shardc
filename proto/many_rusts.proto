@@ -406,6 +406,8 @@ message WorkerRegister {
   bool supports_conditional_overlapped_upload = 12;
   // Optional worker pool affinity (empty treated as "default").
   string tenant_pool = 13;
+  // Worker execution sandbox mode: "" / "none" or "linux-ns".
+  string sandbox_mode = 14;
 }
 
 message WorkerHeartbeat {

@@ -21,6 +21,9 @@ pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
 pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
 pub const DEFAULT_TENANT_POOL: &str = "default";
+pub const SANDBOX_MODE_NONE: &str = "none";
+pub const SANDBOX_MODE_LINUX_NS: &str = "linux-ns";
+pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -139,6 +142,8 @@ pub struct CoordinatorConfig {
     pub multi_tenant: bool,
     pub auth_db_path: Option<PathBuf>,
     pub allow_direct_fetch_in_multi_tenant: bool,
+    /// `None` resolves to `true` when `multi_tenant = true`, `false` in legacy LAN mode.
+    pub require_sandboxed_workers: Option<bool>,
 }
 
 impl Default for CoordinatorConfig {
@@ -173,7 +178,14 @@ impl Default for CoordinatorConfig {
             multi_tenant: false,
             auth_db_path: None,
             allow_direct_fetch_in_multi_tenant: false,
+            require_sandboxed_workers: None,
         }
+    }
+}
+
+impl CoordinatorConfig {
+    pub fn resolved_require_sandboxed_workers(&self) -> bool {
+        self.require_sandboxed_workers.unwrap_or(self.multi_tenant)
     }
 }
 
@@ -204,6 +216,9 @@ pub struct WorkerConfig {
     pub auth_token_env: Option<crate::transport::AuthTokenSecret>,
     pub allow_insecure_http_token: bool,
     pub tenant_pool: String,
+    pub sandbox_mode: String,
+    pub bwrap_path: Option<PathBuf>,
+    pub max_job_fsize_bytes: u64,
 }
 
 impl Default for WorkerConfig {
@@ -225,6 +240,9 @@ impl Default for WorkerConfig {
             auth_token_env: None,
             allow_insecure_http_token: false,
             tenant_pool: String::new(),
+            sandbox_mode: SANDBOX_MODE_NONE.to_string(),
+            bwrap_path: None,
+            max_job_fsize_bytes: DEFAULT_MAX_JOB_FSIZE_BYTES,
         }
     }
 }
@@ -518,6 +536,25 @@ impl Config {
         if let Some(val) = env("MANY_RUSTS_WORKER_TENANT_POOL") {
             config.worker.tenant_pool = val.trim().to_string();
         }
+        if let Some(val) = env("MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS") {
+            config.coordinator.require_sandboxed_workers = Some(parse_env_bool(
+                "MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS",
+                &val,
+            )?);
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_SANDBOX_MODE") {
+            config.worker.sandbox_mode = val;
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_BWRAP_PATH")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            config.worker.bwrap_path = Some(val);
+        }
+        if let Some(val) = env("MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES") {
+            config.worker.max_job_fsize_bytes =
+                parse_env_int("MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
+        }
         if let Some(val) = env("MANY_RUSTS_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
@@ -567,6 +604,16 @@ impl Config {
             config.coordinator.auth_db_path = None;
         }
         config.worker.tenant_pool = config.worker.tenant_pool.trim().to_string();
+        config.worker.sandbox_mode =
+            normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
+        if config
+            .worker
+            .bwrap_path
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.bwrap_path = None;
+        }
 
         anyhow::ensure!(
             !(config.coordinator.multi_tenant && config.coordinator.auth_token_file.is_some()),
@@ -827,6 +874,17 @@ fn parse_env_bool(name: &str, val: &str) -> anyhow::Result<bool> {
 
 fn is_valid_parallel_frontend_threads(v: u32) -> bool {
     v == 0 || (2..=MAX_PARALLEL_FRONTEND_THREADS).contains(&v)
+}
+
+pub fn normalize_and_validate_sandbox_mode(mode: &str) -> anyhow::Result<String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | SANDBOX_MODE_NONE => Ok(SANDBOX_MODE_NONE.to_string()),
+        SANDBOX_MODE_LINUX_NS => Ok(SANDBOX_MODE_LINUX_NS.to_string()),
+        _ => anyhow::bail!(
+            "invalid worker.sandbox_mode {mode:?}: expected \"none\" or \"linux-ns\""
+        ),
+    }
 }
 
 pub fn normalize_tenant_pool(pool: &str) -> &str {
@@ -2536,6 +2594,76 @@ async_c_cache_puts = false
         assert!(
             bad_pool_err.to_string().contains("pool name"),
             "unexpected pool error: {bad_pool_err:#}"
+        );
+    }
+
+    #[test]
+    fn sandbox_config_defaults_and_validation() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.coordinator.require_sandboxed_workers, None);
+        assert!(!default_cfg.coordinator.resolved_require_sandboxed_workers());
+        assert_eq!(default_cfg.worker.sandbox_mode, SANDBOX_MODE_NONE);
+        assert!(default_cfg.worker.bwrap_path.is_none());
+        assert_eq!(
+            default_cfg.worker.max_job_fsize_bytes,
+            DEFAULT_MAX_JOB_FSIZE_BYTES
+        );
+
+        let mut mt_cfg = default_cfg.clone();
+        mt_cfg.coordinator.multi_tenant = true;
+        assert!(mt_cfg.coordinator.resolved_require_sandboxed_workers());
+        mt_cfg.coordinator.require_sandboxed_workers = Some(false);
+        assert!(!mt_cfg.coordinator.resolved_require_sandboxed_workers());
+        let mut lan_forced = default_cfg;
+        lan_forced.coordinator.require_sandboxed_workers = Some(true);
+        assert!(lan_forced.coordinator.resolved_require_sandboxed_workers());
+
+        assert_eq!(normalize_and_validate_sandbox_mode("").unwrap(), "none");
+        assert_eq!(normalize_and_validate_sandbox_mode("  ").unwrap(), "none");
+        assert_eq!(normalize_and_validate_sandbox_mode("NONE").unwrap(), "none");
+        assert_eq!(
+            normalize_and_validate_sandbox_mode("  LINUX-NS ").unwrap(),
+            "linux-ns"
+        );
+        assert!(normalize_and_validate_sandbox_mode("invalid").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\nsandbox_mode = \" LINUX-NS \"\nbwrap_path = \"\"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.worker.sandbox_mode, "linux-ns");
+        assert!(toml_cfg.worker.bwrap_path.is_none());
+
+        let mut vars = HashMap::new();
+        vars.insert("MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS", "true");
+        vars.insert("MANY_RUSTS_WORKER_SANDBOX_MODE", "");
+        vars.insert("MANY_RUSTS_WORKER_BWRAP_PATH", "/usr/local/bin/bwrap");
+        vars.insert("MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES", "1048576");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.require_sandboxed_workers, Some(true));
+        assert!(env_cfg.coordinator.resolved_require_sandboxed_workers());
+        assert_eq!(env_cfg.worker.sandbox_mode, "none");
+        assert_eq!(
+            env_cfg.worker.bwrap_path.as_deref(),
+            Some(Path::new("/usr/local/bin/bwrap"))
+        );
+        assert_eq!(env_cfg.worker.max_job_fsize_bytes, 1_048_576);
+
+        let bad_toml_path = dir.path().join("bad.toml");
+        std::fs::write(&bad_toml_path, "[worker]\nsandbox_mode = \"docker\"\n").unwrap();
+        assert!(Config::load_with_env(Some(&bad_toml_path), &|_| None).is_err());
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "MANY_RUSTS_WORKER_SANDBOX_MODE").then(|| "invalid".to_string())
+            })
+            .is_err()
         );
     }
 }

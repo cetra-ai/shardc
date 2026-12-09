@@ -527,7 +527,7 @@ fn is_linker_only_codegen_val(val: &str) -> bool {
     let key = val.split_once('=').map(|(k, _)| k).unwrap_or(val);
     matches!(
         key.replace('_', "-").as_str(),
-        "linker" | "link-arg" | "link-args"
+        "linker" | "linker-flavor" | "link-arg" | "link-args"
     )
 }
 
@@ -650,11 +650,61 @@ fn check_codegen_value(val: &str) -> bool {
         .unwrap_or((val, None));
     let norm_key = key.replace('_', "-");
     match norm_key.as_str() {
-        "help" | "incremental" | "save-temps" | "profile-use" | "profile-sample-use" => false,
+        "help"
+        | "incremental"
+        | "save-temps"
+        | "profile-use"
+        | "profile-sample-use"
+        | "ar"
+        | "profile-generate"
+        | "llvm-args"
+        | "passes"
+        | "dlltool"
+        | "remark-dir" => false,
+        "linker-plugin-lto" => opt_rhs.is_none_or(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "yes" | "no" | "true" | "false" | "y" | "n" | "on" | "off"
+            )
+        }),
         "target-cpu" if opt_rhs == Some("native") => false,
         "split-debuginfo" => matches!(opt_rhs, Some("off" | "packed" | "unpacked")),
         _ => true,
     }
+}
+
+fn strip_indices_and_remap(
+    args: &[String],
+    strip: &[usize],
+    input_rs_arg_idx: &mut usize,
+    direct_externs: &mut [DirectExtern],
+    last_emit_val_idx: Option<&mut Option<usize>>,
+) -> Vec<String> {
+    if strip.is_empty() {
+        return args.to_vec();
+    }
+    let mut is_stripped = vec![false; args.len()];
+    for &idx in strip {
+        is_stripped[idx] = true;
+    }
+    let mut filtered_args = Vec::with_capacity(args.len());
+    let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(args.len());
+    for (old_idx, arg) in args.iter().enumerate() {
+        if is_stripped[old_idx] {
+            old_to_new.push(None);
+        } else {
+            old_to_new.push(Some(filtered_args.len()));
+            filtered_args.push(arg.clone());
+        }
+    }
+    *input_rs_arg_idx = old_to_new[*input_rs_arg_idx].expect("input_rs_arg_idx not stripped");
+    for ext in direct_externs {
+        ext.arg_idx = old_to_new[ext.arg_idx].expect("extern arg_idx not stripped");
+    }
+    if let Some(emit_idx_slot) = last_emit_val_idx {
+        *emit_idx_slot = emit_idx_slot.and_then(|idx| old_to_new[idx]);
+    }
+    filtered_args
 }
 
 fn intern_search_dir(dirs: &mut Vec<SearchDir>, path: PathBuf) -> usize {
@@ -773,6 +823,7 @@ pub fn classify_rustc_args(
     let mut remote_link_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_disqualified = false;
     let mut linker_only_indices: Vec<usize> = Vec::new();
+    let mut linker_only_codegen_indices: Vec<usize> = Vec::new();
     let mut last_emit_val_idx: Option<usize> = None;
     let mut explicit_lto: Option<String> = None;
     let mut linker_plugin_lto = false;
@@ -995,6 +1046,8 @@ pub fn classify_rustc_args(
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
                 linker_only_indices.push(normalized_args.len() + 1);
+                linker_only_codegen_indices.push(normalized_args.len());
+                linker_only_codegen_indices.push(normalized_args.len() + 1);
             }
             normalized_args.push(arg.clone());
             normalized_args.push(val.clone());
@@ -1016,6 +1069,7 @@ pub fn classify_rustc_args(
             update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
+                linker_only_codegen_indices.push(normalized_args.len());
             }
             normalized_args.push(arg.clone());
             i += 1;
@@ -1036,6 +1090,7 @@ pub fn classify_rustc_args(
             update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
+                linker_only_codegen_indices.push(normalized_args.len());
             }
             normalized_args.push(arg.clone());
             i += 1;
@@ -1449,6 +1504,13 @@ pub fn classify_rustc_args(
         else {
             local_only!("missing bundling static library in target native search dirs");
         };
+        normalized_args = strip_indices_and_remap(
+            &normalized_args,
+            &linker_only_codegen_indices,
+            &mut input_rs_arg_idx,
+            &mut direct_externs,
+            None,
+        );
         if !saw_out_dir {
             normalized_args.splice(
                 0..0,
@@ -1495,6 +1557,13 @@ pub fn classify_rustc_args(
         else {
             local_only!("missing bundling static library in target native search dirs");
         };
+        normalized_args = strip_indices_and_remap(
+            &normalized_args,
+            &linker_only_codegen_indices,
+            &mut input_rs_arg_idx,
+            &mut direct_externs,
+            None,
+        );
         if !saw_out_dir {
             normalized_args.splice(
                 0..0,
@@ -1608,25 +1677,14 @@ pub fn classify_rustc_args(
         let inject_lto_off =
             matches!(shard_opt_level.as_str(), "1" | "2" | "3" | "s" | "z") && explicit_lto.is_none();
 
-        let mut is_stripped = vec![false; shard_args.len()];
-        for &idx in &linker_only_indices {
-            is_stripped[idx] = true;
-        }
-        let mut filtered_args = Vec::with_capacity(shard_args.len() + 3);
-        let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(shard_args.len());
-        for (old_idx, arg) in shard_args.into_iter().enumerate() {
-            if is_stripped[old_idx] {
-                old_to_new.push(None);
-            } else {
-                old_to_new.push(Some(filtered_args.len()));
-                filtered_args.push(arg);
-            }
-        }
-        shard_input_idx = old_to_new[shard_input_idx].expect("input_rs_arg_idx not stripped");
-        for ext in &mut shard_externs {
-            ext.arg_idx = old_to_new[ext.arg_idx].expect("extern arg_idx not stripped");
-        }
-        let remapped_last_emit_val_idx = last_emit_val_idx.and_then(|idx| old_to_new[idx]);
+        let mut remapped_last_emit_val_idx = last_emit_val_idx;
+        let mut filtered_args = strip_indices_and_remap(
+            &shard_args,
+            &linker_only_indices,
+            &mut shard_input_idx,
+            &mut shard_externs,
+            Some(&mut remapped_last_emit_val_idx),
+        );
 
         if emit_kinds.is_empty() {
             filtered_args.splice(0..0, ["--emit=dep-info,link".to_string()]);
@@ -3135,6 +3193,161 @@ mod tests {
                 classify_rustc_args(&pm_bad, cwd, Some(cwd), None, None, &[]),
                 Classification::LocalOnly { .. }
             ));
+        }
+    }
+
+    #[test]
+    fn remote_eligible_strips_linker_only_codegen_flags_and_preserves_native_libs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let target_dir = cwd.join("target");
+        let deps_dir = target_dir.join("debug/deps");
+        let native_dir = target_dir.join("debug/build/foo-123/out");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::write(native_dir.join("libfoo.a"), b"!<arch>\n").unwrap();
+
+        let dep_rmeta = deps_dir.join("libbar.rmeta");
+        let dep_rmeta_str = format!("bar={}", dep_rmeta.display());
+        let native_arg = format!("native={}", native_dir.display());
+        let out_dir_str = target_dir.join("debug/deps").to_string_lossy().into_owned();
+
+        // Check both --crate-type lib and --emit=metadata, with and without --out-dir.
+        for (mode_flag, is_meta) in [
+            (&["--crate-type", "lib"][..], false),
+            (&["--emit=metadata"][..], true),
+        ] {
+            for with_out_dir in [false, true] {
+                let mut args = vec![
+                    "--crate-name".to_string(),
+                    "my_crate".to_string(),
+                ];
+                args.extend(mode_flag.iter().map(|s| (*s).to_string()));
+                if with_out_dir {
+                    args.push("--out-dir".to_string());
+                    args.push(out_dir_str.clone());
+                }
+                args.extend(s(&[
+                    "-C",
+                    "linker=clang",
+                    "-C",
+                    "linker-flavor=ld.lld",
+                    "-C",
+                    "link-arg=-fuse-ld=mold",
+                    "--codegen=link-args=-Wl,-z,relro",
+                    "-Clinker_flavor=gcc",
+                    "-C",
+                    "opt-level=2",
+                    "-L",
+                    &native_arg,
+                    "-l",
+                    "static=foo",
+                    "--extern",
+                    &dep_rmeta_str,
+                    "src/lib.rs",
+                ]));
+
+                match classify_rustc_args(&args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+                    Classification::RemoteEligible(remote) => {
+                        assert_eq!(remote.is_metadata_only, is_meta);
+                        assert_eq!(remote.remote_link_kind, RemoteLinkKind::None);
+                        assert!(
+                            !remote.normalized_args.iter().any(|a| {
+                                a.contains("linker")
+                                    || a.contains("link-arg")
+                                    || a.contains("link-args")
+                                    || a == "clang"
+                                    || a == "ld.lld"
+                                    || a.contains("fuse-ld")
+                                    || a.contains("relro")
+                            }),
+                            "unexpected linker flag left in {:?}",
+                            remote.normalized_args
+                        );
+                        assert!(remote.normalized_args.iter().any(|a| a == "opt-level=2"));
+                        assert!(
+                            remote
+                                .normalized_args
+                                .iter()
+                                .any(|a| a == "native=/__many_rusts__/native/0")
+                        );
+                        assert!(remote.normalized_args.iter().any(|a| a == "static=foo"));
+                        assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/lib.rs");
+                        assert_eq!(remote.direct_externs.len(), 1);
+                        assert_eq!(
+                            remote.normalized_args[remote.direct_externs[0].arg_idx],
+                            dep_rmeta_str
+                        );
+                        assert!(
+                            remote
+                                .normalized_args
+                                .windows(2)
+                                .any(|w| w == ["--out-dir", "/__many_rusts__/emit"])
+                        );
+                        if !with_out_dir {
+                            assert_eq!(
+                                &remote.normalized_args[0..2],
+                                &["--out-dir", "/__many_rusts__/emit"]
+                            );
+                        }
+                    }
+                    other => panic!(
+                        "expected RemoteEligible for mode={mode_flag:?} with_out_dir={with_out_dir}, got {other:?}"
+                    ),
+                }
+            }
+        }
+
+        // Unsafe / local-only -C flags classify as LocalOnly.
+        for bad_cg in [
+            "ar=x",
+            "profile-generate=/tmp",
+            "llvm-args=-foo",
+            "passes=inline",
+            "dlltool=dlltool",
+            "remark-dir=/tmp/rem",
+            "linker-plugin-lto=/tmp/plugin.so",
+        ] {
+            let args = s(&[
+                "--crate-name",
+                "bad_cg",
+                "--crate-type",
+                "lib",
+                "-C",
+                bad_cg,
+                "src/lib.rs",
+            ]);
+            assert!(
+                matches!(
+                    classify_rustc_args(&args, cwd, Some(cwd), None, Some(&target_dir), &[]),
+                    Classification::LocalOnly { .. }
+                ),
+                "expected LocalOnly for -C {bad_cg}"
+            );
+        }
+
+        // Bare and boolean linker-plugin-lto remain accepted.
+        for ok_lpl in [
+            "linker-plugin-lto",
+            "linker-plugin-lto=yes",
+            "linker-plugin-lto=off",
+        ] {
+            let args = s(&[
+                "--crate-name",
+                "ok_lpl",
+                "--crate-type",
+                "lib",
+                "-C",
+                ok_lpl,
+                "src/lib.rs",
+            ]);
+            assert!(
+                matches!(
+                    classify_rustc_args(&args, cwd, Some(cwd), None, Some(&target_dir), &[]),
+                    Classification::RemoteEligible(_)
+                ),
+                "expected RemoteEligible for -C {ok_lpl}"
+            );
         }
     }
 }

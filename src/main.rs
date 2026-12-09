@@ -97,6 +97,7 @@ fn run() -> anyhow::Result<i32> {
                     auth_token_file,
                     multi_tenant,
                     auth_db,
+                    require_sandboxed_workers,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -123,6 +124,9 @@ fn run() -> anyhow::Result<i32> {
                             Some(db)
                         };
                     }
+                    if let Some(val) = require_sandboxed_workers {
+                        config.coordinator.require_sandboxed_workers = Some(val);
+                    }
                     anyhow::ensure!(
                         !(config.coordinator.multi_tenant
                             && config.coordinator.auth_token_file.is_some()),
@@ -144,6 +148,8 @@ fn run() -> anyhow::Result<i32> {
                     tls_ca_cert,
                     auth_token_file,
                     tenant_pool,
+                    sandbox_mode,
+                    bwrap_path,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -185,6 +191,17 @@ fn run() -> anyhow::Result<i32> {
                             many_rusts::config::validate_pool_name(&trimmed)?;
                         }
                         config.worker.tenant_pool = trimmed;
+                    }
+                    if let Some(mode) = sandbox_mode {
+                        config.worker.sandbox_mode =
+                            many_rusts::config::normalize_and_validate_sandbox_mode(&mode)?;
+                    }
+                    if let Some(path) = bwrap_path {
+                        config.worker.bwrap_path = if path.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(path)
+                        };
                     }
                     many_rusts::direct_fetch::validate_worker_direct_cas_config(
                         &config.worker.cas_listen,
