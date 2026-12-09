@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
@@ -105,14 +104,14 @@ pub fn is_elf_bytes(data: &[u8]) -> bool {
     data.starts_with(ELF_MAGIC)
 }
 
-/// Returns `true` when the file at `path` begins with the 4-byte ELF magic `\x7fELF`.
+/// Returns `true` when the opened `file` begins with the 4-byte ELF magic `\x7fELF`,
+/// using positional `read_at` from offset `0` so the file descriptor offset is not mutated.
 /// Files shorter than 4 bytes cleanly return `Ok(false)` without `UnexpectedEof`.
-pub fn is_elf_file(path: &Path) -> Result<bool, ElfError> {
-    let mut file = std::fs::File::open(path)?;
+pub fn is_elf_from_file(file: &std::fs::File) -> Result<bool, ElfError> {
     let mut buf = [0u8; 4];
     let mut read_total = 0usize;
     while read_total < 4 {
-        match file.read(&mut buf[read_total..]) {
+        match file.read_at(&mut buf[read_total..], read_total as u64) {
             Ok(0) => break,
             Ok(n) => read_total += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -120,6 +119,13 @@ pub fn is_elf_file(path: &Path) -> Result<bool, ElfError> {
         }
     }
     Ok(read_total == 4 && &buf == ELF_MAGIC)
+}
+
+/// Returns `true` when the file at `path` begins with the 4-byte ELF magic `\x7fELF`.
+/// Files shorter than 4 bytes cleanly return `Ok(false)` without `UnexpectedEof`.
+pub fn is_elf_file(path: &Path) -> Result<bool, ElfError> {
+    let file = std::fs::File::open(path)?;
+    is_elf_from_file(&file)
 }
 
 struct ElfHeaderInfo {
@@ -364,10 +370,9 @@ pub fn parse_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> {
     extract_dt_needed_names(&data[strtab_off..strtab_end], &dyn_info.needed_offsets)
 }
 
-/// Parses all `DT_NEEDED` library names directly from an ELF file on disk using bounded
-/// positional reads (`read_exact_at`), avoiding full-file buffering.
-pub fn parse_dt_needed_file(path: &Path) -> Result<Vec<String>, ElfError> {
-    let file = std::fs::File::open(path)?;
+/// Parses all `DT_NEEDED` library names directly from an already-opened `File` using bounded
+/// positional reads (`read_exact_at`), avoiding full-file buffering and without mutating fd offset.
+pub fn parse_dt_needed_from_file(file: &std::fs::File) -> Result<Vec<String>, ElfError> {
     let file_len = file.metadata()?.len();
 
     let hdr_len = usize::try_from(file_len.min(64)).unwrap_or(64);
@@ -454,6 +459,13 @@ pub fn parse_dt_needed_file(path: &Path) -> Result<Vec<String>, ElfError> {
     extract_dt_needed_names(&strtab_buf, &dyn_info.needed_offsets)
 }
 
+/// Parses all `DT_NEEDED` library names directly from an ELF file on disk using bounded
+/// positional reads (`read_exact_at`), avoiding full-file buffering.
+pub fn parse_dt_needed_file(path: &Path) -> Result<Vec<String>, ElfError> {
+    let file = std::fs::File::open(path)?;
+    parse_dt_needed_from_file(&file)
+}
+
 fn map_vaddr_to_offset(loads: &[PtLoad], vaddr: u64, file_len: u64) -> Result<u64, ElfError> {
     for load in loads {
         if let Some(delta) = vaddr.checked_sub(load.p_vaddr)
@@ -509,15 +521,25 @@ pub fn check_native_elf_dt_needed(data: &[u8]) -> Result<Vec<String>, ElfError> 
         .collect())
 }
 
-/// Parses `DT_NEEDED` from the ELF file at `path` and returns any entries NOT in
+/// Parses `DT_NEEDED` from an already-opened `File` and returns any entries NOT in
 /// `is_allowed_native_dt_needed`.
 /// An empty `Ok(vec![])` means the ELF passed the strict native runtime allowlist.
-pub fn check_native_elf_dt_needed_file(path: &Path) -> Result<Vec<String>, ElfError> {
-    let needed = parse_dt_needed_file(path)?;
+pub fn check_native_elf_dt_needed_from_file(
+    file: &std::fs::File,
+) -> Result<Vec<String>, ElfError> {
+    let needed = parse_dt_needed_from_file(file)?;
     Ok(needed
         .into_iter()
         .filter(|name| !is_allowed_native_dt_needed(name))
         .collect())
+}
+
+/// Parses `DT_NEEDED` from the ELF file at `path` and returns any entries NOT in
+/// `is_allowed_native_dt_needed`.
+/// An empty `Ok(vec![])` means the ELF passed the strict native runtime allowlist.
+pub fn check_native_elf_dt_needed_file(path: &Path) -> Result<Vec<String>, ElfError> {
+    let file = std::fs::File::open(path)?;
+    check_native_elf_dt_needed_from_file(&file)
 }
 
 #[cfg(test)]

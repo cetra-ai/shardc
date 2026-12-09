@@ -590,7 +590,7 @@ impl LegacyWorkerHandle {
                                             Arc::new(CoordCasUploader { cas: coord_cas_c });
                                         let (_cancel_tx, cancel_rx) = oneshot::channel();
                                         let start = Instant::now();
-                                        let outcome = LocalProcessExecutor
+                                        let outcome = LocalProcessExecutor::new()
                                             .execute(
                                                 ExecutionContext {
                                                     job_id: job_id.clone(),

@@ -31,6 +31,7 @@ pub struct MaterializedSandbox {
     pub src_dir: PathBuf,
     pub emit_dir: PathBuf,
     pub tmp_dir: PathBuf,
+    pub ctl_dir: PathBuf,
     _pins: Vec<PinGuard>,
     _tree_pins: Vec<TreePinGuard>,
 }
@@ -234,6 +235,7 @@ impl SandboxManager {
         let out_dir = job_dir.join("out");
         let emit_dir = job_dir.join("emit");
         let tmp_dir = job_dir.join("tmp");
+        let ctl_dir = job_dir.join("ctl");
 
         // Construct MaterializedSandbox immediately so any error triggers Drop cleanup of job_dir.
         let mut sandbox = MaterializedSandbox {
@@ -241,6 +243,7 @@ impl SandboxManager {
             src_dir: src_dir.clone(),
             emit_dir: emit_dir.clone(),
             tmp_dir: tmp_dir.clone(),
+            ctl_dir: ctl_dir.clone(),
             _pins: Vec::new(),
             _tree_pins: Vec::new(),
         };
@@ -249,6 +252,7 @@ impl SandboxManager {
         fs::create_dir(&out_dir)?;
         fs::create_dir(&emit_dir)?;
         fs::create_dir(&tmp_dir)?;
+        fs::create_dir(&ctl_dir)?;
 
         for entry in manifest {
             let rel_path = validate_canonical_rel_path(&entry.canonical_path)?;

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,15 +16,20 @@ use crate::proto::{
     ActionResult, CANONICAL_PREFIX, EnvVar, GlibcVersion, InlineBlob, LinkMode,
     MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, ShardCguArtifact,
 };
+use crate::worker::bwrap::{BwrapMountSpec, WorkerSandboxMode, build_bwrap_rustc_command};
 use crate::worker::codegen_plugin::{
     ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL, ENV_CGU_SHARD, ENV_CGU_SHARD_DIR,
-    SHARD_MANIFEST_FILENAME, parse_shard_manifest, read_plugin_sentinel,
+    SHARD_MANIFEST_FILENAME, parse_shard_manifest,
 };
+use crate::worker::safe_fs;
 use crate::worker::sandbox::MaterializedSandbox;
 
 const RSP_ARG_THRESHOLD_BYTES: usize = 128 * 1024;
 const MAX_MISSING_NATIVE_LIBS: usize = 64;
 const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
+const MAX_DEPFILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SENTINEL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum OutputUploadPayload {
@@ -237,21 +242,6 @@ pub fn should_pipeline_rmeta(normalized_args: &[String]) -> bool {
     has_json_artifacts && has_emit_metadata && has_emit_link
 }
 
-fn relative_slash_path(base: &Path, target: &Path) -> Option<String> {
-    let rel = target.strip_prefix(base).ok()?;
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(seg) => parts.push(seg.to_str()?),
-            _ => return None,
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
-}
-
 #[async_trait::async_trait]
 pub trait Executor: Send + Sync {
     async fn execute(
@@ -262,7 +252,28 @@ pub trait Executor: Send + Sync {
     ) -> ExecutionOutcome;
 }
 
-pub struct LocalProcessExecutor;
+#[derive(Debug, Clone)]
+pub struct LocalProcessExecutor {
+    sandbox_mode: WorkerSandboxMode,
+}
+
+impl LocalProcessExecutor {
+    pub fn new() -> Self {
+        Self {
+            sandbox_mode: WorkerSandboxMode::None,
+        }
+    }
+
+    pub fn with_sandbox_mode(sandbox_mode: WorkerSandboxMode) -> Self {
+        Self { sandbox_mode }
+    }
+}
+
+impl Default for LocalProcessExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
     if needle.is_empty() {
@@ -449,11 +460,21 @@ fn collect_shard_env_dep_lines(
     let mut d_files: Vec<PathBuf> = Vec::new();
     for entry in WalkDir::new(emit_dir).follow_links(false) {
         let entry = entry.map_err(|e| format!("failed walking emit_dir: {e}"))?;
-        if !entry.file_type().is_file() {
+        if entry.file_type().is_dir() {
             continue;
         }
+        if !entry.file_type().is_file() {
+            return Err(format!(
+                "non-regular entry rejected in emit_dir: {}",
+                entry.path().display()
+            ));
+        }
         if entry.path().to_string_lossy().ends_with(".d") {
-            d_files.push(entry.path().to_path_buf());
+            let rel = entry
+                .path()
+                .strip_prefix(emit_dir)
+                .map_err(|e| format!("failed computing shard dep rel_path: {e}"))?;
+            d_files.push(rel.to_path_buf());
         }
     }
     d_files.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
@@ -466,9 +487,9 @@ fn collect_shard_env_dep_lines(
     let escaped_sandbox = sandbox_root_str.replace(' ', "\\ ");
     let mut seen = HashSet::new();
     let mut lines = Vec::new();
-    for path in d_files {
-        let data = std::fs::read(&path)
-            .map_err(|e| format!("failed reading shard dep-info {}: {e}", path.display()))?;
+    for rel_path in d_files {
+        let data = safe_fs::read_confined_bytes(emit_dir, &rel_path, MAX_DEPFILE_BYTES)
+            .map_err(|e| format!("failed reading shard dep-info {}: {e}", rel_path.display()))?;
         for raw_line in data.split(|&b| b == b'\n') {
             let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             if !line.starts_with(b"# env-dep:") {
@@ -485,7 +506,7 @@ fn collect_shard_env_dep_lines(
                 CANONICAL_PREFIX.as_bytes(),
             );
             let line_str = String::from_utf8(normalized).map_err(|e| {
-                format!("non-UTF-8 # env-dep: line in {}: {e}", path.display())
+                format!("non-UTF-8 # env-dep: line in {}: {e}", rel_path.display())
             })?;
             if seen.insert(line_str.clone()) {
                 lines.push(line_str);
@@ -504,20 +525,34 @@ async fn collect_shard_blob(
     to_upload: &mut Vec<OutputUploadEntry>,
 ) -> Result<OutputFile, String> {
     let full_path = shard_dir.join(filename);
-    let meta = tokio::fs::metadata(&full_path)
-        .await
-        .map_err(|e| format!("failed stating shard artifact {}: {e}", full_path.display()))?;
-    let size_bytes = meta.len();
-    let (digest, actual_size) = if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64
-        && (*inline_total_bytes as u64).saturating_add(size_bytes)
-            <= MAX_INLINE_OUTPUT_TOTAL_BYTES as u64
-    {
-        let data = tokio::fs::read(&full_path)
-            .await
-            .map_err(|e| format!("failed reading shard artifact {}: {e}", full_path.display()))?;
-        let digest = blake3::hash(&data).to_hex().to_string();
-        let actual_size = data.len() as u64;
-        if seen_digests.insert(digest.clone()) {
+    let shard_dir_c = shard_dir.to_path_buf();
+    let filename_c = filename.to_string();
+    let inline_budget = MAX_INLINE_OUTPUT_TOTAL_BYTES.saturating_sub(*inline_total_bytes);
+
+    let (maybe_inline_data, digest, actual_size) = tokio::task::spawn_blocking(move || {
+        let mut file = safe_fs::open_confined_regular_file(&shard_dir_c, Path::new(&filename_c))
+            .map_err(|e| format!("failed opening shard artifact {filename_c}: {e}"))?;
+        let size_bytes = file
+            .metadata()
+            .map_err(|e| format!("failed stating shard artifact {filename_c}: {e}"))?
+            .len();
+        if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 && size_bytes <= inline_budget as u64 {
+            let data = safe_fs::read_opened_file_bounded(&mut file, MAX_INLINE_OUTPUT_FILE_BYTES)
+                .map_err(|e| format!("failed reading shard artifact {filename_c}: {e}"))?;
+            let digest = blake3::hash(&data).to_hex().to_string();
+            let actual_size = data.len() as u64;
+            Ok::<(Option<Vec<u8>>, String, u64), String>((Some(data), digest, actual_size))
+        } else {
+            let (digest, actual_size) = safe_fs::hash_opened_file_streaming(&mut file)
+                .map_err(|e| format!("failed hashing shard artifact {filename_c}: {e}"))?;
+            Ok((None, digest, actual_size))
+        }
+    })
+    .await
+    .map_err(|e| format!("shard artifact task failed {filename}: {e}"))??;
+
+    if seen_digests.insert(digest.clone()) {
+        if let Some(data) = maybe_inline_data {
             if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
                 && inline_total_bytes.saturating_add(data.len()) <= MAX_INLINE_OUTPUT_TOTAL_BYTES
             {
@@ -530,26 +565,7 @@ async fn collect_shard_blob(
                     payload: OutputUploadPayload::Bytes(data),
                 });
             }
-        }
-        (digest, actual_size)
-    } else {
-        let hash_path = full_path.clone();
-        let (digest, actual_size) =
-            tokio::task::spawn_blocking(move || crate::cas::hash_file_streaming(&hash_path))
-                .await
-                .map_err(|e| {
-                    format!(
-                        "shard artifact hash task failed {}: {e}",
-                        full_path.display()
-                    )
-                })?
-                .map_err(|e| {
-                    format!(
-                        "failed hashing shard artifact {}: {e}",
-                        full_path.display()
-                    )
-                })?;
-        if seen_digests.insert(digest.clone()) {
+        } else {
             to_upload.push(OutputUploadEntry {
                 digest: digest.clone(),
                 is_executable: false,
@@ -559,8 +575,8 @@ async fn collect_shard_blob(
                 },
             });
         }
-        (digest, actual_size)
-    };
+    }
+
     Ok(OutputFile {
         rel_path: filename.to_string(),
         digest,
@@ -1257,6 +1273,68 @@ fn reconcile_and_repack_bitcode_rlibs(
     Ok(())
 }
 
+enum CollectedEmitFile {
+    Small {
+        is_executable: bool,
+        data: Vec<u8>,
+    },
+    Large {
+        is_executable: bool,
+        digest: String,
+        size_bytes: u64,
+    },
+}
+
+fn inspect_opened_elf(
+    file: &std::fs::File,
+    rel_path: &str,
+    full_path: &Path,
+    enforce_os_dt_needed: bool,
+) -> Result<(), ExecutionOutcome> {
+    match crate::elf::is_elf_from_file(file) {
+        Err(crate::elf::ElfError::Io(e)) => Err(ExecutionOutcome::ExecutionError(format!(
+            "failed reading output {}: {e}",
+            full_path.display()
+        ))),
+        Err(err) => Err(ExecutionOutcome::LinkFallback {
+            reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
+            missing_native_libs: Vec::new(),
+        }),
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            let res = if enforce_os_dt_needed {
+                crate::elf::check_native_elf_dt_needed_from_file(file).map(|disallowed| {
+                    if disallowed.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(ExecutionOutcome::LinkFallback {
+                            reason: format!(
+                                "disallowed DT_NEEDED in {rel_path}: {}",
+                                disallowed.join(", ")
+                            ),
+                            missing_native_libs: Vec::new(),
+                        })
+                    }
+                })
+            } else {
+                crate::elf::parse_dt_needed_from_file(file).map(|_| Ok(()))
+            };
+            match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(outcome)) => Err(outcome),
+                Err(crate::elf::ElfError::Io(e)) => Err(ExecutionOutcome::ExecutionError(format!(
+                    "failed reading output {}: {e}",
+                    full_path.display()
+                ))),
+                Err(err) => Err(ExecutionOutcome::LinkFallback {
+                    reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
+                    missing_native_libs: Vec::new(),
+                }),
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Executor for LocalProcessExecutor {
     async fn execute(
@@ -1275,15 +1353,37 @@ impl Executor for LocalProcessExecutor {
             return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
         }
 
+        let (bwrap_cfg, is_linux_ns) = match &self.sandbox_mode {
+            WorkerSandboxMode::None => (None, false),
+            WorkerSandboxMode::LinuxNs {
+                bwrap_bin,
+                max_job_fsize_bytes,
+            } => (Some((bwrap_bin.as_path(), *max_job_fsize_bytes)), true),
+        };
+
         let is_bitcode_shard = ctx.bitcode_shard.is_some();
         if is_bitcode_shard && ctx.shard_execution.is_some() {
             return ExecutionOutcome::ExecutionError(
                 "bitcode_shard and shard_execution cannot both be set".to_string(),
             );
         }
+        if is_linux_ns && (is_bitcode_shard || ctx.shard_execution.is_some()) {
+            return ExecutionOutcome::ExecutionError(
+                "sharding is disabled in linux-ns sandbox mode".to_string(),
+            );
+        }
         let bc_cfg_opt = ctx.bitcode_shard.take();
 
-        let (sysroot_lld_env, sysroot_client_glibc, fallback_sentinel_path) =
+        struct SysrootLldEnv {
+            driver_arg: String,
+            lld_bin: PathBuf,
+            env_sysroot_dir: String,
+            rustc_sysroot: PathBuf,
+            env_fallback_file: String,
+            host_driver_exe: Option<PathBuf>,
+        }
+
+        let (sysroot_lld_env, sysroot_client_glibc, has_lld_fallback_sentinel) =
             if ctx.link_mode == LinkMode::ClientVirtualSysroot {
                 let Some(ref lld_cfg) = ctx.sysroot_lld else {
                     return ExecutionOutcome::LinkFallback {
@@ -1315,27 +1415,55 @@ impl Executor for LocalProcessExecutor {
                     major: sysroot_meta.client_glibc.0,
                     minor: sysroot_meta.client_glibc.1,
                 };
-                let fallback_path = ctx.sandbox.job_dir.join("lld_fallback.txt");
-                (
-                    Some((
-                        lld_cfg.driver_bin.clone(),
-                        lld_cfg.lld_bin.clone(),
-                        sysroot_dir,
-                        rustc_sysroot.to_path_buf(),
-                        fallback_path.clone(),
-                    )),
-                    Some(client_glibc),
-                    Some(fallback_path),
-                )
+                let env_cfg = if is_linux_ns {
+                    let canon_driver = match std::fs::canonicalize(&lld_cfg.driver_bin) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return ExecutionOutcome::LinkFallback {
+                                reason: format!(
+                                    "failed to canonicalize lld driver {}: {e}",
+                                    lld_cfg.driver_bin.display()
+                                ),
+                                missing_native_libs: Vec::new(),
+                            };
+                        }
+                    };
+                    SysrootLldEnv {
+                        driver_arg: format!("{CANONICAL_PREFIX}/bin/many-rusts-lld-driver"),
+                        lld_bin: lld_cfg.lld_bin.clone(),
+                        env_sysroot_dir: format!("{CANONICAL_PREFIX}/sysroot"),
+                        rustc_sysroot: rustc_sysroot.to_path_buf(),
+                        env_fallback_file: format!("{CANONICAL_PREFIX}/ctl/lld_fallback.txt"),
+                        host_driver_exe: Some(canon_driver),
+                    }
+                } else {
+                    SysrootLldEnv {
+                        driver_arg: lld_cfg.driver_bin.to_string_lossy().into_owned(),
+                        lld_bin: lld_cfg.lld_bin.clone(),
+                        env_sysroot_dir: sysroot_dir.to_string_lossy().into_owned(),
+                        rustc_sysroot: rustc_sysroot.to_path_buf(),
+                        env_fallback_file: ctx
+                            .sandbox
+                            .ctl_dir
+                            .join("lld_fallback.txt")
+                            .to_string_lossy()
+                            .into_owned(),
+                        host_driver_exe: None,
+                    }
+                };
+                (Some(env_cfg), Some(client_glibc), true)
             } else {
-                (None, None, None)
+                (None, None, false)
             };
 
-        let expanded_args: Vec<String> = ctx
-            .normalized_args
-            .iter()
-            .map(|arg| arg.replace(CANONICAL_PREFIX, sandbox_root_str))
-            .collect();
+        let expanded_args: Vec<String> = if is_linux_ns {
+            ctx.normalized_args.clone()
+        } else {
+            ctx.normalized_args
+                .iter()
+                .map(|arg| arg.replace(CANONICAL_PREFIX, sandbox_root_str))
+                .collect()
+        };
         let (expanded_args, original_requested_llvm_bc) = match bc_cfg_opt.as_ref() {
             Some(bc_cfg) => {
                 rewrite_args_for_bitcode_shard0(&expanded_args, bc_cfg.explicit_codegen_units)
@@ -1351,8 +1479,10 @@ impl Executor for LocalProcessExecutor {
             usize::from(ctx.parallel_frontend_threads >= 2 && ctx.shard_execution.is_none()) * 2;
         let mut final_args =
             Vec::with_capacity(expanded_args.len() + 8 + override_args + parallel_frontend_args);
-        final_args.push("--remap-path-prefix".to_string());
-        final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
+        if !is_linux_ns {
+            final_args.push("--remap-path-prefix".to_string());
+            final_args.push(format!("{sandbox_root_str}={CANONICAL_PREFIX}"));
+        }
         if let Some(ref shard_cfg) = ctx.shard_execution {
             for (from_canonical, to) in &shard_cfg.remap_overrides {
                 let expanded_from = from_canonical.replace(CANONICAL_PREFIX, sandbox_root_str);
@@ -1371,7 +1501,7 @@ impl Executor for LocalProcessExecutor {
             final_args.push(format!("threads={}", ctx.parallel_frontend_threads));
         }
         final_args.extend(expanded_args);
-        if let Some((ref driver_bin, _, _, _, _)) = sysroot_lld_env {
+        if let Some(ref lld_env) = sysroot_lld_env {
             let pos = final_args
                 .iter()
                 .position(|a| a == "--")
@@ -1380,7 +1510,7 @@ impl Executor for LocalProcessExecutor {
                 pos..pos,
                 [
                     "-C".to_string(),
-                    format!("linker={}", driver_bin.display()),
+                    format!("linker={}", lld_env.driver_arg),
                 ],
             );
         }
@@ -1391,7 +1521,7 @@ impl Executor for LocalProcessExecutor {
                 .iter()
                 .all(|arg| !arg.contains('\n') && !arg.contains('\r'))
         {
-            let rsp_path = ctx.sandbox.job_dir.join("args.rsp");
+            let rsp_path = ctx.sandbox.ctl_dir.join("args.rsp");
             let rsp_body = final_args.join("\n");
             if let Err(e) = tokio::fs::write(&rsp_path, rsp_body).await {
                 return ExecutionOutcome::ExecutionError(format!(
@@ -1399,58 +1529,15 @@ impl Executor for LocalProcessExecutor {
                     rsp_path.display()
                 ));
             }
-            vec![format!("@{}", rsp_path.display())]
+            if is_linux_ns {
+                vec![format!("@{CANONICAL_PREFIX}/ctl/args.rsp")]
+            } else {
+                vec![format!("@{}", rsp_path.display())]
+            }
         } else {
             final_args
         };
 
-        let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
-        cmd.args(&spawn_args)
-            .env_clear()
-            .current_dir(&ctx.sandbox.src_dir);
-        for env in &ctx.normalized_env {
-            cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
-        }
-        cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
-            .env("PATH", "/usr/bin:/bin")
-            .env_remove("MAKEFLAGS")
-            .env_remove("MFLAGS")
-            .env_remove("CARGO_MAKEFLAGS");
-        if let Some(fifo) = &ctx.jobserver_fifo {
-            let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
-            makeflags.push(fifo);
-            cmd.env("CARGO_MAKEFLAGS", makeflags);
-        }
-        if let Some(ref shard_cfg) = ctx.shard_execution {
-            let (mode, shard_dir, ipc_socket_path) = match &shard_cfg.role {
-                ShardExecutionRole::Shard { shard_dir } => ("shard", shard_dir.as_path(), None),
-                ShardExecutionRole::Assemble {
-                    shard_dir,
-                    ipc_socket_path,
-                } => ("assemble", shard_dir.as_path(), Some(ipc_socket_path.as_path())),
-            };
-            cmd.env(ENV_CGU_MODE, mode)
-                .env(
-                    ENV_CGU_SHARD,
-                    format!("{}/{}", shard_cfg.shard_index, shard_cfg.shard_total),
-                )
-                .env(ENV_CGU_SHARD_DIR, shard_dir)
-                .env(ENV_CGU_SENTINEL, &shard_cfg.sentinel_path);
-            if let Some(socket_path) = ipc_socket_path {
-                cmd.env(ENV_CGU_IPC_SOCKET, socket_path);
-            }
-        }
-        if let Some((_, ref lld_bin, ref sysroot_dir, ref rustc_sysroot, ref fallback_path)) =
-            sysroot_lld_env
-        {
-            cmd.env(crate::worker::lld_driver::ENV_LLD_BIN, lld_bin)
-                .env(crate::worker::lld_driver::ENV_SYSROOT_DIR, sysroot_dir)
-                .env(crate::worker::lld_driver::ENV_RUSTC_SYSROOT, rustc_sysroot)
-                .env(
-                    crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE,
-                    fallback_path,
-                );
-        }
         let (bc_lld_sock_path, bc_lld_err_path, _bc_lld_sock_guard, mut bc_lld_listener) =
             if is_bitcode_shard && ctx.link_mode == LinkMode::ClientVirtualSysroot {
                 let sock_path = std::env::temp_dir().join(format!(
@@ -1467,22 +1554,145 @@ impl Executor for LocalProcessExecutor {
                         ));
                     }
                 };
-                let err_path = ctx.sandbox.job_dir.join("bc_lld_err.txt");
+                let err_path = ctx.sandbox.ctl_dir.join("bc_lld_err.txt");
                 let guard = UnlinkOnDrop(sock_path.clone());
                 (Some(sock_path), Some(err_path), Some(guard), Some(listener))
             } else {
                 (None, None, None, None)
             };
-        if let (Some(sock_path), Some(err_path)) = (&bc_lld_sock_path, &bc_lld_err_path) {
-            cmd.env(
-                crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET,
-                sock_path,
-            )
-            .env(
-                crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE,
-                err_path,
-            );
-        }
+
+        let mut cmd = if let Some((bwrap_bin, max_job_fsize_bytes)) = bwrap_cfg {
+            let derived_sysroot = sysroot_lld_env
+                .as_ref()
+                .map(|e| e.rustc_sysroot.clone())
+                .or_else(|| {
+                    let bin_dir = ctx.rustc_bin.parent()?;
+                    if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                        bin_dir
+                            .parent()
+                            .filter(|p| *p != Path::new("/"))
+                            .map(Path::to_path_buf)
+                    } else {
+                        Some(bin_dir.to_path_buf())
+                    }
+                })
+                .unwrap_or_else(|| {
+                    ctx.rustc_bin
+                        .parent()
+                        .unwrap_or(Path::new("/usr"))
+                        .to_path_buf()
+                });
+            let mut env_vars: Vec<(String, String)> = ctx
+                .normalized_env
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone()))
+                .collect();
+            if let Some(ref lld_env) = sysroot_lld_env {
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_LLD_BIN.to_string(),
+                    lld_env.lld_bin.to_string_lossy().into_owned(),
+                ));
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_SYSROOT_DIR.to_string(),
+                    lld_env.env_sysroot_dir.clone(),
+                ));
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_RUSTC_SYSROOT.to_string(),
+                    lld_env.rustc_sysroot.to_string_lossy().into_owned(),
+                ));
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE.to_string(),
+                    lld_env.env_fallback_file.clone(),
+                ));
+            }
+            let in_sandbox_cwd = format!("{CANONICAL_PREFIX}/src");
+            let spec = BwrapMountSpec {
+                bwrap_bin,
+                job_dir: &ctx.sandbox.job_dir,
+                ctl_dir: &ctx.sandbox.ctl_dir,
+                rustc_bin: &ctx.rustc_bin,
+                rustc_sysroot: &derived_sysroot,
+                lld_driver_host_exe: sysroot_lld_env
+                    .as_ref()
+                    .and_then(|e| e.host_driver_exe.as_deref()),
+                lld_bin_host: sysroot_lld_env.as_ref().map(|e| e.lld_bin.as_path()),
+                env_vars: &env_vars,
+                in_sandbox_cwd: &in_sandbox_cwd,
+                in_sandbox_args: &spawn_args,
+                max_job_fsize_bytes,
+            };
+            match build_bwrap_rustc_command(&spec) {
+                Ok(c) => c,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed constructing bwrap command: {e}"
+                    ));
+                }
+            }
+        } else {
+            let mut cmd = tokio::process::Command::new(&ctx.rustc_bin);
+            cmd.args(&spawn_args)
+                .env_clear()
+                .current_dir(&ctx.sandbox.src_dir);
+            for env in &ctx.normalized_env {
+                cmd.env(&env.key, env.value.replace(CANONICAL_PREFIX, sandbox_root_str));
+            }
+            cmd.env("TMPDIR", &ctx.sandbox.tmp_dir)
+                .env("PATH", "/usr/bin:/bin")
+                .env_remove("MAKEFLAGS")
+                .env_remove("MFLAGS")
+                .env_remove("CARGO_MAKEFLAGS");
+            if let Some(fifo) = &ctx.jobserver_fifo {
+                let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
+                makeflags.push(fifo);
+                cmd.env("CARGO_MAKEFLAGS", makeflags);
+            }
+            if let Some(ref shard_cfg) = ctx.shard_execution {
+                let (mode, shard_dir, ipc_socket_path) = match &shard_cfg.role {
+                    ShardExecutionRole::Shard { shard_dir } => ("shard", shard_dir.as_path(), None),
+                    ShardExecutionRole::Assemble {
+                        shard_dir,
+                        ipc_socket_path,
+                    } => ("assemble", shard_dir.as_path(), Some(ipc_socket_path.as_path())),
+                };
+                cmd.env(ENV_CGU_MODE, mode)
+                    .env(
+                        ENV_CGU_SHARD,
+                        format!("{}/{}", shard_cfg.shard_index, shard_cfg.shard_total),
+                    )
+                    .env(ENV_CGU_SHARD_DIR, shard_dir)
+                    .env(ENV_CGU_SENTINEL, &shard_cfg.sentinel_path);
+                if let Some(socket_path) = ipc_socket_path {
+                    cmd.env(ENV_CGU_IPC_SOCKET, socket_path);
+                }
+            }
+            if let Some(ref lld_env) = sysroot_lld_env {
+                cmd.env(crate::worker::lld_driver::ENV_LLD_BIN, &lld_env.lld_bin)
+                    .env(
+                        crate::worker::lld_driver::ENV_SYSROOT_DIR,
+                        &lld_env.env_sysroot_dir,
+                    )
+                    .env(
+                        crate::worker::lld_driver::ENV_RUSTC_SYSROOT,
+                        &lld_env.rustc_sysroot,
+                    )
+                    .env(
+                        crate::worker::lld_driver::ENV_LLD_FALLBACK_FILE,
+                        &lld_env.env_fallback_file,
+                    );
+            }
+            if let (Some(sock_path), Some(err_path)) = (&bc_lld_sock_path, &bc_lld_err_path) {
+                cmd.env(
+                    crate::worker::lld_driver::ENV_LLD_BITCODE_IPC_SOCKET,
+                    sock_path,
+                )
+                .env(
+                    crate::worker::lld_driver::ENV_LLD_BITCODE_ERROR_FILE,
+                    err_path,
+                );
+            }
+            cmd
+        };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1593,114 +1803,69 @@ impl Executor for LocalProcessExecutor {
                     if !artifact_str.ends_with(".rmeta") {
                         continue;
                     }
-                    let artifact_path = Path::new(artifact_str);
-                    let Some(rel_path) = relative_slash_path(&emit_dir, artifact_path) else {
+                    let Some(rel_buf) = safe_fs::resolve_rel_under_root(
+                        &emit_dir,
+                        "/__many_rusts__/emit",
+                        Path::new(artifact_str),
+                    ) else {
                         continue;
                     };
-                    let artifact_path_buf = artifact_path.to_path_buf();
-                    let meta = match tokio::fs::metadata(&artifact_path_buf).await {
-                        Ok(m) => m,
+                    let Some(rel_path) = rel_buf.to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let emit_dir_c = emit_dir.clone();
+                    let rel_buf_c = rel_buf.clone();
+                    let read_res = tokio::task::spawn_blocking(move || {
+                        let mut file =
+                            safe_fs::open_confined_regular_file(&emit_dir_c, &rel_buf_c)?;
+                        safe_fs::read_opened_file_bounded(&mut file, MAX_PIPELINED_RMETA_BYTES)
+                    })
+                    .await;
+                    let data = match read_res {
+                        Ok(Ok(d)) => d,
+                        Ok(Err(e)) => {
+                            tracing::debug!(
+                                rel_path = %rel_path,
+                                error = %e,
+                                "skipping pipelined .rmeta artifact"
+                            );
+                            continue;
+                        }
                         Err(e) => {
                             tracing::debug!(
-                                path = %artifact_path_buf.display(),
+                                rel_path = %rel_path,
                                 error = %e,
-                                "failed stating pipelined .rmeta artifact"
+                                "pipelined .rmeta read task failed"
                             );
                             continue;
                         }
                     };
-                    let (digest, size_bytes, inline_blob) =
-                        if meta.len() <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
-                            let data = match tokio::fs::read(&artifact_path_buf).await {
-                                Ok(d) => d,
-                                Err(e) => {
-                                    tracing::debug!(
-                                        path = %artifact_path_buf.display(),
-                                        error = %e,
-                                        "failed reading pipelined .rmeta artifact"
-                                    );
-                                    continue;
-                                }
-                            };
-                            let digest = blake3::hash(&data).to_hex().to_string();
-                            let size_bytes = data.len() as u64;
-                            if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
-                                (
-                                    digest.clone(),
-                                    size_bytes,
-                                    Some(encode_inline_blob(digest, data)),
-                                )
-                            } else {
-                                if let Err(e) = uploader_c
-                                    .upload_blob_entries(vec![OutputUploadEntry {
-                                        digest: digest.clone(),
-                                        is_executable: false,
-                                        payload: OutputUploadPayload::Bytes(data),
-                                    }])
-                                    .await
-                                {
-                                    tracing::debug!(
-                                        %digest,
-                                        error = %e,
-                                        "failed uploading pipelined .rmeta artifact"
-                                    );
-                                    continue;
-                                }
-                                uploaded_digests_c
-                                    .lock()
-                                    .expect("pipelined_uploaded_digests mutex poisoned")
-                                    .insert(digest.clone());
-                                (digest, size_bytes, None)
-                            }
-                        } else {
-                            let hash_path = artifact_path_buf.clone();
-                            let (digest, actual_size) = match tokio::task::spawn_blocking(move || {
-                                crate::cas::hash_file_streaming(&hash_path)
-                            })
+                    let digest = blake3::hash(&data).to_hex().to_string();
+                    let size_bytes = data.len() as u64;
+                    let inline_blob = if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES {
+                        Some(encode_inline_blob(digest.clone(), data))
+                    } else {
+                        if let Err(e) = uploader_c
+                            .upload_blob_entries(vec![OutputUploadEntry {
+                                digest: digest.clone(),
+                                is_executable: false,
+                                payload: OutputUploadPayload::Bytes(data),
+                            }])
                             .await
-                            {
-                                Ok(Ok(pair)) => pair,
-                                Ok(Err(e)) => {
-                                    tracing::debug!(
-                                        path = %artifact_path_buf.display(),
-                                        error = %e,
-                                        "failed hashing pipelined .rmeta artifact"
-                                    );
-                                    continue;
-                                }
-                                Err(e) => {
-                                    tracing::debug!(
-                                        path = %artifact_path_buf.display(),
-                                        error = %e,
-                                        "pipelined .rmeta hash task failed"
-                                    );
-                                    continue;
-                                }
-                            };
-                            if let Err(e) = uploader_c
-                                .upload_blob_entries(vec![OutputUploadEntry {
-                                    digest: digest.clone(),
-                                    is_executable: false,
-                                    payload: OutputUploadPayload::File {
-                                        path: artifact_path_buf,
-                                        size_bytes: actual_size,
-                                    },
-                                }])
-                                .await
-                            {
-                                tracing::debug!(
-                                    %digest,
-                                    error = %e,
-                                    "failed uploading pipelined .rmeta artifact"
-                                );
-                                continue;
-                            }
-                            uploaded_digests_c
-                                .lock()
-                                .expect("pipelined_uploaded_digests mutex poisoned")
-                                .insert(digest.clone());
-                            (digest, actual_size, None)
-                        };
+                        {
+                            tracing::debug!(
+                                %digest,
+                                error = %e,
+                                "failed uploading pipelined .rmeta artifact"
+                            );
+                            continue;
+                        }
+                        uploaded_digests_c
+                            .lock()
+                            .expect("pipelined_uploaded_digests mutex poisoned")
+                            .insert(digest.clone());
+                        None
+                    };
                     let json_artifact_line = normalize_worker_stderr(&line_buf, &sandbox_root);
                     if let Err(e) = pipelined_tx
                         .send(PipelinedMetadataEmit {
@@ -2253,23 +2418,53 @@ impl Executor for LocalProcessExecutor {
             );
         };
 
-        if bc_lld_err_path.as_ref().is_some_and(|p| p.exists()) || bc_lld_swap_err.is_some() {
+        let bc_lld_file_msg = if bc_lld_err_path.is_some() {
+            let ctl_dir = ctx.sandbox.ctl_dir.clone();
+            match tokio::task::spawn_blocking(move || {
+                safe_fs::read_confined_string_capped(
+                    &ctl_dir,
+                    Path::new("bc_lld_err.txt"),
+                    MAX_SENTINEL_BYTES,
+                )
+            })
+            .await
+            {
+                Ok(Ok(s)) => Some(s),
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(Err(e)) => {
+                    if let Some(mut drv) = bc_driver.take() {
+                        drv.watcher_stop.store(true, Ordering::Release);
+                        drv.bg_tasks.abort_all();
+                        while drv.bg_tasks.join_next().await.is_some() {}
+                    }
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "rejected unsafe bitcode lld error sentinel: {e}"
+                    ));
+                }
+                Err(e) => {
+                    if let Some(mut drv) = bc_driver.take() {
+                        drv.watcher_stop.store(true, Ordering::Release);
+                        drv.bg_tasks.abort_all();
+                        while drv.bg_tasks.join_next().await.is_some() {}
+                    }
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "bitcode lld error sentinel read task failed: {e}"
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        if bc_lld_file_msg.is_some() || bc_lld_swap_err.is_some() {
             if let Some(mut drv) = bc_driver.take() {
                 drv.watcher_stop.store(true, Ordering::Release);
                 drv.bg_tasks.abort_all();
                 while drv.bg_tasks.join_next().await.is_some() {}
             }
-            let file_msg = if let Some(ref p) = bc_lld_err_path
-                && p.exists()
-            {
-                tokio::fs::read_to_string(p)
-                    .await
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            };
+            let file_msg = bc_lld_file_msg
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let msg = match (bc_lld_swap_err, file_msg) {
                 (Some(a), Some(b)) if a != b => format!("{a}; driver: {b}"),
                 (Some(a), _) => a,
@@ -2291,22 +2486,41 @@ impl Executor for LocalProcessExecutor {
                 while drv.bg_tasks.join_next().await.is_some() {}
             }
             if ctx.link_mode == LinkMode::ClientVirtualSysroot {
-                if let Some(ref fallback_path) = fallback_sentinel_path
-                    && fallback_path.exists()
-                {
-                    let raw = tokio::fs::read_to_string(fallback_path)
-                        .await
-                        .unwrap_or_default();
-                    let trimmed = raw.trim();
-                    let reason = if trimmed.is_empty() {
-                        "virtual sysroot lld driver fallback".to_string()
-                    } else {
-                        trimmed.to_string()
-                    };
-                    return ExecutionOutcome::LinkFallback {
-                        reason,
-                        missing_native_libs: Vec::new(),
-                    };
+                if has_lld_fallback_sentinel {
+                    let ctl_dir = ctx.sandbox.ctl_dir.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        safe_fs::read_confined_string_capped(
+                            &ctl_dir,
+                            Path::new("lld_fallback.txt"),
+                            MAX_SENTINEL_BYTES,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(raw)) => {
+                            let trimmed = raw.trim();
+                            let reason = if trimmed.is_empty() {
+                                "virtual sysroot lld driver fallback".to_string()
+                            } else {
+                                trimmed.to_string()
+                            };
+                            return ExecutionOutcome::LinkFallback {
+                                reason,
+                                missing_native_libs: Vec::new(),
+                            };
+                        }
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(Err(e)) => {
+                            return ExecutionOutcome::ExecutionError(format!(
+                                "rejected unsafe lld_fallback sentinel: {e}"
+                            ));
+                        }
+                        Err(e) => {
+                            return ExecutionOutcome::ExecutionError(format!(
+                                "lld_fallback sentinel read task failed: {e}"
+                            ));
+                        }
+                    }
                 }
                 let stderr_lossy = String::from_utf8_lossy(&stderr);
                 if stderr_lossy
@@ -2321,10 +2535,37 @@ impl Executor for LocalProcessExecutor {
                 }
             }
             if let Some(ref shard_cfg) = ctx.shard_execution {
-                if let Some(reason) = read_plugin_sentinel(&shard_cfg.sentinel_path) {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "CGU plugin error: {reason}"
-                    ));
+                if let (Some(parent), Some(file_name)) = (
+                    shard_cfg.sentinel_path.parent(),
+                    shard_cfg.sentinel_path.file_name(),
+                ) {
+                    let parent_c = parent.to_path_buf();
+                    let name_c = PathBuf::from(file_name);
+                    match tokio::task::spawn_blocking(move || {
+                        safe_fs::read_confined_string_capped(&parent_c, &name_c, MAX_SENTINEL_BYTES)
+                    })
+                    .await
+                    {
+                        Ok(Ok(text)) => {
+                            let reason = text.trim();
+                            if !reason.is_empty() {
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "CGU plugin error: {reason}"
+                                ));
+                            }
+                        }
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(Err(e)) => {
+                            return ExecutionOutcome::ExecutionError(format!(
+                                "rejected unsafe CGU plugin sentinel: {e}"
+                            ));
+                        }
+                        Err(e) => {
+                            return ExecutionOutcome::ExecutionError(format!(
+                                "CGU plugin sentinel read task failed: {e}"
+                            ));
+                        }
+                    }
                 }
                 if is_plugin_loader_error(&stderr) {
                     return ExecutionOutcome::ExecutionError(format!(
@@ -2499,11 +2740,35 @@ impl Executor for LocalProcessExecutor {
         }) = ctx.shard_execution
         {
             let manifest_path = shard_dir.join(SHARD_MANIFEST_FILENAME);
-            let manifest_contents = match tokio::fs::read_to_string(&manifest_path).await {
+            let shard_dir_c = shard_dir.clone();
+            let manifest_bytes = match tokio::task::spawn_blocking(move || {
+                safe_fs::read_confined_bytes(
+                    &shard_dir_c,
+                    Path::new(SHARD_MANIFEST_FILENAME),
+                    MAX_DEPFILE_BYTES,
+                )
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed reading shard manifest {}: {e}",
+                        manifest_path.display()
+                    ));
+                }
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "shard manifest read task failed {}: {e}",
+                        manifest_path.display()
+                    ));
+                }
+            };
+            let manifest_contents = match String::from_utf8(manifest_bytes) {
                 Ok(s) => s,
                 Err(e) => {
                     return ExecutionOutcome::ExecutionError(format!(
-                        "failed reading shard manifest {}: {e}",
+                        "non-UTF-8 shard manifest {}: {e}",
                         manifest_path.display()
                     ));
                 }
@@ -2635,7 +2900,7 @@ impl Executor for LocalProcessExecutor {
             };
         }
 
-        let mut emitted: Vec<(String, PathBuf, bool, u64)> = Vec::new();
+        let mut emitted: Vec<(String, PathBuf, PathBuf)> = Vec::new();
         for entry in WalkDir::new(&ctx.sandbox.emit_dir).follow_links(false) {
             let entry = match entry {
                 Ok(e) => e,
@@ -2645,7 +2910,7 @@ impl Executor for LocalProcessExecutor {
                     ));
                 }
             };
-            if !entry.file_type().is_file() {
+            if entry.file_type().is_dir() {
                 continue;
             }
             let rel = match entry.path().strip_prefix(&ctx.sandbox.emit_dir) {
@@ -2661,21 +2926,15 @@ impl Executor for LocalProcessExecutor {
                     "non-UTF8 output path in emit_dir".to_string(),
                 );
             };
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed reading output metadata for {}: {e}",
-                        entry.path().display()
-                    ));
-                }
-            };
-            let is_executable = (meta.permissions().mode() & 0o111) != 0;
+            if !entry.file_type().is_file() {
+                return ExecutionOutcome::ExecutionError(format!(
+                    "non-regular output entry rejected in emit_dir: {rel_str}"
+                ));
+            }
             emitted.push((
                 rel_str.to_string(),
+                rel.to_path_buf(),
                 entry.path().to_path_buf(),
-                is_executable,
-                meta.len(),
             ));
         }
         emitted.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2693,205 +2952,187 @@ impl Executor for LocalProcessExecutor {
                 && crate::action_key::args_are_proc_macro(&ctx.normalized_args));
         let mut to_upload: Vec<OutputUploadEntry> = Vec::with_capacity(emitted.len());
         let mut outputs = Vec::with_capacity(emitted.len());
-        for (rel_path, full_path, is_executable, size_bytes) in emitted {
-            if rel_path.ends_with(".d") || size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
-                let mut data = match tokio::fs::read(&full_path).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        return ExecutionOutcome::ExecutionError(format!(
-                            "failed reading output {}: {e}",
-                            full_path.display()
-                        ));
-                    }
-                };
+        for (rel_path, rel_buf, full_path) in emitted {
+            let emit_dir_c = ctx.sandbox.emit_dir.clone();
+            let rel_buf_c = rel_buf;
+            let rel_c = rel_path.clone();
+            let full_c = full_path.clone();
+            let link_mode = ctx.link_mode;
+            let is_depfile = rel_path.ends_with(".d");
 
-                if rel_path.ends_with(".d") {
-                    data = replace_bytes(
-                        &data,
-                        escaped_sandbox.as_bytes(),
-                        CANONICAL_PREFIX.as_bytes(),
-                    );
-                    data = replace_bytes(
-                        &data,
-                        sandbox_root_str.as_bytes(),
-                        CANONICAL_PREFIX.as_bytes(),
-                    );
-                }
+            let collected_res = tokio::task::spawn_blocking(
+                move || -> Result<CollectedEmitFile, ExecutionOutcome> {
+                    let mut file =
+                        safe_fs::open_confined_regular_file(&emit_dir_c, &rel_buf_c).map_err(
+                            |e| {
+                                ExecutionOutcome::ExecutionError(format!(
+                                    "failed opening output {}: {e}",
+                                    full_c.display()
+                                ))
+                            },
+                        )?;
+                    let meta = file.metadata().map_err(|e| {
+                        ExecutionOutcome::ExecutionError(format!(
+                            "failed reading output metadata for {}: {e}",
+                            full_c.display()
+                        ))
+                    })?;
+                    let size_bytes = meta.len();
+                    let is_executable = (meta.permissions().mode() & 0o111) != 0;
 
-                if matches!(
-                    ctx.link_mode,
-                    LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
-                ) && crate::elf::is_elf_bytes(&data)
-                {
-                    if enforce_os_dt_needed {
-                        match crate::elf::check_native_elf_dt_needed(&data) {
-                            Ok(disallowed) if !disallowed.is_empty() => {
-                                return ExecutionOutcome::LinkFallback {
-                                    reason: format!(
-                                        "disallowed DT_NEEDED in {}: {}",
-                                        rel_path,
-                                        disallowed.join(", ")
-                                    ),
-                                    missing_native_libs: Vec::new(),
-                                };
-                            }
-                            Ok(_) => {}
-                            Err(err) => {
-                                return ExecutionOutcome::LinkFallback {
-                                    reason: format!(
-                                        "failed to parse ELF DT_NEEDED in {rel_path}: {err}"
-                                    ),
-                                    missing_native_libs: Vec::new(),
-                                };
-                            }
-                        }
-                    } else if let Err(err) = crate::elf::parse_dt_needed(&data) {
-                        return ExecutionOutcome::LinkFallback {
-                            reason: format!("failed to parse ELF DT_NEEDED in {rel_path}: {err}"),
-                            missing_native_libs: Vec::new(),
+                    if is_depfile || size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+                        let max_bytes = if is_depfile {
+                            MAX_DEPFILE_BYTES
+                        } else {
+                            MAX_INLINE_OUTPUT_FILE_BYTES
                         };
-                    }
-                }
-
-                let digest = blake3::hash(&data).to_hex().to_string();
-                let size_bytes = data.len() as u64;
-                if seen_digests.insert(digest.clone()) {
-                    if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
-                        && inline_total_bytes.saturating_add(data.len())
-                            <= MAX_INLINE_OUTPUT_TOTAL_BYTES
-                    {
-                        inline_total_bytes += data.len();
-                        inline_outputs.push(encode_inline_blob(digest.clone(), data));
-                    } else if !already_uploaded.contains(&digest) {
-                        to_upload.push(OutputUploadEntry {
-                            digest: digest.clone(),
+                        let data =
+                            safe_fs::read_opened_file_bounded(&mut file, max_bytes).map_err(|e| {
+                                ExecutionOutcome::ExecutionError(format!(
+                                    "failed reading output {}: {e}",
+                                    full_c.display()
+                                ))
+                            })?;
+                        Ok(CollectedEmitFile::Small {
                             is_executable,
-                            payload: OutputUploadPayload::Bytes(data),
-                        });
-                    }
-                }
-
-                outputs.push(OutputFile {
-                    rel_path,
-                    digest,
-                    size_bytes,
-                    is_executable,
-                });
-            } else {
-                let path_c = full_path.clone();
-                let rel_c = rel_path.clone();
-                let link_mode = ctx.link_mode;
-                let inspect_res = tokio::task::spawn_blocking(
-                    move || -> Result<(String, u64), ExecutionOutcome> {
+                            data,
+                        })
+                    } else {
                         if matches!(
                             link_mode,
                             LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
                         ) {
-                            match crate::elf::is_elf_file(&path_c) {
-                                Err(crate::elf::ElfError::Io(e)) => {
-                                    return Err(ExecutionOutcome::ExecutionError(format!(
-                                        "failed reading output {}: {e}",
-                                        path_c.display()
-                                    )));
-                                }
-                                Err(err) => {
-                                    return Err(ExecutionOutcome::LinkFallback {
+                            inspect_opened_elf(&file, &rel_c, &full_c, enforce_os_dt_needed)?;
+                        }
+                        let (digest, actual_size) = safe_fs::hash_opened_file_streaming(&mut file)
+                            .map_err(|e| {
+                                ExecutionOutcome::ExecutionError(format!(
+                                    "failed hashing output {}: {e}",
+                                    full_c.display()
+                                ))
+                            })?;
+                        Ok(CollectedEmitFile::Large {
+                            is_executable,
+                            digest,
+                            size_bytes: actual_size,
+                        })
+                    }
+                },
+            )
+            .await;
+
+            let collected = match collected_res {
+                Ok(Ok(item)) => item,
+                Ok(Err(outcome)) => return outcome,
+                Err(e) => {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "output collection task failed for {rel_path}: {e}"
+                    ));
+                }
+            };
+
+            match collected {
+                CollectedEmitFile::Small {
+                    is_executable,
+                    mut data,
+                } => {
+                    if is_depfile {
+                        data = replace_bytes(
+                            &data,
+                            escaped_sandbox.as_bytes(),
+                            CANONICAL_PREFIX.as_bytes(),
+                        );
+                        data = replace_bytes(
+                            &data,
+                            sandbox_root_str.as_bytes(),
+                            CANONICAL_PREFIX.as_bytes(),
+                        );
+                    }
+
+                    if matches!(
+                        ctx.link_mode,
+                        LinkMode::WorkerNativeLibc | LinkMode::ClientVirtualSysroot
+                    ) && crate::elf::is_elf_bytes(&data)
+                    {
+                        if enforce_os_dt_needed {
+                            match crate::elf::check_native_elf_dt_needed(&data) {
+                                Ok(disallowed) if !disallowed.is_empty() => {
+                                    return ExecutionOutcome::LinkFallback {
                                         reason: format!(
-                                            "failed to parse ELF DT_NEEDED in {rel_c}: {err}"
+                                            "disallowed DT_NEEDED in {}: {}",
+                                            rel_path,
+                                            disallowed.join(", ")
                                         ),
                                         missing_native_libs: Vec::new(),
-                                    });
+                                    };
                                 }
-                                Ok(true) => {
-                                    if enforce_os_dt_needed {
-                                        match crate::elf::check_native_elf_dt_needed_file(&path_c) {
-                                            Ok(disallowed) if !disallowed.is_empty() => {
-                                                return Err(ExecutionOutcome::LinkFallback {
-                                                    reason: format!(
-                                                        "disallowed DT_NEEDED in {rel_c}: {}",
-                                                        disallowed.join(", ")
-                                                    ),
-                                                    missing_native_libs: Vec::new(),
-                                                });
-                                            }
-                                            Ok(_) => {}
-                                            Err(crate::elf::ElfError::Io(e)) => {
-                                                return Err(ExecutionOutcome::ExecutionError(
-                                                    format!(
-                                                        "failed reading output {}: {e}",
-                                                        path_c.display()
-                                                    ),
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                return Err(ExecutionOutcome::LinkFallback {
-                                                    reason: format!(
-                                                        "failed to parse ELF DT_NEEDED in {rel_c}: {err}"
-                                                    ),
-                                                    missing_native_libs: Vec::new(),
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        match crate::elf::parse_dt_needed_file(&path_c) {
-                                            Ok(_) => {}
-                                            Err(crate::elf::ElfError::Io(e)) => {
-                                                return Err(ExecutionOutcome::ExecutionError(
-                                                    format!(
-                                                        "failed reading output {}: {e}",
-                                                        path_c.display()
-                                                    ),
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                return Err(ExecutionOutcome::LinkFallback {
-                                                    reason: format!(
-                                                        "failed to parse ELF DT_NEEDED in {rel_c}: {err}"
-                                                    ),
-                                                    missing_native_libs: Vec::new(),
-                                                });
-                                            }
-                                        }
-                                    }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    return ExecutionOutcome::LinkFallback {
+                                        reason: format!(
+                                            "failed to parse ELF DT_NEEDED in {rel_path}: {err}"
+                                        ),
+                                        missing_native_libs: Vec::new(),
+                                    };
                                 }
-                                Ok(false) => {}
                             }
+                        } else if let Err(err) = crate::elf::parse_dt_needed(&data) {
+                            return ExecutionOutcome::LinkFallback {
+                                reason: format!(
+                                    "failed to parse ELF DT_NEEDED in {rel_path}: {err}"
+                                ),
+                                missing_native_libs: Vec::new(),
+                            };
                         }
-                        crate::cas::hash_file_streaming(&path_c).map_err(|e| {
-                            ExecutionOutcome::ExecutionError(format!(
-                                "failed hashing output {}: {e}",
-                                path_c.display()
-                            ))
-                        })
-                    },
-                )
-                .await;
-
-                let (digest, actual_size) = match inspect_res {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(outcome)) => return outcome,
-                    Err(e) => {
-                        return ExecutionOutcome::ExecutionError(format!(
-                            "output inspection task failed for {rel_path}: {e}"
-                        ));
                     }
-                };
-                if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
-                    to_upload.push(OutputUploadEntry {
-                        digest: digest.clone(),
+
+                    let digest = blake3::hash(&data).to_hex().to_string();
+                    let size_bytes = data.len() as u64;
+                    if seen_digests.insert(digest.clone()) {
+                        if data.len() <= MAX_INLINE_OUTPUT_FILE_BYTES
+                            && inline_total_bytes.saturating_add(data.len())
+                                <= MAX_INLINE_OUTPUT_TOTAL_BYTES
+                        {
+                            inline_total_bytes += data.len();
+                            inline_outputs.push(encode_inline_blob(digest.clone(), data));
+                        } else if !already_uploaded.contains(&digest) {
+                            to_upload.push(OutputUploadEntry {
+                                digest: digest.clone(),
+                                is_executable,
+                                payload: OutputUploadPayload::Bytes(data),
+                            });
+                        }
+                    }
+
+                    outputs.push(OutputFile {
+                        rel_path,
+                        digest,
+                        size_bytes,
                         is_executable,
-                        payload: OutputUploadPayload::File {
-                            path: full_path,
-                            size_bytes: actual_size,
-                        },
                     });
                 }
-                outputs.push(OutputFile {
-                    rel_path,
-                    digest,
-                    size_bytes: actual_size,
+                CollectedEmitFile::Large {
                     is_executable,
-                });
+                    digest,
+                    size_bytes,
+                } => {
+                    if seen_digests.insert(digest.clone()) && !already_uploaded.contains(&digest) {
+                        to_upload.push(OutputUploadEntry {
+                            digest: digest.clone(),
+                            is_executable,
+                            payload: OutputUploadPayload::File {
+                                path: full_path,
+                                size_bytes,
+                            },
+                        });
+                    }
+                    outputs.push(OutputFile {
+                        rel_path,
+                        digest,
+                        size_bytes,
+                        is_executable,
+                    });
+                }
             }
         }
 
@@ -3011,7 +3252,7 @@ mod tests {
 
         let uploader = Arc::new(MockUploader::default());
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_ok".to_string(),
@@ -3109,7 +3350,7 @@ mod tests {
 
         let err_uploader = Arc::new(MockUploader::default());
         let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
-        let err_outcome = LocalProcessExecutor
+        let err_outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_err".to_string(),
@@ -3188,7 +3429,7 @@ mod tests {
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
         let started = Instant::now();
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_timeout".to_string(),
@@ -3246,7 +3487,7 @@ mod tests {
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let fifo_path = dir.path().join("worker-epoch-0.fifo");
 
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_makeflags".to_string(),
@@ -3407,7 +3648,7 @@ mod tests {
         let uploader = Arc::new(BatchTrackingUploader::default());
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_batch_dedup".to_string(),
@@ -3487,7 +3728,7 @@ mod tests {
         let emit_small = sb_small.emit_dir.to_string_lossy().into_owned();
         let uploader_small = Arc::new(BatchTrackingUploader::default());
         let (_cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel();
-        let out_small = LocalProcessExecutor
+        let out_small = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_small_only".to_string(),
@@ -3546,7 +3787,7 @@ mod tests {
         let emit_mixed = sb_mixed.emit_dir.to_string_lossy().into_owned();
         let uploader_mixed = Arc::new(BatchTrackingUploader::default());
         let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
-        let out_mixed = LocalProcessExecutor
+        let out_mixed = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_mixed".to_string(),
@@ -3667,7 +3908,7 @@ mod tests {
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
 
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_pipe".to_string(),
@@ -3782,7 +4023,7 @@ mod tests {
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
 
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_pipe_large".to_string(),
@@ -3895,7 +4136,7 @@ mod tests {
         let sb_1 = mgr.materialize("job_shard_sentinel", &[]).unwrap();
         let sentinel_1 = sb_1.job_dir.join("cgu_plugin.sentinel");
         let (_tx1, rx1) = tokio::sync::oneshot::channel();
-        let out_1 = LocalProcessExecutor
+        let out_1 = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_shard_sentinel".to_string(),
@@ -3945,7 +4186,7 @@ mod tests {
         let sb_2 = mgr.materialize("job_shard_loader", &[]).unwrap();
         let sentinel_2 = sb_2.job_dir.join("cgu_plugin.sentinel");
         let (_tx2, rx2) = tokio::sync::oneshot::channel();
-        let out_2 = LocalProcessExecutor
+        let out_2 = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_shard_loader".to_string(),
@@ -3996,7 +4237,7 @@ mod tests {
         let sb_3 = mgr.materialize("job_shard_compile_err", &[]).unwrap();
         let sentinel_3 = sb_3.job_dir.join("cgu_plugin.sentinel");
         let (_tx3, rx3) = tokio::sync::oneshot::channel();
-        let out_3 = LocalProcessExecutor
+        let out_3 = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_shard_compile_err".to_string(),
@@ -4057,7 +4298,7 @@ mod tests {
         let sentinel_4 = sb_4.job_dir.join("cgu_plugin.sentinel");
         let uploader_4 = Arc::new(BatchTrackingUploader::default());
         let (_tx4, rx4) = tokio::sync::oneshot::channel();
-        let out_4 = LocalProcessExecutor
+        let out_4 = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_shard_ok".to_string(),
@@ -4209,7 +4450,7 @@ mod tests {
         let uploader = Arc::new(BatchTrackingUploader::default());
         let (_tx, rx) = tokio::sync::oneshot::channel();
 
-        let out = LocalProcessExecutor
+        let out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_shard_remap".to_string(),
@@ -4306,7 +4547,7 @@ mod tests {
         let shard_dir2 = TempDir::new_in(&mgr.work_dir).unwrap();
         let sentinel2 = sb2.job_dir.join("cgu_plugin.sentinel");
         let (_tx2, rx2) = tokio::sync::oneshot::channel();
-        let out2 = LocalProcessExecutor
+        let out2 = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_shard_no_d".to_string(),
@@ -4461,7 +4702,7 @@ mod tests {
             major: 2,
             minor: 35,
         };
-        let real_out = LocalProcessExecutor
+        let real_out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_native_bin".to_string(),
@@ -4543,7 +4784,7 @@ mod tests {
         let emit_bad = sb_bad.emit_dir.to_string_lossy().into_owned();
         let bad_uploader = Arc::new(BatchTrackingUploader::default());
         let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
-        let bad_out = LocalProcessExecutor
+        let bad_out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_bad_elf".to_string(),
@@ -4589,7 +4830,7 @@ mod tests {
         let emit_no_glibc = sb_no_glibc.emit_dir.to_string_lossy().into_owned();
         let no_glibc_uploader = Arc::new(BatchTrackingUploader::default());
         let (_cancel_tx3, cancel_rx3) = tokio::sync::oneshot::channel();
-        let no_glibc_out = LocalProcessExecutor
+        let no_glibc_out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_no_glibc".to_string(),
@@ -4744,7 +4985,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
 
         let uploader = Arc::new(BatchTrackingUploader::default());
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        let out = LocalProcessExecutor
+        let out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_vsys_ok".to_string(),
@@ -4864,7 +5105,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
             .unwrap();
         let fb_uploader = Arc::new(BatchTrackingUploader::default());
         let (_tx2, rx2) = tokio::sync::oneshot::channel();
-        let fb_out = LocalProcessExecutor
+        let fb_out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_vsys_fb".to_string(),
@@ -4941,7 +5182,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
             )
             .unwrap();
         let (_tx3, rx3) = tokio::sync::oneshot::channel();
-        let compile_err_out = LocalProcessExecutor
+        let compile_err_out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_vsys_compile_err".to_string(),
@@ -4982,7 +5223,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
         // 4. Missing sysroot/metadata.json returns LinkFallback before spawning rustc.
         let sb_no_meta = mgr.materialize("job_vsys_no_meta", &[]).unwrap();
         let (_tx4, rx4) = tokio::sync::oneshot::channel();
-        let no_meta_out = LocalProcessExecutor
+        let no_meta_out = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_vsys_no_meta".to_string(),
@@ -5164,7 +5405,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             .unwrap();
         let uploader1 = Arc::new(BatchTrackingUploader::default());
         let (_tx1, rx1) = tokio::sync::oneshot::channel();
-        let out1 = LocalProcessExecutor
+        let out1 = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_vsys_missing_lib".to_string(),
@@ -5226,7 +5467,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             )
             .unwrap();
         let (_tx2, rx2) = tokio::sync::oneshot::channel();
-        let out2 = LocalProcessExecutor
+        let out2 = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_vsys_sentinel_wins".to_string(),
@@ -5339,7 +5580,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     .unwrap();
                 let uploader = Arc::new(BatchTrackingUploader::default());
                 let (_tx, rx) = tokio::sync::oneshot::channel();
-                let out = LocalProcessExecutor
+                let out = LocalProcessExecutor::new()
                     .execute(
                         ExecutionContext {
                             job_id,
@@ -5503,7 +5744,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let uploader = Arc::new(EntryTrackingUploader::default());
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_large_file_entry".to_string(),
@@ -5609,7 +5850,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let expected_out_path = sb_vsys.emit_dir.join("large_bin");
         let uploader_vsys = Arc::new(EntryTrackingUploader::default());
         let (_cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel();
-        let out_vsys = LocalProcessExecutor
+        let out_vsys = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_large_elf_vsys".to_string(),
@@ -5672,7 +5913,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let sb_native = mgr.materialize("job_large_elf_native", &[]).unwrap();
         let uploader_native = Arc::new(EntryTrackingUploader::default());
         let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
-        let out_native = LocalProcessExecutor
+        let out_native = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_large_elf_native".to_string(),
@@ -5788,7 +6029,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let (pipe_tx, mut pipe_rx) = tokio::sync::mpsc::channel(4);
         let up_live = Arc::new(TrackingLiveUploader::new(true));
         let (_cancel_tx1, cancel_rx1) = tokio::sync::oneshot::channel();
-        let out_live = LocalProcessExecutor
+        let out_live = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_live_route_true".to_string(),
@@ -5840,7 +6081,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let emit_sync = sb_sync.emit_dir.to_string_lossy().into_owned();
         let up_sync = Arc::new(TrackingLiveUploader::new(false));
         let (_cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel();
-        let out_sync = LocalProcessExecutor
+        let out_sync = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_live_route_false".to_string(),
@@ -6058,7 +6299,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let uploader = Arc::new(MockUploader::default());
 
-        let outcome = LocalProcessExecutor
+        let outcome = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_bc_lld_err_sentinel".to_string(),
@@ -6244,7 +6485,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         // 1. Normal execution with parallel_frontend_threads == 4 injects `-Z threads=4` before expanded_args.
         let sb_normal = mgr.materialize("job_z_threads_normal", &[]).unwrap();
         let (_tx1, rx1) = tokio::sync::oneshot::channel();
-        let out_normal = LocalProcessExecutor
+        let out_normal = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_z_threads_normal".to_string(),
@@ -6292,7 +6533,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let (emit_tx, _emit_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_res_tx, result_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_tx2, rx2) = tokio::sync::oneshot::channel();
-        let out_bc = LocalProcessExecutor
+        let out_bc = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_z_threads_bitcode".to_string(),
@@ -6339,7 +6580,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         // 3. parallel_frontend_threads == 0 omits `-Z threads`.
         let sb_zero = mgr.materialize("job_z_threads_zero", &[]).unwrap();
         let (_tx3, rx3) = tokio::sync::oneshot::channel();
-        let out_zero = LocalProcessExecutor
+        let out_zero = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_z_threads_zero".to_string(),
@@ -6378,7 +6619,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let shard_dir = TempDir::new_in(&mgr.work_dir).unwrap();
         let sentinel = sb_shard.job_dir.join("cgu_plugin.sentinel");
         let (_tx4, rx4) = tokio::sync::oneshot::channel();
-        let out_shard = LocalProcessExecutor
+        let out_shard = LocalProcessExecutor::new()
             .execute(
                 ExecutionContext {
                     job_id: "job_z_threads_cgu_shard".to_string(),

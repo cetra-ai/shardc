@@ -17,7 +17,7 @@ use crate::cas::{
     encode_blob_chunks, resolve_download_zstd_level, spawn_stream_encode_file_chunks,
     spawn_stream_encode_file_chunks_with_level,
 };
-use crate::config::Config;
+use crate::config::{Config, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode};
 use crate::direct_fetch::{
     DIRECT_FETCH_SECRET_LEN, DIRECT_FETCH_WORKER_CAS_GRACE_SECS, DirectFetchSecret,
     current_unix_secs, validate_worker_direct_cas_config, verify_direct_fetch_token,
@@ -38,6 +38,7 @@ use crate::proto::{
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
 use crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES;
+use crate::worker::bwrap::{WorkerSandboxMode, probe_bwrap_sandbox};
 use crate::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, IMPORTED_MANIFEST_FILENAME, ShardManifestModule,
     cached_plugin_path, ensure_plugin_built, ensure_plugin_built_async, failed_marker_path,
@@ -1771,8 +1772,20 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
             "failed persisting worker_id file: {err}"
         );
     }
+    let sandbox_mode = normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
+    let resolved_sandbox_mode = if sandbox_mode == SANDBOX_MODE_LINUX_NS {
+        let bwrap_bin = probe_bwrap_sandbox(config.worker.bwrap_path.as_deref())?;
+        WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: config.worker.max_job_fsize_bytes,
+        }
+    } else {
+        WorkerSandboxMode::None
+    };
+    let is_linux_ns = matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. });
+
     let plugins_dir = config.worker_codegen_plugins_dir();
-    let enable_cgu_sharding = config.worker.enable_cgu_sharding;
+    let enable_cgu_sharding = config.worker.enable_cgu_sharding && !is_linux_ns;
 
     let driver_bin = match driver_target_exe {
         Some(exe) => match crate::worker::lld_driver::ensure_lld_driver_symlink(
@@ -1841,7 +1854,9 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     let semaphore = Arc::new(Semaphore::new(max_concurrent_jobs as usize));
     let active_jobs = Arc::new(AtomicU32::new(0));
     let job_timeout = Duration::from_secs(config.worker.job_timeout_secs.max(1));
-    let executor: Arc<dyn Executor> = Arc::new(LocalProcessExecutor);
+    let executor: Arc<dyn Executor> = Arc::new(LocalProcessExecutor::with_sandbox_mode(
+        resolved_sandbox_mode.clone(),
+    ));
 
     let active_out_tx: Arc<Mutex<Option<mpsc::Sender<WorkerToCoordinator>>>> =
         Arc::new(Mutex::new(None));
@@ -2040,7 +2055,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 cas_advertise_url: cas_advertise_url.clone(),
                 supports_conditional_overlapped_upload: true,
                 tenant_pool: config.worker.tenant_pool.clone(),
-                sandbox_mode: config.worker.sandbox_mode.clone(),
+                sandbox_mode: sandbox_mode.clone(),
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {
@@ -2357,6 +2372,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         local_cas_c,
                                         max_cached_binary_bytes,
                                         requested_parallel_frontend_threads,
+                                        is_linux_ns,
                                     )
                                     .await;
                                 });
@@ -2565,35 +2581,49 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 }
                             }
                             Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => {
-                                let (cancel_tx, cancel_rx) = oneshot::channel();
-                                active_cancels
-                                    .lock()
-                                    .expect("active_cancels mutex poisoned")
-                                    .insert(task.task_id.clone(), cancel_tx);
-                                let cancel_guard = CancelKeyGuard {
-                                    active_cancels: Arc::clone(&active_cancels),
-                                    key: task.task_id.clone(),
-                                };
-                                let toolchains_c = Arc::clone(&toolchains);
-                                let cas_pool_c = Arc::clone(&cas_pool);
-                                let cas_c = Arc::clone(&sandbox_mgr.cas);
-                                let semaphore_c = Arc::clone(&semaphore);
-                                let active_jobs_c = Arc::clone(&active_jobs);
-                                let out_tx_c = out_tx.clone();
-                                job_tasks.spawn(async move {
-                                    run_bitcode_cgu_task(
-                                        task,
-                                        toolchains_c,
-                                        cas_pool_c,
-                                        cas_c,
-                                        semaphore_c,
-                                        active_jobs_c,
-                                        out_tx_c,
-                                        cancel_rx,
-                                        cancel_guard,
-                                    )
-                                    .await;
-                                });
+                                if is_linux_ns {
+                                    let out_tx_c = out_tx.clone();
+                                    job_tasks.spawn(async move {
+                                        send_bitcode_cgu_done_err(
+                                            &out_tx_c,
+                                            &task,
+                                            "bitcode sharding disabled in linux-ns sandbox mode"
+                                                .to_string(),
+                                            Instant::now(),
+                                        )
+                                        .await;
+                                    });
+                                } else {
+                                    let (cancel_tx, cancel_rx) = oneshot::channel();
+                                    active_cancels
+                                        .lock()
+                                        .expect("active_cancels mutex poisoned")
+                                        .insert(task.task_id.clone(), cancel_tx);
+                                    let cancel_guard = CancelKeyGuard {
+                                        active_cancels: Arc::clone(&active_cancels),
+                                        key: task.task_id.clone(),
+                                    };
+                                    let toolchains_c = Arc::clone(&toolchains);
+                                    let cas_pool_c = Arc::clone(&cas_pool);
+                                    let cas_c = Arc::clone(&sandbox_mgr.cas);
+                                    let semaphore_c = Arc::clone(&semaphore);
+                                    let active_jobs_c = Arc::clone(&active_jobs);
+                                    let out_tx_c = out_tx.clone();
+                                    job_tasks.spawn(async move {
+                                        run_bitcode_cgu_task(
+                                            task,
+                                            toolchains_c,
+                                            cas_pool_c,
+                                            cas_c,
+                                            semaphore_c,
+                                            active_jobs_c,
+                                            out_tx_c,
+                                            cancel_rx,
+                                            cancel_guard,
+                                        )
+                                        .await;
+                                    });
+                                }
                             }
                             Some(coordinator_to_worker::Msg::BitcodeCguResult(res)) => {
                                 let maybe_tx = bitcode_result_mailboxes
@@ -3569,7 +3599,31 @@ async fn run_assigned_job(
     local_cas_for_direct_fetch: Option<Arc<CasStore>>,
     max_cached_binary_bytes: Option<u64>,
     requested_parallel_frontend_threads: u32,
+    is_linux_ns: bool,
 ) {
+    if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(&out_tx, job_id, reason).await;
+        return;
+    }
+    if is_linux_ns && (shard_spec.is_some() || bitcode_shard_spec.is_some()) {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "sharding disabled in linux-ns sandbox mode".to_string(),
+        )
+        .await;
+        return;
+    }
+    if let Some(ref spec) = shard_spec
+        && let Err(reason) =
+            crate::coordinator::validate::validate_remap_overrides(&spec.remap_overrides)
+    {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(&out_tx, job_id, reason).await;
+        return;
+    }
     if shard_spec.is_some() && bitcode_shard_spec.is_some() {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
@@ -4030,7 +4084,11 @@ async fn run_assigned_job(
                 normalized_args,
                 normalized_env: req.normalized_env,
                 timeout: job_timeout,
-                jobserver_fifo: Some(lease.fifo_path().to_path_buf()),
+                jobserver_fifo: if is_linux_ns {
+                    None
+                } else {
+                    Some(lease.fifo_path().to_path_buf())
+                },
                 pipelined_tx,
                 shard_execution,
                 link_mode,
@@ -7459,6 +7517,7 @@ mod tests {
             None,
             None,
             0,
+            false,
         )
         .await;
 
@@ -7628,6 +7687,7 @@ mod tests {
             None,
             None,
             0,
+            false,
         )
         .await;
 
@@ -7697,6 +7757,7 @@ mod tests {
             None,
             None,
             0,
+            false,
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
