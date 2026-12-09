@@ -7,26 +7,27 @@ const statHighlights = [
     suffix: "×",
     display: "12.8×",
     label: "Faster uv --release",
-    detail: "577.6s (9m 38s) local laptop → 45.1s over real WAN",
+    detail: "9m 38s locally → 45.1s over real internet",
     accent: "text-orange-400",
   },
   {
-    countTo: "1.78",
-    decimals: "2",
+    countTo: "98.8",
+    decimals: "1",
     prefix: "",
-    suffix: " GiB",
-    display: "1.78 GiB",
-    label: "Intermediate bytes skipped",
-    detail: "Skipped on nushell --release via Build without the Bytes (BwoB)",
+    suffix: "%",
+    display: "98.8%",
+    label: "Shared cache hit rate",
+    detail: "257/260 crates reused on bat --release",
     accent: "text-emerald-400",
   },
   {
-    rangeStart: "101",
-    rangeEnd: "217",
+    countTo: "150",
+    decimals: "0",
+    prefix: "~",
     suffix: "ms",
-    display: "101–217ms",
-    label: "Median WAN cache lookup",
-    detail: "Direct HTTPS TLS over 38–49ms TCP RTT — zero SSH tunnel",
+    display: "~150ms",
+    label: "Remote cache lookup",
+    detail: "Fast even over 38–49ms home/CI internet",
     accent: "text-zinc-100",
   },
 ];
@@ -55,7 +56,7 @@ const explorerBenchmarks = [
       },
       {
         kind: "cold",
-        label: "Cloud Cold (distributed)",
+        label: "Cloud Cold (parallel)",
         time: "423.9s",
         sub: "(1.36×)",
         pct: (423.9 / 577.6) * 100,
@@ -64,7 +65,7 @@ const explorerBenchmarks = [
       },
       {
         kind: "warm",
-        label: "Cloud Warm AC (BwoB)",
+        label: "Cloud Warm (Shared Cache)",
         time: "45.1s",
         sub: "(12.8×)",
         pct: (45.1 / 577.6) * 100,
@@ -74,8 +75,8 @@ const explorerBenchmarks = [
     ],
     metrics: [
       { label: "Cache hits", value: "596/601" },
-      { label: "BwoB skipped", value: "1,227 MiB" },
-      { label: "Median AC lookup", value: "161ms" },
+      { label: "Time saved", value: "8m 53s" },
+      { label: "Cache lookup", value: "161ms" },
     ],
   },
   {
@@ -101,7 +102,7 @@ const explorerBenchmarks = [
       },
       {
         kind: "cold",
-        label: "Cloud Cold (distributed)",
+        label: "Cloud Cold (parallel)",
         time: "169.6s",
         sub: "(1.71×)",
         pct: (169.6 / 290.2) * 100,
@@ -110,7 +111,7 @@ const explorerBenchmarks = [
       },
       {
         kind: "warm",
-        label: "Cloud Warm AC (BwoB)",
+        label: "Cloud Warm (Shared Cache)",
         time: "86.4s",
         sub: "(3.4×)",
         pct: (86.4 / 290.2) * 100,
@@ -120,14 +121,14 @@ const explorerBenchmarks = [
     ],
     metrics: [
       { label: "Cache hits", value: "620/626" },
-      { label: "BwoB skipped", value: "1,782 MiB" },
-      { label: "Median AC lookup", value: "217ms" },
+      { label: "Time saved", value: "3m 24s" },
+      { label: "Cache lookup", value: "217ms" },
     ],
   },
   {
     id: "ripgrep",
     crate: "ripgrep --release",
-    crateCount: "WAN cold vs warm",
+    crateCount: "Cold vs shared cache",
     warmOrder: 3,
     coldOrder: 3,
     hasCold: true,
@@ -138,7 +139,7 @@ const explorerBenchmarks = [
     bars: [
       {
         kind: "cold",
-        label: "Cloud Cold (distributed)",
+        label: "Cloud Cold (parallel)",
         time: "15.5s",
         sub: "",
         pct: 100,
@@ -147,7 +148,7 @@ const explorerBenchmarks = [
       },
       {
         kind: "warm",
-        label: "Cloud Warm AC (BwoB)",
+        label: "Cloud Warm (Shared Cache)",
         time: "7.4s",
         sub: "(2.1×)",
         pct: (7.4 / 15.5) * 100,
@@ -157,8 +158,8 @@ const explorerBenchmarks = [
     ],
     metrics: [
       { label: "Cloud Cold", value: "15.5s" },
-      { label: "Cloud Warm AC", value: "7.4s" },
-      { label: "Median AC lookup", value: "101ms" },
+      { label: "Shared Cache", value: "7.4s" },
+      { label: "Cache lookup", value: "101ms" },
     ],
   },
   {
@@ -175,7 +176,7 @@ const explorerBenchmarks = [
     bars: [
       {
         kind: "warm",
-        label: "Cloud Warm AC (BwoB)",
+        label: "Cloud Warm (Shared Cache)",
         time: "28.6s",
         sub: "(257/260 hits)",
         pct: 100,
@@ -186,7 +187,7 @@ const explorerBenchmarks = [
     metrics: [
       { label: "Cache hits", value: "257/260" },
       { label: "Hit rate", value: "98.8%" },
-      { label: "Median AC lookup", value: "150ms" },
+      { label: "Cache lookup", value: "150ms" },
     ],
   },
 ];
@@ -248,15 +249,15 @@ const rawTableRows = [
     <!-- Section Header -->
     <div class="reveal max-w-3xl">
       <div class="font-mono text-xs font-semibold uppercase tracking-widest text-orange-400">
-        Real WAN Benchmarks
+        Real Benchmarks
       </div>
       <h2 class="mt-2 text-3xl font-bold tracking-tight text-white sm:text-4xl">
-        Measured over real internet RTT, not localhost tricks.
+        Measured over real internet latency, not localhost tricks.
       </h2>
       <p class="mt-3 text-sm leading-relaxed text-zinc-400 sm:text-base">
-        <span class="font-medium text-zinc-200">Methodology:</span> Measured over real WAN
-        (<span class="font-mono text-zinc-200">38–49ms</span> TCP RTT, direct Rustls HTTPS TLS, zero
-        SSH tunnel) from a 20-core laptop to a 48-vCPU AMD EPYC cloud cluster.
+        <span class="font-medium text-zinc-200">Methodology:</span> Measured from a 20-core laptop
+        over real internet (<span class="font-mono text-zinc-200">38–49ms</span> latency, direct TLS)
+        to a 48-core cloud cluster.
       </p>
     </div>
 
@@ -266,29 +267,11 @@ const rawTableRows = [
         statHighlights.map((stat) => (
           <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-6 transition-colors hover:border-zinc-700">
             <div class={`font-mono text-3xl font-bold tracking-tight tabular-nums sm:text-4xl ${stat.accent}`}>
-              {stat.countTo ? (
-                <>
-                  <span
-                    class="bench-count"
-                    data-count-to={stat.countTo}
-                    data-count-decimals={stat.decimals}
-                  >
-                    {stat.countTo}
-                  </span>
-                  {stat.suffix}
-                </>
-              ) : (
-                <>
-                  <span class="bench-count" data-count-to={stat.rangeStart} data-count-decimals="0">
-                    {stat.rangeStart}
-                  </span>
-                  –
-                  <span class="bench-count" data-count-to={stat.rangeEnd} data-count-decimals="0">
-                    {stat.rangeEnd}
-                  </span>
-                  {stat.suffix}
-                </>
-              )}
+              {stat.prefix}<span
+                class="bench-count"
+                data-count-to={stat.countTo}
+                data-count-decimals={stat.decimals}
+              >{stat.countTo}</span>{stat.suffix}
             </div>
             <div class="mt-2 text-sm font-semibold text-zinc-100">{stat.label}</div>
             <p class="mt-1 text-xs leading-relaxed text-zinc-400">{stat.detail}</p>
@@ -320,7 +303,7 @@ const rawTableRows = [
           data-bench-filter="warm"
           class="bench-filter-btn rounded-md px-3 py-1.5 font-mono text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
         >
-          Warm Action Cache
+          Warm Shared Cache
         </button>
         <button
           type="button"
@@ -329,7 +312,7 @@ const rawTableRows = [
           data-bench-filter="cold"
           class="bench-filter-btn rounded-md px-3 py-1.5 font-mono text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
         >
-          Cold Distributed
+          Cold Cloud Build
         </button>
       </div>
 
@@ -430,7 +413,7 @@ const rawTableRows = [
     >
       <div class="border-b border-zinc-800/80 bg-zinc-900/50 px-5 py-3">
         <div class="font-mono text-xs font-semibold uppercase tracking-wider text-zinc-300">
-          Raw Measured WAN Data
+          Raw Measured Benchmark Data
         </div>
       </div>
 
@@ -442,11 +425,11 @@ const rawTableRows = [
               <th class="px-4 py-3 font-semibold">Crates</th>
               <th class="px-4 py-3 font-semibold">Local 20-core</th>
               <th class="px-4 py-3 font-semibold">Cloud Cold</th>
-              <th class="px-4 py-3 font-semibold text-emerald-400">Cloud Warm AC</th>
+              <th class="px-4 py-3 font-semibold text-emerald-400">Cloud Warm</th>
               <th class="px-4 py-3 font-semibold">Speedup</th>
               <th class="px-4 py-3 font-semibold">Cache Hits</th>
-              <th class="px-4 py-3 font-semibold">BwoB Skipped</th>
-              <th class="px-4 py-3 font-semibold">Median AC Lookup</th>
+              <th class="px-4 py-3 font-semibold">Binary-Only Saved</th>
+              <th class="px-4 py-3 font-semibold">Median Cache Lookup</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-zinc-800/60 tabular-nums text-zinc-200">
@@ -470,9 +453,9 @@ const rawTableRows = [
       </div>
 
       <div class="border-t border-zinc-800/80 bg-zinc-950/60 px-5 py-3 font-mono text-[11px] leading-relaxed text-zinc-400">
-        Testbed: 20-core developer laptop → 48-vCPU AMD EPYC cloud cluster over 38–49ms WAN TCP RTT,
-        direct Rustls HTTPS TLS (zero SSH tunnel). Warm AC runs reflect 1-line incremental PR edits
-        with Build-without-the-Bytes (BwoB) keeping intermediate .rlib artifacts in remote BLAKE3 CAS.
+        Testbed: 20-core developer laptop → 48-core AMD EPYC cloud cluster over 38–49ms internet latency,
+        direct TLS 1.3 (zero SSH tunnel). Warm runs reflect 1-line incremental PR edits; only the final
+        binary is downloaded while intermediate build artifacts stay on the server.
       </div>
     </div>
 

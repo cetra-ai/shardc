@@ -13,49 +13,49 @@ interface PipelineStage {
 const pipelineStages: PipelineStage[] = [
   {
     step: "01",
-    title: "Dependency Sources",
+    title: "Instant Dependency Sources",
     stock: "Uploads or re-downloads every crate sequentially",
-    shardc: "Server-side crates.io prefetch + BLAKE3 deduplicated CAS",
+    shardc: "Pre-fetches crates.io packages in the cloud with BLAKE3 deduplication",
     pill: "Zero redundant uploads",
     pillTone: "emerald",
   },
   {
     step: "02",
-    title: "Action Cache Lookup",
+    title: "Shared Team Cache",
     stock: "Recompiles unchanged crates on every fresh CI runner",
-    shardc: "Shared Team Action Cache (Rust + C/C++ cc-rs) in ~150ms",
+    shardc: "Reuses Rust crates & C/C++ builds across laptops and CI in ~150ms",
     pill: "85–99% hit rate",
     pillTone: "emerald",
   },
   {
     step: "03",
-    title: "Heavy Cold Crates",
+    title: "Splits Giant Crates Across Servers",
     stock: "1 crate = 1 CPU core bottleneck on large workspaces",
-    shardc: "Bitcode CGU Sharding splits 16 CGUs across parallel workers",
-    pill: "Multi-node codegen",
+    shardc: "Splits heavy crates across parallel cloud servers via LLVM bitcode sharding",
+    pill: "Parallel codegen",
     pillTone: "cyan",
   },
   {
     step: "04",
-    title: "Intermediate Artifacts",
-    stock: "Downloads 1–2 GiB of .rlib/.rmeta over WAN",
-    shardc: "Build without the Bytes (BwoB) keeps .rlibs on-cluster",
-    pill: "1.78 GiB skipped",
+    title: "Fast Even on Home Wi-Fi",
+    stock: "Pulls or stores 1–2 GiB of intermediate build files",
+    shardc: "Keeps intermediate files on-cluster — streams back only what you run",
+    pill: "Binary-only download",
     pillTone: "emerald",
   },
   {
     step: "05",
-    title: "Final Binary Link",
+    title: "Links Your Final Binary in the Cloud",
     stock: "Must pull all dependencies locally just to link",
-    shardc: "Remote ClientVirtualSysroot linking caches final binaries too",
+    shardc: "Links final Linux binaries remotely against your exact target ABI",
     pill: "ABI-exact",
     pillTone: "orange",
   },
   {
     step: "06",
-    title: "Multi-Tenant Security",
-    stock: "Shared runners leak env vars, caches, or network",
-    shardc: "Zero-network bwrap Linux namespaces + PoP CAS + secret scrub",
+    title: "Zero-Trust Per-Build Sandboxes",
+    stock: "Shared runners risk leaking env vars, caches, or network",
+    shardc: "Zero-network bwrap Linux namespaces, isolated tenant caches, and secret scrub",
     pill: "Isolated per job",
     pillTone: "emerald",
   },
@@ -70,52 +70,57 @@ const pillToneClasses: Record<PipelineStage["pillTone"], string> = {
 const architectureFeatures = [
   {
     index: "01",
-    title: "Build without the Bytes (BwoB)",
-    badge: "Zero intermediate egress",
+    title: "Fast even on home Wi-Fi",
+    badge: "Zero intermediate download",
     revealDelay: "reveal-d1",
     description:
-      "Keeps intermediate .rlib and .rmeta artifacts on the cluster using lightweight local stubs — only downloads the final binary you actually run.",
+      "Keeps intermediate build files in the cloud using lightweight local stubs — only your final binary downloads over the internet.",
+    proof: "Binary-only artifact streaming",
   },
   {
     index: "02",
-    title: "CGU Bitcode Sharding",
-    badge: "Parallel cold builds",
+    title: "Splits giant crates across servers",
+    badge: "LLVM bitcode sharding",
     revealDelay: "reveal-d2",
     description:
-      "Splits massive Rust crates across multiple remote workers in parallel on cold builds, then links remotely.",
+      "Splits massive Rust crates across multiple cloud workers in parallel on cold builds, then links remotely.",
+    proof: "Multi-node parallel codegen",
   },
   {
     index: "03",
-    title: "Remote Binary Linking",
-    codeTag: "ClientVirtualSysroot",
-    badge: "ABI-exact linking",
+    title: "Links your final binary in the cloud",
+    badge: "ABI-exact remote link",
     revealDelay: "reveal-d3",
     description:
-      "Links final Linux binaries remotely against your exact client ABI stubs so even final binaries hit the Action Cache.",
+      "Links final Linux binaries remotely against your exact target sysroot so even final linked binaries hit the shared cache.",
+    proof: "Drop-in RUSTC_WRAPPER integration",
   },
   {
     index: "04",
-    title: "C/C++ build.rs Action Cache",
+    title: "Caches C/C++ dependencies too",
     badge: "cc-rs aware",
     revealDelay: "reveal-d1",
     description:
-      "Transparently caches cc-rs C/C++ objects (ring, zstd-sys, sqlite3, openssl-sys) alongside Rust crates.",
+      "Transparently caches C/C++ build.rs objects (ring, zstd-sys, sqlite3, openssl-sys) alongside your Rust crates.",
+    proof: "94.1% C/C++ build.rs cache hits",
   },
   {
     index: "05",
-    title: "Zero-Config env!() Auto-Discovery",
+    title: "Works with env!() out of the box",
     badge: "Secret-safe hashing",
     revealDelay: "reveal-d2",
     description:
-      "Automatically detects project .cargo/config.toml [env], source env!() / option_env!(), and proc-macro vars — while strictly blocking secrets (AWS_*, *_TOKEN, *_PASSWORD, DATABASE_URL) from ever leaving your machine.",
+      "Automatically detects .cargo/config.toml [env], env!(), and option_env!() vars while strictly blocking secrets (AWS_*, *_TOKEN, *_PASSWORD, DATABASE_URL) from leaving your machine.",
+    proof: "Automatic credential denylist",
   },
   {
     index: "06",
-    title: "Sandboxed Multi-Tenant Isolation",
-    badge: "bwrap + Rustls",
+    title: "Zero-trust per-build sandboxes",
+    badge: "bwrap + BLAKE3 CAS",
     revealDelay: "reveal-d3",
     description:
-      "Direct Rustls HTTPS TLS, per-tenant isolated caches & Proof-of-Possession CAS, and Linux namespace (bwrap) zero-network job sandboxes.",
+      "Direct TLS 1.3 encryption, per-tenant BLAKE3 content-addressed caches, and zero-network bwrap Linux namespace sandboxes for every job.",
+    proof: "bwrap Linux namespaces + Rustls",
   },
 ];
 ---
@@ -129,15 +134,15 @@ const architectureFeatures = [
     <div class="reveal flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
       <div class="max-w-2xl">
         <div class="font-mono text-xs font-semibold uppercase tracking-widest text-orange-400">
-          Architecture
+          How It Works
         </div>
         <h2 class="mt-2 text-3xl font-bold tracking-tight text-white sm:text-4xl">
-          Engineered to stay fast over WAN.
+          Engineered to feel local — even on home Wi-Fi.
         </h2>
         <p class="mt-3 text-sm leading-relaxed text-zinc-400 sm:text-base">
-          Naive remote wrappers choke downloading gigabytes of <code class="font-mono text-zinc-200">.rlib</code>{" "}
-          artifacts back to your laptop. Every layer here is designed around minimizing WAN bytes and
-          maximizing cache reuse.
+          Naive remote build wrappers bog down transferring gigabytes of intermediate files back to
+          your laptop. Every layer of <span class="font-mono text-zinc-200">{BRAND.cli}</span>{" "}
+          compiles and links in the cloud so only your final binary travels over the internet.
         </p>
       </div>
 
@@ -149,9 +154,9 @@ const architectureFeatures = [
         <span class="text-zinc-600">→</span>
         <span class="text-orange-400">RUSTC_WRAPPER</span>
         <span class="text-zinc-600">→</span>
-        <span class="text-zinc-100">TLS 1.3 + BwoB</span>
+        <span class="text-zinc-100">TLS 1.3 Stream</span>
         <span class="text-zinc-600">→</span>
-        <span class="text-emerald-400">bwrap Workers</span>
+        <span class="text-emerald-400">Cloud Sandboxes</span>
       </div>
     </div>
 
@@ -282,16 +287,15 @@ const architectureFeatures = [
 
               <h3 class="mt-4 text-base font-semibold tracking-tight text-white">
                 {feature.title}
-                {feature.codeTag && (
-                  <code class="ml-1.5 rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-xs font-normal text-zinc-300 ring-1 ring-zinc-800">
-                    {feature.codeTag}
-                  </code>
-                )}
               </h3>
 
               <p class="mt-2.5 text-sm leading-relaxed text-zinc-400">
                 {feature.description}
               </p>
+            </div>
+
+            <div class="mt-4 border-t border-zinc-800/70 pt-3 font-mono text-[11px] text-zinc-500">
+              {feature.proof}
             </div>
           </article>
         ))

@@ -31,8 +31,8 @@ const heroStats = [
     countTo: "12.8",
     decimals: "1",
     suffix: "×",
-    label: "faster uv --release",
-    detail: "577.6s local laptop → 45.1s over real WAN",
+    label: "Faster release builds",
+    detail: "uv --release: 9m 38s → 45.1s",
     accent: "text-[#5ef2c2]",
     barAccent: "from-[#5ef2c2] to-[#34d399]",
   },
@@ -41,18 +41,18 @@ const heroStats = [
     countTo: "45.1",
     decimals: "1",
     suffix: "s",
-    label: "warm WAN build vs 9m 38s local",
-    detail: "596/601 crates hydrated from remote AC",
+    label: "Warm cloud build",
+    detail: "601 crates from a laptop over real internet",
     accent: "text-emerald-400",
     barAccent: "from-emerald-400 to-cyan-400",
   },
   {
-    value: "1.78 GiB",
-    countTo: "1.78",
-    decimals: "2",
-    suffix: " GiB",
-    label: "skipped via BwoB",
-    detail: "Zero intermediate .rlib egress on nushell",
+    value: "98.8%",
+    countTo: "98.8",
+    decimals: "1",
+    suffix: "%",
+    label: "Shared team cache hits",
+    detail: "257/260 crates reused on bat --release",
     accent: "text-cyan-300",
     barAccent: "from-cyan-400 to-[#5ef2c2]",
   },
@@ -61,8 +61,8 @@ const heroStats = [
     countTo: "0",
     decimals: "0",
     suffix: "",
-    label: "Cargo.toml changes required",
-    detail: "Drop-in RUSTC_WRAPPER over TLS 1.3",
+    label: "Cargo.toml changes",
+    detail: "Drop-in wrapper for laptops & GitHub Actions",
     accent: "text-orange-400",
     barAccent: "from-orange-400 to-[#f08a52]",
   },
@@ -127,7 +127,7 @@ const heroStats = [
             ></span>
             <span class="relative inline-flex h-2 w-2 rounded-full bg-[#34d399]"></span>
           </span>
-          <span>Production WAN cluster • 32–128 burst slots • Linux x86_64 &amp; aarch64</span>
+          <span>Cloud build cluster • 32–128 parallel slots • Linux x86_64 &amp; aarch64</span>
         </div>
 
         <h1 class="text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-[3.25rem] lg:leading-[1.09]">
@@ -149,10 +149,9 @@ const heroStats = [
         </h1>
 
         <p class="mt-6 max-w-xl text-base leading-relaxed text-zinc-400 sm:text-lg">
-          Drop-in distributed compilation and shared remote Action Cache for Rust laptops and CI.
+          Drop-in cloud compilation and a shared team cache for Rust laptops and CI.
           Zero <code class="font-mono text-sm text-zinc-200">Cargo.toml</code> changes, automatic
-          C/C++ <code class="font-mono text-sm text-zinc-200">build.rs</code> caching, and
-          Build-without-the-Bytes streaming over native TLS.
+          C/C++ dependency caching, and fast builds even on home Wi-Fi — only your final binary comes back.
         </p>
 
         <div class="mt-8 flex flex-wrap items-center gap-3.5">
@@ -166,7 +165,7 @@ const heroStats = [
             href="#benchmarks"
             class="inline-flex items-center justify-center rounded-md border border-white/[0.12] bg-[#0d0d10] px-5 py-2.5 text-sm font-medium text-zinc-100 transition-colors hover:border-zinc-600 hover:bg-zinc-900"
           >
-            See WAN Benchmarks
+            See Real Benchmarks
           </a>
         </div>
 
@@ -188,7 +187,7 @@ const heroStats = [
           </a>
           <span class="hidden text-zinc-700 sm:inline">|</span>
           <span class="font-mono text-xs text-zinc-500">
-            Works via <span class="text-zinc-300">RUSTC_WRAPPER</span> • TLS 1.3 • BLAKE3 CAS
+            Drop-in Cargo wrapper • Encrypted TLS 1.3 • Shared Cloud Cache
           </span>
         </div>
       </div>
@@ -281,22 +280,21 @@ const heroStats = [
                 <span class="text-zinc-500">[{BRAND.cli}]</span>
                 <span> connected to </span>
                 <span class="text-zinc-200">us-east.cluster.{BRAND.domain}</span>
-                <span class="text-zinc-500"> (TLS 1.3 • 42ms RTT)</span>
+                <span class="text-zinc-500"> (TLS 1.3 • 42ms latency)</span>
               </div>
               <div>
-                <span class="font-semibold text-emerald-400">   Hydrating</span>
-                <span> uv v0.6.x (601 crates) via Action Cache</span>
+                <span class="font-semibold text-emerald-400">   Reusing</span>
+                <span> 596/601 cached crates from your team cache</span>
               </div>
               <div>
                 <span class="font-semibold text-cyan-400">   Compiling</span>
-                <span> 5 uncached crates on 48 remote vCPUs + linking remotely</span>
+                <span> 5 changed crates across 48 cloud cores + linking remotely</span>
               </div>
               <div class="mt-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-emerald-300">
-                <span class="font-semibold text-emerald-400">✓ 596/601 remote cache hits</span>
-                <span class="text-emerald-500/80"> • </span>
-                <span>1.2 GiB skipped via BwoB</span>
+                <span class="font-semibold text-emerald-400">✓ 596/601 cache hits</span>
                 <span class="text-emerald-500/80"> • </span>
                 <span class="font-semibold text-white">Finished in 45.1s</span>
+                <span class="text-emerald-300"> (was 9m 38s locally)</span>
               </div>
             </div>
           </div>
@@ -324,8 +322,8 @@ const heroStats = [
           <span class="text-zinc-400">token:</span> <span class="text-emerald-400">${"{{ secrets." + tokenEnvVar + " }}"}</span>
       - <span class="text-zinc-400">run:</span> <span class="font-medium text-white">{BRAND.cli} cargo test --release</span></code></pre>
             <div class="mt-4 border-t border-white/[0.08] pt-3 text-[12px] text-zinc-400">
-              <span class="font-medium text-emerald-400">Shared Team AC:</span>
-              <span> Every GitHub runner shares the same BwoB Action Cache with developer laptops.</span>
+              <span class="font-medium text-emerald-400">Shared Team Cache:</span>
+              <span> Every GitHub runner shares the same cloud cache with developer laptops — zero redundant rebuilds.</span>
             </div>
           </div>
         </div>

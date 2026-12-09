@@ -10,7 +10,7 @@ const faqs = [
   {
     question: "Does it break rust-analyzer, Clippy, or Cargo incremental builds?",
     answer:
-      "No. It runs as a drop-in RUSTC_WRAPPER with zero Cargo.toml changes. Diagnostic check/Clippy invocations and metadata queries stay fast, incremental workflows stay intact, and BwoB stub artifacts automatically hydrate from the cluster whenever a downstream local step or debugger needs the real bytes.",
+      "No. It runs as a drop-in RUSTC_WRAPPER with zero Cargo.toml changes. Diagnostic check/Clippy invocations and metadata queries stay fast, incremental workflows stay intact, and any intermediate build artifacts automatically fetch on demand from the cloud cache if a local debugger or downstream tool needs the raw bytes.",
   },
   {
     question: "What happens if a crate uses a weird local tool or custom proc-macro?",
@@ -23,7 +23,7 @@ const faqs = [
       "Your builds never fail. Storage quotas use soft per-tenant LRU eviction that keeps active build pins intact and cleanly evicts the coldest historical entries in the background, so CI and developer builds keep running uninterrupted.",
   },
   {
-    question: "Can I self-host on my own servers or LAN?",
+    question: "Can I self-host on my own servers or private network?",
     answer: `Yes. The exact same ${BRAND.cli} binary includes the Coordinator, Worker, and Client roles for free self-hosted operation on your own Linux machines, homelab, or Tailscale LAN with direct worker fetch.`,
   },
 ];

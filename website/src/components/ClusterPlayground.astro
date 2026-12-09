@@ -26,14 +26,13 @@ const codeLines = [
         Interactive Cluster Simulation
       </div>
       <h2 class="mt-2 text-3xl font-bold tracking-tight text-white sm:text-4xl">
-        Watch 601 crates scatter across{" "}
-        <span class="text-emerald-400">128 slots — without downloading gigabytes.</span>
+        Watch 601 crates compile across{" "}
+        <span class="text-emerald-400">128 cloud slots — right from your laptop.</span>
       </h2>
       <p class="mt-3 text-sm leading-relaxed text-zinc-400 sm:text-base">
-        Trigger a build below to inspect how <span class="font-mono text-zinc-200">{BRAND.cli}</span>{" "}
-        hydrates Action Cache hits over WAN, shards heavy crates across <span class="font-mono text-cyan-300">bwrap</span>{" "}
-        workers via LLVM bitcode, and skips gigabytes of <span class="font-mono text-emerald-300">.rlib</span>{" "}
-        intermediates with Build-without-the-Bytes.
+        Trigger a build below to see how <span class="font-mono text-zinc-200">{BRAND.cli}</span>{" "}
+        reuses your team's shared cache, splits giant crates across parallel cloud servers, and
+        streams back just your final binary — fast even on home Wi-Fi.
       </p>
     </div>
 
@@ -52,7 +51,7 @@ const codeLines = [
           class="sim-mode-btn inline-flex items-center gap-2 rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2 font-mono text-xs font-semibold text-emerald-300 transition-colors"
         >
           <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-          <span>1-Line PR Edit (Warm AC)</span>
+          <span>1-Line PR Edit (Shared Cache)</span>
         </button>
 
         <button
@@ -63,7 +62,7 @@ const codeLines = [
           class="sim-mode-btn inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-[#0d0d10] px-3.5 py-2 font-mono text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-700 hover:text-white"
         >
           <span class="h-1.5 w-1.5 rounded-full bg-orange-400"></span>
-          <span>Cold CI Build (601 crates)</span>
+          <span>First Cold Build (601 crates)</span>
         </button>
 
         <button
@@ -123,7 +122,7 @@ const codeLines = [
               <span class="font-mono text-xs text-zinc-300">crates/uv-resolver/src/lib.rs</span>
             </div>
             <span id="sim-scenario-badge" class="rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
-              Warm AC
+              Shared Cache
             </span>
           </div>
 
@@ -199,15 +198,15 @@ const codeLines = [
           <div class="flex flex-wrap items-center gap-3 font-mono text-[10.5px] text-zinc-400">
             <span class="inline-flex items-center gap-1.5">
               <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
-              AC Hit / BwoB
+              Cache Hit
             </span>
             <span class="inline-flex items-center gap-1.5">
               <span class="h-2 w-2 rounded-full bg-orange-500"></span>
-              Remote Compile
+              Cloud Compile
             </span>
             <span class="inline-flex items-center gap-1.5">
               <span class="h-2 w-2 rounded-full bg-cyan-400"></span>
-              CGU Bitcode Shard
+              Multi-Server Split
             </span>
           </div>
         </div>
@@ -242,9 +241,9 @@ const codeLines = [
             </div>
           </div>
           <div>
-            <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">WAN Skipped (BwoB)</div>
-            <div id="hud-bwob-skipped" class="mt-0.5 font-mono text-base font-bold tabular-nums text-emerald-400">
-              1.23 GiB
+            <div class="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Time Saved</div>
+            <div id="hud-time-saved" class="mt-0.5 font-mono text-base font-bold tabular-nums text-emerald-400">
+              8m 53s
             </div>
           </div>
         </div>
@@ -278,7 +277,7 @@ const codeLines = [
     const hudWall = document.getElementById("hud-wall-time");
     const hudSlots = document.getElementById("hud-active-slots");
     const hudHits = document.getElementById("hud-cache-hits");
-    const hudBwob = document.getElementById("hud-bwob-skipped");
+    const hudSaved = document.getElementById("hud-time-saved");
 
     const EMERALD = "#34d399";
     const MINT = "#5ef2c2";
@@ -292,7 +291,7 @@ const codeLines = [
 
     const SCENARIOS = {
       warm: {
-        badge: "Warm AC",
+        badge: "Shared Cache",
         badgeClass: "border-emerald-500/30 bg-emerald-500/10 text-emerald-400",
         cmd: "shardc cargo build --release",
         durationMs: 6800,
@@ -301,18 +300,18 @@ const codeLines = [
         maxSlots: 128,
         targetHits: 596,
         totalCrates: 601,
-        targetBwobGiB: 1.23,
+        targetSavedSec: 533,
         wallColor: "text-emerald-400",
         logs: [
-          { t: 0.03, tag: "[00.1s]", msg: "TLS 1.3 connected (42ms RTT)", color: "text-zinc-300" },
-          { t: 0.14, tag: "[00.3s]", msg: "AC HIT 596/601 crates (161ms median)", color: "text-emerald-400" },
-          { t: 0.34, tag: "[01.2s]", msg: "SHARD bin::uv → 16 CGUs across 8 bwrap workers", color: "text-cyan-400" },
-          { t: 0.62, tag: "[02.4s]", msg: "BwoB skipped 1,227 MiB intermediate .rlib", color: "text-emerald-300" },
-          { t: 0.88, tag: "[03.1s]", msg: "LINK ClientVirtualSysroot → binary ready (45.1s)", color: "text-white font-semibold" },
+          { t: 0.03, tag: "[00.1s]", msg: "Connected over TLS (42ms)", color: "text-zinc-300" },
+          { t: 0.14, tag: "[00.3s]", msg: "596/601 crates reused from team cache", color: "text-emerald-400" },
+          { t: 0.34, tag: "[01.2s]", msg: "Splitting heavy crate across 8 cloud servers", color: "text-cyan-400" },
+          { t: 0.62, tag: "[02.4s]", msg: "Linking final binary in the cloud", color: "text-emerald-300" },
+          { t: 0.88, tag: "[45.1s]", msg: "Done — 8m 53s faster than local", color: "text-white font-semibold" },
         ],
       },
       cold: {
-        badge: "Cold CI",
+        badge: "Cold Build",
         badgeClass: "border-orange-500/30 bg-orange-500/10 text-orange-400",
         cmd: "shardc cargo build --release --workspace",
         durationMs: 8200,
@@ -321,14 +320,14 @@ const codeLines = [
         maxSlots: 128,
         targetHits: 0,
         totalCrates: 601,
-        targetBwobGiB: 1.23,
+        targetSavedSec: 154,
         wallColor: "text-orange-300",
         logs: [
-          { t: 0.03, tag: "[00.2s]", msg: "TLS 1.3 connected • cold workspace graph (601 crates)", color: "text-zinc-300" },
-          { t: 0.16, tag: "[01.4s]", msg: "FAN-OUT 601 misses → 128 bwrap sandboxes saturated", color: "text-orange-400" },
-          { t: 0.40, tag: "[14.8s]", msg: "SHARD bitcode CGUs split across 48-vCPU EPYC nodes", color: "text-cyan-400" },
-          { t: 0.72, tag: "[389s]", msg: "BwoB held 1,227 MiB .rlib blobs in BLAKE3 CAS", color: "text-emerald-400" },
-          { t: 0.92, tag: "[423.9s]", msg: "LINK streamed final binary only → done (1.36× vs laptop)", color: "text-white font-semibold" },
+          { t: 0.03, tag: "[00.2s]", msg: "Connected over TLS • fresh 601-crate build", color: "text-zinc-300" },
+          { t: 0.16, tag: "[01.4s]", msg: "Compiling 601 crates across 128 cloud slots", color: "text-orange-400" },
+          { t: 0.40, tag: "[14.8s]", msg: "Splitting giant crates across 8 parallel servers", color: "text-cyan-400" },
+          { t: 0.72, tag: "[389s]", msg: "Linking final binary in the cloud", color: "text-emerald-400" },
+          { t: 0.92, tag: "[423.9s]", msg: "Done — 2m 34s faster than local", color: "text-white font-semibold" },
         ],
       },
       slots_starter: {
@@ -341,14 +340,14 @@ const codeLines = [
         maxSlots: 128,
         targetHits: 596,
         totalCrates: 601,
-        targetBwobGiB: 1.23,
+        targetSavedSec: 465,
         wallColor: "text-cyan-300",
         logs: [
-          { t: 0.04, tag: "[00.1s]", msg: "Starter tier fair-share weight: 1× (32 burst slots)", color: "text-zinc-300" },
-          { t: 0.18, tag: "[00.4s]", msg: "AC HIT 596/601 crates hydrated from remote CAS", color: "text-emerald-400" },
-          { t: 0.42, tag: "[04.6s]", msg: "QUEUE 2/8 worker capsules active (32 slots busy)", color: "text-orange-400" },
-          { t: 0.72, tag: "[98.2s]", msg: "BwoB skipped 1,227 MiB intermediate artifacts", color: "text-emerald-300" },
-          { t: 0.92, tag: "[112.4s]", msg: "Finished on 32 slots (upgrade to Pro for 4× burst)", color: "text-white font-semibold" },
+          { t: 0.04, tag: "[00.1s]", msg: "Starter tier: 32 concurrent cloud slots", color: "text-zinc-300" },
+          { t: 0.18, tag: "[00.4s]", msg: "596/601 crates reused from team cache", color: "text-emerald-400" },
+          { t: 0.42, tag: "[04.6s]", msg: "2/8 cloud servers active (32 slots busy)", color: "text-orange-400" },
+          { t: 0.72, tag: "[98.2s]", msg: "Linking final binary in the cloud", color: "text-emerald-300" },
+          { t: 0.92, tag: "[112.4s]", msg: "Done — 7m 45s saved (upgrade to Pro for 4× burst)", color: "text-white font-semibold" },
         ],
       },
       slots_pro: {
@@ -361,34 +360,34 @@ const codeLines = [
         maxSlots: 128,
         targetHits: 596,
         totalCrates: 601,
-        targetBwobGiB: 1.23,
+        targetSavedSec: 533,
         wallColor: "text-emerald-400",
         logs: [
-          { t: 0.04, tag: "[00.1s]", msg: "Pro tier fair-share weight: 4× (128 burst slots)", color: "text-cyan-300" },
-          { t: 0.16, tag: "[00.3s]", msg: "AC HIT 596/601 crates • instant BLAKE3 lookup", color: "text-emerald-400" },
-          { t: 0.36, tag: "[01.1s]", msg: "BURST 8/8 worker capsules lit (128 parallel CGUs)", color: "text-cyan-400" },
-          { t: 0.65, tag: "[02.4s]", msg: "BwoB skipped 1,227 MiB intermediate .rlib", color: "text-emerald-300" },
-          { t: 0.89, tag: "[45.1s]", msg: "Finished 2.5× faster than Starter burst", color: "text-white font-semibold" },
+          { t: 0.04, tag: "[00.1s]", msg: "Pro tier: 128 concurrent cloud slots (4× priority)", color: "text-cyan-300" },
+          { t: 0.16, tag: "[00.3s]", msg: "596/601 crates reused from team cache", color: "text-emerald-400" },
+          { t: 0.36, tag: "[01.1s]", msg: "Bursting across 8 parallel cloud servers", color: "text-cyan-400" },
+          { t: 0.65, tag: "[02.4s]", msg: "Linking final binary in the cloud", color: "text-emerald-300" },
+          { t: 0.89, tag: "[45.1s]", msg: "Done — 8m 53s faster than local (2.5× vs Starter)", color: "text-white font-semibold" },
         ],
       },
       stock: {
         badge: "Stock 4-Core",
         badgeClass: "border-[#f08a52]/40 bg-[#f08a52]/10 text-[#f08a52]",
-        cmd: "cargo build --release  # no remote cache",
+        cmd: "cargo build --release  # no cloud cache",
         durationMs: 9600,
         targetSec: 577.6,
         targetSlots: 4,
         maxSlots: 4,
         targetHits: 0,
         totalCrates: 601,
-        targetBwobGiB: 0,
+        targetSavedSec: 0,
         wallColor: "text-[#f08a52]",
         logs: [
-          { t: 0.04, tag: "[00.0s]", msg: "Remote cluster offline • compiling locally on 4 vCPUs", color: "text-[#f08a52]" },
-          { t: 0.22, tag: "[84.2s]", msg: "BOTTLENECK serde, tokio, reqwest queued on 4 cores", color: "text-[#f08a52]" },
-          { t: 0.48, tag: "[271s]", msg: "DISK I/O writing 1,227 MiB .rlib to local target/", color: "text-zinc-400" },
-          { t: 0.74, tag: "[448s]", msg: "THERMAL fans at 100% • waiting on LTO codegen...", color: "text-[#f08a52]" },
-          { t: 0.94, tag: "[577.6s]", msg: "Finished in 9m 38s (12.8× slower than shardc Warm AC)", color: "text-white font-semibold" },
+          { t: 0.04, tag: "[00.0s]", msg: "Cloud cache off • compiling locally on 4 cores", color: "text-[#f08a52]" },
+          { t: 0.22, tag: "[84.2s]", msg: "serde, tokio, reqwest queued behind 4 CPU cores", color: "text-[#f08a52]" },
+          { t: 0.48, tag: "[271s]", msg: "Writing intermediate build files to local disk", color: "text-zinc-400" },
+          { t: 0.74, tag: "[448s]", msg: "Fans at 100% • waiting on release optimization...", color: "text-[#f08a52]" },
+          { t: 0.94, tag: "[577.6s]", msg: "Finished in 9m 38s — 0s saved (12.8× slower)", color: "text-white font-semibold" },
         ],
       },
     };
@@ -554,9 +553,23 @@ const codeLines = [
         const hitsNow = Math.round(cfg.targetHits * Math.min(1, clamped / 0.35));
         hudHits.textContent = hitsNow + " / " + cfg.totalCrates;
       }
-      if (hudBwob) {
-        const bwobNow = cfg.targetBwobGiB * Math.min(1, Math.max(0, (clamped - 0.15) / 0.65));
-        hudBwob.textContent = key === "stock" ? "0.00 GiB" : bwobNow.toFixed(2) + " GiB";
+      if (hudSaved) {
+        if (key === "stock") {
+          hudSaved.textContent = "0s";
+          hudSaved.className = "mt-0.5 font-mono text-base font-bold tabular-nums text-[#f08a52]";
+        } else {
+          const savedNow = Math.round(
+            cfg.targetSavedSec * Math.min(1, Math.max(0, (clamped - 0.1) / 0.78))
+          );
+          if (savedNow >= 60) {
+            const m = Math.floor(savedNow / 60);
+            const s = savedNow % 60;
+            hudSaved.textContent = m + "m " + String(s).padStart(2, "0") + "s";
+          } else {
+            hudSaved.textContent = savedNow + "s";
+          }
+          hudSaved.className = "mt-0.5 font-mono text-base font-bold tabular-nums text-emerald-400";
+        }
       }
 
       if (statusText && statusPill) {
@@ -782,7 +795,7 @@ const codeLines = [
 
       ctx.fillStyle = ZINC_MUTED;
       ctx.font = "500 9.5px 'JetBrains Mono', monospace";
-      ctx.fillText("RUSTC_WRAPPER", client.x, cy + 38);
+      ctx.fillText("Drop-in wrapper", client.x, cy + 38);
 
       // Inside Client: show 4 local cores grinding in stock mode, OR VirtualSysroot status
       if (isStock) {
@@ -811,7 +824,7 @@ const codeLines = [
 
         ctx.fillStyle = pillColor;
         ctx.font = "600 9.5px 'JetBrains Mono', monospace";
-        ctx.fillText(progress > 0.85 ? "BINARY READY" : "BwoB STREAM", client.x, cy + 72);
+        ctx.fillText(progress > 0.85 ? "BINARY READY" : "CLOUD STREAM", client.x, cy + 72);
         ctx.fillStyle = ZINC_MUTED;
         ctx.font = "500 9px 'JetBrains Mono', monospace";
         ctx.fillText("TLS 1.3 • 42ms", client.x, cy + 87);
@@ -845,13 +858,13 @@ const codeLines = [
       ctx.fillStyle = ZINC_TEXT;
       ctx.font = "700 10.5px Inter, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("Coordinator", coord.x, coord.y - 8);
+      ctx.fillText("Cloud Cache", coord.x, coord.y - 8);
       ctx.fillStyle = isCold ? ORANGE : EMERALD;
       ctx.font = "600 9px 'JetBrains Mono', monospace";
-      ctx.fillText("BLAKE3 CAS", coord.x, coord.y + 6);
+      ctx.fillText("TEAM POOL", coord.x, coord.y + 6);
       ctx.fillStyle = ZINC_MUTED;
       ctx.font = "500 8.5px 'JetBrains Mono', monospace";
-      ctx.fillText(isCold ? "BwoB HOLD" : "AC HIT RING", coord.x, coord.y + 20);
+      ctx.fillText(isCold ? "COLD BUILD" : "CACHE HITS", coord.x, coord.y + 20);
       ctx.restore();
 
       // 3. Draw Worker Fleet (8 capsules x 16 micro-slots = 128 slots)
@@ -876,7 +889,7 @@ const codeLines = [
         ctx.fillStyle = ZINC_MUTED;
         ctx.font = "500 8.5px 'JetBrains Mono', monospace";
         ctx.textAlign = "left";
-        ctx.fillText("bwrap-" + (idx + 1), wx + 7, wy + 13);
+        ctx.fillText("Worker " + (idx + 1), wx + 7, wy + 13);
 
         // 16 slot micro-bars (8x2)
         const slotW = (w.w - 20) / 8;
@@ -917,7 +930,7 @@ const codeLines = [
 
         ctx.fillStyle = "#a1a1aa";
         ctx.font = "500 10.5px Inter, sans-serif";
-        ctx.fillText("Remote workers & shared Action Cache bypassed", ox + ow / 2, oy + 58);
+        ctx.fillText("Cloud servers & shared team cache bypassed", ox + ow / 2, oy + 58);
 
         ctx.fillStyle = COPPER;
         ctx.font = "600 10.5px 'JetBrains Mono', monospace";

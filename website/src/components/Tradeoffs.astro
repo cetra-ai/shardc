@@ -7,7 +7,7 @@ const tradeoffCards = [
     badge: "< 2s local",
     title: "Tiny 1–10 crate repos",
     revealDelay: "reveal-d1",
-    description: `If your whole project already compiles in 2 seconds on a laptop, a 45ms WAN roundtrip won't beat local disk. ${BRAND.cli} shines on 50–1,000+ crate workspaces and fresh CI runners.`,
+    description: `If your whole project already compiles in 2 seconds on a laptop, a 45ms internet roundtrip won't beat local disk. ${BRAND.cli} shines on 50–1,000+ crate workspaces and fresh CI runners.`,
   },
   {
     index: "02",
@@ -35,7 +35,7 @@ const tradeoffCards = [
 
 const timeBreakdown = [
   {
-    label: "Action Cache lookups (601 crates)",
+    label: "Shared cloud cache lookups (601 crates)",
     pct: 12,
     displayPct: "~12%",
     barClass: "bg-emerald-400",
@@ -43,7 +43,7 @@ const timeBreakdown = [
     textClass: "text-[#5ef2c2]",
   },
   {
-    label: "5 uncached workspace crates + remote link",
+    label: "5 uncached workspace crates + cloud link",
     pct: 64,
     displayPct: "~64%",
     barClass: "bg-cyan-400",
@@ -59,7 +59,7 @@ const timeBreakdown = [
     textClass: "text-orange-300",
   },
   {
-    label: "Final binary stream (BwoB)",
+    label: "Final binary download",
     pct: 5,
     displayPct: "~5%",
     barClass: "bg-zinc-400",
@@ -127,7 +127,7 @@ const timeBreakdown = [
           Build
         </h3>
         <span class="rounded border border-zinc-800 bg-zinc-900/90 px-2.5 py-1 font-mono text-xs text-zinc-400">
-          601 crates • 38–49ms WAN RTT
+          601 crates • 38–49ms internet latency
         </span>
       </div>
 
@@ -135,7 +135,7 @@ const timeBreakdown = [
       <div
         class="mt-5 flex h-5 w-full gap-0.5 overflow-hidden rounded-md bg-zinc-950 p-0.5 ring-1 ring-inset ring-zinc-800"
         role="img"
-        aria-label="Breakdown of a 45.1s warm uv build: 12% Action Cache lookups, 64% uncached workspace crates and remote link, 19% local Cargo orchestration and build.rs, 5% final binary stream"
+        aria-label="Breakdown of a 45.1s warm uv build: 12% cloud cache lookups, 64% uncached workspace crates and cloud link, 19% local Cargo orchestration and build.rs, 5% final binary download"
       >
         {
           timeBreakdown.map((seg, idx) => (
@@ -174,7 +174,7 @@ const timeBreakdown = [
           href="#benchmarks"
           class="font-mono text-xs font-medium text-emerald-400 transition-colors hover:text-[#5ef2c2]"
         >
-          Inspect full WAN numbers →
+          Inspect full benchmark numbers →
         </a>
       </div>
     </div>

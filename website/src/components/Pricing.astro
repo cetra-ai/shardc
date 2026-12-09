@@ -12,8 +12,8 @@ import { BRAND } from "../config/brand";
         Predictable compute &amp; cache. Zero per-seat tax.
       </h2>
       <p class="mt-3 text-sm leading-relaxed text-zinc-400 sm:text-base">
-        Self-host on your own LAN for free forever, or connect your laptop and CI runners to our
-        managed TLS cluster in seconds.
+        Self-host on your own network for free forever, or connect your laptop and CI runners to our
+        managed cloud cluster in seconds.
       </p>
     </div>
 
@@ -25,7 +25,7 @@ import { BRAND } from "../config/brand";
       >
         <div>
           <div class="flex items-center justify-between">
-            <h3 class="text-base font-semibold text-white">Self-Hosted (LAN)</h3>
+            <h3 class="text-base font-semibold text-white">Self-Hosted (On-Prem)</h3>
             <span class="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-400">
               Apache / MIT
             </span>
@@ -35,21 +35,21 @@ import { BRAND } from "../config/brand";
             <span class="text-sm text-zinc-400">/ forever</span>
           </div>
           <p class="mt-2 text-xs leading-relaxed text-zinc-400">
-            Deploy the coordinator and workers on your own servers, workstations, or Tailscale mesh.
+            Deploy the coordinator and build workers on your own servers, workstations, or private network.
           </p>
 
           <ul class="mt-6 space-y-3 border-t border-zinc-800/80 pt-5 text-sm text-zinc-300">
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-500"></span>
-              <span>Run Coordinator &amp; Workers on your own hardware</span>
+              <span>Run coordinator &amp; workers on your own hardware</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-500"></span>
-              <span>Full BwoB + CGU sharding + C/C++ cache</span>
+              <span>Parallel crate splitting + automatic C/C++ dependency cache</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-500"></span>
-              <span>LAN direct worker fetch</span>
+              <span>Direct private-network worker fetch</span>
             </li>
           </ul>
         </div>
@@ -81,32 +81,32 @@ import { BRAND } from "../config/brand";
             <span class="text-sm text-zinc-400">/ mo</span>
           </div>
           <p class="mt-2 text-xs leading-relaxed text-zinc-400">
-            Managed cloud workers and private Action Cache for solo Rust engineers and side projects.
+            Managed cloud workers and private cache for solo Rust engineers and side projects.
           </p>
 
           <ul class="mt-6 space-y-3 border-t border-zinc-800/80 pt-5 text-sm text-zinc-300">
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400"></span>
-              <span>Elastic burst up to <strong class="text-white">32 remote cores</strong></span>
+              <span>Burst up to <strong class="text-white">32 concurrent cloud build slots</strong></span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400"></span>
               <span>
-                <strong class="text-white">20 GiB</strong> persistent private remote cache
-                <span class="text-zinc-400"> (soft LRU, never fails builds)</span>
+                <strong class="text-white">20 GiB</strong> private cache storage
+                <span class="text-zinc-400"> (auto-managed, never fails builds)</span>
               </span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400"></span>
-              <span><strong class="text-white">4 GiB</strong> active build pin budget</span>
+              <span>Automatic C/C++ dependency caching</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400"></span>
-              <span>Laptop + CI usage</span>
+              <span>Only downloads your final binary — fast on Wi-Fi</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-orange-400"></span>
-              <span>Native HTTPS TLS + sandboxed Linux workers</span>
+              <span>Isolated per-build sandboxes for laptops &amp; CI</span>
             </li>
           </ul>
         </div>
@@ -138,34 +138,34 @@ import { BRAND } from "../config/brand";
             <span class="text-sm text-zinc-400">/ mo</span>
           </div>
           <p class="mt-2 text-xs leading-relaxed text-zinc-300">
-            High-concurrency shared cache across your entire engineering org and every CI runner.
+            Shared team cache across your entire engineering org and every CI runner.
           </p>
 
           <ul class="mt-6 space-y-3 border-t border-zinc-800/80 pt-5 text-sm text-zinc-200">
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
               <span>
-                Elastic burst up to <strong class="text-white">128 remote cores</strong> with
-                <strong class="text-white"> 4× fair-share priority</strong>
+                Burst up to <strong class="text-white">128 concurrent cloud build slots</strong> with
+                <strong class="text-white"> 4× priority</strong>
               </span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
-              <span><strong class="text-white">100 GiB</strong> shared team remote cache</span>
+              <span><strong class="text-white">100 GiB</strong> shared team cache across laptops &amp; CI</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
-              <span><strong class="text-white">8 GiB</strong> active build pin budget</span>
+              <span>Automatic C/C++ dependency caching</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
-              <span>Unlimited team seats &amp; CI runners</span>
+              <span>Only downloads your final binary — unlimited seats</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
               <span>
-                <code class="font-mono text-xs text-zinc-100">x86_64</code> &amp;{" "}
-                <code class="font-mono text-xs text-zinc-100">aarch64</code> Linux workers
+                Isolated per-build sandboxes (<code class="font-mono text-xs text-zinc-100">x86_64</code> &amp;{" "}
+                <code class="font-mono text-xs text-zinc-100">aarch64</code>)
               </span>
             </li>
           </ul>
@@ -201,9 +201,7 @@ import { BRAND } from "../config/brand";
           <ul class="mt-6 space-y-3 border-t border-zinc-800/80 pt-5 text-sm text-zinc-300">
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400"></span>
-              <span>
-                Dedicated single-tenant worker pools (<code class="font-mono text-xs text-zinc-200">tenant_pool</code>)
-              </span>
+              <span>Dedicated single-tenant cloud worker pools</span>
             </li>
             <li class="flex items-start gap-2.5">
               <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-400"></span>
