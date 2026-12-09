@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
@@ -103,6 +104,7 @@ pub struct ActionCache {
     inner: Mutex<ActionCacheInner>,
     max_entries: u64,
     max_bytes: u64,
+    max_private_entries_per_namespace: AtomicU64,
 }
 
 impl ActionCache {
@@ -165,7 +167,15 @@ impl ActionCache {
             inner: Mutex::new(ActionCacheInner { conn, last_ts_ns }),
             max_entries,
             max_bytes,
+            max_private_entries_per_namespace: AtomicU64::new(0),
         })
+    }
+
+    /// Sets an optional per-namespace entry limit for private tenant namespaces
+    /// (neither `"public"` nor `"legacy"`). `Some(0)` is normalized to `None`.
+    pub fn set_max_private_entries_per_namespace(&self, limit: Option<u64>) {
+        self.max_private_entries_per_namespace
+            .store(limit.unwrap_or(0), Ordering::Release);
     }
 
     fn get_raw(
@@ -222,6 +232,42 @@ impl ActionCache {
             &insert_sql,
             params![namespace, key, result_proto, metadata_bytes, ts],
         )?;
+
+        let per_ns_limit = self
+            .max_private_entries_per_namespace
+            .load(Ordering::Acquire);
+        if per_ns_limit > 0 && namespace != PUBLIC_NAMESPACE && namespace != LEGACY_NAMESPACE {
+            let ns_count_sql = format!(
+                "SELECT COUNT(*) FROM {} WHERE namespace = ?1",
+                spec.table
+            );
+            let ns_count: i64 =
+                tx.query_row(&ns_count_sql, params![namespace], |row| row.get(0))?;
+            let mut ns_count_u64 = u64::try_from(ns_count).unwrap_or(0);
+            if ns_count_u64 > per_ns_limit {
+                let ns_victim_sql = format!(
+                    "SELECT {} FROM {} WHERE namespace = ?1 ORDER BY last_accessed_ns ASC LIMIT 1",
+                    spec.key_col, spec.table
+                );
+                let ns_delete_sql = format!(
+                    "DELETE FROM {} WHERE namespace = ?1 AND {} = ?2",
+                    spec.table, spec.key_col
+                );
+                while ns_count_u64 > per_ns_limit {
+                    let victim_key: Option<String> = tx
+                        .query_row(&ns_victim_sql, params![namespace], |row| row.get(0))
+                        .optional()?;
+                    let Some(victim_key) = victim_key else {
+                        break;
+                    };
+                    let deleted = tx.execute(&ns_delete_sql, params![namespace, victim_key])?;
+                    if deleted == 0 {
+                        break;
+                    }
+                    ns_count_u64 = ns_count_u64.saturating_sub(1);
+                }
+            }
+        }
 
         let count_sql = format!(
             "SELECT COUNT(*), COALESCE(SUM(metadata_bytes), 0) FROM {}",
@@ -731,5 +777,73 @@ mod tests {
         assert_eq!(bounded.get_in(PUBLIC_NAMESPACE, "pub-key-2").unwrap(), Some(pub_res_2));
         assert_eq!(bounded.get_in(PUBLIC_NAMESPACE, "pub-key-3").unwrap(), Some(pub_res_3));
         assert_eq!(bounded.entry_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn per_namespace_private_entry_cap_evicts_only_offending_tenant() {
+        let dir = TempDir::new().unwrap();
+
+        let pub_r = sample_result("pub", 8);
+        let b_r = sample_result("b", 8);
+        let a1 = sample_result("a1", 8);
+        let a2 = sample_result("a2", 8);
+        let a3 = sample_result("a3", 8);
+
+        // Global cap = 4 entries; per-private-namespace cap = 2 entries.
+        let db2 = dir.path().join("per-ns-pre-global.db");
+        let ac2 = ActionCache::open(&db2, 4, 1024 * 1024).unwrap();
+        ac2.set_max_private_entries_per_namespace(Some(2));
+
+        ac2.put_in(PUBLIC_NAMESPACE, "pub-1", &pub_r).unwrap();
+        ac2.put_in("tenant-b", "b-1", &b_r).unwrap();
+        ac2.put_in("tenant-a", "a-1", &a1).unwrap();
+        ac2.put_in("tenant-a", "a-2", &a2).unwrap();
+        assert_eq!(ac2.entry_count().unwrap(), 4);
+
+        // Tenant-a inserts a-3: per-namespace eviction runs BEFORE global check,
+        // evicting a-1 so global count stays 4 and tenant-b ("b-1") & "public" ("pub-1") survive!
+        ac2.put_in("tenant-a", "a-3", &a3).unwrap();
+        assert_eq!(ac2.entry_count().unwrap(), 4);
+        assert_eq!(ac2.entry_count_in("tenant-a").unwrap(), 2);
+        assert!(ac2.get_in("tenant-a", "a-1").unwrap().is_none());
+        assert_eq!(ac2.get_in("tenant-a", "a-2").unwrap(), Some(a2.clone()));
+        assert_eq!(ac2.get_in("tenant-a", "a-3").unwrap(), Some(a3));
+        assert_eq!(ac2.get_in("tenant-b", "b-1").unwrap(), Some(b_r));
+        assert_eq!(ac2.get_in(PUBLIC_NAMESPACE, "pub-1").unwrap(), Some(pub_r));
+
+        // Legacy and public namespaces are exempt from per-namespace private cap.
+        let db3 = dir.path().join("exempt-and-c-cache.db");
+        let ac3 = ActionCache::open(&db3, 100, 1024 * 1024).unwrap();
+        ac3.set_max_private_entries_per_namespace(Some(2));
+
+        for i in 0..4 {
+            let r = sample_result(&format!("pub-{i}"), 4);
+            ac3.put_in(PUBLIC_NAMESPACE, &format!("pub-{i}"), &r).unwrap();
+            ac3.put_in(LEGACY_NAMESPACE, &format!("leg-{i}"), &r).unwrap();
+        }
+        assert_eq!(ac3.entry_count_in(PUBLIC_NAMESPACE).unwrap(), 4);
+        assert_eq!(ac3.entry_count_in(LEGACY_NAMESPACE).unwrap(), 4);
+
+        // c_action_cache obeys the same per-namespace cap without touching other tenants.
+        let cb = sample_c_object("cb", 4);
+        let ca1 = sample_c_object("ca1", 4);
+        let ca2 = sample_c_object("ca2", 4);
+        let ca3 = sample_c_object("ca3", 4);
+        ac3.put_c_object_in("tenant-b", "ck-b", &cb).unwrap();
+        ac3.put_c_object_in("tenant-a", "ck-1", &ca1).unwrap();
+        ac3.put_c_object_in("tenant-a", "ck-2", &ca2).unwrap();
+        ac3.put_c_object_in("tenant-a", "ck-3", &ca3).unwrap();
+        assert!(ac3.get_c_object_in("tenant-a", "ck-1").unwrap().is_none());
+        assert_eq!(ac3.get_c_object_in("tenant-a", "ck-2").unwrap(), Some(ca2));
+        assert_eq!(ac3.get_c_object_in("tenant-a", "ck-3").unwrap(), Some(ca3));
+        assert_eq!(ac3.get_c_object_in("tenant-b", "ck-b").unwrap(), Some(cb));
+
+        // Some(0) disables the per-namespace cap.
+        ac3.set_max_private_entries_per_namespace(Some(0));
+        for i in 0..4 {
+            let r = sample_result(&format!("unlimited-{i}"), 4);
+            ac3.put_in("tenant-a", &format!("u-{i}"), &r).unwrap();
+        }
+        assert_eq!(ac3.entry_count_in("tenant-a").unwrap(), 4);
     }
 }

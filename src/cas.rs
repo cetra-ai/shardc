@@ -194,7 +194,23 @@ impl CasWriter {
         Ok(())
     }
 
-    pub fn commit(mut self, grace: Duration) -> Result<u64, CasError> {
+    pub fn commit(self, grace: Duration) -> Result<u64, CasError> {
+        self.commit_inner(grace, false)
+            .map(|(written_bytes, _)| written_bytes)
+    }
+
+    /// Commits the written blob into CAS and increments its `pin_count` atomically under
+    /// `store.inner` before returning the `PinGuard`, preventing concurrent eviction before
+    /// the caller records visibility metadata.
+    pub fn commit_and_pin(self, grace: Duration) -> Result<(u64, PinGuard), CasError> {
+        let (written_bytes, guard) = self.commit_inner(grace, true)?;
+        Ok((
+            written_bytes,
+            guard.expect("commit_inner(pin=true) must return PinGuard"),
+        ))
+    }
+
+    fn commit_inner(mut self, grace: Duration, pin: bool) -> Result<(u64, Option<PinGuard>), CasError> {
         if let Some(mut file) = self.file.take() {
             file.flush()?;
         }
@@ -219,21 +235,29 @@ impl CasWriter {
         let mut evicted_digests = Vec::new();
         let commit_res = {
             let mut inner = self.store.inner.lock().expect("cas mutex poisoned");
-            self.store.commit_temp_file_locked(
-                &mut inner,
-                &self.tmp_path,
-                &final_path,
-                &self.key,
-                self.written_bytes,
-                grace,
-                policy.as_ref(),
-                &mut evicted_digests,
-            )
+            self.store
+                .commit_temp_file_locked(
+                    &mut inner,
+                    &self.tmp_path,
+                    &final_path,
+                    &self.key,
+                    self.written_bytes,
+                    grace,
+                    pin,
+                    policy.as_ref(),
+                    &mut evicted_digests,
+                )
+                .map(|()| {
+                    pin.then(|| PinGuard {
+                        store: Arc::clone(&self.store),
+                        key: self.key.clone(),
+                    })
+                })
         };
         self.store.notify_evicted(&evicted_digests);
-        commit_res?;
+        let guard = commit_res?;
         self.committed = true;
-        Ok(self.written_bytes)
+        Ok((self.written_bytes, guard))
     }
 }
 
@@ -471,6 +495,31 @@ impl CasStore {
         result
     }
 
+    /// Returns `true` if the non-executable blob `digest` currently exists and has `pin_count > 0`.
+    pub fn is_pinned(&self, digest: &str) -> bool {
+        let key = self.normalize_key(&CasBlobKey::new(digest, false));
+        let inner = self.inner.lock().expect("cas mutex poisoned");
+        inner.entries.get(&key).is_some_and(|e| e.pin_count > 0)
+    }
+
+    /// Physically unlinks the non-executable blob `digest` iff it exists, has `pin_count == 0`,
+    /// AND `can_delete()` returns `true` — evaluated atomically under `self.inner.lock()`
+    /// (lock order `cas.inner -> vis.cache.read()` matches `protected_policy`, deadlock-free!).
+    /// Intentionally bypasses `grace_until` once zero namespaces reference `digest`.
+    /// Does NOT invoke `eviction_hook` (caller already removed the last visibility reference).
+    pub fn delete_if_unpinned_if(&self, digest: &str, can_delete: impl FnOnce() -> bool) -> bool {
+        let key = self.normalize_key(&CasBlobKey::new(digest, false));
+        let mut inner = self.inner.lock().expect("cas mutex poisoned");
+        let Some(entry) = inner.entries.get(&key) else {
+            return false;
+        };
+        if entry.pin_count > 0 || !can_delete() {
+            return false;
+        }
+        let size_bytes = entry.size_bytes;
+        self.remove_entry_for_eviction(&mut inner, &key, size_bytes)
+    }
+
     pub fn put_bytes(
         self: &Arc<Self>,
         expected_digest: Option<&str>,
@@ -478,6 +527,36 @@ impl CasStore {
         data: &[u8],
         grace: Duration,
     ) -> Result<String, CasError> {
+        self.put_bytes_inner(expected_digest, is_executable, data, grace, false)
+            .map(|(digest, _)| digest)
+    }
+
+    /// Like `put_bytes`, but also increments `pin_count` atomically under the same `self.inner` lock
+    /// and returns a `PinGuard` so the blob cannot be evicted by concurrent soft-LRU before
+    /// `CasVisibilityStore::record_blob` finishes!
+    pub fn put_bytes_and_pin(
+        self: &Arc<Self>,
+        expected_digest: Option<&str>,
+        is_executable: bool,
+        bytes: &[u8],
+        grace: Duration,
+    ) -> Result<(String, PinGuard), CasError> {
+        let (digest, guard) =
+            self.put_bytes_inner(expected_digest, is_executable, bytes, grace, true)?;
+        Ok((
+            digest,
+            guard.expect("put_bytes_inner(pin=true) must return PinGuard"),
+        ))
+    }
+
+    fn put_bytes_inner(
+        self: &Arc<Self>,
+        expected_digest: Option<&str>,
+        is_executable: bool,
+        data: &[u8],
+        grace: Duration,
+        pin: bool,
+    ) -> Result<(String, Option<PinGuard>), CasError> {
         if let Some(expected) = expected_digest {
             Self::validate_digest(expected)?;
         }
@@ -524,15 +603,22 @@ impl CasStore {
                 &key,
                 data.len() as u64,
                 grace,
+                pin,
                 policy.as_ref(),
                 &mut evicted_digests,
             )
+            .map(|()| {
+                pin.then(|| PinGuard {
+                    store: Arc::clone(self),
+                    key: key.clone(),
+                })
+            })
         };
         self.notify_evicted(&evicted_digests);
-        commit_res?;
+        let guard = commit_res?;
         tmp_guard.disarm();
 
-        Ok(actual_digest)
+        Ok((actual_digest, guard))
     }
 
     /// Stores an already-verified file into CAS without re-hashing, hardlinking when `src_path`
@@ -607,6 +693,7 @@ impl CasStore {
                 &key,
                 size_bytes,
                 grace,
+                false,
                 policy.as_ref(),
                 &mut evicted_digests,
             )
@@ -822,6 +909,7 @@ impl CasStore {
         key: &CasBlobKey,
         size_bytes: u64,
         grace: Duration,
+        pin: bool,
         protected_policy: Option<&(CasProtectedPredicate, u64)>,
         evicted_digests: &mut Vec<String>,
     ) -> Result<(), CasError> {
@@ -834,6 +922,9 @@ impl CasStore {
                 if let Some(entry) = inner.entries.get_mut(key) {
                     entry.grace_until = entry.grace_until.max(now + grace);
                     entry.last_used_seq = seq;
+                    if pin {
+                        entry.pin_count += 1;
+                    }
                 }
                 return Ok(());
             } else if let Some(removed) = inner.entries.remove(key) {
@@ -853,7 +944,7 @@ impl CasStore {
             key.clone(),
             CasEntry {
                 size_bytes,
-                pin_count: 0,
+                pin_count: usize::from(pin),
                 grace_until: now + grace,
                 last_used_seq: seq,
             },
@@ -2622,5 +2713,69 @@ mod tests {
         ));
         assert_eq!(hook_calls.lock().unwrap().as_slice(), &[vec![priv3]]);
         assert!(store.all_digests().is_empty());
+    }
+
+    #[test]
+    fn is_pinned_delete_if_unpinned_if_and_commit_and_pin() {
+        let dir = TempDir::new().unwrap();
+        let store =
+            CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024 * 1024).unwrap();
+
+        let hook_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_calls_c = Arc::clone(&hook_calls);
+        store.set_eviction_hook(Arc::new(move |digests| {
+            hook_calls_c.lock().unwrap().push(digests.to_vec());
+        }));
+
+        // 1. put_bytes_and_pin pins atomically; re-putting same blob increments pin_count.
+        let bytes1 = b"pinned-via-put-bytes".to_vec();
+        let long_grace = Duration::from_secs(300);
+        let (digest1, guard1a) = store
+            .put_bytes_and_pin(None, false, &bytes1, long_grace)
+            .unwrap();
+        assert!(store.is_pinned(&digest1));
+        assert!(!store.delete_if_unpinned_if(&digest1, || true));
+
+        let (digest1_again, guard1b) = store
+            .put_bytes_and_pin(Some(&digest1), false, &bytes1, long_grace)
+            .unwrap();
+        assert_eq!(digest1_again, digest1);
+        drop(guard1a);
+        assert!(store.is_pinned(&digest1));
+        assert!(!store.delete_if_unpinned_if(&digest1, || true));
+
+        // 2. Predicate false prevents deletion even when unpinned.
+        drop(guard1b);
+        assert!(!store.is_pinned(&digest1));
+        assert!(!store.delete_if_unpinned_if(&digest1, || false));
+        assert!(store.contains_and_touch(&CasBlobKey::new(digest1.clone(), false)));
+
+        // 3. Unpinned + predicate true bypasses long grace_until and unlinks without firing eviction_hook.
+        assert!(store.delete_if_unpinned_if(&digest1, || true));
+        assert!(!store.contains_and_touch(&CasBlobKey::new(digest1.clone(), false)));
+        assert!(!store.blob_path(&CasBlobKey::new(digest1.clone(), false)).unwrap().exists());
+        assert!(!store.delete_if_unpinned_if(&digest1, || true));
+        assert!(hook_calls.lock().unwrap().is_empty());
+
+        // 4. CasWriter::commit_and_pin atomically pins until PinGuard drops.
+        let bytes2 = b"streamed-via-cas-writer-and-pinned";
+        let digest2 = blake3::hash(bytes2).to_hex().to_string();
+        let mut writer = store.begin_write(digest2.clone(), false).unwrap();
+        writer.write_chunk(bytes2).unwrap();
+        let (written, guard2) = writer.commit_and_pin(long_grace).unwrap();
+        assert_eq!(written, bytes2.len() as u64);
+        assert!(store.is_pinned(&digest2));
+        assert!(!store.delete_if_unpinned_if(&digest2, || true));
+
+        drop(guard2);
+        assert!(!store.is_pinned(&digest2));
+        assert!(store.delete_if_unpinned_if(&digest2, || true));
+        assert_eq!(store.stats().blob_count, 0);
+        assert_eq!(store.stats().total_bytes, 0);
+        assert!(hook_calls.lock().unwrap().is_empty());
+
+        // Non-existent digest is neither pinned nor deletable.
+        assert!(!store.is_pinned(&"0".repeat(64)));
+        assert!(!store.delete_if_unpinned_if(&"0".repeat(64), || true));
     }
 }
