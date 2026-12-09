@@ -1,3 +1,4 @@
+pub mod admin_cli;
 pub mod auth;
 pub mod crates_io;
 pub mod service;

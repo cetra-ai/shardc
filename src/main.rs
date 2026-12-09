@@ -95,6 +95,8 @@ fn run() -> anyhow::Result<i32> {
                     tls_cert,
                     tls_key,
                     auth_token_file,
+                    multi_tenant,
+                    auth_db,
                 } => {
                     if let Some(l) = listen {
                         config.coordinator.listen_addr = l;
@@ -111,6 +113,21 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(tf) = auth_token_file {
                         config.coordinator.auth_token_file = Some(tf);
                     }
+                    if multi_tenant {
+                        config.coordinator.multi_tenant = true;
+                    }
+                    if let Some(db) = auth_db {
+                        config.coordinator.auth_db_path = if db.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(db)
+                        };
+                    }
+                    anyhow::ensure!(
+                        !(config.coordinator.multi_tenant
+                            && config.coordinator.auth_token_file.is_some()),
+                        "coordinator.auth_token_file cannot be combined with coordinator.multi_tenant = true; use the Coordinator token registry instead"
+                    );
                     rt.block_on(run_coordinator(&config))?;
                     Ok(0)
                 }
@@ -126,6 +143,7 @@ fn run() -> anyhow::Result<i32> {
                     cas_advertise,
                     tls_ca_cert,
                     auth_token_file,
+                    tenant_pool,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -160,6 +178,13 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(tf) = auth_token_file {
                         config.worker.auth_token_file = Some(tf);
                         config.worker.auth_token_env = None;
+                    }
+                    if let Some(pool) = tenant_pool {
+                        let trimmed = pool.trim().to_string();
+                        if !trimmed.is_empty() {
+                            many_rusts::config::validate_pool_name(&trimmed)?;
+                        }
+                        config.worker.tenant_pool = trimmed;
                     }
                     many_rusts::direct_fetch::validate_worker_direct_cas_config(
                         &config.worker.cas_listen,
@@ -204,6 +229,30 @@ fn run() -> anyhow::Result<i32> {
                 }
                 Command::Hydrate { path } => {
                     rt.block_on(run_hydrate(&config, path.as_deref(), &cwd))
+                }
+                Command::Whoami {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                } => {
+                    if let Some(c) = coordinator {
+                        config.client.coordinator_url = c;
+                    }
+                    if let Some(ca) = tls_ca_cert {
+                        config.client.tls_ca_cert = Some(ca);
+                    }
+                    if let Some(tf) = auth_token_file {
+                        config.client.auth_token_file = Some(tf);
+                        config.client.auth_token_env = None;
+                    }
+                    rt.block_on(many_rusts::coordinator::admin_cli::run_whoami(&config))?;
+                    Ok(0)
+                }
+                Command::Token { action } => {
+                    rt.block_on(many_rusts::coordinator::admin_cli::run_token_command(
+                        &config, action,
+                    ))?;
+                    Ok(0)
                 }
             }
         }

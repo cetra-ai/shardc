@@ -1,0 +1,867 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::cli::TokenCommand;
+use crate::config::{ClientConfig, Config};
+use crate::coordinator::auth::{
+    AuthRole, CreateTokenParams, TenantQuotas, TokenRecord, TokenStore, now_unix_secs,
+};
+use crate::proto::admin_service_client::AdminServiceClient;
+use crate::proto::identity_service_client::IdentityServiceClient;
+use crate::proto::{
+    CreateTokenRequest, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, ListTokensRequest,
+    MAX_GRPC_MESSAGE_BYTES, RevokeTokenRequest, RotateTokenRequest, TokenRole, WhoAmIRequest,
+    WhoAmIResponse,
+};
+use crate::transport::{CoordinatorChannel, CoordinatorClientTransport, is_https_url};
+
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Resolves plan defaults and per-field quota overrides for a new token.
+pub fn resolve_plan_quotas(
+    role: AuthRole,
+    plan: Option<&str>,
+    fair_share_weight: Option<u32>,
+    max_concurrent_jobs: Option<u32>,
+    max_private_cas_bytes: Option<u64>,
+    max_session_pin_bytes: Option<u64>,
+) -> anyhow::Result<Option<TenantQuotas>> {
+    if role != AuthRole::Tenant {
+        anyhow::ensure!(
+            plan.is_none()
+                && fair_share_weight.is_none()
+                && max_concurrent_jobs.is_none()
+                && max_private_cas_bytes.is_none()
+                && max_session_pin_bytes.is_none(),
+            "--plan and quota override flags are only valid for role 'tenant', not '{}'",
+            role.as_str()
+        );
+        return Ok(None);
+    }
+
+    let mut quotas = match plan.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None | Some("starter") => TenantQuotas::starter(),
+        Some("pro") => TenantQuotas::pro(),
+        Some(other) => anyhow::bail!("unknown plan {other:?}; expected starter or pro"),
+    };
+    if let Some(w) = fair_share_weight {
+        quotas.fair_share_weight = w;
+    }
+    if let Some(j) = max_concurrent_jobs {
+        quotas.max_concurrent_jobs = j;
+    }
+    if let Some(c) = max_private_cas_bytes {
+        quotas.max_private_cas_bytes = c;
+    }
+    if let Some(p) = max_session_pin_bytes {
+        quotas.max_session_pin_bytes = p;
+    }
+    quotas.validate()?;
+    Ok(Some(quotas))
+}
+
+fn resolve_expires_at_from(now: u64, expires_in_days: Option<u64>) -> anyhow::Result<Option<u64>> {
+    let Some(days) = expires_in_days else {
+        return Ok(None);
+    };
+    anyhow::ensure!(days >= 1, "--expires-in-days must be >= 1");
+    let secs = days
+        .checked_mul(SECONDS_PER_DAY)
+        .ok_or_else(|| anyhow::anyhow!("--expires-in-days overflows u64"))?;
+    let exp = now
+        .checked_add(secs)
+        .ok_or_else(|| anyhow::anyhow!("--expires-in-days overflows UNIX timestamp"))?;
+    anyhow::ensure!(
+        exp <= i64::MAX as u64,
+        "--expires-in-days exceeds maximum supported timestamp (i64::MAX)"
+    );
+    Ok(Some(exp))
+}
+
+fn resolve_expires_at_unix_secs(expires_in_days: Option<u64>) -> anyhow::Result<Option<u64>> {
+    resolve_expires_at_from(now_unix_secs(), expires_in_days)
+}
+
+async fn connect_coordinator_channel(client_cfg: &ClientConfig) -> anyhow::Result<CoordinatorChannel> {
+    let transport = CoordinatorClientTransport::from_client_config(client_cfg)?;
+    let connect_timeout = if is_https_url(&client_cfg.coordinator_url) {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(5)
+    };
+    transport
+        .connect_channel(
+            &client_cfg.coordinator_url,
+            connect_timeout,
+            Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES)),
+        )
+        .await
+}
+
+enum TokenBackend {
+    Local {
+        auth_db_path: PathBuf,
+    },
+    Remote {
+        client: AdminServiceClient<CoordinatorChannel>,
+    },
+}
+
+fn build_remote_client_config(
+    config: &Config,
+    coordinator: String,
+    tls_ca_cert: Option<PathBuf>,
+    auth_token_file: Option<PathBuf>,
+) -> ClientConfig {
+    let mut cfg = config.client.clone();
+    cfg.coordinator_url = coordinator;
+    if let Some(ca) = tls_ca_cert {
+        cfg.tls_ca_cert = Some(ca);
+    }
+    if let Some(tf) = auth_token_file {
+        // Explicit --auth-token-file must override MANY_RUSTS_AUTH_TOKEN from env.
+        cfg.auth_token_file = Some(tf);
+        cfg.auth_token_env = None;
+    }
+    cfg
+}
+
+async fn resolve_token_backend(
+    config: &Config,
+    auth_db: Option<PathBuf>,
+    coordinator: Option<String>,
+    tls_ca_cert: Option<PathBuf>,
+    auth_token_file: Option<PathBuf>,
+) -> anyhow::Result<TokenBackend> {
+    anyhow::ensure!(
+        !(coordinator.is_some() && auth_db.is_some()),
+        "--coordinator and --auth-db are mutually exclusive"
+    );
+    match coordinator {
+        Some(coord_url) => {
+            let client_cfg =
+                build_remote_client_config(config, coord_url, tls_ca_cert, auth_token_file);
+            let channel = connect_coordinator_channel(&client_cfg).await?;
+            let client = AdminServiceClient::new(channel)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+            Ok(TokenBackend::Remote { client })
+        }
+        None => Ok(TokenBackend::Local {
+            auth_db_path: auth_db.unwrap_or_else(|| config.coordinator_auth_db_path()),
+        }),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct TenantQuotasJson {
+    fair_share_weight: u32,
+    max_concurrent_jobs: u32,
+    max_private_cas_bytes: u64,
+    max_session_pin_bytes: u64,
+}
+
+impl From<&TenantQuotas> for TenantQuotasJson {
+    fn from(q: &TenantQuotas) -> Self {
+        Self {
+            fair_share_weight: q.fair_share_weight,
+            max_concurrent_jobs: q.max_concurrent_jobs,
+            max_private_cas_bytes: q.max_private_cas_bytes,
+            max_session_pin_bytes: q.max_session_pin_bytes,
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct TokenRecordJson {
+    token_id: String,
+    role: String,
+    tenant_id: Option<String>,
+    allowed_pools: Vec<String>,
+    worker_id_prefix: Option<String>,
+    quotas: Option<TenantQuotasJson>,
+    created_at_unix_secs: u64,
+    expires_at_unix_secs: Option<u64>,
+    revoked_at_unix_secs: Option<u64>,
+    label: String,
+}
+
+impl From<&TokenRecord> for TokenRecordJson {
+    fn from(r: &TokenRecord) -> Self {
+        Self {
+            token_id: r.token_id.clone(),
+            role: r.role.as_str().to_string(),
+            tenant_id: r.tenant_id.clone(),
+            allowed_pools: r.allowed_pools.clone(),
+            worker_id_prefix: r.worker_id_prefix.clone(),
+            quotas: r.quotas.as_ref().map(TenantQuotasJson::from),
+            created_at_unix_secs: r.created_at_unix_secs,
+            expires_at_unix_secs: r.expires_at_unix_secs,
+            revoked_at_unix_secs: r.revoked_at_unix_secs,
+            label: r.label.clone(),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CreatedTokenJson {
+    record: TokenRecordJson,
+    plaintext_token: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ListTokensJson {
+    tokens: Vec<TokenRecordJson>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RevokeTokenJson {
+    token_id: String,
+    revoked: bool,
+}
+
+fn format_created_token(record: &TokenRecord, plaintext_token: &str) -> String {
+    use std::fmt::Write;
+    let tenant_id = record.tenant_id.as_deref().unwrap_or("(none)");
+    let pools = if record.allowed_pools.is_empty() {
+        "(none)".to_string()
+    } else {
+        record.allowed_pools.join(", ")
+    };
+    let label = if record.label.is_empty() {
+        "(none)"
+    } else {
+        record.label.as_str()
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Token ID: {}", record.token_id);
+    let _ = writeln!(out, "Role: {}", record.role.as_str());
+    let _ = writeln!(out, "Tenant ID: {tenant_id}");
+    let _ = writeln!(out, "Allowed pools: {pools}");
+    if let Some(prefix) = &record.worker_id_prefix {
+        let _ = writeln!(out, "Worker ID prefix: {prefix}");
+    }
+    if let Some(q) = &record.quotas {
+        let _ = writeln!(out, "Max concurrent jobs: {}", q.max_concurrent_jobs);
+        let _ = writeln!(out, "Fair-share weight: {}", q.fair_share_weight);
+    }
+    let _ = writeln!(out, "Label: {label}");
+    let _ = writeln!(out, "Plaintext token: {plaintext_token}");
+    out
+}
+
+fn format_token_list(tokens: &[TokenRecord]) -> String {
+    use std::fmt::Write;
+    if tokens.is_empty() {
+        return "No tokens found.\n".to_string();
+    }
+    let now = now_unix_secs();
+    let mut out = String::new();
+    for t in tokens {
+        let status = if t.revoked_at_unix_secs.is_some() {
+            "revoked"
+        } else if t.expires_at_unix_secs.is_some_and(|exp| now >= exp) {
+            "expired"
+        } else {
+            "active"
+        };
+        let tenant = t.tenant_id.as_deref().unwrap_or("-");
+        let pools = if t.allowed_pools.is_empty() {
+            "-".to_string()
+        } else {
+            t.allowed_pools.join(",")
+        };
+        let label = if t.label.is_empty() { "-" } else { t.label.as_str() };
+        let _ = writeln!(
+            out,
+            "{}  role={}  status={}  tenant={}  pools={}  label={}",
+            t.token_id,
+            t.role.as_str(),
+            status,
+            tenant,
+            pools,
+            label
+        );
+    }
+    out
+}
+
+fn print_created_or_rotated(
+    record: &TokenRecord,
+    plaintext_token: &str,
+    json: bool,
+) -> anyhow::Result<()> {
+    if json {
+        let payload = CreatedTokenJson {
+            record: TokenRecordJson::from(record),
+            plaintext_token: plaintext_token.to_string(),
+        };
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        print!("{}", format_created_token(record, plaintext_token));
+    }
+    Ok(())
+}
+
+/// Executes `many-rusts token <create|list|revoke|rotate>` against either a local `auth.db`
+/// or a live remote Coordinator `AdminService`.
+pub async fn run_token_command(config: &Config, action: TokenCommand) -> anyhow::Result<()> {
+    match action {
+        TokenCommand::Create {
+            role,
+            tenant_id,
+            pools,
+            worker_id_prefix,
+            plan,
+            fair_share_weight,
+            max_concurrent_jobs,
+            max_private_cas_bytes,
+            max_session_pin_bytes,
+            expires_in_days,
+            label,
+            auth_db,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            let role = AuthRole::parse(&role)?;
+            anyhow::ensure!(
+                role != AuthRole::Legacy,
+                "cannot create persistent token with role 'legacy'"
+            );
+            let quotas = resolve_plan_quotas(
+                role,
+                plan.as_deref(),
+                fair_share_weight,
+                max_concurrent_jobs,
+                max_private_cas_bytes,
+                max_session_pin_bytes,
+            )?;
+            let expires_at_unix_secs = resolve_expires_at_unix_secs(expires_in_days)?;
+
+            let backend = resolve_token_backend(
+                config,
+                auth_db,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+            )
+            .await?;
+
+            let (record, plaintext_token) = match backend {
+                TokenBackend::Local { auth_db_path } => {
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<(TokenRecord, String)> {
+                        let store = TokenStore::open(&auth_db_path)?;
+                        let created = store.create_token(CreateTokenParams {
+                            role,
+                            tenant_id,
+                            allowed_pools: pools,
+                            worker_id_prefix,
+                            quotas,
+                            expires_at_unix_secs,
+                            label,
+                        })?;
+                        Ok((
+                            created.record,
+                            created.plaintext_token.as_str().to_string(),
+                        ))
+                    })
+                    .await??
+                }
+                TokenBackend::Remote { mut client } => {
+                    let resp = client
+                        .create_token(CreateTokenRequest {
+                            role: role.to_proto() as i32,
+                            tenant_id: tenant_id.unwrap_or_default(),
+                            allowed_pools: pools,
+                            worker_id_prefix,
+                            quotas: quotas.as_ref().map(TenantQuotas::to_proto),
+                            expires_at_unix_secs,
+                            label,
+                        })
+                        .await?
+                        .into_inner();
+                    let record_proto = resp.record.ok_or_else(|| {
+                        anyhow::anyhow!("coordinator CreateToken response missing record")
+                    })?;
+                    (TokenRecord::from_proto(&record_proto)?, resp.plaintext_token)
+                }
+            };
+            print_created_or_rotated(&record, &plaintext_token, json)?;
+        }
+        TokenCommand::List {
+            include_revoked,
+            tenant_id,
+            role,
+            auth_db,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            let role_filter = role.as_deref().map(AuthRole::parse).transpose()?;
+            anyhow::ensure!(
+                role_filter != Some(AuthRole::Legacy),
+                "legacy role is not valid for stored tokens"
+            );
+
+            let backend = resolve_token_backend(
+                config,
+                auth_db,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+            )
+            .await?;
+
+            let tokens = match backend {
+                TokenBackend::Local { auth_db_path } => {
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<TokenRecord>> {
+                        let store = TokenStore::open(&auth_db_path)?;
+                        Ok(store.list_tokens(
+                            include_revoked,
+                            tenant_id.as_deref(),
+                            role_filter,
+                        )?)
+                    })
+                    .await??
+                }
+                TokenBackend::Remote { mut client } => {
+                    let resp = client
+                        .list_tokens(ListTokensRequest {
+                            include_revoked,
+                            tenant_id,
+                            role: role_filter.map(|r| r.to_proto() as i32),
+                        })
+                        .await?
+                        .into_inner();
+                    resp.tokens
+                        .iter()
+                        .map(TokenRecord::from_proto)
+                        .collect::<anyhow::Result<Vec<_>>>()?
+                }
+            };
+
+            if json {
+                let payload = ListTokensJson {
+                    tokens: tokens.iter().map(TokenRecordJson::from).collect(),
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print!("{}", format_token_list(&tokens));
+            }
+        }
+        TokenCommand::Revoke {
+            token_id,
+            auth_db,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            anyhow::ensure!(!token_id.is_empty(), "token_id must not be empty");
+            let backend = resolve_token_backend(
+                config,
+                auth_db,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+            )
+            .await?;
+
+            let revoked = match backend {
+                TokenBackend::Local { auth_db_path } => {
+                    let id = token_id.clone();
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                        let store = TokenStore::open(&auth_db_path)?;
+                        Ok(store.revoke_token(&id)?)
+                    })
+                    .await??
+                }
+                TokenBackend::Remote { mut client } => {
+                    client
+                        .revoke_token(RevokeTokenRequest {
+                            token_id: token_id.clone(),
+                        })
+                        .await?
+                        .into_inner()
+                        .revoked
+                }
+            };
+
+            if json {
+                let payload = RevokeTokenJson { token_id, revoked };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if revoked {
+                println!("Revoked token {token_id}");
+            } else {
+                println!("Token {token_id} was not found or already revoked");
+            }
+        }
+        TokenCommand::Rotate {
+            token_id,
+            expires_in_days,
+            auth_db,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            anyhow::ensure!(!token_id.is_empty(), "token_id must not be empty");
+            let expires_at_unix_secs = resolve_expires_at_unix_secs(expires_in_days)?;
+            let backend = resolve_token_backend(
+                config,
+                auth_db,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+            )
+            .await?;
+
+            let (record, plaintext_token) = match backend {
+                TokenBackend::Local { auth_db_path } => {
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<(TokenRecord, String)> {
+                        let store = TokenStore::open(&auth_db_path)?;
+                        let rotated = store.rotate_token(&token_id, expires_at_unix_secs)?;
+                        Ok((
+                            rotated.record,
+                            rotated.plaintext_token.as_str().to_string(),
+                        ))
+                    })
+                    .await??
+                }
+                TokenBackend::Remote { mut client } => {
+                    let resp = client
+                        .rotate_token(RotateTokenRequest {
+                            token_id,
+                            expires_at_unix_secs,
+                        })
+                        .await?
+                        .into_inner();
+                    let record_proto = resp.record.ok_or_else(|| {
+                        anyhow::anyhow!("coordinator RotateToken response missing record")
+                    })?;
+                    (TokenRecord::from_proto(&record_proto)?, resp.plaintext_token)
+                }
+            };
+            print_created_or_rotated(&record, &plaintext_token, json)?;
+        }
+    }
+    Ok(())
+}
+
+/// Formats a `WhoAmIResponse` into deterministic human-readable lines.
+pub fn format_whoami_response(resp: &WhoAmIResponse) -> String {
+    use std::fmt::Write;
+    let role_str = TokenRole::try_from(resp.role)
+        .ok()
+        .and_then(|r| AuthRole::from_proto(r).ok())
+        .map(AuthRole::as_str)
+        .unwrap_or("unknown");
+    let token_id = if resp.token_id.is_empty() {
+        "(none)"
+    } else {
+        resp.token_id.as_str()
+    };
+    let tenant_id = if resp.tenant_id.is_empty() {
+        "(none)"
+    } else {
+        resp.tenant_id.as_str()
+    };
+    let pools = if resp.allowed_pools.is_empty() {
+        "(none)".to_string()
+    } else {
+        resp.allowed_pools.join(", ")
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Role: {role_str}");
+    let _ = writeln!(out, "Token ID: {token_id}");
+    let _ = writeln!(out, "Tenant ID: {tenant_id}");
+    let _ = writeln!(out, "Allowed pools: {pools}");
+    if let Some(quotas) = &resp.quotas {
+        let _ = writeln!(out, "Max concurrent jobs: {}", quotas.max_concurrent_jobs);
+        let _ = writeln!(out, "Fair-share weight: {}", quotas.fair_share_weight);
+    }
+    let _ = writeln!(out, "Multi-tenant: {}", resp.multi_tenant);
+    let _ = writeln!(out, "ActionKey version: {}", resp.action_key_version);
+    out
+}
+
+/// Queries `IdentityService::WhoAmI` on the configured Coordinator and prints caller identity details.
+pub async fn run_whoami(config: &Config) -> anyhow::Result<()> {
+    let channel = connect_coordinator_channel(&config.client).await?;
+    let mut client = IdentityServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let resp = client.who_am_i(WhoAmIRequest {}).await?.into_inner();
+    print!("{}", format_whoami_response(&resp));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::auth::{
+        PRO_FAIR_SHARE_WEIGHT, PRO_MAX_CONCURRENT_JOBS, PRO_MAX_PRIVATE_CAS_BYTES,
+        PRO_MAX_SESSION_PIN_BYTES, STARTER_FAIR_SHARE_WEIGHT, STARTER_MAX_CONCURRENT_JOBS,
+        STARTER_MAX_PRIVATE_CAS_BYTES, STARTER_MAX_SESSION_PIN_BYTES,
+    };
+    use crate::proto::TenantQuotasProto;
+    use crate::transport::AuthTokenSecret;
+
+    #[test]
+    fn resolve_plan_quotas_applies_starter_pro_and_overrides() {
+        let starter_default =
+            resolve_plan_quotas(AuthRole::Tenant, None, None, None, None, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(starter_default.fair_share_weight, STARTER_FAIR_SHARE_WEIGHT);
+        assert_eq!(
+            starter_default.max_concurrent_jobs,
+            STARTER_MAX_CONCURRENT_JOBS
+        );
+        assert_eq!(
+            starter_default.max_private_cas_bytes,
+            STARTER_MAX_PRIVATE_CAS_BYTES
+        );
+        assert_eq!(
+            starter_default.max_session_pin_bytes,
+            STARTER_MAX_SESSION_PIN_BYTES
+        );
+
+        let starter_explicit =
+            resolve_plan_quotas(AuthRole::Tenant, Some("Starter"), None, None, None, None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(starter_explicit, starter_default);
+
+        let pro = resolve_plan_quotas(AuthRole::Tenant, Some("pro"), None, None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pro.fair_share_weight, PRO_FAIR_SHARE_WEIGHT);
+        assert_eq!(pro.max_concurrent_jobs, PRO_MAX_CONCURRENT_JOBS);
+        assert_eq!(pro.max_private_cas_bytes, PRO_MAX_PRIVATE_CAS_BYTES);
+        assert_eq!(pro.max_session_pin_bytes, PRO_MAX_SESSION_PIN_BYTES);
+
+        let overridden = resolve_plan_quotas(
+            AuthRole::Tenant,
+            Some("pro"),
+            Some(8),
+            Some(64),
+            Some(50 * 1024 * 1024 * 1024),
+            Some(1024 * 1024 * 1024),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(overridden.fair_share_weight, 8);
+        assert_eq!(overridden.max_concurrent_jobs, 64);
+        assert_eq!(overridden.max_private_cas_bytes, 50 * 1024 * 1024 * 1024);
+        assert_eq!(overridden.max_session_pin_bytes, 1024 * 1024 * 1024);
+
+        // Invalid plan name is rejected.
+        assert!(resolve_plan_quotas(AuthRole::Tenant, Some("enterprise"), None, None, None, None).is_err());
+        // Quota validation errors (e.g. max_concurrent_jobs == 0) are rejected.
+        assert!(resolve_plan_quotas(AuthRole::Tenant, Some("starter"), None, Some(0), None, None).is_err());
+
+        // Non-tenant roles get None when no quota/plan flags are given, and error if given.
+        assert_eq!(
+            resolve_plan_quotas(AuthRole::Worker, None, None, None, None, None).unwrap(),
+            None
+        );
+        assert!(resolve_plan_quotas(AuthRole::Worker, Some("pro"), None, None, None, None).is_err());
+        assert!(resolve_plan_quotas(AuthRole::Admin, None, Some(2), None, None, None).is_err());
+    }
+
+    #[test]
+    fn resolve_expires_at_validates_bounds() {
+        assert_eq!(resolve_expires_at_from(1_700_000_000, None).unwrap(), None);
+        assert_eq!(
+            resolve_expires_at_from(1_700_000_000, Some(7)).unwrap(),
+            Some(1_700_000_000 + 7 * 86_400)
+        );
+        assert!(resolve_expires_at_from(1_700_000_000, Some(0)).is_err());
+        assert!(resolve_expires_at_from(1_700_000_000, Some(u64::MAX)).is_err());
+        // Exceeds i64::MAX
+        assert!(resolve_expires_at_from(i64::MAX as u64, Some(1)).is_err());
+    }
+
+    #[test]
+    fn remote_client_config_clears_auth_token_env_on_explicit_file() {
+        let mut cfg = Config::default();
+        cfg.client.auth_token_env = Some(AuthTokenSecret::new("env_secret".to_string()).unwrap());
+        let resolved = build_remote_client_config(
+            &cfg,
+            "https://coord.example:9443".to_string(),
+            Some(PathBuf::from("/etc/mr/ca.pem")),
+            Some(PathBuf::from("/etc/mr/override.tok")),
+        );
+        assert_eq!(resolved.coordinator_url, "https://coord.example:9443");
+        assert_eq!(resolved.tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+        assert_eq!(
+            resolved.auth_token_file,
+            Some(PathBuf::from("/etc/mr/override.tok"))
+        );
+        assert!(resolved.auth_token_env.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_token_command_rejects_coordinator_and_auth_db_together_and_runs_local_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("auth.db");
+        let cfg = Config::default();
+
+        let err = run_token_command(
+            &cfg,
+            TokenCommand::List {
+                include_revoked: false,
+                tenant_id: None,
+                role: None,
+                auth_db: Some(db_path.clone()),
+                coordinator: Some("https://127.0.0.1:9443".to_string()),
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--coordinator and --auth-db are mutually exclusive")
+        );
+
+        run_token_command(
+            &cfg,
+            TokenCommand::Create {
+                role: "tenant".to_string(),
+                tenant_id: Some("acme".to_string()),
+                pools: vec!["org-a".to_string()],
+                worker_id_prefix: None,
+                plan: Some("pro".to_string()),
+                fair_share_weight: None,
+                max_concurrent_jobs: None,
+                max_private_cas_bytes: None,
+                max_session_pin_bytes: None,
+                expires_in_days: Some(30),
+                label: "ci".to_string(),
+                auth_db: Some(db_path.clone()),
+                coordinator: None,
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let store = TokenStore::open(&db_path).unwrap();
+        let listed = store.list_tokens(false, Some("acme"), Some(AuthRole::Tenant)).unwrap();
+        assert_eq!(listed.len(), 1);
+        let tok_id = listed[0].token_id.clone();
+
+        // Check JSON schema shapes directly.
+        let created_json: serde_json::Value = serde_json::to_value(CreatedTokenJson {
+            record: TokenRecordJson::from(&listed[0]),
+            plaintext_token: "mr_live_dummy".to_string(),
+        })
+        .unwrap();
+        assert_eq!(created_json["record"]["role"], "tenant");
+        assert_eq!(created_json["record"]["tenant_id"], "acme");
+        assert_eq!(created_json["record"]["quotas"]["max_concurrent_jobs"], 128);
+        assert_eq!(created_json["plaintext_token"], "mr_live_dummy");
+
+        run_token_command(
+            &cfg,
+            TokenCommand::Rotate {
+                token_id: tok_id.clone(),
+                expires_in_days: None,
+                auth_db: Some(db_path.clone()),
+                coordinator: None,
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let active_after_rotate = store.list_tokens(false, None, None).unwrap();
+        assert_eq!(active_after_rotate.len(), 1);
+        let new_id = active_after_rotate[0].token_id.clone();
+        assert_ne!(new_id, tok_id);
+
+        run_token_command(
+            &cfg,
+            TokenCommand::Revoke {
+                token_id: new_id,
+                auth_db: Some(db_path),
+                coordinator: None,
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(store.list_tokens(false, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn format_whoami_response_prints_expected_lines() {
+        let tenant_resp = WhoAmIResponse {
+            role: TokenRole::Tenant as i32,
+            token_id: "tok_123".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["default".to_string(), "org-a".to_string()],
+            quotas: Some(TenantQuotasProto {
+                fair_share_weight: 4,
+                max_concurrent_jobs: 128,
+                max_private_cas_bytes: PRO_MAX_PRIVATE_CAS_BYTES,
+                max_session_pin_bytes: PRO_MAX_SESSION_PIN_BYTES,
+            }),
+            multi_tenant: true,
+            action_key_version: 2,
+            supports_crates_io_fetch: true,
+        };
+        let rendered = format_whoami_response(&tenant_resp);
+        assert_eq!(
+            rendered,
+            "\
+Role: tenant
+Token ID: tok_123
+Tenant ID: acme
+Allowed pools: default, org-a
+Max concurrent jobs: 128
+Fair-share weight: 4
+Multi-tenant: true
+ActionKey version: 2
+"
+        );
+
+        let legacy_resp = WhoAmIResponse {
+            role: TokenRole::Legacy as i32,
+            token_id: String::new(),
+            tenant_id: String::new(),
+            allowed_pools: Vec::new(),
+            quotas: None,
+            multi_tenant: false,
+            action_key_version: 2,
+            supports_crates_io_fetch: false,
+        };
+        let rendered_legacy = format_whoami_response(&legacy_resp);
+        assert_eq!(
+            rendered_legacy,
+            "\
+Role: legacy
+Token ID: (none)
+Tenant ID: (none)
+Allowed pools: (none)
+Multi-tenant: false
+ActionKey version: 2
+"
+        );
+    }
+}

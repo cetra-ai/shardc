@@ -55,6 +55,10 @@ pub enum Command {
         tls_key: Option<PathBuf>,
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        multi_tenant: bool,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
     },
     Worker {
         #[arg(long)]
@@ -79,6 +83,8 @@ pub enum Command {
         tls_ca_cert: Option<PathBuf>,
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        tenant_pool: Option<String>,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -107,6 +113,102 @@ pub enum Command {
     Hydrate {
         path: Option<PathBuf>,
     },
+    Whoami {
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+    },
+    Token {
+        #[command(subcommand)]
+        action: TokenCommand,
+    },
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum TokenCommand {
+    Create {
+        #[arg(long)]
+        role: String,
+        #[arg(long)]
+        tenant_id: Option<String>,
+        #[arg(long = "pool")]
+        pools: Vec<String>,
+        #[arg(long)]
+        worker_id_prefix: Option<String>,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long)]
+        fair_share_weight: Option<u32>,
+        #[arg(long)]
+        max_concurrent_jobs: Option<u32>,
+        #[arg(long)]
+        max_private_cas_bytes: Option<u64>,
+        #[arg(long)]
+        max_session_pin_bytes: Option<u64>,
+        #[arg(long)]
+        expires_in_days: Option<u64>,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    List {
+        #[arg(long)]
+        include_revoked: bool,
+        #[arg(long)]
+        tenant_id: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Revoke {
+        token_id: String,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Rotate {
+        token_id: String,
+        #[arg(long)]
+        expires_in_days: Option<u64>,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
@@ -117,6 +219,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "cargo",
     "daemon",
     "hydrate",
+    "token",
+    "whoami",
     "help",
 ];
 
@@ -417,6 +521,7 @@ mod tests {
                     cas_advertise,
                     tls_ca_cert,
                     auth_token_file,
+                    tenant_pool,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -429,6 +534,7 @@ mod tests {
                     assert_eq!(cas_advertise.as_deref(), Some("http://10.0.0.5:9900"));
                     assert!(tls_ca_cert.is_none());
                     assert!(auth_token_file.is_none());
+                    assert!(tenant_pool.is_none());
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },
@@ -600,12 +706,16 @@ mod tests {
                     tls_cert,
                     tls_key,
                     auth_token_file,
+                    multi_tenant,
+                    auth_db,
                 } => {
                     assert_eq!(listen.as_deref(), Some("0.0.0.0:9443"));
                     assert!(data_dir.is_none());
                     assert_eq!(tls_cert, Some(PathBuf::from("/etc/mr/cert.pem")));
                     assert_eq!(tls_key, Some(PathBuf::from("/etc/mr/key.pem")));
                     assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/token")));
+                    assert!(!multi_tenant);
+                    assert!(auth_db.is_none());
                 }
                 other => panic!("expected Coordinator, got {other:?}"),
             },
@@ -699,6 +809,239 @@ mod tests {
                     other => panic!("expected Cargo, got {other:?}"),
                 }
             }
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_multitenant_coordinator_worker_token_and_whoami_commands() {
+        let coord_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "coordinator",
+                "--multi-tenant",
+                "--auth-db",
+                "/var/lib/mr/auth.db",
+            ]),
+            false,
+        )
+        .unwrap();
+        match coord_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Coordinator {
+                    multi_tenant,
+                    auth_db,
+                    ..
+                } => {
+                    assert!(multi_tenant);
+                    assert_eq!(auth_db, Some(PathBuf::from("/var/lib/mr/auth.db")));
+                }
+                other => panic!("expected Coordinator, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let worker_inv = parse_invocation(
+            &args(&["many-rusts", "worker", "--tenant-pool", "org-a"]),
+            false,
+        )
+        .unwrap();
+        match worker_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Worker { tenant_pool, .. } => {
+                    assert_eq!(tenant_pool.as_deref(), Some("org-a"));
+                }
+                other => panic!("expected Worker, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let create_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "token",
+                "create",
+                "--role",
+                "tenant",
+                "--tenant-id",
+                "acme",
+                "--plan",
+                "pro",
+                "--pool",
+                "org-a",
+                "--pool",
+                "default",
+                "--label",
+                "ci",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match create_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Token {
+                    action:
+                        TokenCommand::Create {
+                            role,
+                            tenant_id,
+                            pools,
+                            plan,
+                            label,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert_eq!(role, "tenant");
+                    assert_eq!(tenant_id.as_deref(), Some("acme"));
+                    assert_eq!(pools, vec!["org-a", "default"]);
+                    assert_eq!(plan.as_deref(), Some("pro"));
+                    assert_eq!(label, "ci");
+                    assert!(json);
+                }
+                other => panic!("expected Token Create, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let list_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "token",
+                "list",
+                "--include-revoked",
+                "--tenant-id",
+                "acme",
+                "--role",
+                "tenant",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match list_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Token {
+                    action:
+                        TokenCommand::List {
+                            include_revoked,
+                            tenant_id,
+                            role,
+                            coordinator,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert!(include_revoked);
+                    assert_eq!(tenant_id.as_deref(), Some("acme"));
+                    assert_eq!(role.as_deref(), Some("tenant"));
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert!(json);
+                }
+                other => panic!("expected Token List, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let revoke_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "token",
+                "revoke",
+                "tok_abc123",
+                "--auth-db",
+                "/tmp/auth.db",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match revoke_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Token {
+                    action:
+                        TokenCommand::Revoke {
+                            token_id,
+                            auth_db,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert_eq!(token_id, "tok_abc123");
+                    assert_eq!(auth_db, Some(PathBuf::from("/tmp/auth.db")));
+                    assert!(json);
+                }
+                other => panic!("expected Token Revoke, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let rotate_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "token",
+                "rotate",
+                "tok_abc123",
+                "--expires-in-days",
+                "30",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match rotate_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Token {
+                    action:
+                        TokenCommand::Rotate {
+                            token_id,
+                            expires_in_days,
+                            coordinator,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert_eq!(token_id, "tok_abc123");
+                    assert_eq!(expires_in_days, Some(30));
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert!(json);
+                }
+                other => panic!("expected Token Rotate, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let whoami_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "whoami",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/tok",
+            ]),
+            false,
+        )
+        .unwrap();
+        match whoami_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Whoami {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/tok")));
+                }
+                other => panic!("expected Whoami, got {other:?}"),
+            },
             other => panic!("expected Command, got {other:?}"),
         }
     }
