@@ -23,9 +23,11 @@ fn is_allowlisted_cargo_env(key: &str) -> bool {
             | "CARGO_PRIMARY_PACKAGE"
             | "OUT_DIR"
             | "RUSTC_BOOTSTRAP"
+            | "CARGO_TARGET_TMPDIR"
     ) || key.starts_with("CARGO_PKG_")
         || key.starts_with("CARGO_FEATURE_")
         || key.starts_with("CARGO_CFG_")
+        || key.starts_with("CARGO_BIN_EXE_")
 }
 
 fn is_path_cargo_env(key: &str) -> bool {
@@ -305,5 +307,88 @@ mod tests {
             map.get("MY_BUILD_TAG").map(String::as_str),
             Some("from_cargo_1100")
         );
+    }
+
+    #[test]
+    fn allowlists_cargo_bin_exe_and_target_tmpdir_verbatim() {
+        let dir = TempDir::new().unwrap();
+        let manifest_dir = dir.path();
+        let out_dir = manifest_dir.join("target/debug/build/pkg/out");
+        let bin_many_rusts = manifest_dir.join("target/debug/many-rusts");
+        let bin_app = manifest_dir.join("target/debug/app_bin");
+        let target_tmpdir = manifest_dir.join("target/tmp/app-123");
+
+        let mut client_env = HashMap::new();
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".into(),
+            manifest_dir.to_string_lossy().into_owned(),
+        );
+        client_env.insert("OUT_DIR".into(), out_dir.to_string_lossy().into_owned());
+        client_env.insert(
+            "CARGO_BIN_EXE_many-rusts".into(),
+            bin_many_rusts.to_string_lossy().into_owned(),
+        );
+        client_env.insert(
+            "CARGO_BIN_EXE_app_bin".into(),
+            bin_app.to_string_lossy().into_owned(),
+        );
+        client_env.insert(
+            "CARGO_TARGET_TMPDIR".into(),
+            target_tmpdir.to_string_lossy().into_owned(),
+        );
+
+        let env = collect_normalized_env(&client_env, Some(manifest_dir), Some(&out_dir), &[]);
+        let map: HashMap<String, String> = env.into_iter().map(|e| (e.key, e.value)).collect();
+
+        assert_eq!(
+            map.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            Some("/__many_rusts__/src")
+        );
+        assert_eq!(
+            map.get("OUT_DIR").map(String::as_str),
+            Some("/__many_rusts__/out")
+        );
+        assert_eq!(
+            map.get("CARGO_BIN_EXE_many-rusts").map(String::as_str),
+            Some(bin_many_rusts.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            map.get("CARGO_BIN_EXE_app_bin").map(String::as_str),
+            Some(bin_app.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            map.get("CARGO_TARGET_TMPDIR").map(String::as_str),
+            Some(target_tmpdir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn distinct_cargo_bin_exe_paths_produce_distinct_normalized_env() {
+        let dir = TempDir::new().unwrap();
+        let manifest_dir = dir.path();
+
+        let mut env_a = HashMap::new();
+        env_a.insert(
+            "CARGO_MANIFEST_DIR".into(),
+            manifest_dir.to_string_lossy().into_owned(),
+        );
+        env_a.insert(
+            "CARGO_BIN_EXE_app_bin".into(),
+            "/workspace-a/target/debug/app_bin".into(),
+        );
+
+        let mut env_b = HashMap::new();
+        env_b.insert(
+            "CARGO_MANIFEST_DIR".into(),
+            manifest_dir.to_string_lossy().into_owned(),
+        );
+        env_b.insert(
+            "CARGO_BIN_EXE_app_bin".into(),
+            "/workspace-b/target/debug/app_bin".into(),
+        );
+
+        let norm_a = collect_normalized_env(&env_a, Some(manifest_dir), None, &[]);
+        let norm_b = collect_normalized_env(&env_b, Some(manifest_dir), None, &[]);
+        assert_ne!(norm_a, norm_b);
     }
 }
