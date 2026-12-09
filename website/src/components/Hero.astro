@@ -8,6 +8,7 @@ const localCommands = [
 ].join("\n");
 
 const tokenEnvVar = `${BRAND.cli.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_TOKEN`;
+const coordinatorUrl = `https://build.${BRAND.domain}:9876`;
 
 const ghActionsYaml = `name: CI
 on: [push, pull_request]
@@ -20,34 +21,131 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: cetra-ai/shardc/.github/actions/setup-${BRAND.cli}@v1
         with:
+          coordinator-url: ${coordinatorUrl}
           token: \${{ secrets.${tokenEnvVar} }}
       - run: ${BRAND.cli} cargo test --release`;
+
+const heroStats = [
+  {
+    value: "12.8×",
+    countTo: "12.8",
+    decimals: "1",
+    suffix: "×",
+    label: "faster uv --release",
+    detail: "577.6s local laptop → 45.1s over real WAN",
+    accent: "text-[#5ef2c2]",
+    barAccent: "from-[#5ef2c2] to-[#34d399]",
+  },
+  {
+    value: "45.1s",
+    countTo: "45.1",
+    decimals: "1",
+    suffix: "s",
+    label: "warm WAN build vs 9m 38s local",
+    detail: "596/601 crates hydrated from remote AC",
+    accent: "text-emerald-400",
+    barAccent: "from-emerald-400 to-cyan-400",
+  },
+  {
+    value: "1.78 GiB",
+    countTo: "1.78",
+    decimals: "2",
+    suffix: " GiB",
+    label: "skipped via BwoB",
+    detail: "Zero intermediate .rlib egress on nushell",
+    accent: "text-cyan-300",
+    barAccent: "from-cyan-400 to-[#5ef2c2]",
+  },
+  {
+    value: "0",
+    countTo: "0",
+    decimals: "0",
+    suffix: "",
+    label: "Cargo.toml changes required",
+    detail: "Drop-in RUSTC_WRAPPER over TLS 1.3",
+    accent: "text-orange-400",
+    barAccent: "from-orange-400 to-[#f08a52]",
+  },
+];
 ---
 
-<section class="relative overflow-hidden border-b border-zinc-800/80 pt-16 pb-20 sm:pt-24 sm:pb-28">
-  <!-- Subtle industrial grid & rust-oxide top hairline glow -->
+<section
+  data-animate-section
+  class="relative overflow-hidden border-b border-white/[0.08] bg-[#06070b] pt-14 pb-16 sm:pt-20 sm:pb-24"
+>
+  <!-- Subtle industrial grid & dual-accent radial ambient glow -->
   <div class="industrial-grid industrial-grid-fade pointer-events-none absolute inset-0"></div>
   <div
-    class="pointer-events-none absolute -top-24 left-1/2 h-64 w-[42rem] -translate-x-1/2 rounded-full bg-orange-500/10 blur-3xl"
+    class="pointer-events-none absolute -top-28 left-1/3 h-72 w-[38rem] -translate-x-1/2 rounded-full bg-emerald-500/[0.07] blur-3xl"
   ></div>
+  <div
+    class="pointer-events-none absolute -top-24 left-2/3 h-64 w-[36rem] -translate-x-1/2 rounded-full bg-orange-500/[0.09] blur-3xl"
+  ></div>
+
+  <!-- Oversized low-opacity watermark -->
+  <div
+    aria-hidden="true"
+    class="pointer-events-none absolute inset-x-0 top-10 flex select-none justify-center overflow-hidden"
+  >
+    <span
+      class="font-mono text-[8.5rem] font-bold tracking-[0.18em] text-white opacity-[0.035] sm:text-[13rem] lg:text-[16rem]"
+    >
+      SHARDC
+    </span>
+  </div>
+
+  <!-- Glowing horizontal light streaks (paused automatically when section has .off) -->
+  <div aria-hidden="true" class="pointer-events-none absolute inset-0 overflow-hidden">
+    <div
+      class="light-streak top-[16%] left-0 w-72 sm:w-[26rem]"
+      style="--streak-dur: 8.5s; --streak-delay: 0s;"
+    ></div>
+    <div
+      class="light-streak light-streak-orange top-[38%] left-0 w-64 sm:w-[22rem]"
+      style="--streak-dur: 11s; --streak-delay: 2.4s;"
+    ></div>
+    <div
+      class="light-streak top-[64%] left-0 w-80 sm:w-[30rem]"
+      style="--streak-dur: 9.8s; --streak-delay: 4.8s;"
+    ></div>
+    <div
+      class="light-streak light-streak-orange top-[84%] left-0 w-60 sm:w-[20rem]"
+      style="--streak-dur: 12.5s; --streak-delay: 1.2s;"
+    ></div>
+  </div>
 
   <div class="relative mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
     <div class="grid items-start gap-12 lg:grid-cols-12 lg:gap-10">
       <!-- Left: Messaging & CTAs -->
       <div class="lg:col-span-6">
         <div
-          class="mb-6 inline-flex items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/90 px-3 py-1 text-xs font-medium text-zinc-300"
+          class="mb-6 inline-flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-[#0d0d10]/90 px-3.5 py-1.5 text-xs font-medium text-zinc-300 shadow-sm"
         >
-          <span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-          <span>Production WAN cluster • Linux x86_64 &amp; aarch64</span>
+          <span class="relative flex h-2 w-2 shrink-0">
+            <span
+              class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75"
+            ></span>
+            <span class="relative inline-flex h-2 w-2 rounded-full bg-[#34d399]"></span>
+          </span>
+          <span>Production WAN cluster • 32–128 burst slots • Linux x86_64 &amp; aarch64</span>
         </div>
 
-        <h1 class="text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-[3.25rem] lg:leading-[1.08]">
-          Cut Rust
+        <h1 class="text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-[3.25rem] lg:leading-[1.09]">
+          <span class="word-reveal" style="--word-delay: 0ms;">Cut</span>{" "}
+          <span class="word-reveal" style="--word-delay: 55ms;">Rust</span>{" "}
           <code
-            class="mx-1 rounded-md border border-orange-500/30 bg-orange-500/10 px-2 py-0.5 font-mono text-[0.86em] font-semibold text-orange-400"
-          >cargo build</code>
-          from 10 minutes to 45 seconds.
+            class="word-reveal mx-0.5 rounded-md border border-orange-500/30 bg-orange-500/10 px-2 py-0.5 font-mono text-[0.86em] font-semibold text-orange-400"
+            style="--word-delay: 110ms;"
+          >cargo build</code>{" "}
+          <span class="word-reveal" style="--word-delay: 165ms;">from</span>{" "}
+          <span class="word-reveal" style="--word-delay: 220ms;">10</span>{" "}
+          <span class="word-reveal" style="--word-delay: 275ms;">minutes</span>{" "}
+          <span class="word-reveal" style="--word-delay: 330ms;">to</span>{" "}
+          <span class="word-reveal underline-sweep" style="--word-delay: 385ms;">
+            <span
+              class="bg-gradient-to-r from-[#5ef2c2] via-[#34d399] to-[#f97316] bg-clip-text text-transparent"
+            >45 seconds.</span>
+          </span>
         </h1>
 
         <p class="mt-6 max-w-xl text-base leading-relaxed text-zinc-400 sm:text-lg">
@@ -60,13 +158,13 @@ jobs:
         <div class="mt-8 flex flex-wrap items-center gap-3.5">
           <a
             href="#pricing"
-            class="inline-flex items-center justify-center rounded-md bg-orange-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 shadow-sm transition-colors hover:bg-orange-400"
+            class="inline-flex items-center justify-center rounded-md bg-orange-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 shadow-sm shadow-orange-500/20 transition-all hover:-translate-y-0.5 hover:bg-orange-400"
           >
             Start Building — $50/mo
           </a>
           <a
             href="#benchmarks"
-            class="inline-flex items-center justify-center rounded-md border border-zinc-700 bg-zinc-900/80 px-5 py-2.5 text-sm font-medium text-zinc-100 transition-colors hover:border-zinc-600 hover:bg-zinc-800"
+            class="inline-flex items-center justify-center rounded-md border border-white/[0.12] bg-[#0d0d10] px-5 py-2.5 text-sm font-medium text-zinc-100 transition-colors hover:border-zinc-600 hover:bg-zinc-900"
           >
             See WAN Benchmarks
           </a>
@@ -83,7 +181,7 @@ jobs:
           <span class="hidden text-zinc-700 sm:inline">|</span>
           <a
             href="/dashboard"
-            class="inline-flex items-center gap-1.5 font-medium text-zinc-300 underline decoration-zinc-700 underline-offset-4 transition-colors hover:text-orange-400 hover:decoration-orange-500/60"
+            class="inline-flex items-center gap-1.5 font-medium text-zinc-300 underline decoration-zinc-700 underline-offset-4 transition-colors hover:text-[#5ef2c2] hover:decoration-emerald-400/60"
           >
             <span>Interactive Dashboard</span>
             <span aria-hidden="true">→</span>
@@ -98,11 +196,11 @@ jobs:
       <!-- Right: Interactive Quickstart Terminal Card -->
       <div class="lg:col-span-6">
         <div
-          class="overflow-hidden rounded-xl border border-zinc-800 bg-[#0d0d10] shadow-2xl shadow-black/60"
+          class="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0d10] shadow-2xl shadow-black/70"
         >
           <!-- Terminal Top Bar + Tabs -->
           <div
-            class="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-900/70 px-3 py-2.5 sm:px-4"
+            class="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#09090b]/80 px-3 py-2.5 sm:px-4"
           >
             <div class="flex items-center gap-3">
               <div class="hidden items-center gap-1.5 sm:flex" aria-hidden="true">
@@ -112,7 +210,7 @@ jobs:
               </div>
 
               <div
-                class="inline-flex rounded-md border border-zinc-800 bg-zinc-950 p-0.5"
+                class="inline-flex rounded-md border border-white/[0.08] bg-[#06070b] p-0.5"
                 role="tablist"
                 aria-label="Quickstart environment"
               >
@@ -123,7 +221,7 @@ jobs:
                   aria-controls="panel-local"
                   id="tab-local"
                   data-tab-target="local"
-                  class="quickstart-tab rounded px-2.5 py-1 font-mono text-xs font-medium text-zinc-100 bg-zinc-800 transition-colors"
+                  class="quickstart-tab rounded bg-zinc-800 px-2.5 py-1 font-mono text-xs font-medium text-zinc-100 transition-colors"
                 >
                   Local Laptop
                 </button>
@@ -134,7 +232,7 @@ jobs:
                   aria-controls="panel-gha"
                   id="tab-gha"
                   data-tab-target="gha"
-                  class="quickstart-tab rounded px-2.5 py-1 font-mono text-xs font-medium text-zinc-400 hover:text-zinc-200 transition-colors"
+                  class="quickstart-tab rounded px-2.5 py-1 font-mono text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
                 >
                   GitHub Actions
                 </button>
@@ -144,7 +242,7 @@ jobs:
             <button
               type="button"
               id="quickstart-copy"
-              class="inline-flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-[11px] font-medium text-zinc-300 transition-colors hover:border-zinc-700 hover:text-white"
+              class="inline-flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#06070b] px-2.5 py-1 font-mono text-[11px] font-medium text-zinc-300 transition-colors hover:border-zinc-700 hover:text-white"
               aria-label="Copy quickstart snippet"
             >
               <svg class="h-3.5 w-3.5 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -174,11 +272,11 @@ jobs:
               </div>
               <div>
                 <span class="select-none text-orange-400">$ </span>
-                <span class="text-white font-medium">{BRAND.cli} cargo build --release</span>
+                <span class="font-medium text-white">{BRAND.cli} cargo build --release</span>
               </div>
             </div>
 
-            <div class="mt-4 space-y-1 border-t border-zinc-800/80 pt-4 text-[12px] leading-relaxed text-zinc-400">
+            <div class="mt-4 space-y-1 border-t border-white/[0.08] pt-4 text-[12px] leading-relaxed text-zinc-400">
               <div>
                 <span class="text-zinc-500">[{BRAND.cli}]</span>
                 <span> connected to </span>
@@ -186,11 +284,11 @@ jobs:
                 <span class="text-zinc-500"> (TLS 1.3 • 42ms RTT)</span>
               </div>
               <div>
-                <span class="text-emerald-400 font-semibold">   Hydrating</span>
+                <span class="font-semibold text-emerald-400">   Hydrating</span>
                 <span> uv v0.6.x (601 crates) via Action Cache</span>
               </div>
               <div>
-                <span class="text-cyan-400 font-semibold">   Compiling</span>
+                <span class="font-semibold text-cyan-400">   Compiling</span>
                 <span> 5 uncached crates on 48 remote vCPUs + linking remotely</span>
               </div>
               <div class="mt-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-emerald-300">
@@ -222,15 +320,39 @@ jobs:
       - <span class="text-zinc-400">uses:</span> <span class="text-zinc-100">dtolnay/rust-toolchain@stable</span>
       - <span class="text-zinc-400">uses:</span> <span class="text-orange-400">cetra-ai/shardc/.github/actions/setup-{BRAND.cli}@v1</span>
         <span class="text-zinc-400">with:</span>
+          <span class="text-zinc-400">coordinator-url:</span> <span class="text-cyan-300">{coordinatorUrl}</span>
           <span class="text-zinc-400">token:</span> <span class="text-emerald-400">${"{{ secrets." + tokenEnvVar + " }}"}</span>
-      - <span class="text-zinc-400">run:</span> <span class="text-white font-medium">{BRAND.cli} cargo test --release</span></code></pre>
-            <div class="mt-4 border-t border-zinc-800/80 pt-3 text-[12px] text-zinc-400">
-              <span class="text-emerald-400 font-medium">Shared Team AC:</span>
+      - <span class="text-zinc-400">run:</span> <span class="font-medium text-white">{BRAND.cli} cargo test --release</span></code></pre>
+            <div class="mt-4 border-t border-white/[0.08] pt-3 text-[12px] text-zinc-400">
+              <span class="font-medium text-emerald-400">Shared Team AC:</span>
               <span> Every GitHub runner shares the same BwoB Action Cache with developer laptops.</span>
             </div>
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Bottom 4 Animated Count-Up Stat Tiles -->
+    <div class="mt-12 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+      {
+        heroStats.map((stat, idx) => (
+          <div
+            class={`reveal reveal-d${idx + 1} relative overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0d10]/90 p-5 transition-colors hover:border-white/[0.16]`}
+          >
+            <div class={`absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r opacity-70 ${stat.barAccent}`}></div>
+            <div
+              class={`font-mono text-2xl font-bold tracking-tight tabular-nums sm:text-3xl ${stat.accent}`}
+              data-count-to={stat.countTo}
+              data-count-decimals={stat.decimals}
+              data-count-suffix={stat.suffix}
+            >
+              {stat.value}
+            </div>
+            <div class="mt-1.5 text-sm font-medium text-zinc-100">{stat.label}</div>
+            <p class="mt-1 text-xs text-zinc-500">{stat.detail}</p>
+          </div>
+        ))
+      }
     </div>
   </div>
 </section>

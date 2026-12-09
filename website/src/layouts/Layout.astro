@@ -24,7 +24,7 @@ const {
     <meta property="og:description" content={description} />
     <meta property="og:type" content="website" />
     <meta property="og:url" content={`https://${BRAND.domain}`} />
-    <meta name="theme-color" content="#09090b" />
+    <meta name="theme-color" content="#06070b" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -33,7 +33,136 @@ const {
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#09090b] text-zinc-100 antialiased selection:bg-orange-500/30 selection:text-orange-50">
+  <body class="bg-[#06070b] text-zinc-100 antialiased selection:bg-orange-500/30 selection:text-orange-50">
+    <div id="scroll-progress" aria-hidden="true"></div>
     <slot />
+
+    <script is:inline>
+      (() => {
+        const reducedMotion =
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+        // 1. Top scroll progress bar (rAF-throttled passive scroll listener)
+        const progressEl = document.getElementById("scroll-progress");
+        if (progressEl) {
+          let scrollRaf = 0;
+          const updateScrollProgress = () => {
+            scrollRaf = 0;
+            const doc = document.documentElement;
+            const maxScroll = doc.scrollHeight - window.innerHeight;
+            const pct =
+              maxScroll > 0
+                ? Math.min(100, Math.max(0, (window.scrollY / maxScroll) * 100))
+                : 0;
+            progressEl.style.width = `${pct.toFixed(2)}%`;
+          };
+
+          const onScroll = () => {
+            if (!scrollRaf) {
+              scrollRaf = window.requestAnimationFrame(updateScrollProgress);
+            }
+          };
+
+          window.addEventListener("scroll", onScroll, { passive: true });
+          window.addEventListener("resize", onScroll, { passive: true });
+          updateScrollProgress();
+        }
+
+        // Helper to format count-up values consistently
+        const formatCountValue = (el, value) => {
+          const prefix = el.getAttribute("data-count-prefix") || "";
+          const suffix = el.getAttribute("data-count-suffix") || "";
+          const decimals = parseInt(el.getAttribute("data-count-decimals") || "0", 10) || 0;
+          return `${prefix}${value.toFixed(decimals)}${suffix}`;
+        };
+
+        const revealEls = document.querySelectorAll(".reveal");
+        const countEls = document.querySelectorAll("[data-count-to]");
+        const animSections = document.querySelectorAll("section[data-animate-section]");
+
+        // Immediate fallback for reduced motion or missing IntersectionObserver
+        if (reducedMotion || typeof IntersectionObserver === "undefined") {
+          revealEls.forEach((el) => el.classList.add("in"));
+          countEls.forEach((el) => {
+            const target = parseFloat(el.getAttribute("data-count-to") || "0");
+            if (!Number.isNaN(target)) {
+              el.style.fontVariantNumeric = "tabular-nums";
+              el.textContent = formatCountValue(el, target);
+            }
+          });
+          return;
+        }
+
+        // 2. Reveal elements on viewport entrance
+        const revealObserver = new IntersectionObserver(
+          (entries, observer) => {
+            entries.forEach((entry) => {
+              if (entry.isIntersecting) {
+                entry.target.classList.add("in");
+                observer.unobserve(entry.target);
+              }
+            });
+          },
+          { threshold: 0.08, rootMargin: "0px 0px -24px 0px" }
+        );
+        revealEls.forEach((el) => revealObserver.observe(el));
+
+        // 3. Pause animations on offscreen sections
+        const sectionObserver = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              entry.target.classList.toggle("off", !entry.isIntersecting);
+            });
+          },
+          { threshold: 0, rootMargin: "80px 0px 80px 0px" }
+        );
+        animSections.forEach((sec) => sectionObserver.observe(sec));
+
+        // 4. One-shot numeric count-up for [data-count-to] elements
+        const animateCountUp = (el) => {
+          if (el.dataset.counted === "1") return;
+          el.dataset.counted = "1";
+
+          const target = parseFloat(el.getAttribute("data-count-to") || "0");
+          if (Number.isNaN(target)) return;
+
+          el.style.fontVariantNumeric = "tabular-nums";
+
+          if (target === 0) {
+            el.textContent = formatCountValue(el, 0);
+            return;
+          }
+
+          const duration = 900;
+          const start = performance.now();
+
+          const step = (now) => {
+            const t = Math.min(1, (now - start) / duration);
+            const eased = 1 - Math.pow(1 - t, 3);
+            const current = target * eased;
+            el.textContent = formatCountValue(el, t >= 1 ? target : current);
+            if (t < 1) {
+              window.requestAnimationFrame(step);
+            }
+          };
+
+          window.requestAnimationFrame(step);
+        };
+
+        const countObserver = new IntersectionObserver(
+          (entries, observer) => {
+            entries.forEach((entry) => {
+              if (entry.isIntersecting) {
+                animateCountUp(entry.target);
+                observer.unobserve(entry.target);
+              }
+            });
+          },
+          { threshold: 0.2 }
+        );
+        countEls.forEach((el) => countObserver.observe(el));
+      })();
+    </script>
   </body>
 </html>
