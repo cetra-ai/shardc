@@ -203,7 +203,7 @@ impl From<&TokenRecord> for TokenRecordJson {
     }
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 struct CreatedTokenJson {
     record: TokenRecordJson,
     plaintext_token: String,

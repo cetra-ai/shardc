@@ -4907,7 +4907,7 @@ pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
     tracing::info!(
         addr = %listener.local_addr()?,
         tls = config.coordinator.tls_cert.is_some(),
-        bearer_auth = config.coordinator.auth_token_file.is_some(),
+        bearer_auth = config.coordinator.auth_token_file.is_some() || config.coordinator.multi_tenant,
         multi_tenant = config.coordinator.multi_tenant,
         "coordinator listening"
     );

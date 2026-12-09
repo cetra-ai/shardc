@@ -795,7 +795,14 @@ impl CoordinatorState {
         validate_pool_name(pool).map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let (owner_token_id, tenant_pool) = match principal {
-            AuthPrincipal::Legacy => (None, pool.to_string()),
+            AuthPrincipal::Legacy => {
+                if self.is_multi_tenant() {
+                    return Err(Status::permission_denied(
+                        "legacy principal is not permitted in multi-tenant mode",
+                    ));
+                }
+                (None, pool.to_string())
+            }
             AuthPrincipal::Worker {
                 token_id,
                 allowed_pools,

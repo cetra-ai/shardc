@@ -1055,7 +1055,7 @@ impl TokenStore {
             .lock()
             .map_err(|_| TokenStoreError::Internal(anyhow::anyhow!("auth db mutex poisoned")))?;
         let tx = db
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| TokenStoreError::Internal(e.into()))?;
 
         let select_sql =
@@ -1080,12 +1080,18 @@ impl TokenStore {
         let now = now_unix_secs();
         let now_sql = u64_to_sql_i64(now, "revoked_at_unix_secs")?;
 
-        tx.execute(
-            "UPDATE auth_tokens SET revoked_at_unix_secs = ?1
+        let updated = tx
+            .execute(
+                "UPDATE auth_tokens SET revoked_at_unix_secs = ?1
              WHERE token_id = ?2 AND revoked_at_unix_secs IS NULL",
-            params![now_sql, token_id],
-        )
-        .map_err(|e| TokenStoreError::Internal(e.into()))?;
+                params![now_sql, token_id],
+            )
+            .map_err(|e| TokenStoreError::Internal(e.into()))?;
+        if updated == 0 {
+            return Err(TokenStoreError::AlreadyRevoked(format!(
+                "token {token_id:?} is already revoked"
+            )));
+        }
 
         let new_record = TokenRecord {
             token_id: secret.token_id,
