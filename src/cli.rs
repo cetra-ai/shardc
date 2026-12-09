@@ -17,6 +17,9 @@ pub enum Invocation {
     LldDriver {
         args: Vec<String>,
     },
+    InternalBitcodeCompile {
+        args: Vec<String>,
+    },
     CcWrapper {
         is_cxx: bool,
         args: Vec<String>,
@@ -267,6 +270,14 @@ pub fn parse_invocation(
         });
     }
 
+    if raw_args.get(1).map(String::as_str)
+        == Some(crate::worker::bitcode::INTERNAL_BITCODE_COMPILE_SUBCOMMAND)
+    {
+        return Ok(Invocation::InternalBitcodeCompile {
+            args: raw_args[2..].to_vec(),
+        });
+    }
+
     if wrapper_mode_env && raw_args.len() >= 2 {
         return Ok(Invocation::Wrapper {
             rustc_path: PathBuf::from(&raw_args[1]),
@@ -319,6 +330,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => {
                 panic!("expected wrapper invocation")
             }
@@ -337,6 +349,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => {
                 panic!("expected wrapper invocation")
             }
@@ -367,6 +380,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => {
                 panic!("expected wrapper invocation")
             }
@@ -408,6 +422,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => {
                 panic!("expected Command invocation")
             }
@@ -426,6 +441,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => panic!("expected Command"),
         }
 
@@ -439,6 +455,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => panic!("expected Command"),
         }
     }
@@ -454,6 +471,7 @@ mod tests {
             Invocation::Command(_)
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => {
                 panic!("expected wrapper invocation")
             }
@@ -488,6 +506,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => panic!("expected Command"),
         }
     }
@@ -551,6 +570,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => panic!("expected Command"),
         }
 
@@ -575,6 +595,7 @@ mod tests {
             Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
+            | Invocation::InternalBitcodeCompile { .. }
             | Invocation::CcWrapper { .. } => panic!("expected Command"),
         }
     }
@@ -1095,5 +1116,54 @@ mod tests {
             },
             other => panic!("expected Command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_invocation_internal_bitcode_compile() {
+        for wrapper_mode in [false, true] {
+            let inv = parse_invocation(
+                &args(&[
+                    "many-rusts",
+                    "__internal-bitcode-compile",
+                    "--llvm-lib",
+                    "/sysroot/lib/libLLVM.so.19",
+                    "--input",
+                    "/__many_rusts__/in/input.bc",
+                    "--spec",
+                    "/__many_rusts__/in/spec.json",
+                    "--output",
+                    "/__many_rusts__/out/output.o",
+                ]),
+                wrapper_mode,
+            )
+            .unwrap();
+            match inv {
+                Invocation::InternalBitcodeCompile { args } => {
+                    assert_eq!(
+                        args,
+                        vec![
+                            "--llvm-lib",
+                            "/sysroot/lib/libLLVM.so.19",
+                            "--input",
+                            "/__many_rusts__/in/input.bc",
+                            "--spec",
+                            "/__many_rusts__/in/spec.json",
+                            "--output",
+                            "/__many_rusts__/out/output.o",
+                        ]
+                    );
+                }
+                other => panic!(
+                    "expected Invocation::InternalBitcodeCompile (wrapper_mode={wrapper_mode}), got {other:?}"
+                ),
+            }
+        }
+
+        use clap::CommandFactory as _;
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            !help.contains("__internal-bitcode-compile"),
+            "hidden internal subcommand must not appear in --help"
+        );
     }
 }

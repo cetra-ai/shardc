@@ -34,6 +34,16 @@ fn run() -> anyhow::Result<i32> {
         return Ok(many_rusts::worker::lld_driver::run_lld_driver_from_env(&args));
     }
 
+    if let Invocation::InternalBitcodeCompile { args } = invocation {
+        return match many_rusts::worker::bitcode::run_internal_bitcode_compile_cli(&args) {
+            Ok(()) => Ok(0),
+            Err(err) => {
+                eprintln!("many-rusts __internal-bitcode-compile failed: {err:#}");
+                Ok(1)
+            }
+        };
+    }
+
     let is_wrapper = matches!(
         invocation,
         Invocation::Wrapper { .. }
@@ -67,6 +77,9 @@ fn run() -> anyhow::Result<i32> {
             ))
         }
         Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
+        Invocation::InternalBitcodeCompile { .. } => {
+            unreachable!("handled synchronously before Tokio runtime")
+        }
         Invocation::Command(cli) => {
             let mut config = Config::load(cli.config.as_deref())?;
             if cli.no_cache {

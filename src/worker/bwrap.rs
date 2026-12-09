@@ -1,4 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::worker::bitcode::BitcodeCodeGenSpec;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerSandboxMode {
@@ -29,13 +32,21 @@ mod imp {
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::Duration;
 
     use anyhow::Context;
 
     use crate::proto::CANONICAL_PREFIX;
+    use crate::worker::bitcode::{
+        BitcodeCodeGenSpec, INTERNAL_BITCODE_COMPILE_SUBCOMMAND, MAX_BITCODE_INPUT_BYTES,
+        MAX_BITCODE_OBJECT_BYTES,
+    };
+    use crate::worker::safe_fs;
 
     use super::BwrapMountSpec;
 
+    const MAX_BWRAP_HELPER_STDERR_BYTES: usize = 16 * 1024;
     const BASE_SYSTEM_ENTRIES: &[&str] = &["/lib", "/lib64", "/bin", "/sbin"];
     const BASE_ETC_TRY_MOUNTS: &[&str] = &[
         "/etc/ld.so.cache",
@@ -223,6 +234,312 @@ mod imp {
         Ok(bwrap_bin)
     }
 
+    fn apply_rlimit_fsize(cmd: &mut tokio::process::Command, max_job_fsize_bytes: u64) {
+        if max_job_fsize_bytes > 0 {
+            let limit = libc::rlim_t::try_from(max_job_fsize_bytes).unwrap_or(libc::RLIM_INFINITY);
+            unsafe {
+                cmd.pre_exec(move || {
+                    let mut cur: libc::rlimit = std::mem::zeroed();
+                    if libc::getrlimit(libc::RLIMIT_FSIZE, &mut cur) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let clamped = cur.rlim_max.min(limit);
+                    let new_limit = libc::rlimit {
+                        rlim_cur: clamped,
+                        rlim_max: clamped,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &new_limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    struct WritableTempDirGuard(Option<tempfile::TempDir>);
+
+    impl Drop for WritableTempDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                crate::worker::sandbox::make_dirs_writable(dir.path());
+                drop(dir);
+            }
+        }
+    }
+
+    struct ProcessGroupKillGuard {
+        pgid: Option<i32>,
+    }
+
+    impl ProcessGroupKillGuard {
+        fn disarm(&mut self) {
+            self.pgid = None;
+        }
+    }
+
+    impl Drop for ProcessGroupKillGuard {
+        fn drop(&mut self) {
+            if let Some(pgid) = self.pgid.take()
+                && pgid > 0
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    pub async fn run_bwrap_bitcode_compile(
+        bwrap_bin: &Path,
+        helper_exe: &Path,
+        llvm_lib_path: &Path,
+        bc_bytes: &[u8],
+        spec: &BitcodeCodeGenSpec,
+        max_job_fsize_bytes: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(!bc_bytes.is_empty(), "LLVM bitcode input is empty");
+        anyhow::ensure!(
+            bc_bytes.len() <= MAX_BITCODE_INPUT_BYTES,
+            "bitcode input ({} bytes) exceeds max size of {MAX_BITCODE_INPUT_BYTES} bytes",
+            bc_bytes.len()
+        );
+
+        let helper_exe_owned = helper_exe.to_path_buf();
+        let llvm_lib_path_owned = llvm_lib_path.to_path_buf();
+        let bc_owned = bc_bytes.to_vec();
+        let spec_bytes =
+            serde_json::to_vec(spec).context("failed to serialize BitcodeCodeGenSpec")?;
+
+        let (work_dir_guard, in_dir, out_dir, canon_helper, canon_llvm) =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let canon_helper = std::fs::canonicalize(&helper_exe_owned).with_context(|| {
+                    format!(
+                        "failed to canonicalize bitcode helper {}",
+                        helper_exe_owned.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    canon_helper.is_file(),
+                    "bitcode helper {} is not a regular file",
+                    canon_helper.display()
+                );
+
+                let canon_llvm =
+                    std::fs::canonicalize(&llvm_lib_path_owned).with_context(|| {
+                        format!(
+                            "failed to canonicalize libLLVM path {}",
+                            llvm_lib_path_owned.display()
+                        )
+                    })?;
+                anyhow::ensure!(
+                    canon_llvm.is_file(),
+                    "libLLVM path {} is not a regular file",
+                    canon_llvm.display()
+                );
+
+                let work_dir = tempfile::Builder::new()
+                    .prefix("many-rusts-bc-")
+                    .tempdir()
+                    .context("failed creating ephemeral bwrap bitcode tempdir")?;
+                let guard = WritableTempDirGuard(Some(work_dir));
+                let root = guard.0.as_ref().expect("guard holds TempDir").path();
+                let in_dir = root.join("in");
+                let out_dir = root.join("out");
+                std::fs::create_dir_all(&in_dir).with_context(|| {
+                    format!("failed creating bwrap bitcode in dir {}", in_dir.display())
+                })?;
+                std::fs::create_dir_all(&out_dir).with_context(|| {
+                    format!("failed creating bwrap bitcode out dir {}", out_dir.display())
+                })?;
+                std::fs::write(in_dir.join("input.bc"), &bc_owned)
+                    .context("failed writing bwrap bitcode input.bc")?;
+                std::fs::write(in_dir.join("spec.json"), &spec_bytes)
+                    .context("failed writing bwrap bitcode spec.json")?;
+
+                Ok((guard, in_dir, out_dir, canon_helper, canon_llvm))
+            })
+            .await
+            .context("bwrap bitcode setup task panicked")??;
+
+        let mut args = vec![
+            OsString::from("--unshare-all"),
+            OsString::from("--cap-drop"),
+            OsString::from("ALL"),
+            OsString::from("--hostname"),
+            OsString::from("many-rusts"),
+            OsString::from("--die-with-parent"),
+            OsString::from("--new-session"),
+            OsString::from("--clearenv"),
+        ];
+        append_base_system_ro_mounts(&mut args)?;
+
+        let tmpfs_cap = if max_job_fsize_bytes > 0 {
+            max_job_fsize_bytes.min(512 * 1024 * 1024)
+        } else {
+            512 * 1024 * 1024
+        };
+        args.extend([
+            OsString::from("--size"),
+            OsString::from(tmpfs_cap.to_string()),
+            OsString::from("--tmpfs"),
+            OsString::from("/tmp"),
+            OsString::from("--proc"),
+            OsString::from("/proc"),
+            OsString::from("--dev"),
+            OsString::from("/dev"),
+        ]);
+
+        let mut mounted_ro = seed_base_mounted_ro();
+        if let Some(llvm_lib_dir) = canon_llvm.parent() {
+            maybe_mount_ro_dir(&mut args, &mut mounted_ro, llvm_lib_dir)?;
+        }
+        if let Some(orig_llvm_dir) = llvm_lib_path.parent()
+            && canon_llvm.parent() != Some(orig_llvm_dir)
+        {
+            maybe_mount_ro_dir(&mut args, &mut mounted_ro, orig_llvm_dir)?;
+        }
+
+        let helper_in_sandbox = format!("{CANONICAL_PREFIX}/bin/many-rusts");
+        let in_mount = format!("{CANONICAL_PREFIX}/in");
+        let out_mount = format!("{CANONICAL_PREFIX}/out");
+
+        args.extend([
+            OsString::from("--dir"),
+            OsString::from(CANONICAL_PREFIX),
+            OsString::from("--dir"),
+            OsString::from(format!("{CANONICAL_PREFIX}/bin")),
+            OsString::from("--ro-bind"),
+            canon_helper.into_os_string(),
+            OsString::from(&helper_in_sandbox),
+            OsString::from("--ro-bind"),
+            in_dir.into_os_string(),
+            OsString::from(&in_mount),
+            OsString::from("--bind"),
+            out_dir.clone().into_os_string(),
+            OsString::from(&out_mount),
+            OsString::from("--chdir"),
+            OsString::from(&out_mount),
+            OsString::from("--setenv"),
+            OsString::from("TMPDIR"),
+            OsString::from("/tmp"),
+            OsString::from("--"),
+            OsString::from(&helper_in_sandbox),
+            OsString::from(INTERNAL_BITCODE_COMPILE_SUBCOMMAND),
+            OsString::from("--llvm-lib"),
+            canon_llvm.into_os_string(),
+            OsString::from("--input"),
+            OsString::from(format!("{in_mount}/input.bc")),
+            OsString::from("--spec"),
+            OsString::from(format!("{in_mount}/spec.json")),
+            OsString::from("--output"),
+            OsString::from(format!("{out_mount}/output.o")),
+        ]);
+
+        let mut cmd = tokio::process::Command::new(bwrap_bin);
+        cmd.args(&args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        apply_rlimit_fsize(&mut cmd, max_job_fsize_bytes);
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to spawn bwrap bitcode helper via {}",
+                bwrap_bin.display()
+            )
+        })?;
+        let pgid = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 0);
+        let mut kill_guard = ProcessGroupKillGuard { pgid };
+
+        let stderr_pipe = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let Some(mut stderr) = stderr_pipe else {
+                return Vec::new();
+            };
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let rem = MAX_BWRAP_HELPER_STDERR_BYTES.saturating_sub(kept.len());
+                        if rem > 0 {
+                            kept.extend_from_slice(&buf[..n.min(rem)]);
+                        }
+                    }
+                }
+            }
+            kept
+        });
+
+        let wait_res = tokio::time::timeout(timeout, child.wait()).await;
+        let status = match wait_res {
+            Ok(res) => {
+                // Disarm immediately after reaping to avoid signalling a recycled PID.
+                kill_guard.disarm();
+                res.context("failed waiting for bwrap bitcode helper")?
+            }
+            Err(_elapsed) => {
+                if let Some(pgid) = pgid
+                    && pgid > 0
+                {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                kill_guard.disarm();
+                stderr_task.abort();
+                anyhow::bail!("bwrap bitcode helper timed out after {timeout:?}");
+            }
+        };
+
+        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        if !status.success() {
+            use std::os::unix::process::ExitStatusExt as _;
+            let detail = match (status.code(), status.signal()) {
+                (Some(code), _) => format!("exit code {code}"),
+                (None, Some(sig)) => format!("signal {sig}"),
+                _ => format!("status {status}"),
+            };
+            anyhow::bail!(
+                "bwrap bitcode helper failed ({detail}): {}",
+                String::from_utf8_lossy(&stderr_bytes).trim()
+            );
+        }
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            let _keep_dir_alive = work_dir_guard;
+            let mut file = safe_fs::open_confined_regular_file(&out_dir, Path::new("output.o"))
+                .with_context(|| {
+                    format!(
+                        "bwrap bitcode helper did not produce confined regular output.o in {}",
+                        out_dir.display()
+                    )
+                })?;
+            let obj_bytes = safe_fs::read_opened_file_bounded(&mut file, MAX_BITCODE_OBJECT_BYTES)
+                .context("failed reading bounded bitcode object output.o")?;
+            anyhow::ensure!(
+                crate::elf::is_elf_bytes(&obj_bytes),
+                "bwrap bitcode helper output.o is empty or not a valid ELF object ({} bytes)",
+                obj_bytes.len()
+            );
+            Ok(obj_bytes)
+        })
+        .await
+        .context("bwrap bitcode output read task panicked")?
+    }
+
     pub fn build_bwrap_rustc_command(
         spec: &BwrapMountSpec<'_>,
     ) -> anyhow::Result<tokio::process::Command> {
@@ -350,28 +667,7 @@ mod imp {
 
         let mut cmd = tokio::process::Command::new(spec.bwrap_bin);
         cmd.args(&args).env_clear();
-
-        let max_fsize = spec.max_job_fsize_bytes;
-        if max_fsize > 0 {
-            let limit = libc::rlim_t::try_from(max_fsize).unwrap_or(libc::RLIM_INFINITY);
-            unsafe {
-                cmd.pre_exec(move || {
-                    let mut cur: libc::rlimit = std::mem::zeroed();
-                    if libc::getrlimit(libc::RLIMIT_FSIZE, &mut cur) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let clamped = cur.rlim_max.min(limit);
-                    let new_limit = libc::rlimit {
-                        rlim_cur: clamped,
-                        rlim_max: clamped,
-                    };
-                    if libc::setrlimit(libc::RLIMIT_FSIZE, &new_limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
+        apply_rlimit_fsize(&mut cmd, spec.max_job_fsize_bytes);
 
         Ok(cmd)
     }
@@ -380,6 +676,9 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use crate::worker::bitcode::BitcodeCodeGenSpec;
 
     use super::BwrapMountSpec;
 
@@ -391,6 +690,18 @@ mod imp {
         _spec: &BwrapMountSpec<'_>,
     ) -> anyhow::Result<tokio::process::Command> {
         anyhow::bail!("linux-ns bwrap worker sandbox is only supported on Linux")
+    }
+
+    pub async fn run_bwrap_bitcode_compile(
+        _bwrap_bin: &Path,
+        _helper_exe: &Path,
+        _llvm_lib_path: &Path,
+        _bc_bytes: &[u8],
+        _spec: &BitcodeCodeGenSpec,
+        _max_job_fsize_bytes: u64,
+        _timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("linux-ns bwrap bitcode compile is only supported on Linux")
     }
 }
 
@@ -406,6 +717,30 @@ pub fn build_bwrap_rustc_command(
     spec: &BwrapMountSpec<'_>,
 ) -> anyhow::Result<tokio::process::Command> {
     imp::build_bwrap_rustc_command(spec)
+}
+
+/// Runs `many-rusts __internal-bitcode-compile` inside a fresh `bwrap --unshare-all` sandbox
+/// with RO `libLLVM`/`input.bc`/`spec.json`, concurrent capped stderr draining, process-group
+/// timeout/drop cleanup, and `safe_fs` read-back + ELF validation.
+pub async fn run_bwrap_bitcode_compile(
+    bwrap_bin: &Path,
+    helper_exe: &Path,
+    llvm_lib_path: &Path,
+    bc_bytes: &[u8],
+    spec: &BitcodeCodeGenSpec,
+    max_job_fsize_bytes: u64,
+    timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
+    imp::run_bwrap_bitcode_compile(
+        bwrap_bin,
+        helper_exe,
+        llvm_lib_path,
+        bc_bytes,
+        spec,
+        max_job_fsize_bytes,
+        timeout,
+    )
+    .await
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -755,5 +1090,209 @@ exit 0
         let joined = std::env::join_paths([&bad_dir, &good_dir]).unwrap();
         let found = imp::find_executable_in_path_env(Path::new("dummy_bwrap"), &joined);
         assert_eq!(found, Some(exec));
+    }
+
+    #[tokio::test]
+    async fn bwrap_bitcode_helper_isolation_symlink_crash_and_timeout() {
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+        eprintln!(
+            "bwrap_bitcode_helper test using real bubblewrap at {}",
+            bwrap_bin.display()
+        );
+
+        let dir = TempDir::new().unwrap();
+        let llvm_dir = dir.path().join("llvm");
+        std::fs::create_dir_all(&llvm_dir).unwrap();
+        let fake_llvm = llvm_dir.join("libLLVM.so.19");
+        std::fs::write(&fake_llvm, b"\x7fELF_fake_llvm").unwrap();
+
+        let write_helper = |name: &str, body: &str| -> PathBuf {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let spec = BitcodeCodeGenSpec::default();
+        let bc_bytes = b"BC\xc0\xde_test_payload";
+        let fsize = crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES;
+
+        // (a) Valid ELF output + RO /__many_rusts__/in/{input.bc,spec.json}
+        let ok_helper = write_helper(
+            "helper_ok.sh",
+            r#"#!/bin/sh
+PATH=/usr/bin:/bin
+set -u
+if [ "${1:-}" != "__internal-bitcode-compile" ]; then
+  echo "unexpected subcommand: ${1:-}" >&2
+  exit 2
+fi
+test -f /__many_rusts__/in/input.bc || exit 3
+test -f /__many_rusts__/in/spec.json || exit 4
+if (printf 'mutated' >> /__many_rusts__/in/input.bc) 2>/dev/null; then
+  echo "input.bc was writable!" >&2
+  exit 5
+fi
+if (printf 'mutated' > /__many_rusts__/in/extra) 2>/dev/null; then
+  echo "/__many_rusts__/in was writable!" >&2
+  exit 6
+fi
+printf '\177ELFvalid_object_payload' > /__many_rusts__/out/output.o
+exit 0
+"#,
+        );
+        let obj = run_bwrap_bitcode_compile(
+            &bwrap_bin,
+            &ok_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            fsize,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("valid bwrap helper should succeed");
+        assert_eq!(obj, b"\x7fELFvalid_object_payload");
+
+        // (b) Symlink output.o -> /etc/passwd rejected by safe_fs
+        let symlink_helper = write_helper(
+            "helper_symlink.sh",
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nln -s /etc/passwd /__many_rusts__/out/output.o\nexit 0\n",
+        );
+        let symlink_err = run_bwrap_bitcode_compile(
+            &bwrap_bin,
+            &symlink_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            fsize,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{symlink_err:#}").contains("output.o"),
+            "expected safe_fs rejection for symlink output.o, got {symlink_err:#}"
+        );
+
+        // (c) Non-ELF output.o rejected by is_elf_bytes
+        let non_elf_helper = write_helper(
+            "helper_non_elf.sh",
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf 'NOT_AN_ELF' > /__many_rusts__/out/output.o\nexit 0\n",
+        );
+        let non_elf_err = run_bwrap_bitcode_compile(
+            &bwrap_bin,
+            &non_elf_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            fsize,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            non_elf_err.to_string().contains("not a valid ELF"),
+            "expected non-ELF rejection, got {non_elf_err:#}"
+        );
+
+        // (d1) Signal crash (SIGSEGV) returns Err
+        let segv_helper = write_helper(
+            "helper_segv.sh",
+            "#!/bin/sh\nPATH=/usr/bin:/bin\necho 'simulated crash' >&2\nkill -SEGV $$\n",
+        );
+        let segv_err = run_bwrap_bitcode_compile(
+            &bwrap_bin,
+            &segv_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            fsize,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            segv_err.to_string().contains("failed"),
+            "expected signal crash error, got {segv_err:#}"
+        );
+
+        // (d2) Non-zero exit with >16 KiB stderr drains to EOF without deadlock and caps stderr
+        let noisy_helper = write_helper(
+            "helper_noisy_fail.sh",
+            r#"#!/bin/sh
+PATH=/usr/bin:/bin
+i=0
+while [ "$i" -lt 400 ]; do
+  printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n' >&2
+  i=$((i + 1))
+done
+exit 7
+"#,
+        );
+        let noisy_err = run_bwrap_bitcode_compile(
+            &bwrap_bin,
+            &noisy_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            fsize,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        let noisy_msg = noisy_err.to_string();
+        assert!(noisy_msg.contains("exit code 7"), "{noisy_msg}");
+        assert!(
+            noisy_msg.len() <= 16 * 1024 + 256,
+            "stderr was not capped: {} bytes",
+            noisy_msg.len()
+        );
+
+        // (e) Hang (sleep 60) killed cleanly on short timeout
+        let hang_helper = write_helper(
+            "helper_hang.sh",
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nsleep 60\n",
+        );
+        let started = std::time::Instant::now();
+        let hang_err = run_bwrap_bitcode_compile(
+            &bwrap_bin,
+            &hang_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            fsize,
+            Duration::from_millis(250),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            hang_err.to_string().contains("timed out"),
+            "expected timeout error, got {hang_err:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout kill took too long: {:?}",
+            started.elapsed()
+        );
+
+        // (f) Missing helper returns Err
+        let missing_helper = dir.path().join("does_not_exist");
+        let missing_err = run_bwrap_bitcode_compile(
+            &bwrap_bin,
+            &missing_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            fsize,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{missing_err:#}").contains("canonicalize bitcode helper"),
+            "expected missing helper error, got {missing_err:#}"
+        );
     }
 }
