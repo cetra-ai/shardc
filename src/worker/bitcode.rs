@@ -1422,6 +1422,52 @@ pub fn compile_bc_to_obj(
     linux_impl::compile_bc_to_obj(llvm_lib_path, bc_bytes, spec)
 }
 
+/// Compiles raw LLVM bitcode bytes into an ELF relocatable object (`.o`) respecting `sandbox_mode`:
+/// - `WorkerSandboxMode::None`: runs `compile_bc_to_obj` in `spawn_blocking` bounded by `timeout`.
+/// - `WorkerSandboxMode::LinuxNs`: executes `many-rusts __internal-bitcode-compile` inside a fresh
+///   `bwrap --unshare-all` sandbox via `helper_exe` (failing closed if `helper_exe` is `None`).
+pub async fn compile_bc_to_obj_in_sandbox(
+    sandbox_mode: &crate::worker::bwrap::WorkerSandboxMode,
+    llvm_lib_path: PathBuf,
+    bc_bytes: Vec<u8>,
+    spec: BitcodeCodeGenSpec,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Vec<u8>> {
+    match sandbox_mode {
+        crate::worker::bwrap::WorkerSandboxMode::None => {
+            let task = tokio::task::spawn_blocking(move || {
+                compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
+            });
+            match tokio::time::timeout(timeout, task).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(join_err)) => {
+                    Err(anyhow::anyhow!("compile_bc_to_obj task failed: {join_err}"))
+                }
+                Err(_elapsed) => anyhow::bail!("compile_bc_to_obj timed out after {timeout:?}"),
+            }
+        }
+        crate::worker::bwrap::WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes,
+            helper_exe,
+        } => {
+            let helper = helper_exe.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("linux-ns bitcode compile requires helper_exe (fail-closed)")
+            })?;
+            crate::worker::bwrap::run_bwrap_bitcode_compile(
+                bwrap_bin,
+                helper,
+                &llvm_lib_path,
+                &bc_bytes,
+                &spec,
+                *max_job_fsize_bytes,
+                timeout,
+            )
+            .await
+        }
+    }
+}
+
 /// Synchronous internal helper entrypoint invoked inside `bwrap` via
 /// `many-rusts __internal-bitcode-compile --llvm-lib <path> --input <path> --spec <path> --output <path>`.
 pub fn run_internal_bitcode_compile_cli(args: &[String]) -> anyhow::Result<()> {

@@ -1773,11 +1773,16 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         );
     }
     let sandbox_mode = normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;
+    let helper_exe = driver_target_exe
+        .as_deref()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_file());
     let resolved_sandbox_mode = if sandbox_mode == SANDBOX_MODE_LINUX_NS {
         let bwrap_bin = probe_bwrap_sandbox(config.worker.bwrap_path.as_deref())?;
         WorkerSandboxMode::LinuxNs {
             bwrap_bin,
             max_job_fsize_bytes: config.worker.max_job_fsize_bytes,
+            helper_exe: helper_exe.clone(),
         }
     } else {
         WorkerSandboxMode::None
@@ -1786,6 +1791,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
 
     let plugins_dir = config.worker_codegen_plugins_dir();
     let enable_cgu_sharding = config.worker.enable_cgu_sharding && !is_linux_ns;
+    let enable_bitcode_sharding =
+        config.worker.enable_cgu_sharding && (!is_linux_ns || helper_exe.is_some());
 
     let driver_bin = match driver_target_exe {
         Some(exe) => match crate::worker::lld_driver::ensure_lld_driver_symlink(
@@ -1812,7 +1819,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     }
     if enable_cgu_sharding {
         hydrate_cached_cgu_plugins(&mut discovered, &plugins_dir);
-    } else {
+    }
+    if !enable_bitcode_sharding {
         for tc in &mut discovered {
             tc.info.bitcode_sharding_supported = false;
             tc.info.llvm_targets.clear();
@@ -2373,6 +2381,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         max_cached_binary_bytes,
                                         requested_parallel_frontend_threads,
                                         is_linux_ns,
+                                        enable_bitcode_sharding,
                                     )
                                     .await;
                                 });
@@ -2513,7 +2522,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                                 tc.info.supports_sysroot_lld_linking = false;
                                                 tc.lld_bin = None;
                                             }
-                                            if !enable_cgu_sharding {
+                                            if !enable_bitcode_sharding {
                                                 tc.info.bitcode_sharding_supported = false;
                                                 tc.info.llvm_targets.clear();
                                                 tc.llvm_lib_path = None;
@@ -2581,13 +2590,13 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 }
                             }
                             Some(coordinator_to_worker::Msg::BitcodeCguTask(task)) => {
-                                if is_linux_ns {
+                                if !enable_bitcode_sharding {
                                     let out_tx_c = out_tx.clone();
                                     job_tasks.spawn(async move {
                                         send_bitcode_cgu_done_err(
                                             &out_tx_c,
                                             &task,
-                                            "bitcode sharding disabled in linux-ns sandbox mode"
+                                            "bitcode sharding is disabled on this worker"
                                                 .to_string(),
                                             Instant::now(),
                                         )
@@ -2609,6 +2618,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                     let semaphore_c = Arc::clone(&semaphore);
                                     let active_jobs_c = Arc::clone(&active_jobs);
                                     let out_tx_c = out_tx.clone();
+                                    let sandbox_mode_c = resolved_sandbox_mode.clone();
                                     job_tasks.spawn(async move {
                                         run_bitcode_cgu_task(
                                             task,
@@ -2618,6 +2628,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                             semaphore_c,
                                             active_jobs_c,
                                             out_tx_c,
+                                            sandbox_mode_c,
+                                            job_timeout,
                                             cancel_rx,
                                             cancel_guard,
                                         )
@@ -3246,6 +3258,8 @@ async fn run_bitcode_cgu_task(
     semaphore: Arc<Semaphore>,
     active_jobs: Arc<AtomicU32>,
     out_tx: mpsc::Sender<WorkerToCoordinator>,
+    sandbox_mode: WorkerSandboxMode,
+    job_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
     _cancel_guard: CancelKeyGuard,
 ) {
@@ -3458,27 +3472,21 @@ async fn run_bitcode_cgu_task(
     let compile_res = tokio::select! {
         biased;
         _ = recv_cancel(&mut cancel_rx) => return,
-        res = tokio::task::spawn_blocking(move || {
-            crate::worker::bitcode::compile_bc_to_obj(&llvm_lib_path, &bc_bytes, &spec)
-        }) => res,
+        res = crate::worker::bitcode::compile_bc_to_obj_in_sandbox(
+            &sandbox_mode,
+            llvm_lib_path,
+            bc_bytes,
+            spec,
+            job_timeout,
+        ) => res,
     };
     let obj_bytes = match compile_res {
-        Ok(Ok(b)) => b,
-        Ok(Err(err)) => {
-            send_bitcode_cgu_done_err(
-                &out_tx,
-                &task,
-                format!("compile_bc_to_obj failed: {err:#}"),
-                start,
-            )
-            .await;
-            return;
-        }
+        Ok(b) => b,
         Err(err) => {
             send_bitcode_cgu_done_err(
                 &out_tx,
                 &task,
-                format!("compile_bc_to_obj task failed: {err}"),
+                format!("compile_bc_to_obj failed: {err:#}"),
                 start,
             )
             .await;
@@ -3600,18 +3608,29 @@ async fn run_assigned_job(
     max_cached_binary_bytes: Option<u64>,
     requested_parallel_frontend_threads: u32,
     is_linux_ns: bool,
+    enable_bitcode_sharding: bool,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(&out_tx, job_id, reason).await;
         return;
     }
-    if is_linux_ns && (shard_spec.is_some() || bitcode_shard_spec.is_some()) {
+    if is_linux_ns && shard_spec.is_some() {
         remove_cancel(&active_cancels, &job_id);
         send_job_error(
             &out_tx,
             job_id,
             "sharding disabled in linux-ns sandbox mode".to_string(),
+        )
+        .await;
+        return;
+    }
+    if !enable_bitcode_sharding && bitcode_shard_spec.is_some() {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "bitcode sharding is disabled on this worker".to_string(),
         )
         .await;
         return;
@@ -7518,6 +7537,7 @@ mod tests {
             None,
             0,
             false,
+            false,
         )
         .await;
 
@@ -7688,6 +7708,7 @@ mod tests {
             None,
             0,
             false,
+            false,
         )
         .await;
 
@@ -7757,6 +7778,7 @@ mod tests {
             None,
             None,
             0,
+            false,
             false,
         )
         .await;
@@ -8678,6 +8700,8 @@ mod tests {
             Arc::clone(&semaphore),
             Arc::clone(&active_jobs),
             out_tx.clone(),
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
             c_rx,
             guard,
         )
@@ -8727,6 +8751,8 @@ mod tests {
             Arc::clone(&semaphore),
             Arc::clone(&active_jobs),
             out_tx.clone(),
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
             c_rx2,
             guard2,
         )
@@ -8766,6 +8792,8 @@ mod tests {
             Arc::clone(&semaphore),
             Arc::clone(&active_jobs),
             out_tx.clone(),
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
             c_rx3,
             guard3,
         )
@@ -8808,6 +8836,8 @@ mod tests {
             semaphore,
             active_jobs,
             out_tx,
+            WorkerSandboxMode::None,
+            Duration::from_secs(30),
             c_rx4,
             guard4,
         )

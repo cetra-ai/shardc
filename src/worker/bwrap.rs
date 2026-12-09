@@ -9,6 +9,7 @@ pub enum WorkerSandboxMode {
     LinuxNs {
         bwrap_bin: PathBuf,
         max_job_fsize_bytes: u64,
+        helper_exe: Option<PathBuf>,
     },
 }
 
@@ -20,6 +21,8 @@ pub struct BwrapMountSpec<'a> {
     pub rustc_sysroot: &'a Path,
     pub lld_driver_host_exe: Option<&'a Path>,
     pub lld_bin_host: Option<&'a Path>,
+    pub bc_objs_host_dir: Option<&'a Path>,
+    pub bc_lld_sock_host_path: Option<&'a Path>,
     pub env_vars: &'a [(String, String)],
     pub in_sandbox_cwd: &'a str,
     pub in_sandbox_args: &'a [String],
@@ -638,6 +641,17 @@ mod imp {
         args.push(spec.ctl_dir.as_os_str().to_os_string());
         args.push(OsString::from(format!("{CANONICAL_PREFIX}/ctl")));
 
+        if let Some(dir) = spec.bc_objs_host_dir {
+            args.push(OsString::from("--ro-bind"));
+            args.push(dir.as_os_str().to_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/bc_objs")));
+        }
+        if let Some(sock) = spec.bc_lld_sock_host_path {
+            args.push(OsString::from("--bind"));
+            args.push(sock.as_os_str().to_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/bc_lld.sock")));
+        }
+
         args.push(OsString::from("--chdir"));
         args.push(OsString::from(spec.in_sandbox_cwd));
 
@@ -803,6 +817,7 @@ mod tests {
         let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
             bwrap_bin: bwrap_bin.clone(),
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
         });
 
         // (b) Real .rlib compilation inside bwrap
