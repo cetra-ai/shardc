@@ -8,7 +8,11 @@ use crate::proto::{CANONICAL_PREFIX, EnvVar};
 fn is_hard_denied_env(key: &str) -> bool {
     matches!(
         key,
-        "CARGO_MAKEFLAGS" | "MAKEFLAGS" | "MFLAGS" | "LD_LIBRARY_PATH"
+        "CARGO_MAKEFLAGS"
+            | "MAKEFLAGS"
+            | "MFLAGS"
+            | "LD_LIBRARY_PATH"
+            | "MANY_RUSTS_AUTH_TOKEN"
     )
 }
 
@@ -390,5 +394,22 @@ mod tests {
         let norm_a = collect_normalized_env(&env_a, Some(manifest_dir), None, &[]);
         let norm_b = collect_normalized_env(&env_b, Some(manifest_dir), None, &[]);
         assert_ne!(norm_a, norm_b);
+    }
+
+    #[test]
+    fn hard_denies_many_rusts_auth_token() {
+        let dir = TempDir::new().unwrap();
+        let manifest_dir = dir.path();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO_PKG_NAME".into(), "my_crate".into());
+        client_env.insert("MANY_RUSTS_AUTH_TOKEN".into(), "super-secret-cluster-token".into());
+
+        let forward = vec!["MANY_RUSTS_AUTH_TOKEN".to_string()];
+        let env = collect_normalized_env(&client_env, Some(manifest_dir), None, &forward);
+        let map: HashMap<String, String> = env.into_iter().map(|e| (e.key, e.value)).collect();
+
+        assert!(!map.contains_key("MANY_RUSTS_AUTH_TOKEN"));
+        assert_eq!(map.get("CARGO_PKG_NAME").map(String::as_str), Some("my_crate"));
     }
 }

@@ -238,6 +238,7 @@ pub async fn resolve_cargo_bwob_target_dir(
     cmd.current_dir(cwd)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -358,6 +359,7 @@ async fn probe_host_triple_via_rustc(rustc_bin: &str, cwd: &Path) -> Option<Stri
         .current_dir(cwd)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -489,6 +491,7 @@ pub async fn run_cargo(
         let status = tokio::process::Command::new("cargo")
             .args(cargo_args)
             .current_dir(cwd)
+            .env_remove("MANY_RUSTS_AUTH_TOKEN")
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -501,6 +504,7 @@ pub async fn run_cargo(
     let mut cmd = tokio::process::Command::new("cargo");
     cmd.args(cargo_args)
         .current_dir(cwd)
+        .env_remove("MANY_RUSTS_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -584,6 +588,15 @@ pub async fn run_cargo(
     if cli_no_cache {
         cmd.env("MANY_RUSTS_NO_CACHE", "1");
     }
+    if let Some(ca) = config
+        .client
+        .tls_ca_cert
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let resolved = lexical_normalize(&cwd.join(ca));
+        cmd.env("MANY_RUSTS_CLIENT_TLS_CA_CERT", resolved);
+    }
 
     let rustc_bin = std::env::var("RUSTC")
         .ok()
@@ -591,6 +604,7 @@ pub async fn run_cargo(
         .unwrap_or_else(|| "rustc".to_string());
     let client_env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| k != "MANY_RUSTS_AUTH_TOKEN")
         .collect();
     let should_amplify_jobs =
         !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none();
