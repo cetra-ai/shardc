@@ -1,53 +1,74 @@
 ---
 const statHighlights = [
   {
-    value: "12.8×",
+    countTo: "12.8",
+    decimals: "1",
+    prefix: "",
+    suffix: "×",
+    display: "12.8×",
     label: "Faster uv --release",
     detail: "577.6s (9m 38s) local laptop → 45.1s over real WAN",
     accent: "text-orange-400",
   },
   {
-    value: "1.78 GiB",
+    countTo: "1.78",
+    decimals: "2",
+    prefix: "",
+    suffix: " GiB",
+    display: "1.78 GiB",
     label: "Intermediate bytes skipped",
     detail: "Skipped on nushell --release via Build without the Bytes (BwoB)",
     accent: "text-emerald-400",
   },
   {
-    value: "101–217ms",
+    rangeStart: "101",
+    rangeEnd: "217",
+    suffix: "ms",
+    display: "101–217ms",
     label: "Median WAN cache lookup",
     detail: "Direct HTTPS TLS over 38–49ms TCP RTT — zero SSH tunnel",
     accent: "text-zinc-100",
   },
 ];
 
-const primaryBenchmarks = [
+const explorerBenchmarks = [
   {
+    id: "uv",
     crate: "uv --release",
     crateCount: "601 crates",
-    speedup: "12.8× faster",
+    warmOrder: 1,
+    coldOrder: 2,
+    hasCold: true,
+    hasLocal: true,
+    warmBadge: "12.8×",
+    coldBadge: "1.36×",
+    allBadge: "12.8× faster",
     bars: [
       {
-        label: "Native 20-core laptop",
+        kind: "local",
+        label: "Native 20-core laptop (1.00× baseline)",
         time: "577.6s",
         sub: "(9m 38s)",
         pct: 100,
-        colorClass: "bg-zinc-600",
+        colorClass: "bg-[#f08a52]/75",
         textClass: "text-zinc-300",
       },
       {
-        label: "Cloud Cold",
+        kind: "cold",
+        label: "Cloud Cold (distributed)",
         time: "423.9s",
-        sub: "",
+        sub: "(1.36×)",
         pct: (423.9 / 577.6) * 100,
-        colorClass: "bg-orange-500/80",
+        colorClass: "bg-orange-500/85",
         textClass: "text-orange-300",
       },
       {
-        label: "Cloud Warm AC",
+        kind: "warm",
+        label: "Cloud Warm AC (BwoB)",
         time: "45.1s",
-        sub: "",
+        sub: "(12.8×)",
         pct: (45.1 / 577.6) * 100,
-        colorClass: "bg-emerald-500",
+        colorClass: "bg-emerald-400",
         textClass: "text-emerald-400 font-semibold",
       },
     ],
@@ -58,32 +79,42 @@ const primaryBenchmarks = [
     ],
   },
   {
+    id: "nushell",
     crate: "nushell --release",
     crateCount: "626 crates",
-    speedup: "3.4× faster",
+    warmOrder: 2,
+    coldOrder: 1,
+    hasCold: true,
+    hasLocal: true,
+    warmBadge: "3.4×",
+    coldBadge: "1.71×",
+    allBadge: "3.4× faster",
     bars: [
       {
-        label: "Native 20-core laptop",
+        kind: "local",
+        label: "Native 20-core laptop (1.00× baseline)",
         time: "290.2s",
         sub: "(4m 50s)",
         pct: 100,
-        colorClass: "bg-zinc-600",
+        colorClass: "bg-[#f08a52]/75",
         textClass: "text-zinc-300",
       },
       {
-        label: "Cloud Cold",
+        kind: "cold",
+        label: "Cloud Cold (distributed)",
         time: "169.6s",
-        sub: "",
+        sub: "(1.71×)",
         pct: (169.6 / 290.2) * 100,
-        colorClass: "bg-orange-500/80",
+        colorClass: "bg-orange-500/85",
         textClass: "text-orange-300",
       },
       {
-        label: "Cloud Warm AC",
+        kind: "warm",
+        label: "Cloud Warm AC (BwoB)",
         time: "86.4s",
-        sub: "",
+        sub: "(3.4×)",
         pct: (86.4 / 290.2) * 100,
-        colorClass: "bg-emerald-500",
+        colorClass: "bg-emerald-400",
         textClass: "text-emerald-400 font-semibold",
       },
     ],
@@ -93,13 +124,129 @@ const primaryBenchmarks = [
       { label: "Median AC lookup", value: "217ms" },
     ],
   },
+  {
+    id: "ripgrep",
+    crate: "ripgrep --release",
+    crateCount: "WAN cold vs warm",
+    warmOrder: 3,
+    coldOrder: 3,
+    hasCold: true,
+    hasLocal: false,
+    warmBadge: "2.1×",
+    coldBadge: "15.5s cold",
+    allBadge: "2.1× warm vs cold",
+    bars: [
+      {
+        kind: "cold",
+        label: "Cloud Cold (distributed)",
+        time: "15.5s",
+        sub: "",
+        pct: 100,
+        colorClass: "bg-orange-500/85",
+        textClass: "text-orange-300",
+      },
+      {
+        kind: "warm",
+        label: "Cloud Warm AC (BwoB)",
+        time: "7.4s",
+        sub: "(2.1×)",
+        pct: (7.4 / 15.5) * 100,
+        colorClass: "bg-emerald-400",
+        textClass: "text-emerald-400 font-semibold",
+      },
+    ],
+    metrics: [
+      { label: "Cloud Cold", value: "15.5s" },
+      { label: "Cloud Warm AC", value: "7.4s" },
+      { label: "Median AC lookup", value: "101ms" },
+    ],
+  },
+  {
+    id: "bat",
+    crate: "bat --release",
+    crateCount: "260 crates",
+    warmOrder: 4,
+    coldOrder: 4,
+    hasCold: false,
+    hasLocal: false,
+    warmBadge: "98.8% hit rate",
+    coldBadge: "—",
+    allBadge: "98.8% hit rate",
+    bars: [
+      {
+        kind: "warm",
+        label: "Cloud Warm AC (BwoB)",
+        time: "28.6s",
+        sub: "(257/260 hits)",
+        pct: 100,
+        colorClass: "bg-emerald-400",
+        textClass: "text-emerald-400 font-semibold",
+      },
+    ],
+    metrics: [
+      { label: "Cache hits", value: "257/260" },
+      { label: "Hit rate", value: "98.8%" },
+      { label: "Median AC lookup", value: "150ms" },
+    ],
+  },
+];
+
+const rawTableRows = [
+  {
+    project: "uv --release",
+    crates: "601",
+    local: "577.6s (9m 38s)",
+    cold: "423.9s",
+    warm: "45.1s",
+    speedup: "12.8×",
+    hits: "596/601",
+    bwob: "1,227 MiB",
+    lookup: "161ms",
+  },
+  {
+    project: "nushell --release",
+    crates: "626",
+    local: "290.2s (4m 50s)",
+    cold: "169.6s",
+    warm: "86.4s",
+    speedup: "3.4×",
+    hits: "620/626",
+    bwob: "1,782 MiB",
+    lookup: "217ms",
+  },
+  {
+    project: "ripgrep --release",
+    crates: "—",
+    local: "—",
+    cold: "15.5s",
+    warm: "7.4s",
+    speedup: "2.1× (vs cold)",
+    hits: "—",
+    bwob: "—",
+    lookup: "101ms",
+  },
+  {
+    project: "bat --release",
+    crates: "260",
+    local: "—",
+    cold: "—",
+    warm: "28.6s",
+    speedup: "98.8% hit rate",
+    hits: "257/260",
+    bwob: "—",
+    lookup: "150ms",
+  },
 ];
 ---
 
-<section id="benchmarks" class="border-b border-zinc-800/80 py-20 sm:py-24">
+<section
+  id="benchmarks"
+  data-animate-section
+  class="border-b border-zinc-800/80 py-20 sm:py-24"
+>
   <div class="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
     <!-- Section Header -->
-    <div class="max-w-3xl">
+    <div class="reveal max-w-3xl">
       <div class="font-mono text-xs font-semibold uppercase tracking-widest text-orange-400">
         Real WAN Benchmarks
       </div>
@@ -108,18 +255,40 @@ const primaryBenchmarks = [
       </h2>
       <p class="mt-3 text-sm leading-relaxed text-zinc-400 sm:text-base">
         <span class="font-medium text-zinc-200">Methodology:</span> Measured over real WAN
-        (<span class="font-mono text-zinc-200">38–49ms</span> TCP RTT, direct HTTPS TLS, zero SSH
-        tunnel) from a 20-core laptop to a 48-vCPU AMD EPYC cloud cluster.
+        (<span class="font-mono text-zinc-200">38–49ms</span> TCP RTT, direct Rustls HTTPS TLS, zero
+        SSH tunnel) from a 20-core laptop to a 48-vCPU AMD EPYC cloud cluster.
       </p>
     </div>
 
     <!-- 3 Big Highlight Stat Cards -->
-    <div class="mt-10 grid gap-4 sm:grid-cols-3">
+    <div class="reveal mt-10 grid gap-4 sm:grid-cols-3">
       {
         statHighlights.map((stat) => (
           <div class="rounded-xl border border-zinc-800/90 bg-zinc-900/40 p-6 transition-colors hover:border-zinc-700">
-            <div class={`font-mono text-3xl font-bold tracking-tight sm:text-4xl ${stat.accent}`}>
-              {stat.value}
+            <div class={`font-mono text-3xl font-bold tracking-tight tabular-nums sm:text-4xl ${stat.accent}`}>
+              {stat.countTo ? (
+                <>
+                  <span
+                    class="bench-count"
+                    data-count-to={stat.countTo}
+                    data-count-decimals={stat.decimals}
+                  >
+                    {stat.countTo}
+                  </span>
+                  {stat.suffix}
+                </>
+              ) : (
+                <>
+                  <span class="bench-count" data-count-to={stat.rangeStart} data-count-decimals="0">
+                    {stat.rangeStart}
+                  </span>
+                  –
+                  <span class="bench-count" data-count-to={stat.rangeEnd} data-count-decimals="0">
+                    {stat.rangeEnd}
+                  </span>
+                  {stat.suffix}
+                </>
+              )}
             </div>
             <div class="mt-2 text-sm font-semibold text-zinc-100">{stat.label}</div>
             <p class="mt-1 text-xs leading-relaxed text-zinc-400">{stat.detail}</p>
@@ -128,11 +297,74 @@ const primaryBenchmarks = [
       }
     </div>
 
-    <!-- Primary Horizontal Comparison Bars: uv & nushell -->
-    <div class="mt-8 grid gap-6 lg:grid-cols-2">
+    <!-- Interactive Benchmark Explorer Controls -->
+    <div class="reveal mt-10 flex flex-wrap items-center justify-between gap-3">
+      <div
+        class="inline-flex flex-wrap items-center gap-1 rounded-lg border border-zinc-800 bg-[#0d0d10] p-1"
+        role="tablist"
+        aria-label="Benchmark view filter"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected="true"
+          data-bench-filter="all"
+          class="bench-filter-btn rounded-md bg-zinc-800 px-3 py-1.5 font-mono text-xs font-semibold text-white transition-colors"
+        >
+          All Benchmarks
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-bench-filter="warm"
+          class="bench-filter-btn rounded-md px-3 py-1.5 font-mono text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
+        >
+          Warm Action Cache
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-bench-filter="cold"
+          class="bench-filter-btn rounded-md px-3 py-1.5 font-mono text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
+        >
+          Cold Distributed
+        </button>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 font-mono text-[11px] text-zinc-400">
+          <span class="h-2 w-0.5 bg-[#f08a52]"></span>
+          <span>1.00× = local 20-core laptop</span>
+        </span>
+
+        <button
+          type="button"
+          id="raw-table-toggle"
+          aria-expanded="false"
+          aria-controls="raw-benchmark-panel"
+          class="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900/90 px-3 py-1.5 font-mono text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-600 hover:text-white"
+        >
+          <span id="raw-table-toggle-label">+ Show raw numbers &amp; methodology</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Benchmark Explorer Cards -->
+    <div id="bench-explorer-grid" class="reveal mt-5 grid gap-6 lg:grid-cols-2">
       {
-        primaryBenchmarks.map((bench) => (
-          <div class="flex flex-col justify-between rounded-xl border border-zinc-800 bg-[#0d0d10] p-6">
+        explorerBenchmarks.map((bench) => (
+          <article
+            data-bench-card={bench.id}
+            data-warm-order={bench.warmOrder}
+            data-cold-order={bench.coldOrder}
+            data-has-cold={String(bench.hasCold)}
+            data-all-badge={bench.allBadge}
+            data-warm-badge={bench.warmBadge}
+            data-cold-badge={bench.coldBadge}
+            class="bench-card flex flex-col justify-between rounded-xl border border-zinc-800 bg-[#0d0d10] p-6 transition-all duration-300"
+          >
             <div>
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2.5">
@@ -141,26 +373,35 @@ const primaryBenchmarks = [
                     {bench.crateCount}
                   </span>
                 </div>
-                <span class="inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-emerald-400">
-                  {bench.speedup}
+                <span class="bench-speedup-badge inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-emerald-400">
+                  {bench.allBadge}
                 </span>
               </div>
 
-              <div class="mt-6 space-y-4">
+              <div class="mt-5 space-y-3.5">
                 {bench.bars.map((bar) => (
-                  <div>
+                  <div
+                    data-bar-kind={bar.kind}
+                    class="bench-bar-row transition-all duration-300"
+                  >
                     <div class="mb-1.5 flex items-baseline justify-between gap-2 text-xs sm:text-sm">
                       <span class="text-zinc-300">{bar.label}</span>
-                      <span class={`font-mono ${bar.textClass}`}>
+                      <span class={`font-mono tabular-nums ${bar.textClass}`}>
                         {bar.time}
                         {bar.sub && <span class="ml-1 text-xs text-zinc-500">{bar.sub}</span>}
                       </span>
                     </div>
-                    <div class="h-3 w-full overflow-hidden rounded-sm bg-zinc-900 ring-1 ring-inset ring-zinc-800/80">
+                    <div class="relative h-3 w-full overflow-hidden rounded-sm bg-zinc-900 ring-1 ring-inset ring-zinc-800/80">
                       <div
                         class={`h-full rounded-sm transition-all duration-500 ${bar.colorClass}`}
                         style={`width: ${bar.pct.toFixed(1)}%`}
                       />
+                      {bench.hasLocal && bar.kind === "local" && (
+                        <div
+                          class="pointer-events-none absolute top-0 right-0 bottom-0 w-0.5 bg-[#f08a52]"
+                          title="1.00× baseline"
+                        />
+                      )}
                     </div>
                   </div>
                 ))}
@@ -171,85 +412,406 @@ const primaryBenchmarks = [
               {bench.metrics.map((metric) => (
                 <div>
                   <div class="text-[11px] font-medium text-zinc-500">{metric.label}</div>
-                  <div class="mt-0.5 font-mono text-sm font-semibold text-zinc-100">
+                  <div class="mt-0.5 font-mono text-sm font-semibold tabular-nums text-zinc-100">
                     {metric.value}
                   </div>
                 </div>
               ))}
             </div>
-          </div>
+          </article>
         ))
       }
     </div>
 
-    <!-- Secondary Benchmarks: ripgrep & bat -->
-    <div class="mt-6 grid gap-6 md:grid-cols-2">
-      <!-- ripgrep --release -->
-      <div class="rounded-xl border border-zinc-800 bg-[#0d0d10] p-6">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h3 class="font-mono text-base font-semibold text-white">ripgrep --release</h3>
-          <span class="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-xs text-zinc-400">
-            101ms median AC lookup
-          </span>
-        </div>
-
-        <div class="mt-5 space-y-3.5">
-          <div>
-            <div class="mb-1.5 flex items-baseline justify-between text-xs sm:text-sm">
-              <span class="text-zinc-300">Cloud Cold</span>
-              <span class="font-mono text-orange-300">15.5s</span>
-            </div>
-            <div class="h-2.5 w-full overflow-hidden rounded-sm bg-zinc-900 ring-1 ring-inset ring-zinc-800/80">
-              <div class="h-full rounded-sm bg-orange-500/80" style="width: 100%"></div>
-            </div>
-          </div>
-
-          <div>
-            <div class="mb-1.5 flex items-baseline justify-between text-xs sm:text-sm">
-              <span class="text-zinc-300">Cloud Warm AC</span>
-              <span class="font-mono font-semibold text-emerald-400">7.4s</span>
-            </div>
-            <div class="h-2.5 w-full overflow-hidden rounded-sm bg-zinc-900 ring-1 ring-inset ring-zinc-800/80">
-              <div
-                class="h-full rounded-sm bg-emerald-500"
-                style={`width: ${((7.4 / 15.5) * 100).toFixed(1)}%`}
-              ></div>
-            </div>
-          </div>
+    <!-- Expandable Raw Numbers & Methodology Table -->
+    <div
+      id="raw-benchmark-panel"
+      class="mt-5 hidden overflow-hidden rounded-xl border border-zinc-800 bg-[#0d0d10]"
+    >
+      <div class="border-b border-zinc-800/80 bg-zinc-900/50 px-5 py-3">
+        <div class="font-mono text-xs font-semibold uppercase tracking-wider text-zinc-300">
+          Raw Measured WAN Data
         </div>
       </div>
 
-      <!-- bat --release -->
-      <div class="flex flex-col justify-between rounded-xl border border-zinc-800 bg-[#0d0d10] p-6">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2.5">
-            <h3 class="font-mono text-base font-semibold text-white">bat --release</h3>
-            <span class="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-xs text-zinc-400">
-              260 crates
-            </span>
+      <div class="overflow-x-auto">
+        <table class="w-full min-w-[760px] text-left font-mono text-xs">
+          <thead class="border-b border-zinc-800/80 bg-zinc-950/60 text-zinc-400">
+            <tr>
+              <th class="px-4 py-3 font-semibold">Project</th>
+              <th class="px-4 py-3 font-semibold">Crates</th>
+              <th class="px-4 py-3 font-semibold">Local 20-core</th>
+              <th class="px-4 py-3 font-semibold">Cloud Cold</th>
+              <th class="px-4 py-3 font-semibold text-emerald-400">Cloud Warm AC</th>
+              <th class="px-4 py-3 font-semibold">Speedup</th>
+              <th class="px-4 py-3 font-semibold">Cache Hits</th>
+              <th class="px-4 py-3 font-semibold">BwoB Skipped</th>
+              <th class="px-4 py-3 font-semibold">Median AC Lookup</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-zinc-800/60 tabular-nums text-zinc-200">
+            {
+              rawTableRows.map((row) => (
+                <tr class="hover:bg-zinc-900/40">
+                  <td class="px-4 py-3 font-semibold text-white">{row.project}</td>
+                  <td class="px-4 py-3 text-zinc-400">{row.crates}</td>
+                  <td class="px-4 py-3 text-zinc-300">{row.local}</td>
+                  <td class="px-4 py-3 text-orange-300">{row.cold}</td>
+                  <td class="px-4 py-3 font-semibold text-emerald-400">{row.warm}</td>
+                  <td class="px-4 py-3 text-emerald-300">{row.speedup}</td>
+                  <td class="px-4 py-3 text-zinc-300">{row.hits}</td>
+                  <td class="px-4 py-3 text-cyan-300">{row.bwob}</td>
+                  <td class="px-4 py-3 text-zinc-300">{row.lookup}</td>
+                </tr>
+              ))
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div class="border-t border-zinc-800/80 bg-zinc-950/60 px-5 py-3 font-mono text-[11px] leading-relaxed text-zinc-400">
+        Testbed: 20-core developer laptop → 48-vCPU AMD EPYC cloud cluster over 38–49ms WAN TCP RTT,
+        direct Rustls HTTPS TLS (zero SSH tunnel). Warm AC runs reflect 1-line incremental PR edits
+        with Build-without-the-Bytes (BwoB) keeping intermediate .rlib artifacts in remote BLAKE3 CAS.
+      </div>
+    </div>
+
+    <!-- Interactive Team ROI Calculator -->
+    <div class="reveal mt-10 rounded-xl border border-zinc-800 bg-[#0d0d10] p-6 sm:p-8">
+      <div class="grid items-center gap-8 lg:grid-cols-12">
+        <!-- Sliders (Left 7 cols) -->
+        <div class="lg:col-span-7">
+          <div class="font-mono text-xs font-semibold uppercase tracking-widest text-emerald-400">
+            Interactive Team ROI Calculator
           </div>
-          <span class="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-xs text-zinc-400">
-            150ms median AC lookup
-          </span>
+          <h3 class="mt-1.5 text-2xl font-bold tracking-tight text-white">
+            Does $200/mo pay for itself?
+          </h3>
+          <p class="mt-2 text-xs leading-relaxed text-zinc-400 sm:text-sm">
+            Model your team's monthly compile-time recovery across 22 workdays/month at a
+            conservative <span class="font-mono text-zinc-200">$85/hr</span> loaded engineering rate.
+          </p>
+
+          <div class="mt-6 space-y-5">
+            <!-- Slider 1: Rust developers -->
+            <div>
+              <div class="mb-2 flex items-baseline justify-between text-xs sm:text-sm">
+                <label for="roi-devs" class="font-medium text-zinc-200">Rust developers</label>
+                <span id="roi-devs-val" class="font-mono font-semibold tabular-nums text-white">
+                  5 devs
+                </span>
+              </div>
+              <input
+                id="roi-devs"
+                type="range"
+                min="1"
+                max="25"
+                step="1"
+                value="5"
+                class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-zinc-800 accent-orange-500"
+              />
+              <div class="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
+                <span>1</span>
+                <span>13</span>
+                <span>25</span>
+              </div>
+            </div>
+
+            <!-- Slider 2: Builds / dev / day -->
+            <div>
+              <div class="mb-2 flex items-baseline justify-between text-xs sm:text-sm">
+                <label for="roi-builds" class="font-medium text-zinc-200">
+                  Builds / dev / day <span class="text-zinc-500">(local + CI)</span>
+                </label>
+                <span id="roi-builds-val" class="font-mono font-semibold tabular-nums text-white">
+                  12 builds
+                </span>
+              </div>
+              <input
+                id="roi-builds"
+                type="range"
+                min="2"
+                max="30"
+                step="1"
+                value="12"
+                class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-zinc-800 accent-orange-500"
+              />
+              <div class="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
+                <span>2</span>
+                <span>16</span>
+                <span>30</span>
+              </div>
+            </div>
+
+            <!-- Slider 3: Minutes saved per build -->
+            <div>
+              <div class="mb-2 flex items-baseline justify-between text-xs sm:text-sm">
+                <label for="roi-mins" class="font-medium text-zinc-200">
+                  Minutes saved per build
+                </label>
+                <span id="roi-mins-val" class="font-mono font-semibold tabular-nums text-white">
+                  4.5 min
+                </span>
+              </div>
+              <input
+                id="roi-mins"
+                type="range"
+                min="1"
+                max="15"
+                step="0.5"
+                value="4.5"
+                class="h-2 w-full cursor-pointer appearance-none rounded-lg bg-zinc-800 accent-orange-500"
+              />
+              <div class="mt-1 flex justify-between font-mono text-[10px] text-zinc-500">
+                <span>1 min</span>
+                <span>8 min</span>
+                <span>15 min</span>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div class="mt-5">
-          <div class="mb-1.5 flex items-baseline justify-between text-xs sm:text-sm">
-            <span class="text-zinc-300">Cloud Warm AC</span>
-            <span class="font-mono font-semibold text-emerald-400">28.6s</span>
-          </div>
-          <div class="h-2.5 w-full overflow-hidden rounded-sm bg-zinc-900 ring-1 ring-inset ring-zinc-800/80">
-            <div class="h-full rounded-sm bg-emerald-500" style="width: 100%"></div>
-          </div>
-        </div>
+        <!-- Live ROI Readout Card (Right 5 cols) -->
+        <div class="flex flex-col justify-between rounded-xl border border-zinc-800 bg-[#09090b] p-6 lg:col-span-5">
+          <div class="space-y-4">
+            <div class="flex items-center justify-between border-b border-zinc-800/80 pb-3">
+              <span class="font-mono text-xs text-zinc-400">Hours saved / month</span>
+              <span id="roi-hours-out" class="font-mono text-2xl font-bold tabular-nums text-emerald-400">
+                99.0 hrs
+              </span>
+            </div>
 
-        <div class="mt-5 flex items-center justify-between border-t border-zinc-800/80 pt-3.5 text-xs">
-          <span class="text-zinc-400">
-            Remote cache hits: <span class="font-mono font-semibold text-zinc-100">257/260</span>
-          </span>
-          <span class="font-mono text-emerald-400">98.8% crate hit rate</span>
+            <div class="flex items-center justify-between border-b border-zinc-800/80 pb-3">
+              <span class="font-mono text-xs text-zinc-400">Est. eng value / month</span>
+              <span id="roi-value-out" class="font-mono text-2xl font-bold tabular-nums text-white">
+                $8,415
+              </span>
+            </div>
+
+            <div class="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3.5">
+              <div class="flex items-center justify-between gap-2">
+                <span id="roi-tier-badge" class="font-mono text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                  Recommended: Pro ($200/mo)
+                </span>
+                <span id="roi-multiple-out" class="font-mono text-xs font-bold tabular-nums text-emerald-300">
+                  42× ROI
+                </span>
+              </div>
+              <div id="roi-payback-out" class="mt-1.5 font-mono text-sm font-semibold tabular-nums text-white">
+                Pays for Pro in 2.4 hours/mo
+              </div>
+            </div>
+          </div>
+
+          <a
+            id="roi-cta-link"
+            href="#pricing"
+            class="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-md bg-orange-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 shadow-sm transition-colors hover:bg-orange-400"
+          >
+            <span id="roi-cta-text">View Pro Plan ($200/mo)</span>
+            <span aria-hidden="true">→</span>
+          </a>
         </div>
       </div>
     </div>
   </div>
 </section>
+
+<script is:inline>
+  (() => {
+    const section = document.getElementById("benchmarks");
+    if (!section) return;
+
+    // 1. Highlight Stat Count-Up (once when visible)
+    const countEls = section.querySelectorAll(".bench-count");
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    function runCountUp() {
+      if (section.dataset.counted === "true") return;
+      section.dataset.counted = "true";
+
+      if (reducedMotion) return;
+
+      countEls.forEach((el) => {
+        const target = parseFloat(el.getAttribute("data-count-to") || "0");
+        const decimals = parseInt(el.getAttribute("data-count-decimals") || "0", 10);
+        if (!target) return;
+
+        const duration = 700;
+        const start = performance.now();
+
+        function step(now) {
+          const t = Math.min(1, (now - start) / duration);
+          const eased = 1 - Math.pow(1 - t, 3);
+          el.textContent = (target * eased).toFixed(decimals);
+          if (t < 1) {
+            requestAnimationFrame(step);
+          } else {
+            el.textContent = target.toFixed(decimals);
+          }
+        }
+        requestAnimationFrame(step);
+      });
+    }
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries[0] && entries[0].isIntersecting) {
+          runCountUp();
+          io.disconnect();
+        }
+      },
+      { threshold: 0.15 }
+    );
+    io.observe(section);
+
+    // 2. Benchmark Explorer Filter Tabs
+    const filterButtons = section.querySelectorAll(".bench-filter-btn");
+    const explorerGrid = document.getElementById("bench-explorer-grid");
+    const cards = Array.from(section.querySelectorAll(".bench-card"));
+    const defaultOrder = cards.map((c) => c.getAttribute("data-bench-card"));
+
+    function applyFilter(filter) {
+      filterButtons.forEach((btn) => {
+        const isMatch = btn.getAttribute("data-bench-filter") === filter;
+        btn.setAttribute("aria-selected", String(isMatch));
+        btn.className = "bench-filter-btn rounded-md px-3 py-1.5 font-mono text-xs transition-colors ";
+        if (isMatch) {
+          btn.className += "bg-zinc-800 font-semibold text-white";
+        } else {
+          btn.className += "font-medium text-zinc-400 hover:text-zinc-200";
+        }
+      });
+
+      const sorted = [...cards].sort((a, b) => {
+        if (filter === "warm") {
+          return Number(a.getAttribute("data-warm-order")) - Number(b.getAttribute("data-warm-order"));
+        }
+        if (filter === "cold") {
+          return Number(a.getAttribute("data-cold-order")) - Number(b.getAttribute("data-cold-order"));
+        }
+        return (
+          defaultOrder.indexOf(a.getAttribute("data-bench-card")) -
+          defaultOrder.indexOf(b.getAttribute("data-bench-card"))
+        );
+      });
+
+      sorted.forEach((card) => {
+        if (explorerGrid) explorerGrid.appendChild(card);
+
+        const hasCold = card.getAttribute("data-has-cold") === "true";
+        const hiddenInCold = filter === "cold" && !hasCold;
+        card.classList.toggle("hidden", hiddenInCold);
+
+        const badge = card.querySelector(".bench-speedup-badge");
+        if (badge) {
+          if (filter === "warm") {
+            badge.textContent = card.getAttribute("data-warm-badge") || "";
+            badge.className =
+              "bench-speedup-badge inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-emerald-400";
+          } else if (filter === "cold") {
+            badge.textContent = card.getAttribute("data-cold-badge") || "";
+            badge.className =
+              "bench-speedup-badge inline-flex items-center rounded-full border border-orange-500/35 bg-orange-500/15 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-orange-300";
+          } else {
+            badge.textContent = card.getAttribute("data-all-badge") || "";
+            badge.className =
+              "bench-speedup-badge inline-flex items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-emerald-400";
+          }
+        }
+
+        const barRows = card.querySelectorAll(".bench-bar-row");
+        barRows.forEach((row) => {
+          const kind = row.getAttribute("data-bar-kind");
+          if (filter === "warm") {
+            row.classList.toggle("opacity-40", kind === "cold");
+          } else if (filter === "cold") {
+            row.classList.toggle("hidden", kind === "warm");
+          } else {
+            row.classList.remove("hidden", "opacity-40");
+          }
+        });
+      });
+    }
+
+    filterButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const filter = btn.getAttribute("data-bench-filter");
+        if (filter) applyFilter(filter);
+      });
+    });
+
+    // 3. Raw Numbers & Methodology Toggle
+    const rawToggle = document.getElementById("raw-table-toggle");
+    const rawToggleLabel = document.getElementById("raw-table-toggle-label");
+    const rawPanel = document.getElementById("raw-benchmark-panel");
+
+    if (rawToggle && rawToggleLabel && rawPanel) {
+      rawToggle.addEventListener("click", () => {
+        const isOpen = rawToggle.getAttribute("aria-expanded") === "true";
+        const nextOpen = !isOpen;
+        rawToggle.setAttribute("aria-expanded", String(nextOpen));
+        rawPanel.classList.toggle("hidden", !nextOpen);
+        rawToggleLabel.textContent = nextOpen
+          ? "− Hide raw numbers & methodology"
+          : "+ Show raw numbers & methodology";
+      });
+    }
+
+    // 4. Team ROI Calculator
+    const devsInput = document.getElementById("roi-devs");
+    const buildsInput = document.getElementById("roi-builds");
+    const minsInput = document.getElementById("roi-mins");
+
+    const devsVal = document.getElementById("roi-devs-val");
+    const buildsVal = document.getElementById("roi-builds-val");
+    const minsVal = document.getElementById("roi-mins-val");
+
+    const hoursOut = document.getElementById("roi-hours-out");
+    const valueOut = document.getElementById("roi-value-out");
+    const tierBadge = document.getElementById("roi-tier-badge");
+    const multipleOut = document.getElementById("roi-multiple-out");
+    const paybackOut = document.getElementById("roi-payback-out");
+    const ctaText = document.getElementById("roi-cta-text");
+
+    function updateROI() {
+      if (!devsInput || !buildsInput || !minsInput) return;
+
+      const devs = Number(devsInput.value);
+      const builds = Number(buildsInput.value);
+      const mins = Number(minsInput.value);
+
+      if (devsVal) devsVal.textContent = devs === 1 ? "1 dev" : devs + " devs";
+      if (buildsVal) buildsVal.textContent = builds + " builds";
+      if (minsVal) minsVal.textContent = mins.toFixed(1).replace(/\.0$/, "") + " min";
+
+      const hoursSaved = (devs * builds * 22 * mins) / 60;
+      const engValue = Math.round(hoursSaved * 85);
+
+      const isStarter = devs <= 2;
+      const planName = isStarter ? "Starter" : "Pro";
+      const planCost = isStarter ? 50 : 200;
+      const paybackHours = planCost / 85;
+      const roiMultiple = Math.max(1, Math.round(engValue / planCost));
+
+      if (hoursOut) hoursOut.textContent = hoursSaved.toFixed(1) + " hrs";
+      if (valueOut) valueOut.textContent = "$" + engValue.toLocaleString("en-US");
+      if (tierBadge) {
+        tierBadge.textContent = "Recommended: " + planName + " ($" + planCost + "/mo)";
+      }
+      if (multipleOut) multipleOut.textContent = roiMultiple + "× ROI";
+      if (paybackOut) {
+        paybackOut.textContent =
+          "Pays for " + planName + " in " + paybackHours.toFixed(1) + " hours/mo";
+      }
+      if (ctaText) {
+        ctaText.textContent = "View " + planName + " Plan ($" + planCost + "/mo)";
+      }
+    }
+
+    [devsInput, buildsInput, minsInput].forEach((input) => {
+      if (input) input.addEventListener("input", updateROI);
+    });
+    updateROI();
+  })();
+</script>
