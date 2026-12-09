@@ -234,26 +234,26 @@ const heroStats = [
 
           <!-- Bottom Mini Legend Strip -->
           <div
-            class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-white/[0.08] bg-[#07090e]/95 px-3.5 py-2 font-mono text-[10.5px] text-zinc-400"
+            class="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5 border-t border-white/[0.08] bg-[#07090e]/95 px-3.5 py-2 font-mono text-[10.5px] text-zinc-400"
           >
-            <div class="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span class="inline-flex items-center gap-1.5">
                 <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
-                <span>Emerald = Team Cache Hit</span>
+                <span>Cache Hit</span>
               </span>
               <span class="inline-flex items-center gap-1.5">
                 <span class="h-2 w-2 rounded-full bg-[#2dd4bf]"></span>
-                <span>Teal/Cyan = 1,000+ CPU Burst</span>
+                <span>1,000+ CPU Burst</span>
               </span>
               <span class="inline-flex items-center gap-1.5">
                 <span class="h-2 w-2 rounded-full bg-orange-500"></span>
-                <span>Orange = Heavy Crate Compile</span>
+                <span>Heavy Crate</span>
               </span>
             </div>
             <button
               type="button"
               id="hero-burst-trigger"
-              class="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[10px] text-zinc-300 transition-colors hover:border-[#2dd4bf]/50 hover:text-[#5ef2c2]"
+              class="inline-flex shrink-0 items-center gap-1 rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[10px] text-zinc-300 transition-colors hover:border-[#2dd4bf]/50 hover:text-[#5ef2c2]"
             >
               <span>Click to burst</span>
             </button>
@@ -569,11 +569,14 @@ const heroStats = [
     }
 
     function computeLayout() {
-      const s = Math.max(0.7, Math.min(1.08, width / 540));
+      const isCompact = width < 420;
+      const s = Math.max(0.62, Math.min(1.08, width / 540));
 
-      const cardW = Math.max(92, Math.min(126, width * 0.215));
-      const cardH = Math.max(46, Math.min(68, height * 0.172));
-      const cardX = Math.max(10, width * 0.028);
+      const cardW = isCompact
+        ? Math.max(74, Math.min(92, width * 0.215))
+        : Math.max(92, Math.min(126, width * 0.215));
+      const cardH = Math.max(44, Math.min(68, height * 0.172));
+      const cardX = isCompact ? Math.max(7, width * 0.022) : Math.max(10, width * 0.028);
 
       const laptop = {
         id: "laptop",
@@ -597,13 +600,16 @@ const heroStats = [
         rx: cardX + cardW,
       };
 
+      const cacheR = isCompact
+        ? Math.max(17, Math.min(24, width * 0.054))
+        : Math.max(21, Math.min(33, width * 0.057));
       const cache = {
-        x: width * 0.34,
+        x: Math.max(cardX + cardW + cacheR + 13 * s, width * 0.34),
         y: height * 0.5,
-        r: Math.max(21, Math.min(33, width * 0.057)),
+        r: cacheR,
       };
 
-      const matX = width * 0.435;
+      const matX = Math.max(cache.x + cache.r + 12 * s, width * 0.435);
       const matW = width * 0.974 - matX;
       const padX = Math.round(9 * s);
       const padY = Math.round(10 * s);
@@ -619,6 +625,7 @@ const heroStats = [
       const matY = (height - matH) / 2;
 
       return {
+        isCompact,
         s,
         laptop,
         gha,
@@ -993,7 +1000,7 @@ const heroStats = [
 
     function drawFrame(now) {
       const layout = computeLayout();
-      const { s, laptop, gha, cache, matrix } = layout;
+      const { isCompact, s, laptop, gha, cache, matrix } = layout;
 
       ctx.clearRect(0, 0, width, height);
 
@@ -1128,7 +1135,13 @@ const heroStats = [
         ctx.font = "600 " + (10.5 * s).toFixed(1) + "px Inter, sans-serif";
         ctx.textAlign = "left";
         ctx.fillText(
-          isLaptop ? "Laptop + Agents" : "GitHub Actions",
+          isLaptop
+            ? isCompact
+              ? "Laptop"
+              : "Laptop + Agents"
+            : isCompact
+            ? "GitHub CI"
+            : "GitHub Actions",
           card.x + 26 * s,
           card.y + 18 * s
         );
@@ -1136,7 +1149,15 @@ const heroStats = [
         ctx.fillStyle = flash > 0.25 ? "#34d399" : "#9ca3af";
         ctx.font = "500 " + (9.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
         ctx.fillText(
-          flash > 0.35 ? "✓ binary ready" : isLaptop ? "$ cargo build" : "CI release",
+          flash > 0.35
+            ? isCompact
+              ? "✓ ready"
+              : "✓ binary ready"
+            : isLaptop
+            ? isCompact
+              ? "$ cargo"
+              : "$ cargo build"
+            : "CI release",
           card.x + 10 * s,
           card.y + card.h - 12 * s
         );
@@ -1266,8 +1287,9 @@ const heroStats = [
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       if (!shouldAnimate()) {
         applyStaticSnapshot(false);
-        drawFrame(performance.now());
       }
+      drawFrame(performance.now());
+      syncAnimationState();
     }
 
     function tick(now) {
