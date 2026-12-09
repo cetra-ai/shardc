@@ -58,11 +58,12 @@ use crate::proto::{
     PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, RevokeTokenRequest, RevokeTokenResponse,
-    RotateTokenRequest, RotateTokenResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole,
-    ShardSpec, ShardsAccepted, TokenRole, UploadBlobLiveAck, UploadBlobLiveStage,
-    UploadBlobResponse, UsageBucketProto, WhoAmIRequest, WhoAmIResponse, WorkerRegistered,
-    WorkerToCoordinator, batch_download_blob_event, coordinator_to_worker, execute_event,
-    execute_shards_event, worker_to_coordinator,
+    RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
+    SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec,
+    ShardsAccepted, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
+    UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto, WhoAmIRequest,
+    WhoAmIResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
+    coordinator_to_worker, execute_event, execute_shards_event, worker_to_coordinator,
 };
 use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
@@ -115,6 +116,14 @@ fn require_roles(principal: &AuthPrincipal, allowed: &[AuthRole], rpc: &str) -> 
             "role '{}' is not permitted to call {rpc}",
             principal.role().as_str()
         )))
+    }
+}
+
+fn require_not_suspended(principal: &AuthPrincipal) -> Result<(), Status> {
+    if principal.is_suspended() {
+        Err(Status::permission_denied("tenant account suspended"))
+    } else {
+        Ok(())
     }
 }
 
@@ -826,6 +835,7 @@ impl CasService for CasServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "CasService/FindMissingBlobs",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -856,6 +866,7 @@ impl CasService for CasServiceImpl {
             ],
             "CasService/UploadBlob",
         )?;
+        require_not_suspended(&principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let first = stream
@@ -1209,6 +1220,7 @@ impl CasService for CasServiceImpl {
             ],
             "CasService/DownloadBlob",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let digest = req.digest;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -1252,6 +1264,7 @@ impl CasService for CasServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "CasService/BatchUploadBlobs",
         )?;
+        require_not_suspended(&principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let mut stream = request.into_inner();
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(8);
@@ -1336,6 +1349,7 @@ impl CasService for CasServiceImpl {
             ],
             "CasService/BatchDownloadBlobs",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let digests = req.digests;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -1400,6 +1414,7 @@ impl CasService for CasServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "CasService/RenewSessionLease",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let ttl_secs = self
@@ -1428,6 +1443,7 @@ impl CasService for CasServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "CasService/ReleaseSessionLease",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         if !req.session_id.is_empty() {
@@ -2368,6 +2384,7 @@ impl ExecutionService for ExecutionServiceImpl {
             ],
             "ExecutionService/GetClusterStatus",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let status = self
             .state
@@ -2386,6 +2403,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "ExecutionService/GetActionResult",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2434,6 +2452,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "ExecutionService/PrepareAction",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
@@ -2519,12 +2538,14 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant],
             "ExecutionService/GetCObjectResult",
         )?;
+        require_not_suspended(&principal)?;
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
         let max_pin_bytes = principal_max_pin_bytes(&principal);
         CasStore::validate_digest(&req.cache_key).map_err(cas_err_to_status)?;
 
         let miss = || {
+            self.state.usage.record_c_ac_miss(ns);
             Response::new(GetCObjectResultResponse {
                 hit: false,
                 result: None,
@@ -2645,6 +2666,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant],
             "ExecutionService/PutCObjectResult",
         )?;
+        require_not_suspended(&principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let ns = principal_namespace(&principal);
@@ -2813,6 +2835,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "ExecutionService/Execute",
         )?;
+        require_not_suspended(&principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         if req.protocol_version != PROTOCOL_VERSION {
@@ -2860,6 +2883,7 @@ impl ExecutionService for ExecutionServiceImpl {
             &[AuthRole::Legacy, AuthRole::Tenant],
             "ExecutionService/ExecuteShards",
         )?;
+        require_not_suspended(&principal)?;
         register_principal_cas_quota(&self.state, &principal);
         let req = request.into_inner();
         let Some(base_req) = req.base_request.clone() else {
@@ -3585,6 +3609,7 @@ async fn handle_w0_terminal_event(
     w0_job_id: &str,
     w0_worker_id: &str,
     w0_session_id: u64,
+    w0_speed_score: f64,
     peer_shard_cpu_ms: u64,
     attempt_started: Instant,
     pending_remote_shards: &mut HashMap<u32, (String, String)>,
@@ -3592,7 +3617,7 @@ async fn handle_w0_terminal_event(
 ) -> ShardedAttemptOutcome {
     match w0_ev {
         Some(JobEvent::Completed {
-            result,
+            mut result,
             inline_outputs,
             duration_ms,
         }) => {
@@ -3709,6 +3734,11 @@ async fn handle_w0_terminal_event(
             let committed_skip: Vec<String> =
                 committed_outputs.iter().map(|(d, _)| d.clone()).collect();
             post_record_visibility_quota_check(state, caller_namespace, committed_skip).await;
+
+            result.orig_compile_ms = total_cpu_ms;
+            result.orig_worker_speed_score = state
+                .worker_speed_score(w0_worker_id)
+                .unwrap_or(w0_speed_score);
 
             if !no_cache {
                 let cache_write_key = if inject_lto_off {
@@ -3842,7 +3872,7 @@ async fn run_bitcode_sharded_attempt(
         worker_id: shard0_worker_id,
         session_id: shard0_session_id,
         owner_token_id: shard0_owner_token,
-        speed_score: _,
+        speed_score: shard0_speed_score,
         supports_conditional_overlapped_upload: shard0_supports_conditional_overlapped_upload,
         worker_tx: shard0_tx,
         event_rx: mut shard0_event_rx,
@@ -4179,7 +4209,7 @@ async fn run_bitcode_sharded_attempt(
                 match ev {
                     Some(JobEvent::PipelinedMetadata(_)) => {}
                     Some(JobEvent::Completed {
-                        result,
+                        mut result,
                         inline_outputs,
                         duration_ms,
                     }) => {
@@ -4344,6 +4374,17 @@ async fn run_bitcode_sharded_attempt(
                             };
                         }
 
+                        let peer_ms = peer_cpu_ms.load(Ordering::Relaxed);
+                        let shard0_cpu_ms = duration_ms.saturating_mul(u64::from(
+                            shard0_parallel_frontend_threads.max(1),
+                        ));
+                        let total_cpu_ms = peer_ms.saturating_add(shard0_cpu_ms);
+                        let exec_speed = state
+                            .worker_speed_score(&shard0_worker_id)
+                            .unwrap_or(shard0_speed_score);
+                        result.orig_compile_ms = total_cpu_ms;
+                        result.orig_worker_speed_score = exec_speed;
+
                         if should_write_ac
                             && let Some(bk) = bitcode_key
                             && let Err(e) = state
@@ -4403,14 +4444,10 @@ async fn run_bitcode_sharded_attempt(
                             &skip_digests,
                             omit_output_blobs,
                         );
-                        let peer_ms = peer_cpu_ms.load(Ordering::Relaxed);
-                        let shard0_cpu_ms = duration_ms.saturating_mul(u64::from(
-                            shard0_parallel_frontend_threads.max(1),
-                        ));
                         state.usage.record_job(
                             caller_namespace,
                             false,
-                            peer_ms.saturating_add(shard0_cpu_ms),
+                            total_cpu_ms,
                             duration_ms,
                         );
                         let _ = send_completed_event(
@@ -4598,6 +4635,7 @@ async fn run_sharded_attempt(
         worker_id: w0_worker_id,
         session_id: w0_session_id,
         owner_token_id: _,
+        speed_score: w0_speed_score,
         worker_tx: w0_tx,
         event_rx: mut w0_rx,
     } = w0;
@@ -4846,6 +4884,7 @@ async fn run_sharded_attempt(
                                             &w0_job_id,
                                             &w0_worker_id,
                                             w0_session_id,
+                                            w0_speed_score,
                                             peer_shard_cpu_ms,
                                             attempt_started,
                                             &mut pending_remote_shards,
@@ -4897,6 +4936,8 @@ async fn run_sharded_attempt(
                                         stderr: ce.stderr,
                                         outputs: Vec::new(),
                                         linked_glibc: None,
+                                        orig_compile_ms: 0,
+                                        orig_worker_speed_score: 0.0,
                                     },
                                     Vec::new(),
                                     0,
@@ -4962,6 +5003,7 @@ async fn run_sharded_attempt(
                     &w0_job_id,
                     &w0_worker_id,
                     w0_session_id,
+                    w0_speed_score,
                     peer_shard_cpu_ms,
                     attempt_started,
                     &mut pending_remote_shards,
@@ -5209,6 +5251,15 @@ async fn run_execute_task(
 
         let mut waiter: Option<QueueWaiterGuard> = None;
         let assigned = loop {
+            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
+                || state.is_tenant_suspended(&caller_namespace)
+            {
+                drop(waiter);
+                let _ = tx
+                    .send(Err(Status::permission_denied("tenant account suspended")))
+                    .await;
+                return;
+            }
             let mut notified = waiter.as_ref().map(|w| Box::pin(w.notified_owned()));
             if let Some(ref mut n) = notified {
                 n.as_mut().enable();
@@ -5251,6 +5302,13 @@ async fn run_execute_task(
                         return;
                     }
                     if waiter.is_none() {
+                        if state.is_tenant_suspended(&caller_namespace) {
+                            drop(waiter);
+                            let _ = tx
+                                .send(Err(Status::permission_denied("tenant account suspended")))
+                                .await;
+                            return;
+                        }
                         match state.try_register_queue_waiter_with_access(
                             &req,
                             exclude_worker_id.as_deref(),
@@ -5291,7 +5349,17 @@ async fn run_execute_task(
                             .await;
                             return;
                         }
-                        _ = notified_fut => {}
+                        _ = notified_fut => {
+                            if waiter.as_ref().is_some_and(QueueWaiterGuard::is_canceled)
+                                || state.is_tenant_suspended(&caller_namespace)
+                            {
+                                drop(waiter);
+                                let _ = tx
+                                    .send(Err(Status::permission_denied("tenant account suspended")))
+                                    .await;
+                                return;
+                            }
+                        }
                     }
                 }
                 AssignDecision::NoEligibleWorker {
@@ -5599,7 +5667,7 @@ async fn run_execute_task(
                     pipelined_emitted = true;
                 }
                 Some(JobEvent::Completed {
-                    result,
+                    mut result,
                     inline_outputs,
                     duration_ms,
                 }) => {
@@ -5736,6 +5804,14 @@ async fn run_execute_task(
                                     max_pin_bytes,
                                     committed_outputs.iter().map(|(d, _)| d.as_str()),
                                 );
+                                let exec_speed = state
+                                    .worker_speed_score(&worker_id)
+                                    .unwrap_or(assigned_speed_score);
+                                let cpu_ms = duration_ms.saturating_mul(u64::from(
+                                    assigned_parallel_frontend_threads.max(1),
+                                ));
+                                result.orig_compile_ms = cpu_ms;
+                                result.orig_worker_speed_score = exec_speed;
                                 if should_write_ac
                                     && let Err(e) = state.action_cache.put_in(
                                         &caller_namespace,
@@ -5776,12 +5852,6 @@ async fn run_execute_task(
                                     &skip_digests,
                                     omit_output_blobs,
                                 );
-                                let exec_speed = state
-                                    .worker_speed_score(&worker_id)
-                                    .unwrap_or(assigned_speed_score);
-                                let cpu_ms = duration_ms.saturating_mul(u64::from(
-                                    assigned_parallel_frontend_threads.max(1),
-                                ));
                                 state.usage.record_job(
                                     &caller_namespace,
                                     false,
@@ -6141,6 +6211,7 @@ impl IdentityService for IdentityServiceImpl {
             multi_tenant: self.state.is_multi_tenant(),
             action_key_version: 2,
             supports_crates_io_fetch: self.state.crates_io_fetcher.is_some(),
+            suspended: principal.is_suspended(),
         }))
     }
 }
@@ -6235,6 +6306,67 @@ impl AdminService for AdminServiceImpl {
             plaintext_token: created.plaintext_token.as_str().to_string(),
         }))
     }
+
+    async fn update_tenant_quotas(
+        &self,
+        request: Request<UpdateTenantQuotasRequest>,
+    ) -> Result<Response<UpdateTenantQuotasResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        let store =
+            require_admin_store(&self.state, &principal, "AdminService/UpdateTenantQuotas")?;
+        let req = request.into_inner();
+        let tenant_id = req.tenant_id;
+        let quotas_proto = req
+            .quotas
+            .ok_or_else(|| Status::invalid_argument("quotas is required"))?;
+        let quotas = TenantQuotas::from_proto(&quotas_proto)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let (policy, updated_active_tokens) =
+            tokio::task::spawn_blocking(move || store.update_tenant_quotas(&tenant_id, quotas))
+                .await
+                .map_err(|e| Status::internal(format!("update_tenant_quotas task failed: {e}")))?
+                .map_err(TokenStoreError::into_status)?;
+        self.state
+            .register_tenant_cas_quota(&policy.tenant_id, policy.quotas.max_private_cas_bytes);
+        Ok(Response::new(UpdateTenantQuotasResponse {
+            tenant_id: policy.tenant_id,
+            quotas: Some(policy.quotas.to_proto()),
+            updated_active_tokens,
+            suspended: policy.suspended,
+        }))
+    }
+
+    async fn set_tenant_suspended(
+        &self,
+        request: Request<SetTenantSuspendedRequest>,
+    ) -> Result<Response<SetTenantSuspendedResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        let store =
+            require_admin_store(&self.state, &principal, "AdminService/SetTenantSuspended")?;
+        let req = request.into_inner();
+        let tenant_id = req.tenant_id;
+        let suspended = req.suspended;
+        let policy =
+            tokio::task::spawn_blocking(move || store.set_tenant_suspended(&tenant_id, suspended))
+                .await
+                .map_err(|e| Status::internal(format!("set_tenant_suspended task failed: {e}")))?
+                .map_err(TokenStoreError::into_status)?;
+        let (canceled_waiters, released_session_leases) = if policy.suspended {
+            (
+                self.state.cancel_tenant_queued_waiters(&policy.tenant_id) as u64,
+                self.state
+                    .release_all_session_leases_in(&policy.tenant_id) as u64,
+            )
+        } else {
+            (0, 0)
+        };
+        Ok(Response::new(SetTenantSuspendedResponse {
+            tenant_id: policy.tenant_id,
+            suspended: policy.suspended,
+            canceled_waiters,
+            released_session_leases,
+        }))
+    }
 }
 
 fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> UsageBucketProto {
@@ -6248,6 +6380,7 @@ fn usage_counters_to_proto(bucket_start_unix_secs: u64, c: &UsageCounters) -> Us
         public_ac_hits: c.public_ac_hits,
         ac_misses: c.ac_misses,
         c_ac_hits: c.c_ac_hits,
+        c_ac_misses: c.c_ac_misses,
         cas_upload_bytes: c.cas_upload_bytes,
         cas_download_bytes: c.cas_download_bytes,
         peak_private_cas_bytes: c.peak_private_cas_bytes,
@@ -6303,18 +6436,24 @@ impl UsageService for UsageServiceImpl {
                     })?
                     .to_string();
                 let quotas = if let Some(store) = self.state.auth_store.clone() {
-                    let tenant_c = target_tenant.clone();
-                    let tokens = tokio::task::spawn_blocking(move || {
-                        store.list_tokens(false, Some(&tenant_c), Some(AuthRole::Tenant))
-                    })
-                    .await
-                    .map_err(|e| Status::internal(format!("usage quota lookup task failed: {e}")))?
-                    .map_err(TokenStoreError::into_status)?;
-                    let now = now_unix_secs();
-                    tokens
-                        .into_iter()
-                        .find(|t| t.expires_at_unix_secs.is_none_or(|exp| exp > now))
-                        .and_then(|t| t.quotas.map(|q| q.to_proto()))
+                    if let Some(policy) = store.get_tenant_policy(&target_tenant) {
+                        Some(policy.quotas.to_proto())
+                    } else {
+                        let tenant_c = target_tenant.clone();
+                        let tokens = tokio::task::spawn_blocking(move || {
+                            store.list_tokens(false, Some(&tenant_c), Some(AuthRole::Tenant))
+                        })
+                        .await
+                        .map_err(|e| {
+                            Status::internal(format!("usage quota lookup task failed: {e}"))
+                        })?
+                        .map_err(TokenStoreError::into_status)?;
+                        let now = now_unix_secs();
+                        tokens
+                            .into_iter()
+                            .find(|t| t.expires_at_unix_secs.is_none_or(|exp| exp > now))
+                            .and_then(|t| t.quotas.map(|q| q.to_proto()))
+                    }
                 } else {
                     None
                 };
@@ -6455,6 +6594,14 @@ pub async fn serve_coordinator_on_listener(
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Err(err) = maintenance_state.usage.flush() {
                         tracing::warn!(error = %err, "periodic usage rollup flush failed");
+                    }
+                    if let Some(ref store) = maintenance_state.auth_store
+                        && let Err(err) = store.flush_last_used()
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to flush auth token last_used timestamps"
+                        );
                     }
                     let evicted = maintenance_state.sweep_all_tenant_private_cas_quotas();
                     if evicted > 0 {
@@ -6949,6 +7096,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         coord.state.action_cache.put(&action_key, &stale_result).unwrap();
@@ -7124,6 +7273,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -7318,6 +7469,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -7623,6 +7776,8 @@ mod tests {
                         stderr: b"error[E0308]: mismatched types".to_vec(),
                         outputs: Vec::new(),
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 4,
                     inline_outputs: Vec::new(),
@@ -8095,6 +8250,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 3,
                 inline_outputs: vec![encode_inline_blob(out_digest.clone(), out_bytes.clone())],
@@ -8252,6 +8409,8 @@ mod tests {
                         },
                     ],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 5,
                 inline_outputs: vec![encode_inline_blob(
@@ -8425,6 +8584,8 @@ mod tests {
                         },
                     ],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 5,
                 inline_outputs: vec![
@@ -8640,6 +8801,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms,
                     inline_outputs: Vec::new(),
@@ -8780,6 +8943,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         coord.state.action_cache.put(&action_key, &result).unwrap();
 
@@ -9394,6 +9559,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let normal_result = ActionResult {
             exit_code: 0,
@@ -9406,6 +9573,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         // 1. Both missing -> miss recorded once.
@@ -11337,6 +11506,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: Some(g239),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -11423,6 +11594,8 @@ mod tests {
                         is_executable: true,
                     }],
                     linked_glibc: Some(g239),
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),
@@ -11786,6 +11959,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: Some(g231),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -11855,6 +12030,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: Some(g231),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -12727,6 +12904,8 @@ mod tests {
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         coord
             .state
@@ -13080,6 +13259,8 @@ mod tests {
                             is_executable: false,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                     duration_ms: 42,
@@ -13301,6 +13482,8 @@ mod tests {
                         },
                     ],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 55,
                 inline_outputs: Vec::new(),
@@ -13723,6 +13906,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 25,
@@ -13954,6 +14139,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14011,6 +14198,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14093,6 +14282,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14168,6 +14359,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     duration_ms: 5,
                     inline_outputs: Vec::new(),
@@ -14232,6 +14425,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -14263,6 +14458,8 @@ mod tests {
                         is_executable: true,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -14441,6 +14638,8 @@ mod tests {
                     stderr: b"error: internal compiler error".to_vec(),
                     outputs: Vec::new(),
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 10,
@@ -14468,6 +14667,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: vec![encode_inline_blob(rlib_digest, rlib_bytes)],
                 duration_ms: 20,
@@ -14554,6 +14755,8 @@ mod tests {
                     stderr: b"ice after metadata".to_vec(),
                     outputs: Vec::new(),
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 15,
@@ -14660,6 +14863,8 @@ mod tests {
                         stderr: b"shard0 ICE".to_vec(),
                         outputs: Vec::new(),
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 20,
@@ -14702,6 +14907,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: vec![encode_inline_blob(bin_digest, bin_bytes)],
                     duration_ms: 30,
@@ -14760,6 +14967,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -14848,6 +15057,8 @@ mod tests {
                         is_executable: true,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 },
             )
             .unwrap();
@@ -16668,6 +16879,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -16740,6 +16953,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -16901,6 +17116,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -16954,6 +17171,8 @@ mod tests {
                             is_executable: true,
                         }],
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     }),
                     inline_outputs: Vec::new(),
                     duration_ms: 10,
@@ -17615,6 +17834,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 250,
@@ -17664,6 +17885,8 @@ mod tests {
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 inline_outputs: Vec::new(),
                 duration_ms: 100,
@@ -17734,5 +17957,320 @@ mod tests {
         assert!(globex_resp.buckets.is_empty());
 
         drop(w_tx);
+    }
+
+    #[tokio::test]
+    async fn suspended_tenant_rejected_on_compute_rpcs_but_whoami_succeeds() {
+        use crate::proto::admin_service_client::AdminServiceClient;
+        use crate::proto::identity_service_client::IdentityServiceClient;
+        use crate::proto::usage_service_client::UsageServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::Code;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.queue_wait_ms = 5_000;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+
+        let ic = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut admin_cli = AdminServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&admin_tok.plaintext_token),
+        ));
+        let mut admin_usage = UsageServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&admin_tok.plaintext_token),
+        ));
+        let mut acme_id = IdentityServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&acme_tok.plaintext_token),
+        ));
+        let mut acme_usage = UsageServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&acme_tok.plaintext_token),
+        ));
+        let mut acme_cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&acme_tok.plaintext_token),
+        ));
+        let mut acme_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&acme_tok.plaintext_token),
+        ));
+
+        // 1. Live UpdateTenantQuotas updates active tokens + WhoAmI + Admin GetUsage.
+        let pro = TenantQuotas::pro();
+        let quota_resp = admin_cli
+            .update_tenant_quotas(UpdateTenantQuotasRequest {
+                tenant_id: "acme".to_string(),
+                quotas: Some(pro.to_proto()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(quota_resp.tenant_id, "acme");
+        assert_eq!(quota_resp.updated_active_tokens, 1);
+        assert!(!quota_resp.suspended);
+
+        let who_before = acme_id.who_am_i(WhoAmIRequest {}).await.unwrap().into_inner();
+        assert!(!who_before.suspended);
+        assert_eq!(who_before.quotas, Some(pro.to_proto()));
+
+        // Record a C-AC miss and renew a session lease before suspension.
+        let c_key = blake3::hash(b"missing-c-key").to_hex().to_string();
+        let c_miss = acme_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: c_key.clone(),
+                session_id: "sess-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!c_miss.hit);
+
+        acme_cas
+            .renew_session_lease(RenewSessionLeaseRequest {
+                session_id: "sess-1".to_string(),
+            })
+            .await
+            .unwrap();
+
+        // 2. Suspend acme.
+        let susp_resp = admin_cli
+            .set_tenant_suspended(SetTenantSuspendedRequest {
+                tenant_id: "acme".to_string(),
+                suspended: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(susp_resp.tenant_id, "acme");
+        assert!(susp_resp.suspended);
+        assert_eq!(susp_resp.released_session_leases, 1);
+
+        // 3. WhoAmI and UsageService still succeed; WhoAmI surfaces suspended: true.
+        let who_susp = acme_id.who_am_i(WhoAmIRequest {}).await.unwrap().into_inner();
+        assert!(who_susp.suspended);
+
+        let acme_usage_resp = acme_usage
+            .get_usage(GetUsageRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(acme_usage_resp.totals.as_ref().unwrap().c_ac_misses, 1);
+        let admin_usage_resp = admin_usage
+            .get_usage(GetUsageRequest {
+                tenant_id: Some("acme".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(admin_usage_resp.quotas, Some(pro.to_proto()));
+
+        // 4. All 7 CasService + 7 ExecutionService RPCs reject suspended tenant with PermissionDenied.
+        let assert_suspended_err = |res: Result<(), tonic::Status>, rpc: &str| {
+            let status = res.expect_err(&format!("{rpc} should reject suspended tenant"));
+            assert_eq!(status.code(), Code::PermissionDenied, "{rpc}: {status}");
+            assert!(
+                status.message().contains("suspended"),
+                "{rpc} message: {}",
+                status.message()
+            );
+        };
+
+        assert_suspended_err(
+            acme_cas
+                .find_missing_blobs(FindMissingBlobsRequest {
+                    digests: Vec::new(),
+                    crates_io_hints: Vec::new(),
+                    session_id: String::new(),
+                })
+                .await
+                .map(|_| ()),
+            "FindMissingBlobs",
+        );
+        let (ub_tx, ub_rx) = mpsc::channel::<BlobChunk>(1);
+        drop(ub_tx);
+        assert_suspended_err(
+            acme_cas
+                .upload_blob(ReceiverStream::new(ub_rx))
+                .await
+                .map(|_| ()),
+            "UploadBlob",
+        );
+        assert_suspended_err(
+            acme_cas
+                .download_blob(DownloadBlobRequest {
+                    digest: EMPTY_BLAKE3_HEX.to_string(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .map(|_| ()),
+            "DownloadBlob",
+        );
+        let (bub_tx, bub_rx) = mpsc::channel::<BlobChunk>(1);
+        drop(bub_tx);
+        assert_suspended_err(
+            acme_cas
+                .batch_upload_blobs(ReceiverStream::new(bub_rx))
+                .await
+                .map(|_| ()),
+            "BatchUploadBlobs",
+        );
+        assert_suspended_err(
+            acme_cas
+                .batch_download_blobs(BatchDownloadBlobsRequest {
+                    digests: Vec::new(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .map(|_| ()),
+            "BatchDownloadBlobs",
+        );
+        assert_suspended_err(
+            acme_cas
+                .renew_session_lease(RenewSessionLeaseRequest {
+                    session_id: "sess-1".to_string(),
+                })
+                .await
+                .map(|_| ()),
+            "RenewSessionLease",
+        );
+        assert_suspended_err(
+            acme_cas
+                .release_session_lease(ReleaseSessionLeaseRequest {
+                    session_id: "sess-1".to_string(),
+                })
+                .await
+                .map(|_| ()),
+            "ReleaseSessionLease",
+        );
+
+        assert_suspended_err(
+            acme_exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await
+                .map(|_| ()),
+            "GetClusterStatus",
+        );
+        assert_suspended_err(
+            acme_exec
+                .get_action_result(GetActionResultRequest {
+                    action_key: "k".to_string(),
+                    secondary_action_key: None,
+                    bitcode_action_key: None,
+                    omit_output_blobs: false,
+                    session_id: String::new(),
+                    max_worker_glibc: None,
+                    is_linked_binary: false,
+                })
+                .await
+                .map(|_| ()),
+            "GetActionResult",
+        );
+        assert_suspended_err(
+            acme_exec
+                .prepare_action(PrepareActionRequest {
+                    action_key: String::new(),
+                    secondary_action_key: None,
+                    bitcode_action_key: None,
+                    digests: Vec::new(),
+                    crates_io_hints: Vec::new(),
+                    omit_output_blobs: false,
+                    skip_action_cache: true,
+                    session_id: String::new(),
+                    max_worker_glibc: None,
+                    is_linked_binary: false,
+                })
+                .await
+                .map(|_| ()),
+            "PrepareAction",
+        );
+        assert_suspended_err(
+            acme_exec
+                .get_c_object_result(GetCObjectResultRequest {
+                    cache_key: c_key,
+                    session_id: String::new(),
+                })
+                .await
+                .map(|_| ()),
+            "GetCObjectResult",
+        );
+        assert_suspended_err(
+            acme_exec
+                .put_c_object_result(PutCObjectResultRequest::default())
+                .await
+                .map(|_| ()),
+            "PutCObjectResult",
+        );
+        assert_suspended_err(
+            acme_exec
+                .execute(sample_execute_request(Vec::new(), None))
+                .await
+                .map(|_| ()),
+            "Execute",
+        );
+        assert_suspended_err(
+            acme_exec
+                .execute_shards(ExecuteShardsRequest::default())
+                .await
+                .map(|_| ()),
+            "ExecuteShards",
+        );
+
+        // 5. Resume acme restores access.
+        let resume_resp = admin_cli
+            .set_tenant_suspended(SetTenantSuspendedRequest {
+                tenant_id: "acme".to_string(),
+                suspended: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!resume_resp.suspended);
+
+        let who_resumed = acme_id.who_am_i(WhoAmIRequest {}).await.unwrap().into_inner();
+        assert!(!who_resumed.suspended);
+        acme_cas
+            .find_missing_blobs(FindMissingBlobsRequest {
+                digests: Vec::new(),
+                crates_io_hints: Vec::new(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap();
+        acme_exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap();
     }
 }

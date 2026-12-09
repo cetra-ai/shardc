@@ -7623,6 +7623,8 @@ mod tests {
                         stderr: b"ICE".to_vec(),
                         outputs: Vec::new(),
                         linked_glibc: None,
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
                     },
                     inline_outputs: Vec::new(),
                 }

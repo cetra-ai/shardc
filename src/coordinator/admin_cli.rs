@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::cli::TokenCommand;
+use crate::cli::{TenantCommand, TokenCommand};
 use crate::config::{ClientConfig, Config};
 use crate::coordinator::auth::{
     AuthRole, CreateTokenParams, TenantQuotas, TokenRecord, TokenStore, now_unix_secs,
@@ -12,8 +12,8 @@ use crate::proto::usage_service_client::UsageServiceClient;
 use crate::proto::{
     CreateTokenRequest, GetUsageRequest, GetUsageResponse, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, ListTokensRequest, MAX_GRPC_MESSAGE_BYTES, RevokeTokenRequest,
-    RotateTokenRequest, TenantQuotasProto, TokenRole, UsageBucketProto, WhoAmIRequest,
-    WhoAmIResponse,
+    RotateTokenRequest, SetTenantSuspendedRequest, TenantQuotasProto, TokenRole,
+    UpdateTenantQuotasRequest, UsageBucketProto, WhoAmIRequest, WhoAmIResponse,
 };
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport, is_https_url};
 
@@ -196,6 +196,7 @@ struct UsageBucketJson {
     public_ac_hits: u64,
     ac_misses: u64,
     c_ac_hits: u64,
+    c_ac_misses: u64,
     cas_upload_bytes: u64,
     cas_download_bytes: u64,
     peak_private_cas_bytes: u64,
@@ -213,6 +214,7 @@ impl From<&UsageBucketProto> for UsageBucketJson {
             public_ac_hits: b.public_ac_hits,
             ac_misses: b.ac_misses,
             c_ac_hits: b.c_ac_hits,
+            c_ac_misses: b.c_ac_misses,
             cas_upload_bytes: b.cas_upload_bytes,
             cas_download_bytes: b.cas_download_bytes,
             peak_private_cas_bytes: b.peak_private_cas_bytes,
@@ -244,6 +246,8 @@ struct TokenRecordJson {
     expires_at_unix_secs: Option<u64>,
     revoked_at_unix_secs: Option<u64>,
     label: String,
+    token_hint: String,
+    last_used_unix_secs: Option<u64>,
 }
 
 impl From<&TokenRecord> for TokenRecordJson {
@@ -259,8 +263,26 @@ impl From<&TokenRecord> for TokenRecordJson {
             expires_at_unix_secs: r.expires_at_unix_secs,
             revoked_at_unix_secs: r.revoked_at_unix_secs,
             label: r.label.clone(),
+            token_hint: r.token_hint.clone(),
+            last_used_unix_secs: r.last_used_unix_secs,
         }
     }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct UpdateTenantQuotasJson {
+    tenant_id: String,
+    quotas: TenantQuotasJson,
+    updated_active_tokens: u64,
+    suspended: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SetTenantSuspendedJson {
+    tenant_id: String,
+    suspended: bool,
+    canceled_waiters: u64,
+    released_session_leases: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -391,14 +413,24 @@ pub async fn run_token_command(config: &Config, action: TokenCommand) -> anyhow:
                 role != AuthRole::Legacy,
                 "cannot create persistent token with role 'legacy'"
             );
-            let quotas = resolve_plan_quotas(
-                role,
-                plan.as_deref(),
-                fair_share_weight,
-                max_concurrent_jobs,
-                max_private_cas_bytes,
-                max_session_pin_bytes,
-            )?;
+            let quotas = if role == AuthRole::Tenant
+                && plan.is_none()
+                && fair_share_weight.is_none()
+                && max_concurrent_jobs.is_none()
+                && max_private_cas_bytes.is_none()
+                && max_session_pin_bytes.is_none()
+            {
+                None
+            } else {
+                resolve_plan_quotas(
+                    role,
+                    plan.as_deref(),
+                    fair_share_weight,
+                    max_concurrent_jobs,
+                    max_private_cas_bytes,
+                    max_session_pin_bytes,
+                )?
+            };
             let expires_at_unix_secs = resolve_expires_at_unix_secs(expires_in_days)?;
 
             let backend = resolve_token_backend(
@@ -612,6 +644,201 @@ pub async fn run_token_command(config: &Config, action: TokenCommand) -> anyhow:
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_tenant_suspended_command(
+    config: &Config,
+    tenant_id: String,
+    suspended: bool,
+    auth_db: Option<PathBuf>,
+    coordinator: Option<String>,
+    tls_ca_cert: Option<PathBuf>,
+    auth_token_file: Option<PathBuf>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let backend = resolve_token_backend(
+        config,
+        auth_db,
+        coordinator,
+        tls_ca_cert,
+        auth_token_file,
+    )
+    .await?;
+
+    let payload = match backend {
+        TokenBackend::Local { auth_db_path } => {
+            tokio::task::spawn_blocking(move || -> anyhow::Result<SetTenantSuspendedJson> {
+                let store = TokenStore::open(&auth_db_path)?;
+                let policy = store.set_tenant_suspended(&tenant_id, suspended)?;
+                Ok(SetTenantSuspendedJson {
+                    tenant_id: policy.tenant_id,
+                    suspended: policy.suspended,
+                    canceled_waiters: 0,
+                    released_session_leases: 0,
+                })
+            })
+            .await??
+        }
+        TokenBackend::Remote { mut client } => {
+            let resp = client
+                .set_tenant_suspended(SetTenantSuspendedRequest {
+                    tenant_id,
+                    suspended,
+                })
+                .await?
+                .into_inner();
+            SetTenantSuspendedJson {
+                tenant_id: resp.tenant_id,
+                suspended: resp.suspended,
+                canceled_waiters: resp.canceled_waiters,
+                released_session_leases: resp.released_session_leases,
+            }
+        }
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!(
+            "Tenant {}: suspended={}, canceled_waiters={}, released_session_leases={}",
+            payload.tenant_id,
+            payload.suspended,
+            payload.canceled_waiters,
+            payload.released_session_leases
+        );
+    }
+    Ok(())
+}
+
+/// Executes `shardc tenant <set-quotas|suspend|resume>` against either a local `auth.db`
+/// or a live remote Coordinator `AdminService`.
+pub async fn run_tenant_command(config: &Config, action: TenantCommand) -> anyhow::Result<()> {
+    match action {
+        TenantCommand::SetQuotas {
+            tenant_id,
+            plan,
+            fair_share_weight,
+            max_concurrent_jobs,
+            max_private_cas_bytes,
+            max_session_pin_bytes,
+            auth_db,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            let quotas = resolve_plan_quotas(
+                AuthRole::Tenant,
+                plan.as_deref(),
+                fair_share_weight,
+                max_concurrent_jobs,
+                max_private_cas_bytes,
+                max_session_pin_bytes,
+            )?
+            .ok_or_else(|| anyhow::anyhow!("failed to resolve tenant quotas"))?;
+
+            let backend = resolve_token_backend(
+                config,
+                auth_db,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+            )
+            .await?;
+
+            let payload = match backend {
+                TokenBackend::Local { auth_db_path } => {
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<UpdateTenantQuotasJson> {
+                        let store = TokenStore::open(&auth_db_path)?;
+                        let (policy, updated_active_tokens) =
+                            store.update_tenant_quotas(&tenant_id, quotas)?;
+                        Ok(UpdateTenantQuotasJson {
+                            tenant_id: policy.tenant_id,
+                            quotas: TenantQuotasJson::from(&policy.quotas),
+                            updated_active_tokens,
+                            suspended: policy.suspended,
+                        })
+                    })
+                    .await??
+                }
+                TokenBackend::Remote { mut client } => {
+                    let resp = client
+                        .update_tenant_quotas(UpdateTenantQuotasRequest {
+                            tenant_id,
+                            quotas: Some(quotas.to_proto()),
+                        })
+                        .await?
+                        .into_inner();
+                    let quotas_proto = resp.quotas.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("coordinator UpdateTenantQuotas response missing quotas")
+                    })?;
+                    UpdateTenantQuotasJson {
+                        tenant_id: resp.tenant_id,
+                        quotas: TenantQuotasJson::from(quotas_proto),
+                        updated_active_tokens: resp.updated_active_tokens,
+                        suspended: resp.suspended,
+                    }
+                }
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "Updated quotas for tenant {}: weight={}, max_jobs={}, max_private_cas_bytes={}, max_session_pin_bytes={}, updated_active_tokens={}, suspended={}",
+                    payload.tenant_id,
+                    payload.quotas.fair_share_weight,
+                    payload.quotas.max_concurrent_jobs,
+                    payload.quotas.max_private_cas_bytes,
+                    payload.quotas.max_session_pin_bytes,
+                    payload.updated_active_tokens,
+                    payload.suspended
+                );
+            }
+            Ok(())
+        }
+        TenantCommand::Suspend {
+            tenant_id,
+            auth_db,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            run_tenant_suspended_command(
+                config,
+                tenant_id,
+                true,
+                auth_db,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+                json,
+            )
+            .await
+        }
+        TenantCommand::Resume {
+            tenant_id,
+            auth_db,
+            coordinator,
+            tls_ca_cert,
+            auth_token_file,
+            json,
+        } => {
+            run_tenant_suspended_command(
+                config,
+                tenant_id,
+                false,
+                auth_db,
+                coordinator,
+                tls_ca_cert,
+                auth_token_file,
+                json,
+            )
+            .await
+        }
+    }
+}
+
 /// Formats a `WhoAmIResponse` into deterministic human-readable lines.
 pub fn format_whoami_response(resp: &WhoAmIResponse) -> String {
     use std::fmt::Write;
@@ -647,6 +874,9 @@ pub fn format_whoami_response(resp: &WhoAmIResponse) -> String {
     }
     let _ = writeln!(out, "Multi-tenant: {}", resp.multi_tenant);
     let _ = writeln!(out, "ActionKey version: {}", resp.action_key_version);
+    if resp.suspended {
+        let _ = writeln!(out, "Suspended: true");
+    }
     out
 }
 
@@ -719,8 +949,8 @@ pub fn format_usage_response(resp: &GetUsageResponse) -> String {
         );
         let _ = writeln!(
             out,
-            "Action cache: {} private hits, {} public hits, {} misses, {} C hits",
-            t.private_ac_hits, t.public_ac_hits, t.ac_misses, t.c_ac_hits
+            "Action cache: {} private hits, {} public hits, {} misses, C-AC: {} hits / {} misses",
+            t.private_ac_hits, t.public_ac_hits, t.ac_misses, t.c_ac_hits, t.c_ac_misses
         );
         let _ = writeln!(
             out,
@@ -733,7 +963,7 @@ pub fn format_usage_response(resp: &GetUsageResponse) -> String {
     for b in &resp.buckets {
         let _ = writeln!(
             out,
-            "  bucket={}  jobs={}  failed={}  cpu_ms={}  wall_ms={}  ac_priv={}  ac_pub={}  ac_miss={}  c_hit={}  up_bytes={}  down_bytes={}  peak_cas={}",
+            "  bucket={}  jobs={}  failed={}  cpu_ms={}  wall_ms={}  ac_priv={}  ac_pub={}  ac_miss={}  c_ac_hits={} c_ac_misses={}  up_bytes={}  down_bytes={}  peak_cas={}",
             b.bucket_start_unix_secs,
             b.jobs_executed,
             b.jobs_failed,
@@ -743,6 +973,7 @@ pub fn format_usage_response(resp: &GetUsageResponse) -> String {
             b.public_ac_hits,
             b.ac_misses,
             b.c_ac_hits,
+            b.c_ac_misses,
             b.cas_upload_bytes,
             b.cas_download_bytes,
             b.peak_private_cas_bytes,
@@ -1024,6 +1255,7 @@ mod tests {
             multi_tenant: true,
             action_key_version: 2,
             supports_crates_io_fetch: true,
+            suspended: false,
         };
         let rendered = format_whoami_response(&tenant_resp);
         assert_eq!(
@@ -1049,6 +1281,7 @@ ActionKey version: 2
             multi_tenant: false,
             action_key_version: 2,
             supports_crates_io_fetch: false,
+            suspended: false,
         };
         let rendered_legacy = format_whoami_response(&legacy_resp);
         assert_eq!(
@@ -1094,6 +1327,7 @@ ActionKey version: 2
                 public_ac_hits: 1,
                 ac_misses: 3,
                 c_ac_hits: 4,
+                c_ac_misses: 0,
                 cas_upload_bytes: 1024,
                 cas_download_bytes: 2048,
                 peak_private_cas_bytes: 4096,
@@ -1108,6 +1342,7 @@ ActionKey version: 2
                 public_ac_hits: 1,
                 ac_misses: 3,
                 c_ac_hits: 4,
+                c_ac_misses: 0,
                 cas_upload_bytes: 1024,
                 cas_download_bytes: 2048,
                 peak_private_cas_bytes: 4096,
@@ -1136,5 +1371,162 @@ ActionKey version: 2
         assert_eq!(json_val["current_private_cas_bytes"], 2048);
         assert_eq!(json_val["current_active_jobs"], 1);
         assert_eq!(json_val["quotas"]["fair_share_weight"], 4);
+    }
+
+    #[tokio::test]
+    async fn format_whoami_suspended_and_usage_c_ac_misses() {
+        let active_resp = WhoAmIResponse {
+            role: TokenRole::Tenant as i32,
+            token_id: "tok_active".to_string(),
+            tenant_id: "acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: None,
+            multi_tenant: true,
+            action_key_version: 2,
+            supports_crates_io_fetch: false,
+            suspended: false,
+        };
+        assert!(!format_whoami_response(&active_resp).contains("Suspended:"));
+
+        let suspended_resp = WhoAmIResponse {
+            suspended: true,
+            ..active_resp
+        };
+        assert!(format_whoami_response(&suspended_resp).ends_with("Suspended: true\n"));
+
+        let usage_resp = GetUsageResponse {
+            tenant_id: "acme".to_string(),
+            totals: Some(UsageBucketProto {
+                bucket_start_unix_secs: 0,
+                jobs_executed: 1,
+                jobs_failed: 0,
+                remote_cpu_ms: 100,
+                remote_wall_ms: 100,
+                private_ac_hits: 0,
+                public_ac_hits: 0,
+                ac_misses: 1,
+                c_ac_hits: 4,
+                c_ac_misses: 3,
+                cas_upload_bytes: 0,
+                cas_download_bytes: 0,
+                peak_private_cas_bytes: 0,
+            }),
+            buckets: vec![UsageBucketProto {
+                bucket_start_unix_secs: 1_700_000_400,
+                jobs_executed: 1,
+                jobs_failed: 0,
+                remote_cpu_ms: 100,
+                remote_wall_ms: 100,
+                private_ac_hits: 0,
+                public_ac_hits: 0,
+                ac_misses: 1,
+                c_ac_hits: 4,
+                c_ac_misses: 3,
+                cas_upload_bytes: 0,
+                cas_download_bytes: 0,
+                peak_private_cas_bytes: 0,
+            }],
+            current_private_cas_bytes: 0,
+            current_private_cas_blobs: 0,
+            current_session_pinned_bytes: 0,
+            current_active_jobs: 0,
+            quotas: None,
+        };
+        let rendered = format_usage_response(&usage_resp);
+        assert!(rendered.contains("C-AC: 4 hits / 3 misses"));
+        assert!(rendered.contains("c_ac_hits=4 c_ac_misses=3"));
+
+        let usage_json: serde_json::Value =
+            serde_json::to_value(usage_response_to_json(&usage_resp)).unwrap();
+        assert_eq!(usage_json["totals"]["c_ac_misses"], 3);
+        assert_eq!(usage_json["buckets"][0]["c_ac_misses"], 3);
+
+        // Local tenant CLI + policy inheritance on TokenCommand::Create.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("auth.db");
+        let cfg = Config::default();
+
+        run_tenant_command(
+            &cfg,
+            TenantCommand::SetQuotas {
+                tenant_id: "acme".to_string(),
+                plan: Some("pro".to_string()),
+                fair_share_weight: None,
+                max_concurrent_jobs: None,
+                max_private_cas_bytes: None,
+                max_session_pin_bytes: None,
+                auth_db: Some(db_path.clone()),
+                coordinator: None,
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        run_token_command(
+            &cfg,
+            TokenCommand::Create {
+                role: "tenant".to_string(),
+                tenant_id: Some("acme".to_string()),
+                pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                plan: None,
+                fair_share_weight: None,
+                max_concurrent_jobs: None,
+                max_private_cas_bytes: None,
+                max_session_pin_bytes: None,
+                expires_in_days: None,
+                label: "inherited".to_string(),
+                auth_db: Some(db_path.clone()),
+                coordinator: None,
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        run_tenant_command(
+            &cfg,
+            TenantCommand::Suspend {
+                tenant_id: "acme".to_string(),
+                auth_db: Some(db_path.clone()),
+                coordinator: None,
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let store = TokenStore::open(&db_path).unwrap();
+        assert!(store.is_tenant_suspended("acme"));
+        let tokens = store.list_tokens(false, Some("acme"), Some(AuthRole::Tenant)).unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].quotas, Some(TenantQuotas::pro()));
+        assert!(!tokens[0].token_hint.is_empty());
+        let tj = serde_json::to_value(TokenRecordJson::from(&tokens[0])).unwrap();
+        assert_eq!(tj["token_hint"], tokens[0].token_hint);
+        assert!(tj["last_used_unix_secs"].is_null());
+
+        run_tenant_command(
+            &cfg,
+            TenantCommand::Resume {
+                tenant_id: "acme".to_string(),
+                auth_db: Some(db_path.clone()),
+                coordinator: None,
+                tls_ca_cert: None,
+                auth_token_file: None,
+                json: false,
+            },
+        )
+        .await
+        .unwrap();
+        let store_reloaded = TokenStore::open(&db_path).unwrap();
+        assert!(!store_reloaded.is_tenant_suspended("acme"));
     }
 }

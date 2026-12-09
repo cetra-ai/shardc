@@ -1108,6 +1108,8 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                                 is_executable: false,
                             }],
                             linked_glibc: None,
+                            orig_compile_ms: 0,
+                            orig_worker_speed_score: 0.0,
                         })),
                         inline_blobs: Vec::new(),
                         slow_spillover: false,

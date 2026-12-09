@@ -6068,6 +6068,8 @@ async fn run_execute_shards_uds(
                             stderr: Vec::new(),
                             outputs,
                             linked_glibc: None,
+                            orig_compile_ms: 0,
+                            orig_worker_speed_score: 0.0,
                         },
                         preloaded,
                         false,
@@ -9673,6 +9675,8 @@ esac
             stderr: Vec::new(),
             outputs: outputs.clone(),
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let (downloaded, bwob_avoided) =
             download_action_outputs(&cas_pool, &result, HashMap::new(), false, None, 0)
@@ -9697,6 +9701,8 @@ esac
                 stderr: Vec::new(),
                 outputs: bad_size_outputs,
                 linked_glibc: None,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
             },
             HashMap::new(),
             false,
@@ -9721,6 +9727,8 @@ esac
                     is_executable: false,
                 }],
                 linked_glibc: None,
+                orig_compile_ms: 0,
+                orig_worker_speed_score: 0.0,
             },
             HashMap::new(),
             false,
@@ -10211,6 +10219,8 @@ esac
                                         is_executable: false,
                                     }],
                                     linked_glibc: None,
+                                    orig_compile_ms: 0,
+                                    orig_worker_speed_score: 0.0,
                                 }),
                                 duration_ms: 1,
                                 inline_outputs: Vec::new(),
@@ -10746,6 +10756,8 @@ esac
                             stderr: Vec::new(),
                             outputs: Vec::new(),
                             linked_glibc: None,
+                            orig_compile_ms: 0,
+                            orig_worker_speed_score: 0.0,
                         })),
                         inline_blobs: Vec::new(),
                         slow_spillover: false,
@@ -12589,6 +12601,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -13053,6 +13067,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -13453,6 +13469,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: vec![rmeta, rlib, inline_d.clone(), cas_d],
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: vec![encode_inline_blob(
                                 inline_d.digest,
@@ -14296,6 +14314,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -14662,6 +14682,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -14890,6 +14912,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -15089,6 +15113,8 @@ esac
                             stderr: Vec::new(),
                             outputs: Vec::new(),
                             linked_glibc: Some(g),
+                            orig_compile_ms: 0,
+                            orig_worker_speed_score: 0.0,
                         }),
                         inline_blobs: Vec::new(),
                     }))
@@ -15145,6 +15171,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })
                         }
                         MockExecBehavior::LinkFallback(reason) => {
@@ -15756,6 +15784,8 @@ esac
             stderr: Vec::new(),
             outputs: Vec::new(),
             linked_glibc,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         // LinkMode::None always passes.
@@ -17412,6 +17442,8 @@ esac
                 },
             ],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         struct TraceMockCas {
@@ -18641,6 +18673,8 @@ esac
                                     is_executable: false,
                                 }],
                                 linked_glibc: None,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -19411,6 +19445,8 @@ esac
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
 
         let hints_queue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
@@ -19812,6 +19848,8 @@ esac
                                 stderr: Vec::new(),
                                 outputs: Vec::new(),
                                 linked_glibc,
+                                orig_compile_ms: 0,
+                                orig_worker_speed_score: 0.0,
                             })),
                             inline_blobs: Vec::new(),
                             slow_spillover: false,
@@ -20416,6 +20454,8 @@ esac
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let mut blobs = HashMap::new();
         blobs.insert(out_digest, out_bytes);
@@ -20517,6 +20557,8 @@ esac
             stderr: Vec::new(),
             outputs: Vec::new(),
             linked_glibc: Some(g239),
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let (mut req, input_paths, input_digest) =
             make_large_input_fixture(dir.path(), "incompat.rs", b'i');
@@ -20570,6 +20612,8 @@ esac
             stderr: Vec::new(),
             outputs: Vec::new(),
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let harness = spawn_m8a_mock_harness(
             M8aPrepareMode::Unimplemented,
@@ -20644,6 +20688,8 @@ esac
                 is_executable: false,
             }],
             linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
         };
         let mut blobs = HashMap::new();
         blobs.insert(out_digest, out_bytes);

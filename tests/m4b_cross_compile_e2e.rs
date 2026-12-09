@@ -497,6 +497,8 @@ async fn send_success_completion(
                         is_executable: false,
                     }],
                     linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
                 }),
                 duration_ms: 5,
                 inline_outputs: Vec::new(),

@@ -39,6 +39,7 @@ pub struct LoginResultJson {
     pub tenant_id: Option<String>,
     pub allowed_pools: Vec<String>,
     pub multi_tenant: bool,
+    pub suspended: bool,
     pub rtt_ms: u64,
     pub config_path: PathBuf,
     pub token_file: PathBuf,
@@ -893,6 +894,7 @@ pub async fn run_login(
             tenant_id,
             allowed_pools: resp.allowed_pools,
             multi_tenant: resp.multi_tenant,
+            suspended: resp.suspended,
             rtt_ms,
             config_path,
             token_file: token_out_path,
@@ -916,6 +918,9 @@ pub async fn run_login(
                 "Quotas: max_concurrent_jobs={}, fair_share_weight={}",
                 quotas.max_concurrent_jobs, quotas.fair_share_weight
             );
+        }
+        if resp.suspended {
+            println!("WARNING: tenant account is currently suspended (check billing status)");
         }
         println!("Config written: {}", config_path.display());
         println!("Token stored (0600): {}", token_out_path.display());
@@ -1596,17 +1601,28 @@ pub async fn run_doctor(
                                 } else {
                                     resp.tenant_id.as_str()
                                 };
-                                checks.push(DoctorCheck {
-                                    name: "coordinator_auth".to_string(),
-                                    status: CheckStatus::Pass,
-                                    detail: format!(
-                                        "role={}, tenant_id={tenant}, multi_tenant={}, rtt={}ms",
-                                        role.as_str(),
-                                        resp.multi_tenant,
-                                        rtt_ms
-                                    ),
-                                });
-                                Some((ch, role, resp))
+                                if resp.suspended {
+                                    checks.push(DoctorCheck {
+                                        name: "coordinator_auth".to_string(),
+                                        status: CheckStatus::Fail,
+                                        detail: format!(
+                                            "authenticated as tenant {tenant}, but account is suspended (check billing status)"
+                                        ),
+                                    });
+                                    None
+                                } else {
+                                    checks.push(DoctorCheck {
+                                        name: "coordinator_auth".to_string(),
+                                        status: CheckStatus::Pass,
+                                        detail: format!(
+                                            "role={}, tenant_id={tenant}, multi_tenant={}, rtt={}ms",
+                                            role.as_str(),
+                                            resp.multi_tenant,
+                                            rtt_ms
+                                        ),
+                                    });
+                                    Some((ch, role, resp))
+                                }
                             }
                         }
                     }
