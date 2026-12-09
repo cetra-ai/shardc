@@ -6,23 +6,23 @@
  * pricing links, FAQ references, metadata, and footer).
  */
 export const BRAND = {
-  /** Placeholder commercial brand name — update here to rename the whole site. */
-  name: "Ferric",
+  /** Commercial brand name — update here to rename the whole site. */
+  name: "shardc",
 
   /**
    * CLI binary name shown in terminal snippets and CI workflows.
    * Note: the current repository binary is `many-rusts` until renamed.
    */
-  cli: "ferric",
+  cli: "shardc",
 
   /** Primary product tagline used in metadata and footer. */
   tagline: "Distributed Rust compilation & remote build cache",
 
   /** Public domain used for install URLs and canonical links. */
-  domain: "ferric.build",
+  domain: "shardc.dev",
 
   /** Commercial contact & Enterprise sales email. */
-  email: "hello@ferric.build",
+  email: "hello@shardc.dev",
 
   /** Open-source / self-hosted repository URL. */
   githubUrl: "https://github.com/sebastienchapuis/many-rusts",
@@ -35,7 +35,7 @@ export const BRAND = {
     starter: "#pricing-starter",
     pro: "#pricing-pro",
     enterprise:
-      "mailto:hello@ferric.build?subject=Enterprise%20Dedicated%20Cluster",
+      "mailto:hello@shardc.dev?subject=Enterprise%20Dedicated%20Cluster",
   },
 } as const;
 

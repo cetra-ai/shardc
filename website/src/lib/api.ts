@@ -430,7 +430,7 @@ export const DEMO_BUILDS: BuildRecord[] = [
         estimated_local_ms: 12200,
         fallback_reason: "materialize_env_dep_mismatch",
         fix_hint:
-          'Compile-time env!("DATABASE_URL") detected by sqlx macro, but DATABASE_URL is blocked by default secret scrubbing and not forwarded to remote workers. Add `client.forward_env = ["DATABASE_URL"]` to `.ferric.toml` (or pass `--forward-env DATABASE_URL`) to enable remote compilation & caching for this target.',
+          'Compile-time env!("DATABASE_URL") detected by sqlx macro, but DATABASE_URL is blocked by default secret scrubbing and not forwarded to remote workers. Add `client.forward_env = ["DATABASE_URL"]` to `.shardc.toml` (or pass `--forward-env DATABASE_URL`) to enable remote compilation & caching for this target.',
       },
     ],
   },
