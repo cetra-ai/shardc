@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 const PUBLIC_NAMESPACE: &str = "public";
 
@@ -68,6 +68,49 @@ impl VisibilityCache {
         }
         removed
     }
+
+    fn remove_namespace_digest(&mut self, namespace: &str, digest: &str) -> (Option<u64>, bool) {
+        let removed_size = self
+            .ns_blob_sizes
+            .remove(&(namespace.to_string(), digest.to_string()));
+        if let Some(size_bytes) = removed_size
+            && let Some(stats) = self.ns_stats.get_mut(namespace)
+        {
+            stats.0 = stats.0.saturating_sub(1);
+            stats.1 = stats.1.saturating_sub(size_bytes);
+            if stats.0 == 0 {
+                self.ns_stats.remove(namespace);
+            }
+        }
+        let is_now_unreferenced = if let Some(namespaces) = self.by_digest.get_mut(digest) {
+            namespaces.remove(namespace);
+            if namespaces.is_empty() {
+                self.by_digest.remove(digest);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        (removed_size, is_now_unreferenced)
+    }
+}
+
+struct VisibilityDb {
+    conn: Connection,
+    last_ts_ns: i64,
+}
+
+fn next_ts_ns_val(last_ts_ns: &mut i64) -> i64 {
+    let now = system_now_ns();
+    let ts = now.max(last_ts_ns.saturating_add(1));
+    *last_ts_ns = ts;
+    ts
+}
+
+fn next_ts_ns(db: &mut VisibilityDb) -> i64 {
+    next_ts_ns_val(&mut db.last_ts_ns)
 }
 
 /// Durable SQLite + in-memory `(namespace, digest)` visibility index for CAS blobs.
@@ -75,7 +118,7 @@ impl VisibilityCache {
 /// Lock ordering: write methods always acquire `db` BEFORE `cache`; read methods
 /// only acquire `cache.read()`.
 pub struct CasVisibilityStore {
-    db: Mutex<Connection>,
+    db: Mutex<VisibilityDb>,
     cache: RwLock<VisibilityCache>,
 }
 
@@ -186,8 +229,14 @@ impl CasVisibilityStore {
             }
         }
 
+        let last_ts_ns: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(last_accessed_ns), 0) FROM cas_visibility",
+            [],
+            |row| row.get(0),
+        )?;
+
         Ok(Arc::new(Self {
-            db: Mutex::new(conn),
+            db: Mutex::new(VisibilityDb { conn, last_ts_ns }),
             cache: RwLock::new(cache),
         }))
     }
@@ -195,13 +244,13 @@ impl CasVisibilityStore {
     /// Prunes all rows whose `digest` is not in `live_digests`; returns number of pruned
     /// `(namespace, digest)` rows.
     pub fn reconcile_with_cas(&self, live_digests: &HashSet<String>) -> anyhow::Result<usize> {
-        let mut conn = self
+        let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
 
         let stale_digests = {
-            let mut stmt = conn.prepare("SELECT DISTINCT digest FROM cas_visibility")?;
+            let mut stmt = db.conn.prepare("SELECT DISTINCT digest FROM cas_visibility")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut stale = Vec::new();
             for row in rows {
@@ -217,7 +266,7 @@ impl CasVisibilityStore {
             return Ok(0);
         }
 
-        let tx = conn.transaction()?;
+        let tx = db.conn.transaction()?;
         let mut pruned = 0usize;
         {
             let mut del_stmt = tx.prepare("DELETE FROM cas_visibility WHERE digest = ?1")?;
@@ -266,21 +315,33 @@ impl CasVisibilityStore {
             .is_some_and(|namespaces| namespaces.contains(PUBLIC_NAMESPACE))
     }
 
+    /// Returns `true` iff at least one namespace currently references `digest`
+    /// (acquires `cache.read()` only — safe inside `CasStore::delete_if_unpinned_if`!).
+    pub fn is_referenced(&self, digest: &str) -> bool {
+        let Ok(cache) = self.cache.read() else {
+            return true;
+        };
+        cache
+            .by_digest
+            .get(digest)
+            .is_some_and(|namespaces| !namespaces.is_empty())
+    }
+
     /// Records `(namespace, digest, size_bytes)`. Duplicate `(namespace, digest)` updates
     /// `last_accessed_ns` without double-counting `ns_stats` (if size differs, adjusts `ns_stats`
     /// delta). Rejects empty `namespace` or `size_bytes > i64::MAX as u64`.
     pub fn record_blob(&self, namespace: &str, digest: &str, size_bytes: u64) -> anyhow::Result<()> {
         anyhow::ensure!(!namespace.is_empty(), "cas_visibility namespace must not be empty");
         let size_i64 = size_to_sql_i64(size_bytes)?;
-        let now_ns = system_now_ns();
 
-        let conn = self
+        let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
-        conn.execute(
+        let ts_ns = next_ts_ns(&mut db);
+        db.conn.execute(
             UPSERT_VISIBILITY_SQL,
-            params![namespace, digest, size_i64, now_ns],
+            params![namespace, digest, size_i64, ts_ns],
         )?;
 
         let mut cache = self
@@ -302,16 +363,17 @@ impl CasVisibilityStore {
             return Ok(());
         }
 
-        let now_ns = system_now_ns();
-        let mut conn = self
+        let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        let VisibilityDb { conn, last_ts_ns } = &mut *db;
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(UPSERT_VISIBILITY_SQL)?;
             for (digest, _, size_i64) in &validated {
-                stmt.execute(params![namespace, digest, size_i64, now_ns])?;
+                let ts_ns = next_ts_ns_val(last_ts_ns);
+                stmt.execute(params![namespace, digest, size_i64, ts_ns])?;
             }
         }
         tx.commit()?;
@@ -326,6 +388,88 @@ impl CasVisibilityStore {
         Ok(())
     }
 
+    /// Returns up to `limit` oldest `(digest, size_bytes)` entries for `namespace` starting at `offset`,
+    /// ordered by `last_accessed_ns ASC, rowid ASC` (uses `idx_cas_visibility_ns_lru`).
+    pub fn lru_digests_for_namespace(
+        &self,
+        namespace: &str,
+        limit: usize,
+        offset: usize,
+    ) -> anyhow::Result<Vec<(String, u64)>> {
+        if namespace.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        let mut stmt = db.conn.prepare(
+            "SELECT digest, size_bytes
+             FROM cas_visibility
+             WHERE namespace = ?1
+             ORDER BY last_accessed_ns ASC, rowid ASC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![namespace, limit_i64, offset_i64], |row| {
+            let digest: String = row.get(0)?;
+            let size_raw: i64 = row.get(1)?;
+            Ok((digest, size_raw))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (digest, size_raw) = row?;
+            let size_bytes = u64::try_from(size_raw)
+                .with_context(|| format!("negative size_bytes {size_raw} in cas_visibility"))?;
+            out.push((digest, size_bytes));
+        }
+        Ok(out)
+    }
+
+    /// Removes `(namespace, digest)` from SQLite and in-memory cache.
+    /// Returns `Ok(Some((removed_size_bytes, is_now_unreferenced)))` if the row existed, else `Ok(None)`.
+    pub fn remove_namespace_digest(
+        &self,
+        namespace: &str,
+        digest: &str,
+    ) -> anyhow::Result<Option<(u64, bool)>> {
+        if namespace.is_empty() {
+            return Ok(None);
+        }
+
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
+        let tx = db.conn.transaction()?;
+        let size_raw: Option<i64> = tx
+            .query_row(
+                "SELECT size_bytes FROM cas_visibility WHERE namespace = ?1 AND digest = ?2",
+                params![namespace, digest],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(size_raw) = size_raw else {
+            return Ok(None);
+        };
+        let size_bytes = u64::try_from(size_raw)
+            .with_context(|| format!("negative size_bytes {size_raw} in cas_visibility"))?;
+        tx.execute(
+            "DELETE FROM cas_visibility WHERE namespace = ?1 AND digest = ?2",
+            params![namespace, digest],
+        )?;
+        tx.commit()?;
+
+        let mut cache = self
+            .cache
+            .write()
+            .map_err(|_| anyhow::anyhow!("cas_visibility cache lock poisoned"))?;
+        let (_, is_now_unreferenced) = cache.remove_namespace_digest(namespace, digest);
+        Ok(Some((size_bytes, is_now_unreferenced)))
+    }
+
     /// Deletes all visibility rows for any digest in `digests` in a single transaction,
     /// updating `ns_stats`; returns number of deleted rows.
     pub fn remove_evicted_digests(&self, digests: &[String]) -> anyhow::Result<usize> {
@@ -333,7 +477,7 @@ impl CasVisibilityStore {
             return Ok(0);
         }
 
-        let mut conn = self
+        let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("cas_visibility db mutex poisoned"))?;
@@ -357,7 +501,7 @@ impl CasVisibilityStore {
             return Ok(0);
         }
 
-        let tx = conn.transaction()?;
+        let tx = db.conn.transaction()?;
         let mut deleted = 0usize;
         {
             let mut del_stmt = tx.prepare("DELETE FROM cas_visibility WHERE digest = ?1")?;
@@ -388,6 +532,14 @@ impl CasVisibilityStore {
             return (0, 0);
         };
         cache.ns_stats.get(namespace).copied().unwrap_or((0, 0))
+    }
+
+    /// Returns a snapshot of `(blob_count, total_bytes)` for all tracked namespaces (for Prometheus `/metrics`).
+    pub fn all_namespace_stats(&self) -> HashMap<String, (u64, u64)> {
+        let Ok(cache) = self.cache.read() else {
+            return HashMap::new();
+        };
+        cache.ns_stats.clone()
     }
 }
 
@@ -521,5 +673,145 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn lru_pagination_monotonic_timestamps_and_remove_namespace_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cas-visibility.db");
+        let store = CasVisibilityStore::open(&db_path).unwrap();
+
+        // Rapid sequential inserts + batch inserts must produce strictly increasing last_accessed_ns.
+        store.record_blob("tenant-a", "d1", 10).unwrap();
+        store.record_blob("tenant-a", "d2", 20).unwrap();
+        store
+            .record_blobs_batch(
+                "tenant-a",
+                &[("d3".to_string(), 30), ("d4".to_string(), 40)],
+            )
+            .unwrap();
+        store.record_blob("tenant-b", "d3", 30).unwrap();
+        store.record_blob(PUBLIC_NAMESPACE, "d_pub", 50).unwrap();
+
+        // Verify strictly monotonic timestamps in SQLite.
+        let ts_list: Vec<(String, i64)> = {
+            let db = store.db.lock().unwrap();
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT digest, last_accessed_ns FROM cas_visibility
+                     WHERE namespace = 'tenant-a'
+                     ORDER BY last_accessed_ns ASC, rowid ASC",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            ts_list.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
+            vec!["d1", "d2", "d3", "d4"]
+        );
+        for pair in ts_list.windows(2) {
+            assert!(
+                pair[1].1 > pair[0].1,
+                "timestamps must be strictly increasing: {} <= {}",
+                pair[1].1,
+                pair[0].1
+            );
+        }
+        let max_ts_before_reopen = store.db.lock().unwrap().last_ts_ns;
+
+        // Reopen and insert d5; timestamp must remain strictly greater than before reopen.
+        drop(store);
+        let store = CasVisibilityStore::open(&db_path).unwrap();
+        assert!(store.db.lock().unwrap().last_ts_ns >= max_ts_before_reopen);
+        store.record_blob("tenant-a", "d5", 50).unwrap();
+        let d5_ts: i64 = store
+            .db
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT last_accessed_ns FROM cas_visibility WHERE namespace = 'tenant-a' AND digest = 'd5'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(d5_ts > max_ts_before_reopen);
+
+        // Pagination via lru_digests_for_namespace.
+        assert_eq!(
+            store.lru_digests_for_namespace("tenant-a", 2, 0).unwrap(),
+            vec![("d1".to_string(), 10), ("d2".to_string(), 20)]
+        );
+        assert_eq!(
+            store.lru_digests_for_namespace("tenant-a", 2, 2).unwrap(),
+            vec![("d3".to_string(), 30), ("d4".to_string(), 40)]
+        );
+        assert_eq!(
+            store.lru_digests_for_namespace("tenant-a", 2, 4).unwrap(),
+            vec![("d5".to_string(), 50)]
+        );
+        assert!(store
+            .lru_digests_for_namespace("tenant-a", 2, 5)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .lru_digests_for_namespace("tenant-a", 0, 0)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .lru_digests_for_namespace("", 10, 0)
+            .unwrap()
+            .is_empty());
+
+        // Touching d1 moves it to the end of LRU order.
+        store.record_blob("tenant-a", "d1", 10).unwrap();
+        assert_eq!(
+            store.lru_digests_for_namespace("tenant-a", 2, 0).unwrap(),
+            vec![("d2".to_string(), 20), ("d3".to_string(), 30)]
+        );
+
+        // is_referenced and all_namespace_stats.
+        assert!(store.is_referenced("d1"));
+        assert!(store.is_referenced("d3"));
+        assert!(store.is_referenced("d_pub"));
+        assert!(!store.is_referenced("missing"));
+        let all_stats = store.all_namespace_stats();
+        assert_eq!(all_stats.get("tenant-a"), Some(&(5, 150)));
+        assert_eq!(all_stats.get("tenant-b"), Some(&(1, 30)));
+        assert_eq!(all_stats.get(PUBLIC_NAMESPACE), Some(&(1, 50)));
+
+        // remove_namespace_digest tracks reference counts accurately across shared digests.
+        assert_eq!(store.remove_namespace_digest("", "d1").unwrap(), None);
+        assert_eq!(
+            store.remove_namespace_digest("tenant-a", "missing").unwrap(),
+            None
+        );
+        assert_eq!(
+            store.remove_namespace_digest("tenant-a", "d3").unwrap(),
+            Some((30, false))
+        );
+        assert!(store.is_referenced("d3"));
+        assert!(!store.is_visible("tenant-a", "d3"));
+        assert!(store.is_visible("tenant-b", "d3"));
+        assert_eq!(store.namespace_stats("tenant-a"), (4, 120));
+
+        assert_eq!(
+            store.remove_namespace_digest("tenant-b", "d3").unwrap(),
+            Some((30, true))
+        );
+        assert!(!store.is_referenced("d3"));
+        assert_eq!(store.namespace_stats("tenant-b"), (0, 0));
+        assert!(!store.all_namespace_stats().contains_key("tenant-b"));
+
+        // Verify SQLite persistence after reopen.
+        drop(store);
+        let reloaded = CasVisibilityStore::open(&db_path).unwrap();
+        assert!(!reloaded.is_referenced("d3"));
+        assert_eq!(reloaded.namespace_stats("tenant-a"), (4, 120));
+        assert_eq!(reloaded.namespace_stats("tenant-b"), (0, 0));
     }
 }

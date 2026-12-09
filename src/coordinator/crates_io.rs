@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Component, Path};
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
-use crate::action_cache::PUBLIC_NAMESPACE;
+use crate::action_cache::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::cas::{CasBlobKey, CasStore};
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::proto::CratesIoHint;
@@ -30,6 +30,25 @@ pub const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_RESPONSE_PREALLOC_BYTES: u64 = 1024 * 1024;
 const MAX_TAR_HEADER_SLACK: usize = 65_536;
 const DECOMPRESSED_TAR_SLACK_BYTES: u64 = 512 * 1024;
+const DEFAULT_MAX_CONCURRENT_PER_TENANT: usize = 4;
+const DEFAULT_MAX_FETCHES_PER_MIN_PER_TENANT: u32 = 120;
+const TENANT_FETCH_WINDOW: Duration = Duration::from_secs(60);
+const TENANT_LIMITS_PRUNE_THRESHOLD: usize = 64;
+
+#[derive(Debug, Default)]
+struct TenantFetchState {
+    in_flight: usize,
+    recent_fetches: VecDeque<Instant>,
+}
+
+fn prune_recent_fetches(recent: &mut VecDeque<Instant>, now: Instant) {
+    while recent
+        .front()
+        .is_some_and(|&ts| now.saturating_duration_since(ts) >= TENANT_FETCH_WINDOW)
+    {
+        recent.pop_front();
+    }
+}
 
 #[derive(Debug)]
 struct CircuitBreakerState {
@@ -49,6 +68,30 @@ pub struct CratesIoFetcher {
     semaphore: Arc<Semaphore>,
     in_flight: Mutex<HashMap<String, watch::Receiver<Option<bool>>>>,
     circuit_breaker: Mutex<CircuitBreakerState>,
+    max_concurrent_per_tenant: usize,
+    max_fetches_per_min_per_tenant: u32,
+    tenant_limits: Mutex<HashMap<String, TenantFetchState>>,
+}
+
+struct TenantFetchSlotGuard {
+    fetcher: Arc<CratesIoFetcher>,
+    tenant_key: String,
+}
+
+impl Drop for TenantFetchSlotGuard {
+    fn drop(&mut self) {
+        let mut limits = self
+            .fetcher
+            .tenant_limits
+            .lock()
+            .expect("crates.io tenant_limits mutex poisoned");
+        if let Some(state) = limits.get_mut(&self.tenant_key) {
+            state.in_flight = state.in_flight.saturating_sub(1);
+            if state.in_flight == 0 && state.recent_fetches.is_empty() {
+                limits.remove(&self.tenant_key);
+            }
+        }
+    }
 }
 
 struct InFlightFetchGuard {
@@ -113,17 +156,35 @@ impl<R: Read> Read for BoundedRead<R> {
 }
 
 impl CratesIoFetcher {
-    /// Builds a fetcher from `base_url` and `max_source_bytes`.
+    /// Builds a fetcher from `base_url` and `max_source_bytes` using default per-tenant limits.
     /// Returns `Err` if `base_url` is not a valid `http://` or `https://` URL with a host,
     /// or if the HTTP client fails to initialize.
     pub fn new(base_url: &str, max_source_bytes: u64) -> anyhow::Result<Self> {
-        Self::with_policy(
+        Self::with_tenant_limits(
+            base_url,
+            max_source_bytes,
+            DEFAULT_MAX_CONCURRENT_PER_TENANT,
+            DEFAULT_MAX_FETCHES_PER_MIN_PER_TENANT,
+        )
+    }
+
+    /// Builds a fetcher with explicit per-tenant concurrency and per-minute fetch limits
+    /// (both clamped `.max(1)`).
+    pub fn with_tenant_limits(
+        base_url: &str,
+        max_source_bytes: u64,
+        max_concurrent_per_tenant: usize,
+        max_fetches_per_min_per_tenant: u32,
+    ) -> anyhow::Result<Self> {
+        Self::with_policy_and_limits(
             base_url,
             max_source_bytes,
             DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
             DEFAULT_CIRCUIT_BREAKER_COOLDOWN,
             CRATES_IO_CONNECT_TIMEOUT,
             CRATES_IO_REQUEST_TIMEOUT,
+            max_concurrent_per_tenant,
+            max_fetches_per_min_per_tenant,
         )
     }
 
@@ -136,6 +197,29 @@ impl CratesIoFetcher {
         cooldown: Duration,
         connect_timeout: Duration,
         request_timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        Self::with_policy_and_limits(
+            base_url,
+            max_source_bytes,
+            failure_threshold,
+            cooldown,
+            connect_timeout,
+            request_timeout,
+            DEFAULT_MAX_CONCURRENT_PER_TENANT,
+            DEFAULT_MAX_FETCHES_PER_MIN_PER_TENANT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_policy_and_limits(
+        base_url: &str,
+        max_source_bytes: u64,
+        failure_threshold: u32,
+        cooldown: Duration,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+        max_concurrent_per_tenant: usize,
+        max_fetches_per_min_per_tenant: u32,
     ) -> anyhow::Result<Self> {
         let base_url_trimmed = base_url.trim_end_matches('/').to_string();
         let base_parsed = reqwest::Url::parse(&base_url_trimmed)
@@ -171,6 +255,40 @@ impl CratesIoFetcher {
                 failure_threshold: failure_threshold.max(1),
                 cooldown,
             }),
+            max_concurrent_per_tenant: max_concurrent_per_tenant.max(1),
+            max_fetches_per_min_per_tenant: max_fetches_per_min_per_tenant.max(1),
+            tenant_limits: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_acquire_tenant_slot(self: &Arc<Self>, tenant_key: &str) -> Option<TenantFetchSlotGuard> {
+        let now = Instant::now();
+        let mut limits = self
+            .tenant_limits
+            .lock()
+            .expect("crates.io tenant_limits mutex poisoned");
+
+        if limits.len() >= TENANT_LIMITS_PRUNE_THRESHOLD {
+            limits.retain(|_, state| {
+                prune_recent_fetches(&mut state.recent_fetches, now);
+                state.in_flight > 0 || !state.recent_fetches.is_empty()
+            });
+        }
+
+        let state = limits.entry(tenant_key.to_string()).or_default();
+        prune_recent_fetches(&mut state.recent_fetches, now);
+
+        if state.in_flight >= self.max_concurrent_per_tenant
+            || state.recent_fetches.len() >= self.max_fetches_per_min_per_tenant as usize
+        {
+            return None;
+        }
+
+        state.in_flight += 1;
+        state.recent_fetches.push_back(now);
+        Some(TenantFetchSlotGuard {
+            fetcher: Arc::clone(self),
+            tenant_key: tenant_key.to_string(),
         })
     }
 
@@ -273,10 +391,40 @@ impl CratesIoFetcher {
         pin_grace: Duration,
         cas_visibility: Option<&Arc<CasVisibilityStore>>,
     ) -> HashSet<String> {
+        self.fetch_missing_for_namespace(
+            cas,
+            missing_digests,
+            hints,
+            pin_grace,
+            cas_visibility,
+            None,
+        )
+        .await
+    }
+
+    /// Visibility- and tenant-rate-limit-aware variant of [`Self::fetch_missing_with_visibility`].
+    ///
+    /// When `tenant_key` is a private tenant namespace (non-empty, neither `"public"` nor
+    /// `"legacy"`), outbound fetches beyond `max_concurrent_per_tenant` or
+    /// `max_fetches_per_min_per_tenant` are skipped gracefully (omitted from the returned set so
+    /// the client uploads locally). Already-public hits and deduplicated in-flight joins never
+    /// consume a tenant fetch slot or rate-limit token.
+    pub async fn fetch_missing_for_namespace(
+        self: &Arc<Self>,
+        cas: &Arc<CasStore>,
+        missing_digests: &[String],
+        hints: &[CratesIoHint],
+        pin_grace: Duration,
+        cas_visibility: Option<&Arc<CasVisibilityStore>>,
+        tenant_key: Option<&str>,
+    ) -> HashSet<String> {
         let missing_set: HashSet<&str> = missing_digests.iter().map(String::as_str).collect();
         if missing_set.is_empty() || hints.is_empty() {
             return HashSet::new();
         }
+
+        let effective_tenant = tenant_key
+            .filter(|tk| !tk.is_empty() && *tk != PUBLIC_NAMESPACE && *tk != LEGACY_NAMESPACE);
 
         let mut seen_hints: HashSet<String> = HashSet::new();
         let mut candidates: Vec<(CratesIoHint, reqwest::Url)> = Vec::new();
@@ -349,6 +497,21 @@ impl CratesIoFetcher {
                 continue;
             }
 
+            let tenant_guard = if let Some(tk) = effective_tenant {
+                let Some(slot) = self.try_acquire_tenant_slot(tk) else {
+                    drop(in_flight);
+                    tracing::debug!(
+                        tenant = %tk,
+                        digest = %digest,
+                        "skipping crates.io fetch due to per-tenant rate/concurrency limit"
+                    );
+                    continue;
+                };
+                Some(slot)
+            } else {
+                None
+            };
+
             let (tx, rx) = watch::channel::<Option<bool>>(None);
             in_flight.insert(digest.clone(), rx.clone());
             drop(in_flight);
@@ -364,9 +527,12 @@ impl CratesIoFetcher {
                     digest,
                     tx: Some(tx),
                 };
+                // Keep `tenant_guard` declared after `guard` so cancellation drops it first.
+                let tenant_guard = tenant_guard;
                 let ok = fetcher
                     .run_single_fetch(&cas_cloned, &hint, url, pin_grace, vis_cloned)
                     .await;
+                drop(tenant_guard);
                 guard.finish(ok);
             });
         }
@@ -513,8 +679,8 @@ impl CratesIoFetcher {
                 &expected_bundle_digest,
                 max_source_bytes,
             )?;
-            cas_cloned
-                .put_bytes(Some(&expected_bundle_digest), false, &bundle_bytes, pin_grace)
+            let (_digest, _pin_guard) = cas_cloned
+                .put_bytes_and_pin(Some(&expected_bundle_digest), false, &bundle_bytes, pin_grace)
                 .context("failed to commit fetched TreeBundle to CAS")?;
             if let Some(vis) = vis_cloned {
                 vis.record_blob(
@@ -1416,5 +1582,245 @@ mod tests {
         assert_eq!(ok_hits.load(Ordering::SeqCst), 1);
 
         ok_task.abort();
+    }
+
+    #[tokio::test]
+    async fn per_tenant_fetch_concurrency_and_rate_limit_fallback() {
+        let (gz_a1, sha_a1, dig_a1, _) = build_sample_crate_tarball("tlim-a1", "0.1.0");
+        let (gz_a2, sha_a2, dig_a2, _) = build_sample_crate_tarball("tlim-a2", "0.1.0");
+        let (gz_a3, sha_a3, dig_a3, _) = build_sample_crate_tarball("tlim-a3", "0.1.0");
+        let (gz_b1, sha_b1, dig_b1, _) = build_sample_crate_tarball("tlim-b1", "0.1.0");
+
+        let payloads: Arc<HashMap<String, Vec<u8>>> = Arc::new(HashMap::from([
+            ("/tlim-a1/tlim-a1-0.1.0.crate".to_string(), gz_a1),
+            ("/tlim-a2/tlim-a2-0.1.0.crate".to_string(), gz_a2),
+            ("/tlim-a3/tlim-a3-0.1.0.crate".to_string(), gz_a3),
+            ("/tlim-b1/tlim-b1-0.1.0.crate".to_string(), gz_b1),
+        ]));
+
+        // 1. Concurrent cap = 1, generous per-minute cap = 10.
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let first_a_entered = Arc::new(tokio::sync::Notify::new());
+        let total_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payloads_srv = Arc::clone(&payloads);
+        let entered_srv = Arc::clone(&first_a_entered);
+        let hits_srv = Arc::clone(&total_hits);
+
+        let srv_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let payloads_c = Arc::clone(&payloads_srv);
+                let mut gate_rx_c = gate_rx.clone();
+                let entered_c = Arc::clone(&entered_srv);
+                let hits_c = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut filled = 0usize;
+                    loop {
+                        let Ok(Ok(n)) = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            sock.read(&mut buf[filled..]),
+                        )
+                        .await
+                        else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                        if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") || filled == buf.len() {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf[..filled]);
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if path.contains("tlim-a1") {
+                        entered_c.notify_one();
+                        let _ = gate_rx_c.wait_for(|&open| open).await;
+                    }
+                    let body = payloads_c.get(path).cloned().unwrap_or_default();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let cas_dir = TempDir::new().unwrap();
+        let cas = CasStore::open(
+            cas_dir.path().to_path_buf(),
+            CasKeyMode::DigestOnly,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let vis_dir = TempDir::new().unwrap();
+        let vis = CasVisibilityStore::open(&vis_dir.path().join("cas-visibility.db")).unwrap();
+
+        let fetcher = Arc::new(
+            CratesIoFetcher::with_tenant_limits(&format!("http://{addr}"), 1024 * 1024, 1, 10)
+                .unwrap(),
+        );
+        let grace = Duration::from_secs(60);
+
+        let hint_a1 = make_hint(dig_a1.clone(), "tlim-a1", "0.1.0", sha_a1);
+        let hint_a2 = make_hint(dig_a2.clone(), "tlim-a2", "0.1.0", sha_a2);
+        let hint_a3 = make_hint(dig_a3.clone(), "tlim-a3", "0.1.0", sha_a3);
+        let hint_b1 = make_hint(dig_b1.clone(), "tlim-b1", "0.1.0", sha_b1);
+
+        // Start slow fetch for tenant-a (a1).
+        let fetcher_a1 = Arc::clone(&fetcher);
+        let cas_a1 = Arc::clone(&cas);
+        let vis_a1 = Arc::clone(&vis);
+        let d_a1 = dig_a1.clone();
+        let h_a1 = hint_a1.clone();
+        let task_a1 = tokio::spawn(async move {
+            fetcher_a1
+                .fetch_missing_for_namespace(
+                    &cas_a1,
+                    &[d_a1],
+                    &[h_a1],
+                    grace,
+                    Some(&vis_a1),
+                    Some("tenant-a"),
+                )
+                .await
+        });
+
+        first_a_entered.notified().await;
+
+        // While a1 is in-flight for tenant-a, a2 for tenant-a hits concurrency cap=1 and falls back cleanly.
+        let res_a2_blocked = fetcher
+            .fetch_missing_for_namespace(
+                &cas,
+                std::slice::from_ref(&dig_a2),
+                std::slice::from_ref(&hint_a2),
+                grace,
+                Some(&vis),
+                Some("tenant-a"),
+            )
+            .await;
+        assert!(res_a2_blocked.is_empty());
+
+        // Meanwhile tenant-b is completely unaffected and succeeds!
+        let res_b1 = fetcher
+            .fetch_missing_for_namespace(
+                &cas,
+                std::slice::from_ref(&dig_b1),
+                std::slice::from_ref(&hint_b1),
+                grace,
+                Some(&vis),
+                Some("tenant-b"),
+            )
+            .await;
+        assert!(res_b1.contains(&dig_b1));
+
+        // Release a1; once task_a1 finishes, tenant-a slot MUST already be released.
+        let _ = gate_tx.send(true);
+        let res_a1 = task_a1.await.unwrap();
+        assert!(res_a1.contains(&dig_a1));
+        assert!(vis.is_public(&dig_a1));
+
+        // Next fetch for tenant-a succeeds immediately.
+        let res_a2_ok = fetcher
+            .fetch_missing_for_namespace(
+                &cas,
+                std::slice::from_ref(&dig_a2),
+                std::slice::from_ref(&hint_a2),
+                grace,
+                Some(&vis),
+                Some("tenant-a"),
+            )
+            .await;
+        assert!(res_a2_ok.contains(&dig_a2));
+
+        // 2. Per-minute rate limit: max_concurrent = 4, max_fetches_per_min = 2.
+        let hits_before_rpm = total_hits.load(Ordering::SeqCst);
+        let cas2_dir = TempDir::new().unwrap();
+        let cas2 = CasStore::open(
+            cas2_dir.path().to_path_buf(),
+            CasKeyMode::DigestOnly,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let vis2_dir = TempDir::new().unwrap();
+        let vis2 = CasVisibilityStore::open(&vis2_dir.path().join("cas-visibility.db")).unwrap();
+
+        let rpm_fetcher = Arc::new(
+            CratesIoFetcher::with_tenant_limits(&format!("http://{addr}"), 1024 * 1024, 4, 2)
+                .unwrap(),
+        );
+
+        // Request 3 distinct crates for tenant-a in one batch: first 2 succeed, 3rd falls back!
+        let batch = rpm_fetcher
+            .fetch_missing_for_namespace(
+                &cas2,
+                &[dig_a1.clone(), dig_a2.clone(), dig_a3.clone()],
+                &[hint_a1.clone(), hint_a2.clone(), hint_a3.clone()],
+                grace,
+                Some(&vis2),
+                Some("tenant-a"),
+            )
+            .await;
+        assert_eq!(batch.len(), 2);
+        assert!(batch.contains(&dig_a1));
+        assert!(batch.contains(&dig_a2));
+        assert!(!batch.contains(&dig_a3));
+        assert_eq!(total_hits.load(Ordering::SeqCst) - hits_before_rpm, 2);
+
+        // Requesting already-public a1 again does NOT consume a rate-limit token and still succeeds.
+        let hit_cached = rpm_fetcher
+            .fetch_missing_for_namespace(
+                &cas2,
+                std::slice::from_ref(&dig_a1),
+                std::slice::from_ref(&hint_a1),
+                grace,
+                Some(&vis2),
+                Some("tenant-a"),
+            )
+            .await;
+        assert!(hit_cached.contains(&dig_a1));
+        assert_eq!(total_hits.load(Ordering::SeqCst) - hits_before_rpm, 2);
+
+        // tenant-b is unaffected by tenant-a's per-minute cap.
+        let b_res = rpm_fetcher
+            .fetch_missing_for_namespace(
+                &cas2,
+                std::slice::from_ref(&dig_b1),
+                std::slice::from_ref(&hint_b1),
+                grace,
+                Some(&vis2),
+                Some("tenant-b"),
+            )
+            .await;
+        assert!(b_res.contains(&dig_b1));
+        assert_eq!(total_hits.load(Ordering::SeqCst) - hits_before_rpm, 3);
+
+        // "public" / "legacy" / None bypass private tenant limits even when a3 was skipped for tenant-a.
+        let leg_res = rpm_fetcher
+            .fetch_missing_for_namespace(
+                &cas2,
+                std::slice::from_ref(&dig_a3),
+                std::slice::from_ref(&hint_a3),
+                grace,
+                Some(&vis2),
+                Some(LEGACY_NAMESPACE),
+            )
+            .await;
+        assert!(leg_res.contains(&dig_a3));
+        assert_eq!(total_hits.load(Ordering::SeqCst) - hits_before_rpm, 4);
+
+        srv_task.abort();
     }
 }
