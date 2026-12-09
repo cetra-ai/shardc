@@ -24,32 +24,42 @@ use crate::cas::{
     resolve_download_zstd_level, spawn_stream_encode_file_chunks_with_level,
 };
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
+use crate::coordinator::auth::{
+    AuthPrincipal, AuthRole, CreateTokenParams, TenantQuotas, TokenRecord, TokenStore,
+    TokenStoreError,
+};
 use crate::coordinator::state::{
     AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
     CoordinatorState, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
     LiveUploadTerminal, QueueWaiterGuard, ShardedAssignment,
 };
+use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use crate::proto::identity_service_server::{IdentityService, IdentityServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
-    CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, CratesIoHint,
-    DeliverShardObjects, DirectBlobHint, DownloadBlobRequest, ExecuteEvent, ExecuteRequest,
-    ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
-    GetActionResultRequest, GetActionResultResponse, GetCObjectResultRequest,
-    GetCObjectResultResponse, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
-    LinkFallbackEvent, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
+    CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest, ExecuteEvent,
+    ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
+    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse,
+    GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
+    InputKind, InstallToolchain, LinkFallbackEvent, LinkMode, ListTokensRequest,
+    ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
     PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
-    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ShardCguArtifact, ShardObjectsEvent,
-    ShardRole, ShardSpec, ShardsAccepted, UploadBlobLiveAck, UploadBlobLiveStage,
-    UploadBlobResponse, WorkerRegistered, WorkerToCoordinator, batch_download_blob_event,
-    coordinator_to_worker, execute_event, execute_shards_event, worker_to_coordinator,
+    RenewSessionLeaseRequest, RenewSessionLeaseResponse, RevokeTokenRequest, RevokeTokenResponse,
+    RotateTokenRequest, RotateTokenResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole,
+    ShardSpec, ShardsAccepted, TokenRole, UploadBlobLiveAck, UploadBlobLiveStage,
+    UploadBlobResponse, WhoAmIRequest, WhoAmIResponse, WorkerRegistered, WorkerToCoordinator,
+    batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
+    worker_to_coordinator,
 };
+use crate::transport::extract_principal;
 use crate::worker::codegen_plugin::is_safe_filename;
 
 const BITCODE_CGU_TASK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -75,6 +85,51 @@ struct ExecutionServiceImpl {
 #[derive(Clone)]
 struct WorkerServiceImpl {
     state: Arc<CoordinatorState>,
+}
+
+#[derive(Clone)]
+struct IdentityServiceImpl {
+    state: Arc<CoordinatorState>,
+}
+
+#[derive(Clone)]
+struct AdminServiceImpl {
+    state: Arc<CoordinatorState>,
+}
+
+fn require_roles(principal: &AuthPrincipal, allowed: &[AuthRole], rpc: &str) -> Result<(), Status> {
+    if allowed.contains(&principal.role()) {
+        Ok(())
+    } else {
+        Err(Status::permission_denied(format!(
+            "role '{}' is not permitted to call {rpc}",
+            principal.role().as_str()
+        )))
+    }
+}
+
+fn require_admin_store(
+    state: &CoordinatorState,
+    principal: &AuthPrincipal,
+    rpc: &str,
+) -> Result<Arc<TokenStore>, Status> {
+    if principal.role() == AuthRole::Legacy {
+        return Err(Status::failed_precondition(
+            "AdminService requires coordinator.multi_tenant = true",
+        ));
+    }
+    require_roles(principal, &[AuthRole::Admin], rpc)?;
+    state
+        .auth_store
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| Status::failed_precondition("token store not initialized"))
+}
+
+fn parse_proto_token_role(raw: i32) -> Result<AuthRole, Status> {
+    let proto_role = TokenRole::try_from(raw)
+        .map_err(|_| Status::invalid_argument(format!("unknown token role {raw}")))?;
+    AuthRole::from_proto(proto_role).map_err(|e| Status::invalid_argument(e.to_string()))
 }
 
 fn cas_err_to_status(err: CasError) -> Status {
@@ -531,6 +586,12 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<FindMissingBlobsRequest>,
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "CasService/FindMissingBlobs",
+        )?;
         let req = request.into_inner();
         let missing_digests = find_missing_and_pin_blobs(
             &self.state,
@@ -546,6 +607,17 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<Streaming<BlobChunk>>,
     ) -> Result<Response<UploadBlobResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[
+                AuthRole::Legacy,
+                AuthRole::Tenant,
+                AuthRole::Prewarmer,
+                AuthRole::Worker,
+            ],
+            "CasService/UploadBlob",
+        )?;
         let mut stream = request.into_inner();
         let first = stream
             .message()
@@ -603,6 +675,12 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<Streaming<BlobChunk>>,
     ) -> Result<Response<Self::UploadBlobLiveStream>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "CasService/UploadBlobLive",
+        )?;
         let mut stream = request.into_inner();
         let (out_tx, out_rx) = mpsc::channel::<Result<UploadBlobLiveAck, Status>>(4);
         let state = Arc::clone(&self.state);
@@ -806,6 +884,17 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<DownloadBlobRequest>,
     ) -> Result<Response<Self::DownloadBlobStream>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[
+                AuthRole::Legacy,
+                AuthRole::Tenant,
+                AuthRole::Prewarmer,
+                AuthRole::Worker,
+            ],
+            "CasService/DownloadBlob",
+        )?;
         let req = request.into_inner();
         let digest = req.digest;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -831,6 +920,12 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<Streaming<BlobChunk>>,
     ) -> Result<Response<BatchUploadBlobsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "CasService/BatchUploadBlobs",
+        )?;
         let mut stream = request.into_inner();
         let (chunk_tx, mut chunk_rx) = mpsc::channel::<Option<BlobChunk>>(8);
         let cas = Arc::clone(&self.state.cas);
@@ -881,6 +976,17 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<BatchDownloadBlobsRequest>,
     ) -> Result<Response<Self::BatchDownloadBlobsStream>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[
+                AuthRole::Legacy,
+                AuthRole::Tenant,
+                AuthRole::Prewarmer,
+                AuthRole::Worker,
+            ],
+            "CasService/BatchDownloadBlobs",
+        )?;
         let req = request.into_inner();
         let digests = req.digests;
         let preferred_zstd_level = req.preferred_zstd_level;
@@ -933,6 +1039,12 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<RenewSessionLeaseRequest>,
     ) -> Result<Response<RenewSessionLeaseResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "CasService/RenewSessionLease",
+        )?;
         let req = request.into_inner();
         let ttl_secs = self
             .state
@@ -945,6 +1057,12 @@ impl CasService for CasServiceImpl {
         &self,
         request: Request<ReleaseSessionLeaseRequest>,
     ) -> Result<Response<ReleaseSessionLeaseResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "CasService/ReleaseSessionLease",
+        )?;
         let req = request.into_inner();
         if !req.session_id.is_empty() {
             self.state.release_session_lease(&req.session_id);
@@ -1770,10 +1888,21 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<GetClusterStatusRequest>,
     ) -> Result<Response<ClusterStatus>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[
+                AuthRole::Legacy,
+                AuthRole::Tenant,
+                AuthRole::Prewarmer,
+                AuthRole::Admin,
+            ],
+            "ExecutionService/GetClusterStatus",
+        )?;
         let req = request.into_inner();
         let status = self
             .state
-            .cluster_status(req.host_triple.as_deref())
+            .cluster_status_for_principal(&principal, req.host_triple.as_deref())
             .map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(status))
     }
@@ -1782,6 +1911,12 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<GetActionResultRequest>,
     ) -> Result<Response<GetActionResultResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "ExecutionService/GetActionResult",
+        )?;
         let req = request.into_inner();
         let hit = lookup_action_cache_entry(
             &self.state,
@@ -1819,6 +1954,12 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<PrepareActionRequest>,
     ) -> Result<Response<PrepareActionResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "ExecutionService/PrepareAction",
+        )?;
         let req = request.into_inner();
         let mut ac_lookup_ms: u64 = 0;
 
@@ -1891,6 +2032,12 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<GetCObjectResultRequest>,
     ) -> Result<Response<GetCObjectResultResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant],
+            "ExecutionService/GetCObjectResult",
+        )?;
         let req = request.into_inner();
         CasStore::validate_digest(&req.cache_key).map_err(cas_err_to_status)?;
 
@@ -1987,6 +2134,12 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<PutCObjectResultRequest>,
     ) -> Result<Response<PutCObjectResultResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant],
+            "ExecutionService/PutCObjectResult",
+        )?;
         let req = request.into_inner();
         CasStore::validate_digest(&req.cache_key).map_err(cas_err_to_status)?;
 
@@ -2127,6 +2280,12 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<ExecuteRequest>,
     ) -> Result<Response<Self::ExecuteStream>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
+            "ExecutionService/Execute",
+        )?;
         let req = request.into_inner();
         if req.protocol_version != PROTOCOL_VERSION {
             return Err(Status::invalid_argument(format!(
@@ -2153,6 +2312,12 @@ impl ExecutionService for ExecutionServiceImpl {
         &self,
         request: Request<ExecuteShardsRequest>,
     ) -> Result<Response<Self::ExecuteShardsStream>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant],
+            "ExecutionService/ExecuteShards",
+        )?;
         let req = request.into_inner();
         let Some(base_req) = req.base_request.clone() else {
             return Err(Status::invalid_argument("missing base_request"));
@@ -4440,6 +4605,12 @@ impl WorkerService for WorkerServiceImpl {
         &self,
         request: Request<Streaming<WorkerToCoordinator>>,
     ) -> Result<Response<Self::WorkerSessionStream>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "WorkerService/WorkerSession",
+        )?;
         let mut in_stream = request.into_inner();
         let session_id = self.state.alloc_session_id();
 
@@ -4462,9 +4633,13 @@ impl WorkerService for WorkerServiceImpl {
         let worker_id = reg.worker_id.clone();
         let (tx, rx) = mpsc::channel(256);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-        let direct_fetch_secret =
-            self.state
-                .register_worker(session_id, reg, tx.clone(), shutdown_tx);
+        let direct_fetch_secret = self.state.register_worker_for_principal(
+            &principal,
+            session_id,
+            reg,
+            tx.clone(),
+            shutdown_tx,
+        )?;
 
         let heartbeat_interval_ms = self.state.config.heartbeat_interval_secs.saturating_mul(1000);
         let registered = CoordinatorToWorker {
@@ -4596,6 +4771,129 @@ impl WorkerService for WorkerServiceImpl {
     }
 }
 
+#[tonic::async_trait]
+impl IdentityService for IdentityServiceImpl {
+    async fn who_am_i(
+        &self,
+        request: Request<WhoAmIRequest>,
+    ) -> Result<Response<WhoAmIResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[
+                AuthRole::Legacy,
+                AuthRole::Tenant,
+                AuthRole::Prewarmer,
+                AuthRole::Worker,
+                AuthRole::Admin,
+            ],
+            "IdentityService/WhoAmI",
+        )?;
+        Ok(Response::new(WhoAmIResponse {
+            role: principal.role().to_proto() as i32,
+            token_id: principal.token_id().unwrap_or_default().to_string(),
+            tenant_id: principal.tenant_id().unwrap_or_default().to_string(),
+            allowed_pools: principal.allowed_pools().to_vec(),
+            quotas: principal.quotas().as_ref().map(TenantQuotas::to_proto),
+            multi_tenant: self.state.is_multi_tenant(),
+            action_key_version: 2,
+            supports_crates_io_fetch: self.state.crates_io_fetcher.is_some(),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl AdminService for AdminServiceImpl {
+    async fn create_token(
+        &self,
+        request: Request<CreateTokenRequest>,
+    ) -> Result<Response<CreateTokenResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        let store = require_admin_store(&self.state, &principal, "AdminService/CreateToken")?;
+        let req = request.into_inner();
+        let role = parse_proto_token_role(req.role)?;
+        let tenant_id = (!req.tenant_id.is_empty()).then_some(req.tenant_id);
+        let quotas = req
+            .quotas
+            .as_ref()
+            .map(TenantQuotas::from_proto)
+            .transpose()
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let params = CreateTokenParams {
+            role,
+            tenant_id,
+            allowed_pools: req.allowed_pools,
+            worker_id_prefix: req.worker_id_prefix,
+            quotas,
+            expires_at_unix_secs: req.expires_at_unix_secs,
+            label: req.label,
+        };
+        let created = tokio::task::spawn_blocking(move || store.create_token(params))
+            .await
+            .map_err(|e| Status::internal(format!("create_token task failed: {e}")))?
+            .map_err(TokenStoreError::into_status)?;
+        Ok(Response::new(CreateTokenResponse {
+            record: Some(created.record.to_proto()),
+            plaintext_token: created.plaintext_token.as_str().to_string(),
+        }))
+    }
+
+    async fn list_tokens(
+        &self,
+        request: Request<ListTokensRequest>,
+    ) -> Result<Response<ListTokensResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        let store = require_admin_store(&self.state, &principal, "AdminService/ListTokens")?;
+        let req = request.into_inner();
+        let role = req.role.map(parse_proto_token_role).transpose()?;
+        let include_revoked = req.include_revoked;
+        let tenant_id = req.tenant_id;
+        let tokens = tokio::task::spawn_blocking(move || {
+            store.list_tokens(include_revoked, tenant_id.as_deref(), role)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("list_tokens task failed: {e}")))?
+        .map_err(TokenStoreError::into_status)?;
+        Ok(Response::new(ListTokensResponse {
+            tokens: tokens.iter().map(TokenRecord::to_proto).collect(),
+        }))
+    }
+
+    async fn revoke_token(
+        &self,
+        request: Request<RevokeTokenRequest>,
+    ) -> Result<Response<RevokeTokenResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        let store = require_admin_store(&self.state, &principal, "AdminService/RevokeToken")?;
+        let token_id = request.into_inner().token_id;
+        let revoked = tokio::task::spawn_blocking(move || store.revoke_token(&token_id))
+            .await
+            .map_err(|e| Status::internal(format!("revoke_token task failed: {e}")))?
+            .map_err(TokenStoreError::into_status)?;
+        Ok(Response::new(RevokeTokenResponse { revoked }))
+    }
+
+    async fn rotate_token(
+        &self,
+        request: Request<RotateTokenRequest>,
+    ) -> Result<Response<RotateTokenResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        let store = require_admin_store(&self.state, &principal, "AdminService/RotateToken")?;
+        let req = request.into_inner();
+        let token_id = req.token_id;
+        let expires_at = req.expires_at_unix_secs;
+        let created =
+            tokio::task::spawn_blocking(move || store.rotate_token(&token_id, expires_at))
+                .await
+                .map_err(|e| Status::internal(format!("rotate_token task failed: {e}")))?
+                .map_err(TokenStoreError::into_status)?;
+        Ok(Response::new(RotateTokenResponse {
+            record: Some(created.record.to_proto()),
+            plaintext_token: created.plaintext_token.as_str().to_string(),
+        }))
+    }
+}
+
 pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
     let state = CoordinatorState::open(config)?;
     let listener = TcpListener::bind(&config.coordinator.listen_addr)
@@ -4610,6 +4908,7 @@ pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
         addr = %listener.local_addr()?,
         tls = config.coordinator.tls_cert.is_some(),
         bearer_auth = config.coordinator.auth_token_file.is_some(),
+        multi_tenant = config.coordinator.multi_tenant,
         "coordinator listening"
     );
     serve_coordinator_on_listener(listener, state).await
@@ -4620,7 +4919,10 @@ pub async fn serve_coordinator_on_listener(
     state: Arc<CoordinatorState>,
 ) -> anyhow::Result<()> {
     let transport =
-        crate::transport::CoordinatorServerTransport::from_coordinator_config(&state.config)?;
+        crate::transport::CoordinatorServerTransport::from_coordinator_config_with_auth_store(
+            &state.config,
+            state.auth_store.clone(),
+        )?;
 
     let reaper_state = Arc::clone(&state);
     let reaper_interval = (Duration::from_secs(state.config.lease_ttl_secs.max(1)) / 3)
@@ -4662,7 +4964,25 @@ pub async fn serve_coordinator_on_listener(
     );
 
     let worker_svc = tonic::service::interceptor::InterceptedService::new(
-        WorkerServiceServer::new(WorkerServiceImpl { state })
+        WorkerServiceServer::new(WorkerServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let identity_svc = tonic::service::interceptor::InterceptedService::new(
+        IdentityServiceServer::new(IdentityServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let admin_svc = tonic::service::interceptor::InterceptedService::new(
+        AdminServiceServer::new(AdminServiceImpl { state })
             .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
@@ -4681,6 +5001,8 @@ pub async fn serve_coordinator_on_listener(
         .add_service(cas_svc)
         .add_service(exec_svc)
         .add_service(worker_svc)
+        .add_service(identity_svc)
+        .add_service(admin_svc)
         .serve_with_incoming(incoming)
         .await?;
 
@@ -13776,5 +14098,549 @@ mod tests {
             Some(coordinator_to_worker::Msg::Registered(_))
         ));
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn multitenant_role_matrix_and_admin_token_lifecycle() {
+        use crate::proto::admin_service_client::AdminServiceClient;
+        use crate::proto::identity_service_client::IdentityServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        // 0. Legacy coordinator: WhoAmI reports Legacy/multi_tenant=false, AdminService returns FailedPrecondition.
+        let legacy_coord = spawn_test_coordinator().await;
+        let mut legacy_id = IdentityServiceClient::new(legacy_coord.channel.clone());
+        let legacy_whoami = legacy_id.who_am_i(WhoAmIRequest {}).await.unwrap().into_inner();
+        assert_eq!(legacy_whoami.role, TokenRole::Legacy as i32);
+        assert!(!legacy_whoami.multi_tenant);
+        assert_eq!(legacy_whoami.action_key_version, 2);
+        let mut legacy_admin = AdminServiceClient::new(legacy_coord.channel.clone());
+        let legacy_admin_err = legacy_admin
+            .list_tokens(ListTokensRequest {
+                include_revoked: false,
+                tenant_id: None,
+                role: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(legacy_admin_err.code(), Code::FailedPrecondition);
+
+        // 1. Multi-tenant coordinator with bootstrapped Admin token.
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let admin_created = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "bootstrap-admin".to_string(),
+            })
+            .unwrap();
+
+        let interceptor_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+        let admin_ic = interceptor_for(&admin_created.plaintext_token);
+
+        // Live create Tenant, Prewarmer, Worker tokens via AdminService without restart.
+        let mut admin_client =
+            AdminServiceClient::new(InterceptedService::new(coord.channel.clone(), admin_ic.clone()));
+        let tenant_resp = admin_client
+            .create_token(CreateTokenRequest {
+                role: TokenRole::Tenant as i32,
+                tenant_id: "acme".to_string(),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro().to_proto()),
+                expires_at_unix_secs: None,
+                label: "acme-ci".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let tenant_record = tenant_resp.record.unwrap();
+        let tenant_secret =
+            crate::transport::AuthTokenSecret::new(tenant_resp.plaintext_token).unwrap();
+
+        let prewarmer_resp = admin_client
+            .create_token(CreateTokenRequest {
+                role: TokenRole::Prewarmer as i32,
+                tenant_id: String::new(),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let prewarmer_secret =
+            crate::transport::AuthTokenSecret::new(prewarmer_resp.plaintext_token).unwrap();
+
+        let worker_resp = admin_client
+            .create_token(CreateTokenRequest {
+                role: TokenRole::Worker as i32,
+                tenant_id: String::new(),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: Some("w-mt-".to_string()),
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wrk-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let worker_secret =
+            crate::transport::AuthTokenSecret::new(worker_resp.plaintext_token).unwrap();
+
+        let list_all = admin_client
+            .list_tokens(ListTokensRequest {
+                include_revoked: false,
+                tenant_id: None,
+                role: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list_all.tokens.len(), 4);
+        let list_acme = admin_client
+            .list_tokens(ListTokensRequest {
+                include_revoked: false,
+                tenant_id: Some("acme".to_string()),
+                role: Some(TokenRole::Tenant as i32),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list_acme.tokens.len(), 1);
+        assert_eq!(list_acme.tokens[0].token_id, tenant_record.token_id);
+
+        // Register a live worker with the Worker token so GetClusterStatus returns real vs anonymized views.
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&worker_secret),
+        ));
+        let (w_tx, w_rx) = mpsc::channel::<WorkerToCoordinator>(4);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-mt-1".to_string(),
+                cpu_cores: 16,
+                max_concurrent_jobs: 16,
+                toolchains: vec![sample_toolchain()],
+                glibc_version: None,
+                auto_install_toolchains: true,
+                speed_score: 4.0,
+                rtt_ms: 5.0,
+                supports_tree_bundles: true,
+                supports_native_linking: true,
+                cas_advertise_url: "http://192.168.1.99:9900".to_string(),
+                supports_conditional_overlapped_upload: false,
+                tenant_pool: "default".to_string(),
+            })),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = worker_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        match w_stream.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::Registered(reg_ack)) => {
+                assert_eq!(reg_ack.worker_id, "w-mt-1");
+                assert!(
+                    reg_ack.direct_fetch_hmac_secret.is_empty(),
+                    "direct_fetch_hmac_secret must be suppressed in multi-tenant mode"
+                );
+            }
+            other => panic!("expected WorkerRegistered, got {other:?}"),
+        }
+
+        // WhoAmI across all 4 roles.
+        for (expected_role, expected_tenant, secret) in [
+            (TokenRole::Admin, "", &admin_created.plaintext_token),
+            (TokenRole::Tenant, "acme", &tenant_secret),
+            (TokenRole::Prewarmer, "", &prewarmer_secret),
+            (TokenRole::Worker, "", &worker_secret),
+        ] {
+            let mut id_cli = IdentityServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                interceptor_for(secret),
+            ));
+            let who = id_cli.who_am_i(WhoAmIRequest {}).await.unwrap().into_inner();
+            assert_eq!(who.role, expected_role as i32);
+            assert_eq!(who.tenant_id, expected_tenant);
+            assert!(who.multi_tenant);
+            assert_eq!(who.action_key_version, 2);
+            if expected_role == TokenRole::Tenant {
+                assert_eq!(who.quotas.unwrap().max_concurrent_jobs, 128);
+            }
+        }
+
+        // Role matrix verification across all RPCs for Tenant, Prewarmer, Worker, Admin.
+        let role_secrets = [
+            (AuthRole::Tenant, &tenant_secret),
+            (AuthRole::Prewarmer, &prewarmer_secret),
+            (AuthRole::Worker, &worker_secret),
+            (AuthRole::Admin, &admin_created.plaintext_token),
+        ];
+
+        for (role, secret) in role_secrets {
+            let ic = interceptor_for(secret);
+            let mut cas = CasServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic.clone(),
+            ));
+            let mut exec = ExecutionServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic.clone(),
+            ));
+            let mut wrk = WorkerServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic.clone(),
+            ));
+            let mut adm = AdminServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic,
+            ));
+
+            let assert_allowed = |res: Result<(), Status>, rpc: &str| {
+                if let Err(status) = res {
+                    assert_ne!(
+                        status.code(),
+                        Code::PermissionDenied,
+                        "{role:?} must be allowed on {rpc}, got PermissionDenied: {status}"
+                    );
+                    assert_ne!(
+                        status.code(),
+                        Code::Unauthenticated,
+                        "{role:?} must be authenticated on {rpc}, got Unauthenticated: {status}"
+                    );
+                }
+            };
+            let assert_denied = |res: Result<(), Status>, rpc: &str| {
+                let err = res.expect_err(&format!("{role:?} should be denied on {rpc}"));
+                assert_eq!(
+                    err.code(),
+                    Code::PermissionDenied,
+                    "{role:?} on {rpc} expected PermissionDenied, got {err:?}"
+                );
+            };
+
+            // CasService
+            let fmb = cas
+                .find_missing_blobs(FindMissingBlobsRequest {
+                    digests: vec![EMPTY_BLAKE3_HEX.to_string()],
+                    crates_io_hints: Vec::new(),
+                    session_id: String::new(),
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
+                assert_allowed(fmb, "FindMissingBlobs");
+            } else {
+                assert_denied(fmb, "FindMissingBlobs");
+            }
+
+            let (ub_tx, ub_rx) = mpsc::channel::<BlobChunk>(1);
+            drop(ub_tx);
+            let ub = cas.upload_blob(ReceiverStream::new(ub_rx)).await.map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer | AuthRole::Worker) {
+                assert_allowed(ub, "UploadBlob");
+            } else {
+                assert_denied(ub, "UploadBlob");
+            }
+
+            let (ubl_tx, ubl_rx) = mpsc::channel::<BlobChunk>(1);
+            drop(ubl_tx);
+            let ubl = cas
+                .upload_blob_live(ReceiverStream::new(ubl_rx))
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Worker) {
+                assert_allowed(ubl, "UploadBlobLive");
+            } else {
+                assert_denied(ubl, "UploadBlobLive");
+            }
+
+            let db = cas
+                .download_blob(DownloadBlobRequest {
+                    digest: EMPTY_BLAKE3_HEX.to_string(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer | AuthRole::Worker) {
+                assert_allowed(db, "DownloadBlob");
+            } else {
+                assert_denied(db, "DownloadBlob");
+            }
+
+            let (bub_tx, bub_rx) = mpsc::channel::<BlobChunk>(1);
+            drop(bub_tx);
+            let bub = cas
+                .batch_upload_blobs(ReceiverStream::new(bub_rx))
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
+                assert_allowed(bub, "BatchUploadBlobs");
+            } else {
+                assert_denied(bub, "BatchUploadBlobs");
+            }
+
+            let bdb = cas
+                .batch_download_blobs(BatchDownloadBlobsRequest {
+                    digests: Vec::new(),
+                    preferred_zstd_level: 0,
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer | AuthRole::Worker) {
+                assert_allowed(bdb, "BatchDownloadBlobs");
+            } else {
+                assert_denied(bdb, "BatchDownloadBlobs");
+            }
+
+            let rsl = cas
+                .renew_session_lease(RenewSessionLeaseRequest {
+                    session_id: "sess-1".to_string(),
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
+                assert_allowed(rsl, "RenewSessionLease");
+            } else {
+                assert_denied(rsl, "RenewSessionLease");
+            }
+
+            let rel = cas
+                .release_session_lease(ReleaseSessionLeaseRequest {
+                    session_id: "sess-1".to_string(),
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
+                assert_allowed(rel, "ReleaseSessionLease");
+            } else {
+                assert_denied(rel, "ReleaseSessionLease");
+            }
+
+            // ExecutionService
+            let gcs = exec
+                .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+                .await;
+            match role {
+                AuthRole::Tenant | AuthRole::Prewarmer => {
+                    let st = gcs.unwrap().into_inner();
+                    assert_eq!(st.workers.len(), 1);
+                    assert_eq!(st.workers[0].worker_id, "pool-0");
+                    assert!(!st.workers[0].auto_install_toolchains);
+                }
+                AuthRole::Admin => {
+                    let st = gcs.unwrap().into_inner();
+                    assert_eq!(st.workers.len(), 1);
+                    assert_eq!(st.workers[0].worker_id, "w-mt-1");
+                }
+                AuthRole::Worker => assert_denied(gcs.map(|_| ()), "GetClusterStatus"),
+                AuthRole::Legacy => unreachable!(),
+            }
+
+            let gar = exec
+                .get_action_result(GetActionResultRequest {
+                    action_key: "k".to_string(),
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
+                assert_allowed(gar, "GetActionResult");
+            } else {
+                assert_denied(gar, "GetActionResult");
+            }
+
+            let pa = exec
+                .prepare_action(PrepareActionRequest {
+                    action_key: String::new(),
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
+                assert_allowed(pa, "PrepareAction");
+            } else {
+                assert_denied(pa, "PrepareAction");
+            }
+
+            let gco = exec
+                .get_c_object_result(GetCObjectResultRequest {
+                    cache_key: EMPTY_BLAKE3_HEX.to_string(),
+                    session_id: String::new(),
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant) {
+                assert_allowed(gco, "GetCObjectResult");
+            } else {
+                assert_denied(gco, "GetCObjectResult");
+            }
+
+            let pco = exec
+                .put_c_object_result(PutCObjectResultRequest {
+                    cache_key: EMPTY_BLAKE3_HEX.to_string(),
+                    result: None,
+                    inline_object: None,
+                    session_id: String::new(),
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant) {
+                assert_allowed(pco, "PutCObjectResult");
+            } else {
+                assert_denied(pco, "PutCObjectResult");
+            }
+
+            let ex = exec
+                .execute(ExecuteRequest {
+                    protocol_version: PROTOCOL_VERSION + 99,
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
+                assert_allowed(ex, "Execute");
+            } else {
+                assert_denied(ex, "Execute");
+            }
+
+            let exs = exec
+                .execute_shards(ExecuteShardsRequest {
+                    base_request: None,
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Tenant) {
+                assert_allowed(exs, "ExecuteShards");
+            } else {
+                assert_denied(exs, "ExecuteShards");
+            }
+
+            // WorkerService
+            let (ws_tx, ws_rx) = mpsc::channel::<WorkerToCoordinator>(1);
+            drop(ws_tx);
+            let ws = wrk.worker_session(ReceiverStream::new(ws_rx)).await.map(|_| ());
+            if matches!(role, AuthRole::Worker) {
+                assert_allowed(ws, "WorkerSession");
+            } else {
+                assert_denied(ws, "WorkerSession");
+            }
+
+            // AdminService (non-Admin denied; Admin checked below for rotate/revoke too)
+            let lt = adm
+                .list_tokens(ListTokensRequest {
+                    include_revoked: false,
+                    tenant_id: None,
+                    role: None,
+                })
+                .await
+                .map(|_| ());
+            let ct = adm
+                .create_token(CreateTokenRequest {
+                    role: TokenRole::Unspecified as i32,
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ());
+            let rvt = adm
+                .revoke_token(RevokeTokenRequest {
+                    token_id: String::new(),
+                })
+                .await
+                .map(|_| ());
+            let rtt = adm
+                .rotate_token(RotateTokenRequest {
+                    token_id: String::new(),
+                    expires_at_unix_secs: None,
+                })
+                .await
+                .map(|_| ());
+            if matches!(role, AuthRole::Admin) {
+                assert_allowed(lt, "ListTokens");
+                assert_allowed(ct, "CreateToken");
+                assert_allowed(rvt, "RevokeToken");
+                assert_allowed(rtt, "RotateToken");
+            } else {
+                assert_denied(lt, "ListTokens");
+                assert_denied(ct, "CreateToken");
+                assert_denied(rvt, "RevokeToken");
+                assert_denied(rtt, "RotateToken");
+            }
+        }
+
+        // Live rotation of Tenant token: old immediately fails, new immediately succeeds.
+        let rotated = admin_client
+            .rotate_token(RotateTokenRequest {
+                token_id: tenant_record.token_id.clone(),
+                expires_at_unix_secs: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let rotated_record = rotated.record.unwrap();
+        let rotated_secret =
+            crate::transport::AuthTokenSecret::new(rotated.plaintext_token).unwrap();
+
+        let mut old_tenant_id = IdentityServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&tenant_secret),
+        ));
+        assert_eq!(
+            old_tenant_id
+                .who_am_i(WhoAmIRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+
+        let mut new_tenant_id = IdentityServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            interceptor_for(&rotated_secret),
+        ));
+        let new_who = new_tenant_id
+            .who_am_i(WhoAmIRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(new_who.token_id, rotated_record.token_id);
+        assert_eq!(new_who.tenant_id, "acme");
+        assert_eq!(new_who.quotas.unwrap().max_concurrent_jobs, 128);
+
+        // Live revocation of rotated token: immediately returns Unauthenticated without restart.
+        let rev = admin_client
+            .revoke_token(RevokeTokenRequest {
+                token_id: rotated_record.token_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(rev.revoked);
+        assert_eq!(
+            new_tenant_id
+                .who_am_i(WhoAmIRequest {})
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+
+        drop(w_tx);
     }
 }
