@@ -3,6 +3,7 @@ pub mod auth;
 pub mod crates_io;
 pub mod service;
 pub mod state;
+pub mod validate;
 
 pub use service::{run_coordinator, serve_coordinator_on_listener};
 pub use state::CoordinatorState;
