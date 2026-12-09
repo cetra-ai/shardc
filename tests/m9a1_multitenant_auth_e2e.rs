@@ -291,6 +291,7 @@ impl TestCoordinator {
         coord_cfg.coordinator.tls_cert = Some(server_pem);
         coord_cfg.coordinator.tls_key = Some(server_key);
         coord_cfg.coordinator.multi_tenant = true;
+        coord_cfg.coordinator.require_sandboxed_workers = Some(false);
         coord_cfg.coordinator.auth_db_path = auth_db_path;
         coord_cfg.coordinator.enable_bitcode_sharding = false;
 

@@ -31,7 +31,7 @@ use crate::coordinator::auth::{
 };
 use crate::coordinator::state::{
     AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
-    CoordinatorState, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
+    CoordinatorState, DispatchAccess, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
     LiveUploadTerminal, QueueWaiterGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
 };
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
@@ -2648,15 +2648,27 @@ impl ExecutionService for ExecutionServiceImpl {
             )));
         }
         validate_input_manifest(&req.input_manifest, req.link_mode)?;
+        crate::coordinator::validate::validate_execute_request_args_and_env(&req)
+            .map_err(Status::invalid_argument)?;
 
         let action_key = crate::action_key::compute_action_key(&req);
         let (tx, rx) = mpsc::channel(16);
         let state = Arc::clone(&self.state);
         let caller_namespace = principal_namespace(&principal).to_string();
         let max_pin_bytes = principal_max_pin_bytes(&principal);
+        let access = state.dispatch_access_for_principal(&principal);
 
         tokio::spawn(async move {
-            run_execute_task(state, caller_namespace, max_pin_bytes, req, action_key, tx).await;
+            run_execute_task(
+                state,
+                caller_namespace,
+                max_pin_bytes,
+                access,
+                req,
+                action_key,
+                tx,
+            )
+            .await;
         });
 
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -2685,16 +2697,20 @@ impl ExecutionService for ExecutionServiceImpl {
             )));
         }
         validate_input_manifest(&base_req.input_manifest, base_req.link_mode)?;
+        crate::coordinator::validate::validate_execute_shards_request(&req)
+            .map_err(Status::invalid_argument)?;
 
         let (tx, rx) = mpsc::channel(16);
         let state = Arc::clone(&self.state);
         let caller_namespace = principal_namespace(&principal).to_string();
         let max_pin_bytes = principal_max_pin_bytes(&principal);
+        let access = state.dispatch_access_for_principal(&principal);
         tokio::spawn(async move {
             run_execute_shards_task(
                 state,
                 caller_namespace,
                 max_pin_bytes,
+                access,
                 req,
                 base_req,
                 tx,
@@ -2710,6 +2726,7 @@ async fn run_execute_shards_task(
     state: Arc<CoordinatorState>,
     caller_namespace: String,
     max_pin_bytes: Option<u64>,
+    access: DispatchAccess,
     req: ExecuteShardsRequest,
     base_req: ExecuteRequest,
     tx: mpsc::Sender<Result<ExecuteShardsEvent, Status>>,
@@ -2829,11 +2846,12 @@ async fn run_execute_shards_task(
         parent_job_id,
         shard_total,
         shards,
-    }) = state.try_assign_client_shards(
+    }) = state.try_assign_client_shards_with_access(
         &base_req,
         req.exclude_worker_id.as_deref(),
         req.max_remote_shards,
         req.explicit_codegen_units,
+        &access,
     )
     else {
         let _ = send_execute_shards_event(
@@ -3500,6 +3518,7 @@ async fn run_bitcode_sharded_attempt(
     state: &Arc<CoordinatorState>,
     caller_namespace: &str,
     max_pin_bytes: Option<u64>,
+    access: &DispatchAccess,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     req: &ExecuteRequest,
     bitcode_key: Option<&str>,
@@ -3626,6 +3645,7 @@ async fn run_bitcode_sharded_attempt(
                     continue;
                 };
                 let task_state = Arc::clone(state);
+                let task_access = access.clone();
                 let task_caller_namespace = caller_namespace.to_string();
                 let task_shard0_owner_token = shard0_owner_token.clone();
                 let task_participating_peers = Arc::clone(&participating_peer_token_ids);
@@ -3691,7 +3711,7 @@ async fn run_bitcode_sharded_attempt(
 
                     let mut exclude: Option<String> = None;
                     for _attempt in 0..2 {
-                        let Some(assigned) = task_state.try_assign_bitcode_cgu_task(
+                        let Some(assigned) = task_state.try_assign_bitcode_cgu_task_with_access(
                             &task_parent_job_id,
                             &emit.cgu_id,
                             &task_shard0_worker_id,
@@ -3699,6 +3719,7 @@ async fn run_bitcode_sharded_attempt(
                             &commit_hash,
                             &llvm_version,
                             &task_target_arch,
+                            &task_access,
                         ) else {
                             break;
                         };
@@ -4576,6 +4597,7 @@ async fn run_execute_task(
     state: Arc<CoordinatorState>,
     caller_namespace: String,
     max_pin_bytes: Option<u64>,
+    access: DispatchAccess,
     req: ExecuteRequest,
     action_key: String,
     tx: mpsc::Sender<Result<ExecuteEvent, Status>>,
@@ -4711,12 +4733,13 @@ async fn run_execute_task(
     if state.config.enable_bitcode_sharding
         && bitcode_sharding.eligible
         && crate::coordinator::state::should_try_bitcode_sharding(&state.config, &req)
-        && let Some(shard0) = state.try_assign_bitcode_shard0(&req)
+        && let Some(shard0) = state.try_assign_bitcode_shard0_with_access(&req, &access)
     {
         match run_bitcode_sharded_attempt(
             &state,
             &caller_namespace,
             max_pin_bytes,
+            &access,
             &tx,
             &req,
             bitcode_key.as_deref(),
@@ -4745,7 +4768,7 @@ async fn run_execute_task(
         && (state.config.cgu_shard_min_duration_ms == 0
             || req.estimated_duration_ms >= state.config.cgu_shard_min_duration_ms)
         && let Some(assignment) =
-            state.try_assign_sharded_job(&req, sharding.explicit_codegen_units)
+            state.try_assign_sharded_job_with_access(&req, sharding.explicit_codegen_units, &access)
     {
         match run_sharded_attempt(
             &state,
@@ -4805,11 +4828,12 @@ async fn run_execute_task(
                 n.as_mut().enable();
             }
 
-            match state.try_assign_job_for_waiter(
+            match state.try_assign_job_for_waiter_with_access(
                 &req,
                 exclude_worker_id.as_deref(),
                 waiter.as_ref(),
                 allow_parallel_frontend,
+                &access,
             ) {
                 AssignDecision::Assigned(job) => {
                     drop(waiter);
@@ -4841,9 +4865,11 @@ async fn run_execute_task(
                         return;
                     }
                     if waiter.is_none() {
-                        waiter = Some(
-                            state.register_queue_waiter(&req, exclude_worker_id.as_deref()),
-                        );
+                        waiter = Some(state.register_queue_waiter_with_access(
+                            &req,
+                            exclude_worker_id.as_deref(),
+                            access.clone(),
+                        ));
                         continue;
                     }
                     let notified_fut = notified.expect("waiter is Some");
@@ -15136,7 +15162,7 @@ mod tests {
                 cas_advertise_url: "http://192.168.1.99:9900".to_string(),
                 supports_conditional_overlapped_upload: false,
                 tenant_pool: "default".to_string(),
-                ..Default::default()
+                sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
             })),
         })
         .await
@@ -15869,6 +15895,7 @@ mod tests {
                     cas_advertise_url: String::new(),
                     supports_conditional_overlapped_upload: false,
                     tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
                 })),
             })
             .await
@@ -16135,6 +16162,7 @@ mod tests {
                     cas_advertise_url: String::new(),
                     supports_conditional_overlapped_upload: false,
                     tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
                 })),
             })
             .await
@@ -16338,5 +16366,239 @@ mod tests {
 
         drop(w1_tx);
         drop(w2_tx);
+    }
+
+    #[tokio::test]
+    async fn multitenant_request_validation_and_sandbox_pool_enforcement() {
+        use crate::proto::{EnvVar, RemapOverride};
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.queue_wait_ms = 50;
+            cfg.coordinator.cgu_shard_min_duration_ms = 0;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let pw_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw".to_string(),
+            })
+            .unwrap();
+        let w_def_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w-def".to_string(),
+            })
+            .unwrap();
+        let w_ent_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["enterprise".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w-ent".to_string(),
+            })
+            .unwrap();
+
+        let ic = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+        let mut tenant_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&tenant_tok.plaintext_token),
+        ));
+        let mut pw_exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic(&pw_tok.plaintext_token),
+        ));
+
+        let connect_worker = |secret: &crate::transport::AuthTokenSecret,
+                              id: &str,
+                              pool: &str,
+                              sandbox_mode: &str,
+                              commit: &str| {
+            let ch = coord.channel.clone();
+            let interceptor = ic(secret);
+            let id = id.to_string();
+            let pool = pool.to_string();
+            let sandbox_mode = sandbox_mode.to_string();
+            let mut tc = sample_toolchain();
+            tc.commit_hash = commit.to_string();
+            async move {
+                let mut wrk = WorkerServiceClient::new(InterceptedService::new(ch, interceptor));
+                let (tx, rx) = mpsc::channel::<WorkerToCoordinator>(16);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: id,
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        auto_install_toolchains: true,
+                        speed_score: 2.0,
+                        tenant_pool: pool,
+                        sandbox_mode,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = wrk
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(matches!(
+                    stream.message().await.unwrap().unwrap().msg,
+                    Some(coordinator_to_worker::Msg::Registered(_))
+                ));
+                (tx, stream)
+            }
+        };
+
+        let (_w_none_tx, mut w_none_rx) =
+            connect_worker(&w_def_tok.plaintext_token, "w-def-none", "default", "none", "c-ok")
+                .await;
+        let (_w_ent_tx, mut w_ent_rx) = connect_worker(
+            &w_ent_tok.plaintext_token,
+            "w-ent-ns",
+            "enterprise",
+            "linux-ns",
+            "c-ok",
+        )
+        .await;
+        let (_w_def_ns_tx, mut w_def_ns_rx) = connect_worker(
+            &w_def_tok.plaintext_token,
+            "w-def-ns",
+            "default",
+            "linux-ns",
+            "c-other",
+        )
+        .await;
+
+        // 1. GetClusterStatus hides w-def-none ("none") and w-ent-ns ("enterprise"), showing only w-def-ns.
+        let status = tenant_exec
+            .get_cluster_status(GetClusterStatusRequest { host_triple: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(status.workers.len(), 1);
+        assert_eq!(status.workers[0].toolchains[0].commit_hash, "c-other");
+
+        // 2. Malicious args/env/remap_overrides are rejected with InvalidArgument before dispatch.
+        let mut bad_arg_req = sample_execute_request(Vec::new(), None);
+        bad_arg_req.rustc_commit_hash = "c-other".to_string();
+        bad_arg_req.normalized_args = vec![
+            "-C".to_string(),
+            "linker=/bin/sh".to_string(),
+            "/__many_rusts__/src/lib.rs".to_string(),
+        ];
+        assert_eq!(
+            tenant_exec.execute(bad_arg_req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let mut bad_env_req = sample_execute_request(Vec::new(), None);
+        bad_env_req.rustc_commit_hash = "c-other".to_string();
+        bad_env_req.normalized_env = vec![EnvVar {
+            key: "LD_PRELOAD".to_string(),
+            value: "/tmp/evil.so".to_string(),
+        }];
+        assert_eq!(
+            tenant_exec.execute(bad_env_req).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+
+        let mut ok_base = sample_execute_request(Vec::new(), None);
+        ok_base.rustc_commit_hash = "c-other".to_string();
+        let bad_shards_err = tenant_exec
+            .execute_shards(ExecuteShardsRequest {
+                base_request: Some(ok_base),
+                max_remote_shards: 1,
+                remap_overrides: vec![RemapOverride {
+                    from_canonical: "/etc".to_string(),
+                    to: "/client".to_string(),
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_shards_err.code(), Code::InvalidArgument);
+
+        // 3. Tenant request for commit "c-ok" cannot dispatch to w-def-none or w-ent-ns and does NOT
+        //    trigger InstallToolchain on w-def-ns; Prewarmer request DOES trigger InstallToolchain on w-def-ns!
+        let mut c_ok_req = sample_execute_request(Vec::new(), None);
+        c_ok_req.rustc_commit_hash = "c-ok".to_string();
+        let mut t_stream = tenant_exec.execute(c_ok_req.clone()).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut t_stream).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), w_none_rx.message())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), w_ent_rx.message())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), w_def_ns_rx.message())
+                .await
+                .is_err(),
+            "Tenant must NOT trigger InstallToolchain on w-def-ns"
+        );
+
+        let mut pw_stream = pw_exec.execute(c_ok_req).await.unwrap().into_inner();
+        assert!(matches!(
+            recv_terminal_event(&mut pw_stream).await,
+            execute_event::Event::UnavailableReason(_)
+        ));
+        let install_msg = tokio::time::timeout(Duration::from_secs(2), w_def_ns_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            install_msg.msg,
+            Some(coordinator_to_worker::Msg::InstallToolchain(_))
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), w_none_rx.message())
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), w_ent_rx.message())
+                .await
+                .is_err()
+        );
     }
 }

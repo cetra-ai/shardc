@@ -12,7 +12,10 @@ use uuid::Uuid;
 use crate::action_cache::{ActionCache, LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{request_has_tree_bundles, request_needs_glibc, request_requires_host_abi};
 use crate::cas::{CasKeyMode, CasStore, HotChunkCache};
-use crate::config::{Config, CoordinatorConfig, normalize_tenant_pool, validate_pool_name};
+use crate::config::{
+    Config, CoordinatorConfig, SANDBOX_MODE_LINUX_NS, normalize_and_validate_sandbox_mode,
+    normalize_tenant_pool, validate_pool_name,
+};
 use crate::coordinator::auth::{AuthPrincipal, TokenStore};
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
@@ -477,12 +480,20 @@ pub enum AssignDecision {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct DispatchAccess {
+    pub allowed_pools: Option<Vec<String>>,
+    pub require_sandboxed: bool,
+    pub allow_auto_install: bool,
+}
+
 #[derive(Debug)]
 struct WorkerSessionEntry {
     worker_id: String,
     session_id: u64,
     owner_token_id: Option<String>,
     tenant_pool: String,
+    sandbox_mode: String,
     cpu_cores: u32,
     max_concurrent_jobs: u32,
     toolchains: Vec<ToolchainInfo>,
@@ -636,6 +647,7 @@ struct QueuedWaiter {
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     exclude_worker_id: Option<String>,
+    access: DispatchAccess,
     notify: Arc<Notify>,
     woken: bool,
 }
@@ -914,10 +926,53 @@ impl CoordinatorState {
             .len()
     }
 
+    pub fn dispatch_access_for_principal(&self, principal: &AuthPrincipal) -> DispatchAccess {
+        let require_sandboxed = self.config.resolved_require_sandboxed_workers();
+        match principal {
+            AuthPrincipal::Legacy => DispatchAccess {
+                allowed_pools: None,
+                require_sandboxed,
+                allow_auto_install: true,
+            },
+            AuthPrincipal::Tenant { allowed_pools, .. } => DispatchAccess {
+                allowed_pools: Some(allowed_pools.clone()),
+                require_sandboxed,
+                allow_auto_install: false, // Tenants NEVER trigger InstallToolchain!
+            },
+            AuthPrincipal::Prewarmer { allowed_pools, .. } => DispatchAccess {
+                allowed_pools: Some(allowed_pools.clone()),
+                require_sandboxed,
+                allow_auto_install: true,
+            },
+            AuthPrincipal::Worker { .. } | AuthPrincipal::Admin { .. } => DispatchAccess {
+                allowed_pools: Some(Vec::new()),
+                require_sandboxed: true,
+                allow_auto_install: false,
+            },
+        }
+    }
+
+    fn legacy_dispatch_access(&self) -> DispatchAccess {
+        DispatchAccess {
+            allowed_pools: None,
+            require_sandboxed: self.config.resolved_require_sandboxed_workers(),
+            allow_auto_install: true,
+        }
+    }
+
     pub fn register_queue_waiter(
         self: &Arc<Self>,
         req: &ExecuteRequest,
         exclude_worker_id: Option<&str>,
+    ) -> QueueWaiterGuard {
+        self.register_queue_waiter_with_access(req, exclude_worker_id, self.legacy_dispatch_access())
+    }
+
+    pub fn register_queue_waiter_with_access(
+        self: &Arc<Self>,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        access: DispatchAccess,
     ) -> QueueWaiterGuard {
         let needs_glibc = request_needs_glibc(req);
         let requires_host_abi = request_requires_host_abi(req);
@@ -945,6 +1000,7 @@ impl CoordinatorState {
                 requires_host_abi,
                 requires_tree_bundles,
                 exclude_worker_id: exclude_worker_id.map(str::to_string),
+                access,
                 notify: Arc::clone(&notify),
                 woken: false,
             },
@@ -982,6 +1038,8 @@ impl CoordinatorState {
         }
         let pool = normalize_tenant_pool(&reg.tenant_pool);
         validate_pool_name(pool).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let sandbox_mode = normalize_and_validate_sandbox_mode(&reg.sandbox_mode)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
 
         let (owner_token_id, tenant_pool) = match principal {
             AuthPrincipal::Legacy => {
@@ -1072,6 +1130,7 @@ impl CoordinatorState {
                 session_id,
                 owner_token_id,
                 tenant_pool,
+                sandbox_mode,
                 cpu_cores: reg.cpu_cores,
                 max_concurrent_jobs: reg.max_concurrent_jobs.max(1),
                 toolchains: reg.toolchains,
@@ -1444,6 +1503,23 @@ impl CoordinatorState {
         waiter_guard: Option<&QueueWaiterGuard>,
         allow_parallel_frontend: bool,
     ) -> AssignDecision {
+        self.try_assign_job_for_waiter_with_access(
+            req,
+            exclude_worker_id,
+            waiter_guard,
+            allow_parallel_frontend,
+            &self.legacy_dispatch_access(),
+        )
+    }
+
+    pub fn try_assign_job_for_waiter_with_access(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        waiter_guard: Option<&QueueWaiterGuard>,
+        allow_parallel_frontend: bool,
+        access: &DispatchAccess,
+    ) -> AssignDecision {
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return AssignDecision::NoEligibleWorker {
                 auto_install_targets: Vec::new(),
@@ -1459,7 +1535,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
+                worker_matches_access(w, access)
+                    && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
                     && matches_requirements(
                         w,
                         req,
@@ -1588,7 +1665,7 @@ impl CoordinatorState {
         remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
 
         let mut auto_install_targets = Vec::new();
-        if exclude_worker_id.is_none() {
+        if access.allow_auto_install && exclude_worker_id.is_none() {
             let now = Instant::now();
             let RegistryInner {
                 workers,
@@ -1599,7 +1676,7 @@ impl CoordinatorState {
                 .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
             let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
             for w in workers.values() {
-                if !w.auto_install_toolchains {
+                if !w.auto_install_toolchains || !worker_matches_access(w, access) {
                     continue;
                 }
                 if requires_tree_bundles && !w.supports_tree_bundles {
@@ -1669,6 +1746,19 @@ impl CoordinatorState {
         req: &ExecuteRequest,
         explicit_codegen_units: Option<u32>,
     ) -> Option<ShardedAssignment> {
+        self.try_assign_sharded_job_with_access(
+            req,
+            explicit_codegen_units,
+            &self.legacy_dispatch_access(),
+        )
+    }
+
+    pub fn try_assign_sharded_job_with_access(
+        &self,
+        req: &ExecuteRequest,
+        explicit_codegen_units: Option<u32>,
+        access: &DispatchAccess,
+    ) -> Option<ShardedAssignment> {
         if req.rustc_commit_hash == "unknown" || req.rustc_commit_hash.is_empty() {
             return None;
         }
@@ -1685,14 +1775,15 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                matches_requirements(
-                    w,
-                    req,
-                    needs_glibc,
-                    requires_host_abi,
-                    requires_tree_bundles,
-                    true,
-                )
+                worker_matches_access(w, access)
+                    && matches_requirements(
+                        w,
+                        req,
+                        needs_glibc,
+                        requires_host_abi,
+                        requires_tree_bundles,
+                        true,
+                    )
                     && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs.min(w.cpu_cores) as usize
@@ -1766,6 +1857,23 @@ impl CoordinatorState {
         max_remote_shards: u32,
         explicit_codegen_units: Option<u32>,
     ) -> Option<ClientShardsAssignment> {
+        self.try_assign_client_shards_with_access(
+            req,
+            exclude_worker_id,
+            max_remote_shards,
+            explicit_codegen_units,
+            &self.legacy_dispatch_access(),
+        )
+    }
+
+    pub fn try_assign_client_shards_with_access(
+        &self,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        max_remote_shards: u32,
+        explicit_codegen_units: Option<u32>,
+        access: &DispatchAccess,
+    ) -> Option<ClientShardsAssignment> {
         if req.rustc_commit_hash == "unknown"
             || req.rustc_commit_hash.is_empty()
             || max_remote_shards == 0
@@ -1785,7 +1893,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
+                worker_matches_access(w, access)
+                    && exclude_worker_id.is_none_or(|ex| w.worker_id != ex)
                     && matches_requirements(
                         w,
                         req,
@@ -1860,6 +1969,14 @@ impl CoordinatorState {
     }
 
     pub fn try_assign_bitcode_shard0(&self, req: &ExecuteRequest) -> Option<AssignedJob> {
+        self.try_assign_bitcode_shard0_with_access(req, &self.legacy_dispatch_access())
+    }
+
+    pub fn try_assign_bitcode_shard0_with_access(
+        &self,
+        req: &ExecuteRequest,
+        access: &DispatchAccess,
+    ) -> Option<AssignedJob> {
         if req.rustc_commit_hash.is_empty()
             || req.rustc_commit_hash == "unknown"
             || req.llvm_version.is_empty()
@@ -1885,26 +2002,28 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                worker_matches_spec(
-                    w,
-                    &req.rustc_release,
-                    &req.rustc_commit_hash,
-                    &req.host_triple,
-                    &req.llvm_version,
-                    &req.target_triple,
-                    effective_min_glibc,
-                    req.max_worker_glibc.as_ref(),
-                    req.link_mode,
-                    needs_glibc,
-                    requires_host_abi,
-                    requires_tree_bundles,
-                    false,
-                    Some(target_arch),
-                ) && w.cpu_cores > 0
+                worker_matches_access(w, access)
+                    && worker_matches_spec(
+                        w,
+                        &req.rustc_release,
+                        &req.rustc_commit_hash,
+                        &req.host_triple,
+                        &req.llvm_version,
+                        &req.target_triple,
+                        effective_min_glibc,
+                        req.max_worker_glibc.as_ref(),
+                        req.link_mode,
+                        needs_glibc,
+                        requires_host_abi,
+                        requires_tree_bundles,
+                        false,
+                        Some(target_arch),
+                    ) && w.cpu_cores > 0
                     && w.max_concurrent_jobs > 0
                     && worker_active_load(w) < w.max_concurrent_jobs as usize
                     && inner.workers.values().any(|other| {
                         other.worker_id != w.worker_id
+                            && worker_matches_access(other, access)
                             && other.cpu_cores > 0
                             && other.max_concurrent_jobs > 0
                             && worker_matches_bitcode_cgu(
@@ -2026,6 +2145,30 @@ impl CoordinatorState {
         llvm_version: &str,
         target_arch: &str,
     ) -> Option<AssignedBitcodeCguTask> {
+        self.try_assign_bitcode_cgu_task_with_access(
+            parent_job_id,
+            cgu_id,
+            shard0_worker_id,
+            exclude_worker_id,
+            commit_hash,
+            llvm_version,
+            target_arch,
+            &self.legacy_dispatch_access(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_assign_bitcode_cgu_task_with_access(
+        &self,
+        parent_job_id: &str,
+        cgu_id: &str,
+        shard0_worker_id: &str,
+        exclude_worker_id: Option<&str>,
+        commit_hash: &str,
+        llvm_version: &str,
+        target_arch: &str,
+        access: &DispatchAccess,
+    ) -> Option<AssignedBitcodeCguTask> {
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if !inner.bitcode_emit_txs.contains_key(parent_job_id) {
             return None;
@@ -2034,7 +2177,8 @@ impl CoordinatorState {
             .workers
             .values()
             .filter(|w| {
-                w.worker_id != shard0_worker_id
+                worker_matches_access(w, access)
+                    && w.worker_id != shard0_worker_id
                     && exclude_worker_id != Some(w.worker_id.as_str())
                     && worker_matches_bitcode_cgu(w, commit_hash, llvm_version, target_arch)
                     && w.cpu_cores > 0
@@ -2327,9 +2471,10 @@ impl CoordinatorState {
             AuthPrincipal::Worker { .. } => {
                 anyhow::bail!("worker principals are not permitted to query cluster status")
             }
-            AuthPrincipal::Tenant { allowed_pools, .. }
-            | AuthPrincipal::Prewarmer { allowed_pools, .. } => {
+            AuthPrincipal::Tenant { .. }
+            | AuthPrincipal::Prewarmer { .. } => {
                 let slot_cap = principal.quotas().map(|q| q.max_concurrent_jobs.max(1));
+                let access = self.dispatch_access_for_principal(principal);
 
                 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
                 struct CanonicalToolchainKey {
@@ -2397,7 +2542,7 @@ impl CoordinatorState {
                     let inner = self.inner.lock().expect("coordinator state mutex poisoned");
                     let mut map: BTreeMap<GroupKey, GroupAcc> = BTreeMap::new();
                     for w in inner.workers.values() {
-                        if !allowed_pools.iter().any(|p| p == &w.tenant_pool) {
+                        if !worker_matches_access(w, &access) {
                             continue;
                         }
                         let mut canonical_toolchains: Vec<CanonicalToolchainKey> = w
@@ -3448,11 +3593,20 @@ fn matches_requirements(
     )
 }
 
+fn worker_matches_access(w: &WorkerSessionEntry, access: &DispatchAccess) -> bool {
+    (!access.require_sandboxed || w.sandbox_mode == SANDBOX_MODE_LINUX_NS)
+        && access
+            .allowed_pools
+            .as_ref()
+            .is_none_or(|pools| pools.iter().any(|p| p == &w.tenant_pool))
+}
+
 fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> bool {
-    waiter
-        .exclude_worker_id
-        .as_deref()
-        .is_none_or(|ex| worker.worker_id != ex)
+    worker_matches_access(worker, &waiter.access)
+        && waiter
+            .exclude_worker_id
+            .as_deref()
+            .is_none_or(|ex| worker.worker_id != ex)
         && worker_matches_spec(
             worker,
             &waiter.rustc_release,
@@ -5190,6 +5344,7 @@ mod tests {
                 worker_id: "w".to_string(),
                 owner_token_id: None,
                 tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                sandbox_mode: crate::config::SANDBOX_MODE_NONE.to_string(),
                 cpu_cores: 8,
                 max_concurrent_jobs: 8,
                 active_jobs: HashSet::new(),
@@ -5492,7 +5647,7 @@ mod tests {
                 cas_advertise_url: String::new(),
                 supports_conditional_overlapped_upload: false,
                 tenant_pool: pool.to_string(),
-                ..Default::default()
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
             }
         };
 
@@ -5715,6 +5870,7 @@ mod tests {
                     max_concurrent_jobs: 2,
                     toolchains: vec![sharding_toolchain(false)],
                     tenant_pool: "default".to_string(),
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
                     ..Default::default()
                 },
                 tx1,
@@ -5736,6 +5892,7 @@ mod tests {
                         max_concurrent_jobs: 2,
                         toolchains: vec![sharding_toolchain(false)],
                         tenant_pool: "default".to_string(),
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
                         ..Default::default()
                     },
                     tx_h,
@@ -5978,5 +6135,273 @@ mod tests {
         assert_eq!(lan_state.renew_session_lease("lan-s1", t0), Ok(60));
         assert_eq!(lan_state.renew_session_lease("lan-s2", t0), Ok(60));
         assert_eq!(lan_state.renew_session_lease("lan-s3", t0), Ok(60));
+    }
+
+    #[test]
+    fn dispatch_enforces_sandbox_mode_pools_and_blocks_tenant_auto_install_across_all_5_paths() {
+        use crate::coordinator::auth::TenantQuotas;
+        use tonic::Code;
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                cgu_max_shards: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let w_def_tok = AuthPrincipal::Worker {
+            token_id: "tok_w_def".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            worker_id_prefix: None,
+        };
+        let w_ent_tok = AuthPrincipal::Worker {
+            token_id: "tok_w_ent".to_string(),
+            allowed_pools: vec!["enterprise".to_string()],
+            worker_id_prefix: None,
+        };
+
+        let make_tc = |commit: &str| ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: commit.to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: true,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: true,
+            llvm_targets: vec!["x86_64".to_string()],
+            parallel_frontend_supported: false,
+        };
+
+        let register = |principal: &AuthPrincipal,
+                        id: &str,
+                        pool: &str,
+                        sandbox_mode: &str,
+                        commit: &str,
+                        auto_install: bool| {
+            let (tx, rx) = mpsc::channel(16);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    principal,
+                    state.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![make_tc(commit)],
+                        auto_install_toolchains: auto_install,
+                        speed_score: 5.0,
+                        tenant_pool: pool.to_string(),
+                        sandbox_mode: sandbox_mode.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .map(|_| rx)
+        };
+
+        // Unknown sandbox_mode is rejected with InvalidArgument.
+        let err = register(&w_def_tok, "w-bad", "default", "docker", "c-1", false).unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+
+        // Register workers across ("default", "none"), ("default", "linux-ns"), ("enterprise", "linux-ns").
+        let _rx_def_none = register(&w_def_tok, "w-def-none", "default", "none", "c-main", true).unwrap();
+        let _rx_def_ns_1 = register(&w_def_tok, "w-def-ns-1", "default", " LINUX-NS ", "c-main", true).unwrap();
+        let _rx_ent_ns = register(&w_ent_tok, "w-ent-ns", "enterprise", "linux-ns", "c-main", true).unwrap();
+
+        let tenant_def = AuthPrincipal::Tenant {
+            tenant_id: "acme".to_string(),
+            token_id: "tok_acme".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+        };
+        let prewarmer_def = AuthPrincipal::Prewarmer {
+            token_id: "tok_pw".to_string(),
+            allowed_pools: vec!["default".to_string()],
+        };
+        let access_tenant_def = state.dispatch_access_for_principal(&tenant_def);
+        let access_pw_def = state.dispatch_access_for_principal(&prewarmer_def);
+        assert!(access_tenant_def.require_sandboxed);
+        assert!(!access_tenant_def.allow_auto_install);
+        assert!(access_pw_def.require_sandboxed);
+        assert!(access_pw_def.allow_auto_install);
+
+        // cluster_status_for_principal: Tenant in "default" sees only w-def-ns-1 (not w-def-none or w-ent-ns).
+        let st = state.cluster_status_for_principal(&tenant_def, None).unwrap();
+        assert_eq!(st.workers.len(), 1);
+        assert_eq!(st.workers[0].cpu_cores, 4);
+
+        let mut req = sharding_request();
+        req.rustc_commit_hash = "c-main".to_string();
+        req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+
+        // Path 1: single-job dispatch picks only ("default", "linux-ns").
+        let assigned_1 = match state.try_assign_job_for_waiter_with_access(
+            &req,
+            None,
+            None,
+            true,
+            &access_tenant_def,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(assigned_1.worker_id, "w-def-ns-1");
+
+        // Excluding w-def-ns-1 leaves only ("default", "none") and ("enterprise", "linux-ns") -> NoEligibleWorker!
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(
+                &req,
+                Some("w-def-ns-1"),
+                None,
+                true,
+                &access_tenant_def,
+            ),
+            AssignDecision::NoEligibleWorker { ref auto_install_targets } if auto_install_targets.is_empty()
+        ));
+
+        // Path 2 & 3: CGU sharded & client shards fail with only 1 ("default", "linux-ns") worker (even though w-def-none and w-ent-ns exist).
+        assert!(
+            state
+                .try_assign_sharded_job_with_access(&req, None, &access_tenant_def)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_client_shards_with_access(
+                    &req,
+                    Some("w-def-ns-1"),
+                    4,
+                    None,
+                    &access_tenant_def
+                )
+                .is_none()
+        );
+
+        // Path 4: Bitcode shard0 requires a matching peer in ("default", "linux-ns"); w-def-none & w-ent-ns do NOT satisfy peer check.
+        assert!(
+            state
+                .try_assign_bitcode_shard0_with_access(&req, &access_tenant_def)
+                .is_none()
+        );
+
+        // Register second ("default", "linux-ns") worker; now Paths 2, 3, 4, 5 succeed strictly within ("default", "linux-ns").
+        let _rx_def_ns_2 = register(&w_def_tok, "w-def-ns-2", "default", "linux-ns", "c-main", true).unwrap();
+
+        let sharded = state
+            .try_assign_sharded_job_with_access(&req, None, &access_tenant_def)
+            .expect("2 linux-ns workers in default pool should shard");
+        let shard_wids: HashSet<String> = sharded.shards.iter().map(|s| s.worker_id.clone()).collect();
+        assert_eq!(
+            shard_wids,
+            HashSet::from(["w-def-ns-1".to_string(), "w-def-ns-2".to_string()])
+        );
+
+        let client_shards = state
+            .try_assign_client_shards_with_access(
+                &req,
+                Some("w-def-ns-1"),
+                4,
+                None,
+                &access_tenant_def,
+            )
+            .expect("w-def-ns-2 should serve client shard");
+        assert_eq!(client_shards.shards.len(), 1);
+        assert_eq!(client_shards.shards[0].worker_id, "w-def-ns-2");
+
+        let shard0 = state
+            .try_assign_bitcode_shard0_with_access(&req, &access_tenant_def)
+            .expect("w-def-ns-1 and w-def-ns-2 should enable bitcode shard0");
+        assert!(shard0.worker_id == "w-def-ns-1" || shard0.worker_id == "w-def-ns-2");
+        let expected_peer = if shard0.worker_id == "w-def-ns-1" {
+            "w-def-ns-2"
+        } else {
+            "w-def-ns-1"
+        };
+
+        // Path 5: bitcode CGU task only assigns to matching ("default", "linux-ns") peer; excluding expected_peer returns None!
+        let _emit_rx = state.register_bitcode_parent(shard0.job_id.clone());
+        assert!(
+            state
+                .try_assign_bitcode_cgu_task_with_access(
+                    &shard0.job_id,
+                    "cgu.0",
+                    &shard0.worker_id,
+                    Some(expected_peer),
+                    "c-main",
+                    "21.1",
+                    "x86_64",
+                    &access_tenant_def,
+                )
+                .is_none()
+        );
+        let cgu_task = state
+            .try_assign_bitcode_cgu_task_with_access(
+                &shard0.job_id,
+                "cgu.0",
+                &shard0.worker_id,
+                None,
+                "c-main",
+                "21.1",
+                "x86_64",
+                &access_tenant_def,
+            )
+            .expect("matching linux-ns peer in default pool should accept bitcode CGU task");
+        assert_eq!(cgu_task.worker_id, expected_peer);
+
+        // waiter_matches_worker enforces access on queued waiters.
+        let waiter_def = state.register_queue_waiter_with_access(&req, None, access_tenant_def.clone());
+        {
+            let inner = state.inner.lock().unwrap();
+            let q_waiter = inner.wait_queue.get(&waiter_def.key).unwrap();
+            assert!(!waiter_matches_worker(q_waiter, &inner.workers["w-def-none"]));
+            assert!(!waiter_matches_worker(q_waiter, &inner.workers["w-ent-ns"]));
+            assert!(waiter_matches_worker(q_waiter, &inner.workers["w-def-ns-1"]));
+        }
+        drop(waiter_def);
+
+        // auto_install_targets: Tenant gets 0 targets; Prewarmer gets ONLY ("default", "linux-ns") targets (2 workers).
+        let mut missing_tc_req = req;
+        missing_tc_req.rustc_commit_hash = "c-missing-tc".to_string();
+        match state.try_assign_job_for_waiter_with_access(
+            &missing_tc_req,
+            None,
+            None,
+            true,
+            &access_tenant_def,
+        ) {
+            AssignDecision::NoEligibleWorker { auto_install_targets } => {
+                assert!(
+                    auto_install_targets.is_empty(),
+                    "Tenant must NEVER trigger auto_install_toolchains"
+                );
+            }
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
+        match state.try_assign_job_for_waiter_with_access(
+            &missing_tc_req,
+            None,
+            None,
+            true,
+            &access_pw_def,
+        ) {
+            AssignDecision::NoEligibleWorker { auto_install_targets } => {
+                assert_eq!(
+                    auto_install_targets.len(),
+                    2,
+                    "Prewarmer must trigger auto_install only on matching default+linux-ns workers"
+                );
+            }
+            other => panic!("expected NoEligibleWorker, got {other:?}"),
+        }
     }
 }
