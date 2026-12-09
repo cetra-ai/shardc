@@ -35,8 +35,6 @@ const MAX_SESSION_ID_LEN: usize = 128;
 pub const LIVE_UPLOAD_RING_MAX_BYTES: usize = 8 * 1024 * 1024;
 const WORKER_UPLOAD_PROVENANCE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN: usize = 65_536;
-const MAX_SESSION_OWNER_TOKENS: usize = 8192;
-const SESSION_OWNER_TOKENS_TRIM_TO: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub enum LiveUploadTerminal {
@@ -427,6 +425,7 @@ pub struct AssignedJob {
     pub job_id: String,
     pub worker_id: String,
     pub session_id: u64,
+    pub owner_token_id: Option<String>,
     pub speed_score: f64,
     pub supports_conditional_overlapped_upload: bool,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
@@ -450,6 +449,7 @@ pub struct AssignedShard {
     pub job_id: String,
     pub worker_id: String,
     pub session_id: u64,
+    pub owner_token_id: Option<String>,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
 }
@@ -676,10 +676,15 @@ struct RegistryInner {
 }
 
 #[derive(Debug, Default)]
+struct TokenUploadedDigests {
+    entries: HashMap<String, Instant>,
+    order: VecDeque<(Instant, String)>,
+}
+
+#[derive(Debug, Default)]
 struct WorkerCasAuthInner {
     active_digests: HashMap<String, HashMap<String, usize>>,
-    uploaded_digests: HashMap<String, HashMap<String, Instant>>,
-    session_owner_tokens: BTreeMap<u64, String>,
+    uploaded_digests: HashMap<String, TokenUploadedDigests>,
 }
 
 /// RAII lease authorizing a worker token to download a set of job CAS digests until dropped.
@@ -1047,7 +1052,6 @@ impl CoordinatorState {
                 }
             };
         let returned_secret = direct_fetch_hmac_secret.clone();
-        let owner_token_for_auth = owner_token_id.clone();
 
         let (orphaned_senders, orphaned_bitcode, old_shutdown_tx) = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
@@ -1098,19 +1102,6 @@ impl CoordinatorState {
             wake_eligible_waiters_locked(&mut inner);
             (senders, bitcode_orphans, old_shutdown)
         };
-
-        if let Some(token_id) = owner_token_for_auth {
-            let mut cas_auth = self
-                .worker_cas_auth
-                .lock()
-                .expect("worker_cas_auth mutex poisoned");
-            cas_auth.session_owner_tokens.insert(session_id, token_id);
-            if cas_auth.session_owner_tokens.len() > MAX_SESSION_OWNER_TOKENS {
-                while cas_auth.session_owner_tokens.len() > SESSION_OWNER_TOKENS_TRIM_TO {
-                    cas_auth.session_owner_tokens.pop_first();
-                }
-            }
-        }
 
         if let Some(old_tx) = old_shutdown_tx {
             let _ = old_tx.send(());
@@ -1197,26 +1188,31 @@ impl CoordinatorState {
             .worker_cas_auth
             .lock()
             .expect("worker_cas_auth mutex poisoned");
-        let map = cas_auth
+        let tracker = cas_auth
             .uploaded_digests
             .entry(worker_token_id.to_string())
             .or_default();
-        map.retain(|_, uploaded_at| {
-            now.saturating_duration_since(*uploaded_at) < WORKER_UPLOAD_PROVENANCE_TTL
-        });
-        if !map.contains_key(digest) {
-            while map.len() >= MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN {
-                let Some(oldest_digest) = map
-                    .iter()
-                    .min_by_key(|(_, ts)| *ts)
-                    .map(|(d, _)| d.clone())
-                else {
-                    break;
-                };
-                map.remove(&oldest_digest);
+        if tracker.entries.get(digest) != Some(&now) {
+            let digest_owned = digest.to_string();
+            tracker.entries.insert(digest_owned.clone(), now);
+            tracker.order.push_back((now, digest_owned));
+        }
+        while let Some((ts, _)) = tracker.order.front() {
+            let expired = now.saturating_duration_since(*ts) >= WORKER_UPLOAD_PROVENANCE_TTL;
+            let over_cap = tracker.entries.len() > MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN;
+            if !expired && !over_cap {
+                break;
+            }
+            let (ts, d) = tracker.order.pop_front().expect("checked front");
+            if tracker.entries.get(&d) == Some(&ts) {
+                tracker.entries.remove(&d);
             }
         }
-        map.insert(digest.to_string(), now);
+        if tracker.order.len() > MAX_UPLOADED_DIGESTS_PER_WORKER_TOKEN * 2 {
+            tracker
+                .order
+                .retain(|(ts, d)| tracker.entries.get(d) == Some(ts));
+        }
     }
 
     /// Returns `true` in non-multi-tenant mode, OR when `digest` is already visible to
@@ -1250,26 +1246,16 @@ impl CoordinatorState {
             if tid.is_empty() {
                 continue;
             }
-            if let Some(map) = cas_auth.uploaded_digests.get_mut(tid)
-                && let Some(&uploaded_at) = map.get(digest)
+            if let Some(tracker) = cas_auth.uploaded_digests.get_mut(tid)
+                && let Some(&uploaded_at) = tracker.entries.get(digest)
             {
                 if now.saturating_duration_since(uploaded_at) < WORKER_UPLOAD_PROVENANCE_TTL {
                     return true;
                 }
-                map.remove(digest);
+                tracker.entries.remove(digest);
             }
         }
         false
-    }
-
-    /// Returns the worker owner token ID recorded for `session_id` (survives worker disconnect).
-    pub fn worker_owner_token_id_for_session(&self, session_id: u64) -> Option<String> {
-        self.worker_cas_auth
-            .lock()
-            .expect("worker_cas_auth mutex poisoned")
-            .session_owner_tokens
-            .get(&session_id)
-            .cloned()
     }
 
     pub fn mint_direct_blob_hints(
@@ -1559,6 +1545,7 @@ impl CoordinatorState {
             let worker_id = worker.worker_id.clone();
             let speed_score = effective_worker_speed(worker.last_speed_score);
             let session_id = worker.session_id;
+            let owner_token_id = worker.owner_token_id.clone();
             let supports_conditional_overlapped_upload =
                 worker.supports_conditional_overlapped_upload;
             let worker_tx = worker.tx.clone();
@@ -1576,6 +1563,7 @@ impl CoordinatorState {
                 job_id,
                 worker_id,
                 session_id,
+                owner_token_id,
                 speed_score,
                 supports_conditional_overlapped_upload,
                 worker_tx,
@@ -1742,6 +1730,7 @@ impl CoordinatorState {
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
+            let owner_token_id = worker.owner_token_id.clone();
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
                 job_id.clone(),
@@ -1757,6 +1746,7 @@ impl CoordinatorState {
                 job_id,
                 worker_id,
                 session_id,
+                owner_token_id,
                 worker_tx,
                 event_rx,
             });
@@ -1840,6 +1830,7 @@ impl CoordinatorState {
             worker.active_jobs.insert(job_id.clone());
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
+            let owner_token_id = worker.owner_token_id.clone();
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
                 job_id.clone(),
@@ -1855,6 +1846,7 @@ impl CoordinatorState {
                 job_id,
                 worker_id,
                 session_id,
+                owner_token_id,
                 worker_tx,
                 event_rx,
             });
@@ -1957,6 +1949,7 @@ impl CoordinatorState {
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
         let session_id = worker.session_id;
+        let owner_token_id = worker.owner_token_id.clone();
         let supports_conditional_overlapped_upload =
             worker.supports_conditional_overlapped_upload;
         let worker_tx = worker.tx.clone();
@@ -1973,6 +1966,7 @@ impl CoordinatorState {
             job_id,
             worker_id,
             session_id,
+            owner_token_id,
             speed_score,
             supports_conditional_overlapped_upload,
             worker_tx,
@@ -2629,12 +2623,17 @@ impl CoordinatorState {
                 existing.expires_at = expires_at;
                 Ok(ttl_secs)
             } else {
-                let active_for_ns = leases
-                    .sessions
-                    .keys()
-                    .filter(|(ns, _)| ns == namespace)
-                    .count();
-                if active_for_ns >= self.config.max_sessions_per_tenant {
+                let limit_exceeded = if self.is_multi_tenant() {
+                    let active_for_ns = leases
+                        .sessions
+                        .keys()
+                        .filter(|(ns, _)| ns == namespace)
+                        .count();
+                    active_for_ns >= self.config.max_sessions_per_tenant
+                } else {
+                    false
+                };
+                if limit_exceeded {
                     Err(SessionLeaseError::TenantSessionLimitExceeded)
                 } else {
                     leases.sessions.insert(
@@ -5658,7 +5657,7 @@ mod tests {
             assert!(!state.can_worker_download_digest("tok_w1", &d_priv));
         }
 
-        // 2. Output provenance & disconnect-safe session_owner_tokens.
+        // 2. Output provenance & disconnect-safe assigned.owner_token_id.
         assert!(!state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_priv));
         state.record_worker_uploaded_digest("tok_w1", &d_priv);
         assert!(state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_priv));
@@ -5669,21 +5668,28 @@ mod tests {
         assert!(state.verify_worker_output_provenance(&["tok_w2"], "tenant-a", &d_other));
         assert!(!state.verify_worker_output_provenance(&["tok_w2"], "tenant-b", &d_other));
 
-        // Expired provenance entry (> 15 min) is rejected.
+        // Expired provenance entry (> 15 min) is pruned on subsequent insert and rejected on lookup.
         {
             let mut cas_auth = state.worker_cas_auth.lock().unwrap();
-            cas_auth
+            let stale_ts = Instant::now() - Duration::from_secs(16 * 60);
+            let stale_digest = "4".repeat(64);
+            let tracker = cas_auth
                 .uploaded_digests
                 .entry("tok_w1".to_string())
-                .or_default()
-                .insert(
-                    "4".repeat(64),
-                    Instant::now() - Duration::from_secs(16 * 60),
-                );
+                .or_default();
+            tracker.entries.insert(stale_digest.clone(), stale_ts);
+            tracker.order.push_front((stale_ts, stale_digest));
+            // Also verify a refreshed entry whose older timestamp is at the front of `order` is NOT dropped.
+            tracker.order.push_front((stale_ts, d_priv.clone()));
         }
+        let d_fresh = "6".repeat(64);
+        state.record_worker_uploaded_digest("tok_w1", &d_fresh);
         assert!(!state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &"4".repeat(64)));
+        assert!(state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_priv));
+        assert!(state.verify_worker_output_provenance(&["tok_w1"], "tenant-a", &d_fresh));
 
-        // Worker registration populates session_owner_tokens after anti-hijack and survives disconnect.
+        // Worker registration sets worker.owner_token_id, anti-hijack keeps original owner, and
+        // assigned.owner_token_id survives worker disconnect cleanly.
         let s1 = state.alloc_session_id();
         let w1_principal = AuthPrincipal::Worker {
             token_id: "tok_w1".to_string(),
@@ -5713,11 +5719,7 @@ mod tests {
                 sd1,
             )
             .unwrap();
-        assert_eq!(
-            state.worker_owner_token_id_for_session(s1).as_deref(),
-            Some("tok_w1")
-        );
-        // Anti-hijack rejection must NOT overwrite or record hijack session.
+        // Anti-hijack rejection must NOT replace the registered worker's owner_token_id.
         let s_hijack = state.alloc_session_id();
         let (tx_h, _rx_h) = mpsc::channel(4);
         let (sd_h, _sdr_h) = oneshot::channel();
@@ -5739,12 +5741,13 @@ mod tests {
                 )
                 .is_err()
         );
-        assert!(state.worker_owner_token_id_for_session(s_hijack).is_none());
+        let assigned = match state.try_assign_job(&sharding_request(), None) {
+            AssignDecision::Assigned(job) => job,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(assigned.owner_token_id.as_deref(), Some("tok_w1"));
         state.unregister_worker_session("w-prov-1", s1);
-        assert_eq!(
-            state.worker_owner_token_id_for_session(s1).as_deref(),
-            Some("tok_w1")
-        );
+        assert_eq!(assigned.owner_token_id.as_deref(), Some("tok_w1"));
 
         // 3. Per-uploader isolated LiveUploadRegistry + begin_commit_namespaces.
         let live_digest = "5".repeat(64);
@@ -5956,5 +5959,22 @@ mod tests {
         assert_eq!(evicted_count, 1);
         assert!(!vis.is_visible("acme", &digest_priv));
         assert!(vis.is_public(&digest_pub));
+
+        // 5. Legacy LAN mode (multi_tenant = false) keeps LEGACY_NAMESPACE sessions unbounded.
+        let lan_dir = TempDir::new().unwrap();
+        let lan_cfg = Config {
+            data_dir: Some(lan_dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: false,
+                max_sessions_per_tenant: 1,
+                session_lease_ttl_secs: 60,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let lan_state = CoordinatorState::open(&lan_cfg).unwrap();
+        assert_eq!(lan_state.renew_session_lease("lan-s1", t0), Ok(60));
+        assert_eq!(lan_state.renew_session_lease("lan-s2", t0), Ok(60));
+        assert_eq!(lan_state.renew_session_lease("lan-s3", t0), Ok(60));
     }
 }

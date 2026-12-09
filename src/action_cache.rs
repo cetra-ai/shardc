@@ -232,32 +232,61 @@ impl ActionCache {
         let mut count_u64 = u64::try_from(count).unwrap_or(0);
         let mut bytes_u64 = u64::try_from(total_bytes).unwrap_or(0);
 
-        let public_order = if spec.protect_public_on_evict {
-            "(namespace = 'public') ASC, "
-        } else {
-            ""
-        };
-        let victim_sql = format!(
+        let non_public_victim_sql = format!(
             "SELECT namespace, {}, metadata_bytes FROM {}
-             ORDER BY {public_order}last_accessed_ns ASC, namespace ASC, {} ASC
+             WHERE namespace != 'public'
+             ORDER BY last_accessed_ns ASC
              LIMIT 1",
-            spec.key_col, spec.table, spec.key_col
+            spec.key_col, spec.table
+        );
+        let public_victim_sql = format!(
+            "SELECT namespace, {}, metadata_bytes FROM {}
+             WHERE namespace = 'public'
+             ORDER BY last_accessed_ns ASC
+             LIMIT 1",
+            spec.key_col, spec.table
+        );
+        let any_victim_sql = format!(
+            "SELECT namespace, {}, metadata_bytes FROM {}
+             ORDER BY last_accessed_ns ASC
+             LIMIT 1",
+            spec.key_col, spec.table
         );
         let delete_sql = format!(
             "DELETE FROM {} WHERE namespace = ?1 AND {} = ?2",
             spec.table, spec.key_col
         );
+        let mut non_public_exhausted = false;
 
         loop {
             if count_u64 <= 1 || (count_u64 <= self.max_entries && bytes_u64 <= self.max_bytes) {
                 break;
             }
 
-            let victim: Option<(String, String, i64)> = tx
-                .query_row(&victim_sql, [], |row| {
+            let victim: Option<(String, String, i64)> = if spec.protect_public_on_evict {
+                let non_public = if non_public_exhausted {
+                    None
+                } else {
+                    tx.query_row(&non_public_victim_sql, [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .optional()?
+                };
+                if non_public.is_some() {
+                    non_public
+                } else {
+                    non_public_exhausted = true;
+                    tx.query_row(&public_victim_sql, [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .optional()?
+                }
+            } else {
+                tx.query_row(&any_victim_sql, [], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })
-                .optional()?;
+                .optional()?
+            };
             let Some((victim_ns, victim_key, victim_bytes)) = victim else {
                 break;
             };
@@ -684,12 +713,23 @@ mod tests {
 
         assert_eq!(
             bounded.get_in(PUBLIC_NAMESPACE, "pub-key").unwrap(),
-            Some(pub_res)
+            Some(pub_res.clone())
         );
         assert_eq!(bounded.entry_count_in(PUBLIC_NAMESPACE).unwrap(), 1);
         assert!(bounded.get_in("tenant-a", "p1").unwrap().is_none());
         assert!(bounded.get_in("tenant-a", "p2").unwrap().is_none());
         assert_eq!(bounded.get_in("tenant-b", "p3").unwrap(), Some(priv_3));
+        assert_eq!(bounded.entry_count().unwrap(), 2);
+
+        // When only 'public' entries remain, fallback evicts the oldest 'public' entry.
+        let pub_res_2 = sample_result("pub2", 8);
+        let pub_res_3 = sample_result("pub3", 8);
+        bounded.put_in(PUBLIC_NAMESPACE, "pub-key-2", &pub_res_2).unwrap();
+        assert!(bounded.get_in("tenant-b", "p3").unwrap().is_none());
+        bounded.put_in(PUBLIC_NAMESPACE, "pub-key-3", &pub_res_3).unwrap();
+        assert!(bounded.get_in(PUBLIC_NAMESPACE, "pub-key").unwrap().is_none());
+        assert_eq!(bounded.get_in(PUBLIC_NAMESPACE, "pub-key-2").unwrap(), Some(pub_res_2));
+        assert_eq!(bounded.get_in(PUBLIC_NAMESPACE, "pub-key-3").unwrap(), Some(pub_res_3));
         assert_eq!(bounded.entry_count().unwrap(), 2);
     }
 }

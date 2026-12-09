@@ -227,19 +227,6 @@ fn record_ingested_inline_blobs(
     record_visibility_blobs_batch_anyhow(state, caller_namespace, &pairs)
 }
 
-fn authorize_worker_session_digests(
-    state: &Arc<CoordinatorState>,
-    session_id: u64,
-    digests: &[String],
-) -> (Option<String>, WorkerDigestLease) {
-    let token_id = state.worker_owner_token_id_for_session(session_id);
-    let lease = match token_id.as_deref() {
-        Some(tid) => state.authorize_worker_digests(tid, digests),
-        None => state.authorize_worker_digests("", &[]),
-    };
-    (token_id, lease)
-}
-
 fn cas_err_to_status(err: CasError) -> Status {
     match err {
         CasError::InvalidDigest(msg) | CasError::Codec(msg) => Status::invalid_argument(msg),
@@ -2866,9 +2853,11 @@ async fn run_execute_shards_task(
     let mut _shard_input_leases: Vec<WorkerDigestLease> = Vec::with_capacity(shards.len());
     let mut shard_owner_tokens: HashMap<u32, Option<String>> = HashMap::with_capacity(shards.len());
     for shard in &shards {
-        let (owner_tid, input_lease) =
-            authorize_worker_session_digests(&state, shard.session_id, &input_digests);
-        shard_owner_tokens.insert(shard.shard_index, owner_tid);
+        let input_lease = state.authorize_worker_digests(
+            shard.owner_token_id.as_deref().unwrap_or(""),
+            &input_digests,
+        );
+        shard_owner_tokens.insert(shard.shard_index, shard.owner_token_id.clone());
         _shard_input_leases.push(input_lease);
     }
 
@@ -3521,6 +3510,7 @@ async fn run_bitcode_sharded_attempt(
         job_id: parent_job_id,
         worker_id: shard0_worker_id,
         session_id: shard0_session_id,
+        owner_token_id: shard0_owner_token,
         speed_score: _,
         supports_conditional_overlapped_upload: shard0_supports_conditional_overlapped_upload,
         worker_tx: shard0_tx,
@@ -3536,8 +3526,10 @@ async fn run_bitcode_sharded_attempt(
     let input_digests: Vec<String> = manifest_blob_digests(&req.input_manifest)
         .map(str::to_string)
         .collect();
-    let (shard0_owner_token, _shard0_input_lease) =
-        authorize_worker_session_digests(state, shard0_session_id, &input_digests);
+    let _shard0_input_lease = state.authorize_worker_digests(
+        shard0_owner_token.as_deref().unwrap_or(""),
+        &input_digests,
+    );
 
     let mut emit_rx = state.register_bitcode_parent(parent_job_id.clone());
     let mut cleanup_guard = BitcodeParentCleanupGuard {
@@ -4134,9 +4126,11 @@ async fn run_sharded_attempt(
     let mut shard_owner_tokens: HashMap<u32, Option<String>> =
         HashMap::with_capacity(assignment.shards.len());
     for shard in &assignment.shards {
-        let (owner_tid, input_lease) =
-            authorize_worker_session_digests(state, shard.session_id, &input_digests);
-        shard_owner_tokens.insert(shard.shard_index, owner_tid);
+        let input_lease = state.authorize_worker_digests(
+            shard.owner_token_id.as_deref().unwrap_or(""),
+            &input_digests,
+        );
+        shard_owner_tokens.insert(shard.shard_index, shard.owner_token_id.clone());
         shard_leases.push(input_lease);
     }
     let w0_owner_token: Option<String> = shard_owner_tokens.get(&0).cloned().flatten();
@@ -4234,6 +4228,7 @@ async fn run_sharded_attempt(
         job_id: w0_job_id,
         worker_id: w0_worker_id,
         session_id: w0_session_id,
+        owner_token_id: _,
         worker_tx: w0_tx,
         event_rx: mut w0_rx,
     } = w0;
@@ -4926,6 +4921,7 @@ async fn run_execute_task(
             job_id,
             worker_id,
             session_id: worker_session_id,
+            owner_token_id: worker_owner_token,
             speed_score: assigned_speed_score,
             supports_conditional_overlapped_upload,
             worker_tx,
@@ -4933,8 +4929,10 @@ async fn run_execute_task(
             parallel_frontend_threads: assigned_parallel_frontend_threads,
         } = assigned;
 
-        let (worker_owner_token, _worker_input_lease) =
-            authorize_worker_session_digests(&state, worker_session_id, &input_digests);
+        let _worker_input_lease = state.authorize_worker_digests(
+            worker_owner_token.as_deref().unwrap_or(""),
+            &input_digests,
+        );
 
         let assign_msg = CoordinatorToWorker {
             msg: Some(coordinator_to_worker::Msg::AssignJob(AssignJob {
