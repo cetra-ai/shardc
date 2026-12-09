@@ -10,7 +10,7 @@ Milestone 8b enables sound, size-bounded Action Cache lookup and persistence for
 
 **Read first:**
 - `docs/DESIGN_M8_WAN_AND_CACHING.md` (§3.2, §4 D1, §5 Q1, §6 Milestone 1)
-- `proto/many_rusts.proto` (`GetActionResultRequest`, `WorkerRegister`, `AssignJob`)
+- `proto/shardc.proto` (`GetActionResultRequest`, `WorkerRegister`, `AssignJob`)
 - `src/config.rs` (`ClientConfig`, `CoordinatorConfig`, `Config::load_with_env`)
 - `src/action_key.rs` (`should_skip_action_cache`, `should_allow_overlapped_upload`, `compute_bitcode_sharded_action_key`)
 - `src/coordinator/state.rs` (`WorkerSessionEntry`, `AssignedJob`, `register_worker`, `try_assign_job_for_waiter`, `try_assign_bitcode_shard0`)
@@ -25,8 +25,8 @@ Milestone 8b enables sound, size-bounded Action Cache lookup and persistence for
 ## What It Is, and What It Is Not
 
 **What works when done:**
-- `client.cache_linked_binaries` (default `true`, env `MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES`) enables Action Cache lookups and writes for `LinkMode::ClientVirtualSysroot` non-proc-macro `bin` and `--test` builds across both daemon and non-daemon direct client paths.
-- `coordinator.max_cached_binary_bytes` (default `128 MiB`, env `MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES`; `0` disables binary caching) enforces a coordinator-side size cap on both AC writes and AC lookups (`GetActionResult` and `Execute`).
+- `client.cache_linked_binaries` (default `true`, env `SHARDC_CLIENT_CACHE_LINKED_BINARIES`) enables Action Cache lookups and writes for `LinkMode::ClientVirtualSysroot` non-proc-macro `bin` and `--test` builds across both daemon and non-daemon direct client paths.
+- `coordinator.max_cached_binary_bytes` (default `128 MiB`, env `SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES`; `0` disables binary caching) enforces a coordinator-side size cap on both AC writes and AC lookups (`GetActionResult` and `Execute`).
 - M8b workers advertise `supports_conditional_overlapped_upload = true` and receive `AssignJob.max_cached_binary_bytes`: outputs `<= cap` commit to CAS before `JobCompleted` and populate AC; outputs `> cap` (e.g., `452 MiB` debug `cetra`) automatically use M7c-2 `UploadBlobLive` overlapped upload and skip AC writes.
 - Pre-M8b workers (`supports_conditional_overlapped_upload == false`) continue working without `CasError::NotFound`: Coordinator accepts live completion and skips AC writes for those assignments.
 - M7e-2 bitcode-sharded `ClientVirtualSysroot` binaries compute and hit/write `bitcode_action_key`.
@@ -34,7 +34,7 @@ Milestone 8b enables sound, size-bounded Action Cache lookup and persistence for
 
 **Out of scope (deferred to other milestones):**
 - WAN 1-RTT `PrepareAction`, background sysroot pre-upload, WAN zstd hint, `job_timeout_secs` bump → **M8a**.
-- `many-rusts-cc` C/C++ caching for `build.rs` → **M8c-1**.
+- `shardc-cc` C/C++ caching for `build.rs` → **M8c-1**.
 - Cold-start M7e sharding heuristic & nightly `-Z threads` → **M8d**.
 - Caching `WorkerNativeLibc` non-proc-macro binaries or delta binary downloads → **Non-Goal**.
 
@@ -80,7 +80,7 @@ Phases run sequentially on one branch/worktree (`.claude/worktrees/m8b`), as eac
 **Goal:** Add the three additive M8b proto fields and two config options (`client.cache_linked_binaries`, `coordinator.max_cached_binary_bytes`) with full TOML/env tests and mechanical default-value updates across all existing struct literals, preserving all existing behavior.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/client/daemon.rs`
 - `src/client/wrap.rs`
@@ -103,7 +103,7 @@ Phases run sequentially on one branch/worktree (`.claude/worktrees/m8b`), as eac
 
 ### Contracts
 
-**`proto/many_rusts.proto`:**
+**`proto/shardc.proto`:**
 ```protobuf
 message GetActionResultRequest {
   string action_key = 1;
@@ -149,14 +149,14 @@ message AssignJob {
   ```
 - `ClientConfig`:
   - Add `pub cache_linked_binaries: bool,` with default `true`.
-  - Env override in `Config::load_with_env`: `MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES` via `parse_env_bool`.
+  - Env override in `Config::load_with_env`: `SHARDC_CLIENT_CACHE_LINKED_BINARIES` via `parse_env_bool`.
 - `CoordinatorConfig`:
   - Add `pub max_cached_binary_bytes: u64,` with default `DEFAULT_MAX_CACHED_BINARY_BYTES` (`134_217_728`).
-  - Env override in `Config::load_with_env`: `MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES` via `parse_env_int` (`0` is explicitly valid and means binary caching disabled; no upper-bound rejection needed beyond `u64`).
+  - Env override in `Config::load_with_env`: `SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES` via `parse_env_int` (`0` is explicitly valid and means binary caching disabled; no upper-bound rejection needed beyond `u64`).
 
 ### Steps
 
-1. Update `proto/many_rusts.proto` with `GetActionResultRequest.is_linked_binary = 7`, `WorkerRegister.supports_conditional_overlapped_upload = 12`, and `AssignJob.max_cached_binary_bytes = 6`.
+1. Update `proto/shardc.proto` with `GetActionResultRequest.is_linked_binary = 7`, `WorkerRegister.supports_conditional_overlapped_upload = 12`, and `AssignJob.max_cached_binary_bytes = 6`.
 2. Update `src/config.rs` with `DEFAULT_MAX_CACHED_BINARY_BYTES`, `ClientConfig.cache_linked_binaries`, `CoordinatorConfig.max_cached_binary_bytes`, their `Default` impls, and `Config::load_with_env` parsing.
 3. Update all existing `GetActionResultRequest { ... }` literals (33 sites across `src/client/daemon.rs`, `src/client/wrap.rs`, `src/coordinator/service.rs`, `tests/m5a2_remote_rlib_sharding_e2e.rs`, `tests/m7c2_live_upload_relay_e2e.rs`, `tests/m7e1_bitcode_sharding_e2e.rs`, `tests/m7e2_bwob_bin_bitcode_sharding_e2e.rs`) to set `is_linked_binary: false`.
 4. Update all existing `WorkerRegister { ... }` literals (28 sites across `src/worker/runner.rs`, `src/client/daemon.rs`, `src/coordinator/state.rs`, `src/coordinator/service.rs`, and the 13 `tests/*.rs` files listed in **Edit**) to set `supports_conditional_overlapped_upload: false`.
@@ -164,7 +164,7 @@ message AssignJob {
 6. Add unit tests in `src/config.rs` verifying defaults, TOML loading, and env overrides (including `0` for `max_cached_binary_bytes` and `false`/`0` for `cache_linked_binaries`).
 
 ### Tests
-- `config::tests::config_m8b_binary_action_cache_defaults_toml_and_env` — verifies defaults (`cache_linked_binaries == true`, `max_cached_binary_bytes == 128 * 1024 * 1024`), TOML overrides, and env overrides (`MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES=0`, `MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES=0` and `536870912`).
+- `config::tests::config_m8b_binary_action_cache_defaults_toml_and_env` — verifies defaults (`cache_linked_binaries == true`, `max_cached_binary_bytes == 128 * 1024 * 1024`), TOML overrides, and env overrides (`SHARDC_CLIENT_CACHE_LINKED_BINARIES=0`, `SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES=0` and `536870912`).
 
 ### Done when
 - `cargo test --lib config::tests` passes.
@@ -464,7 +464,7 @@ fn assign_max_cached_binary_bytes(
 
 ### Steps
 
-1. Create `tests/m8b_binary_action_cache_e2e.rs` using real `many-rusts` binary + in-process Coordinator/Worker + transparent gRPC proxy (following the structure of `tests/m6d1_sysroot_lld_e2e.rs` and `tests/m7e2_bwob_bin_bitcode_sharding_e2e.rs`, with no live network assumptions).
+1. Create `tests/m8b_binary_action_cache_e2e.rs` using real `shardc` binary + in-process Coordinator/Worker + transparent gRPC proxy (following the structure of `tests/m6d1_sysroot_lld_e2e.rs` and `tests/m7e2_bwob_bin_bitcode_sharding_e2e.rs`, with no live network assumptions).
 2. Implement the 5 E2E tests listed below, ensuring every test cleans up temp dirs and stops daemons cleanly.
 3. Run the new suite plus the full `cargo test` and `cargo clippy --all-targets -- -D warnings` suite on the remote build host (`precision-5770-vm`).
 
@@ -481,7 +481,7 @@ fn assign_max_cached_binary_bytes(
    - Also verifies lookup-side cap enforcement: populate AC for `lib_dep` and `app_bin` on a coordinator with a large cap, then start a second `TestCoordinator` pointing at the **same `data_dir`** (persisted SQLite AC + CAS) with `max_cached_binary_bytes = 0` and verify a fresh-target warm build misses AC for `app_bin` while still hitting AC for `lib_dep`.
 4. `m8b_e2e_cache_linked_binaries_false_opts_out_and_keeps_live_upload`:
    - `app_bin` embeds a runtime-used static payload exceeding `MAX_INLINE_OUTPUT_FILE_BYTES` (`256 KiB`, asserted).
-   - Cold build with `MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES=0` sends `no_cache = true` for `app_bin`, uses `UploadBlobLive`, does not populate AC for `app_bin`, and re-executes `app_bin` on a second fresh-target build while still hitting AC for `lib_dep`.
+   - Cold build with `SHARDC_CLIENT_CACHE_LINKED_BINARIES=0` sends `no_cache = true` for `app_bin`, uses `UploadBlobLive`, does not populate AC for `app_bin`, and re-executes `app_bin` on a second fresh-target build while still hitting AC for `lib_dep`.
 5. `m8b_e2e_pre_m8b_worker_mixed_version_compat`:
    - `app_bin` embeds a runtime-used static payload exceeding `MAX_INLINE_OUTPUT_FILE_BYTES` (`256 KiB`, asserted).
    - Proxy over a real worker strips `WorkerRegister.supports_conditional_overlapped_upload = false`, asserts Coordinator sends `AssignJob.max_cached_binary_bytes == None` for `app_bin` (even though Coordinator received `req.no_cache == false`), and sets `assign.request.no_cache = true` on `AssignJob` forwarded to the worker **specifically when `request_is_linked_binary(&req)`** (leaving library crates unaffected while faithfully replicating a pre-M8b worker's unconditional `UploadBlobLive` behavior for linked binaries): cold build of `app_bin` with `cache_linked_binaries = true` succeeds cleanly without `CasError::NotFound`, proxy observes `UploadBlobLive`, and Coordinator skips AC write for `app_bin`.

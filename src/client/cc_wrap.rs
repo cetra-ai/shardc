@@ -14,7 +14,7 @@ use crate::client::daemon::DaemonClient;
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::worker::codegen_plugin::is_safe_filename;
 
-const CC_CACHE_KEY_DOMAIN: &str = "many-rusts-cc-key-v1";
+const CC_CACHE_KEY_DOMAIN: &str = "shardc-cc-key-v1";
 
 const POST_PREPROCESS_ENV_VARS: &[&str] = &[
     "COMPILER_PATH",
@@ -131,12 +131,12 @@ fn is_wrapper_compiler_path(
 ) -> bool {
     if matches!(
         candidate.file_name().and_then(|n| n.to_str()),
-        Some("many-rusts-cc" | "many-rusts-cxx")
+        Some("shardc-cc" | "shardc-cxx")
     ) {
         return true;
     }
-    let cc_link = client_bin_dir.join("many-rusts-cc");
-    let cxx_link = client_bin_dir.join("many-rusts-cxx");
+    let cc_link = client_bin_dir.join("shardc-cc");
+    let cxx_link = client_bin_dir.join("shardc-cxx");
     if candidate == self_exe || candidate == cc_link || candidate == cxx_link {
         return true;
     }
@@ -161,7 +161,7 @@ fn is_wrapper_compiler_path(
 }
 
 /// Resolves the real C or C++ compiler binary on `PATH`, skipping our own
-/// `many-rusts-cc`/`many-rusts-cxx` symlinks and `self_exe` to prevent recursion.
+/// `shardc-cc`/`shardc-cxx` symlinks and `self_exe` to prevent recursion.
 pub fn resolve_real_compiler(
     is_cxx: bool,
     cwd: &Path,
@@ -442,7 +442,7 @@ async fn run_probe_cmd(
     let mut cmd = tokio::process::Command::new(real_compiler);
     cmd.args(args)
         .current_dir(cwd)
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -786,7 +786,7 @@ async fn run_preprocess(
     let mut cmd = tokio::process::Command::new(real_compiler);
     cmd.args(&pp_args)
         .current_dir(cwd)
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -992,7 +992,7 @@ async fn exec_local_passthrough(
     let status = tokio::process::Command::new(real_compiler)
         .args(args)
         .current_dir(cwd)
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -1025,7 +1025,7 @@ async fn run_local_compile_captured(
     tokio::process::Command::new(real_compiler)
         .args(local_args)
         .current_dir(cwd)
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1034,7 +1034,7 @@ async fn run_local_compile_captured(
         .with_context(|| format!("failed to execute {}", real_compiler.display()))
 }
 
-/// Entry point for `many-rusts-cc` and `many-rusts-cxx` compiler wrapper shims.
+/// Entry point for `shardc-cc` and `shardc-cxx` compiler wrapper shims.
 pub async fn run_cc_wrapper(
     config: &Config,
     is_cxx: bool,
@@ -1507,7 +1507,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
         let fake_bin = cwd.join("bin");
-        let self_exe = cwd.join("many-rusts");
+        let self_exe = cwd.join("shardc");
         make_executable(&self_exe, "#!/bin/sh\nexit 0\n");
 
         let real_cc = match resolve_real_compiler(
@@ -1593,11 +1593,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path();
         let bin_dir = cwd.join("data/client/bin");
-        let self_exe = cwd.join("many-rusts");
+        let self_exe = cwd.join("shardc");
         make_executable(&self_exe, "#!/bin/sh\nexit 0\n");
 
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let cc_shim = bin_dir.join("many-rusts-cc");
+        let cc_shim = bin_dir.join("shardc-cc");
         std::os::unix::fs::symlink(&self_exe, &cc_shim).unwrap();
 
         let hijack_dir = cwd.join("hijack");

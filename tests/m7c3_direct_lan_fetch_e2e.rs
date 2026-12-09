@@ -7,17 +7,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use many_rusts::cas::encode_blob_chunks;
-use many_rusts::client::daemon::{DaemonClient, RemoteDaemonOutcome, run_daemon_with_shutdown};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::direct_fetch::{current_unix_secs, validate_worker_direct_cas_config};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::cas::encode_blob_chunks;
+use shardc::client::daemon::{DaemonClient, RemoteDaemonOutcome, run_daemon_with_shutdown};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::direct_fetch::{current_unix_secs, validate_worker_direct_cas_config};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
     BlobChunk, CANONICAL_PREFIX, ClusterStatus, CoordinatorToWorker, DirectBlobHint,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
@@ -32,7 +32,7 @@ use many_rusts::proto::{
     WorkerRegistered, WorkerToCoordinator, coordinator_to_worker, execute_event,
     worker_to_coordinator,
 };
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, oneshot};

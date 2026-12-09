@@ -8,14 +8,14 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::config::Config;
-use many_rusts::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::admin_service_client::AdminServiceClient;
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::{GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, RevokeTokenRequest};
-use many_rusts::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::config::Config;
+use shardc::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::admin_service_client::AdminServiceClient;
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::{GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES, RevokeTokenRequest};
+use shardc::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UnixStream};
@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -88,7 +88,7 @@ fn generate_ephemeral_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             "-days",
             "1",
             "-subj",
-            "/CN=many-rusts-test-ca",
+            "/CN=shardc-test-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -193,22 +193,22 @@ impl IsolatedCliEnv {
     }
 
     fn config_path(&self) -> PathBuf {
-        self.xdg_config_home.join("many-rusts/config.toml")
+        self.xdg_config_home.join("shardc/config.toml")
     }
 
     fn token_path(&self) -> PathBuf {
-        self.xdg_config_home.join("many-rusts/token")
+        self.xdg_config_home.join("shardc/token")
     }
 
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
         for (key, _) in std::env::vars_os() {
             if let Some(s) = key.to_str()
-                && (s.starts_with("MANY_RUSTS_") || s.starts_with("CARGO_"))
+                && (s.starts_with("SHARDC_") || s.starts_with("CARGO_"))
             {
                 cmd.env_remove(&key);
             }
@@ -226,7 +226,7 @@ impl IsolatedCliEnv {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|e| panic!("failed to spawn many-rusts {args:?}: {e}"));
+            .unwrap_or_else(|e| panic!("failed to spawn shardc {args:?}: {e}"));
         {
             let mut stdin = child.stdin.take().expect("piped stdin");
             stdin.write_all(stdin_data.as_bytes()).await.unwrap();
@@ -424,7 +424,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -457,7 +457,7 @@ async fn spawn_live_daemon(env: &IsolatedCliEnv, cwd: &Path, socket_path: &Path)
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .expect("failed to spawn many-rusts daemon");
+        .expect("failed to spawn shardc daemon");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -529,7 +529,7 @@ daemon_socket = \"{}\"
                 ca_pem.to_str().unwrap(),
                 "--token-stdin",
             ],
-            "mr_live_invalid_token_should_fail\n",
+            "sc_live_invalid_token_should_fail\n",
         )
         .await;
     assert!(
@@ -549,7 +549,7 @@ daemon_socket = \"{}\"
         token_path.display()
     );
     assert!(
-        !env.xdg_runtime_dir.join("many-rusts").exists(),
+        !env.xdg_runtime_dir.join("shardc").exists(),
         "failed login must not create runtime directory"
     );
 
@@ -572,7 +572,7 @@ daemon_socket = \"{}\"
             &format!("{tenant_plaintext}\n"),
         )
         .await;
-    assert_output_ok(&ok_out, "many-rusts login --json");
+    assert_output_ok(&ok_out, "shardc login --json");
 
     let stdout = String::from_utf8_lossy(&ok_out.stdout);
     let stderr = String::from_utf8_lossy(&ok_out.stderr);
@@ -664,7 +664,7 @@ async fn m9e1_e2e_init_detects_workspace_and_patches_cargo_config_idempotently()
         .output()
         .await
         .unwrap();
-    assert_output_ok(&ro_out, "many-rusts init --json (read-only)");
+    assert_output_ok(&ro_out, "shardc init --json (read-only)");
 
     let ro_json: serde_json::Value =
         serde_json::from_slice(&ro_out.stdout).expect("parse init --json");
@@ -683,7 +683,7 @@ async fn m9e1_e2e_init_detects_workspace_and_patches_cargo_config_idempotently()
     assert_eq!(ro_json["auto_env_discovery"], true);
     assert_eq!(ro_json["cargo_config_written"], false);
     assert!(ro_json["cargo_config_path"].is_null());
-    assert_eq!(ro_json["recommended_command"], "many-rusts cargo build");
+    assert_eq!(ro_json["recommended_command"], "shardc cargo build");
     assert!(
         !cargo_config_path.exists(),
         "read-only init must not create .cargo/config.toml"
@@ -711,7 +711,7 @@ FOO = \"bar\"
         .output()
         .await
         .unwrap();
-    assert_output_ok(&write_out, "many-rusts init --write-cargo-config");
+    assert_output_ok(&write_out, "shardc init --write-cargo-config");
     let write_json: serde_json::Value =
         serde_json::from_slice(&write_out.stdout).expect("parse init --write-cargo-config");
     assert_eq!(write_json["cargo_config_written"], true);
@@ -724,7 +724,7 @@ FOO = \"bar\"
     assert!(once_contents.contains("# Keep workspace cargo comment"));
     assert!(once_contents.contains("[env]\nFOO = \"bar\""));
     let once_toml: toml::Value = toml::from_str(&once_contents).unwrap();
-    assert_eq!(once_toml["build"]["rustc-wrapper"].as_str(), Some("many-rusts"));
+    assert_eq!(once_toml["build"]["rustc-wrapper"].as_str(), Some("shardc"));
     assert_eq!(once_toml["build"]["incremental"].as_bool(), Some(false));
     assert_eq!(once_toml["env"]["FOO"].as_str(), Some("bar"));
 
@@ -741,7 +741,7 @@ FOO = \"bar\"
         .output()
         .await
         .unwrap();
-    assert_output_ok(&rerun_out, "many-rusts init --write-cargo-config (idempotent)");
+    assert_output_ok(&rerun_out, "shardc init --write-cargo-config (idempotent)");
     let twice_contents = fs::read_to_string(&cargo_config_path).unwrap();
     assert_eq!(
         twice_contents, once_contents,
@@ -792,14 +792,14 @@ FOO = \"bar\"
         .output()
         .await
         .unwrap();
-    assert_output_ok(&force_out, "many-rusts init --write-cargo-config --force");
+    assert_output_ok(&force_out, "shardc init --write-cargo-config --force");
 
     let forced_contents = fs::read_to_string(&cargo_config_path).unwrap();
     assert!(forced_contents.contains("# Keep workspace cargo comment"));
     let forced_toml: toml::Value = toml::from_str(&forced_contents).unwrap();
     assert_eq!(
         forced_toml["build"]["rustc-wrapper"].as_str(),
-        Some("many-rusts")
+        Some("shardc")
     );
     assert_eq!(forced_toml["build"]["incremental"].as_bool(), Some(false));
     assert_eq!(forced_toml["env"]["FOO"].as_str(), Some("bar"));
@@ -893,7 +893,7 @@ async fn m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures(
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doc_ok_out, "many-rusts doctor --json (healthy)");
+    assert_output_ok(&doc_ok_out, "shardc doctor --json (healthy)");
     let doc_ok_json: serde_json::Value =
         serde_json::from_slice(&doc_ok_out.stdout).expect("parse healthy doctor json");
     assert_eq!(doc_ok_json["ok"], true);

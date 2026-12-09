@@ -207,7 +207,7 @@ pub fn mint_direct_fetch_token(
     digest: &str,
     expires_at_unix_secs: u64,
 ) -> String {
-    let payload = format!("many-rusts-direct-fetch-v1\0{digest}\0{expires_at_unix_secs}\0{worker_id}");
+    let payload = format!("shardc-direct-fetch-v1\0{digest}\0{expires_at_unix_secs}\0{worker_id}");
     let mac = hmac_sha256(secret, payload.as_bytes());
     format!("{expires_at_unix_secs}.{}", hex_encode_32(&mac))
 }
@@ -237,7 +237,7 @@ pub fn verify_direct_fetch_token(
     let Some(provided_mac) = hex_decode_32(hex_mac) else {
         return false;
     };
-    let payload = format!("many-rusts-direct-fetch-v1\0{digest}\0{expires_at}\0{worker_id}");
+    let payload = format!("shardc-direct-fetch-v1\0{digest}\0{expires_at}\0{worker_id}");
     let expected_mac = hmac_sha256(secret, payload.as_bytes());
     constant_time_eq_32(&expected_mac, &provided_mac)
 }

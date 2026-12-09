@@ -1039,7 +1039,7 @@ pub fn format_evicted_stubs_error(
     cleanup: &StaleStubCleanupReport,
 ) -> String {
     let mut msg = String::from(
-        "many-rusts: missing CAS stub artifact(s) — cannot proceed because one or more BwoB stubs are missing from Coordinator CAS:\n",
+        "shardc: missing CAS stub artifact(s) — cannot proceed because one or more BwoB stubs are missing from Coordinator CAS:\n",
     );
     for (digest, path) in missing {
         if path.as_os_str().is_empty() {
@@ -1090,7 +1090,7 @@ fn resolve_real_rustdoc_with_env(
     path_env: Option<&OsStr>,
     self_exe: &Path,
 ) -> PathBuf {
-    let wrapper_symlink = config.client_bin_dir().join("many-rusts-rustdoc");
+    let wrapper_symlink = config.client_bin_dir().join("shardc-rustdoc");
 
     if let Some(raw_val) = real_rustdoc_env.filter(|s| !s.is_empty()) {
         let raw_str = raw_val.to_string_lossy();
@@ -1126,7 +1126,7 @@ fn resolve_real_rustdoc_with_env(
 }
 
 fn resolve_real_rustdoc(config: &Config, cwd: &Path) -> PathBuf {
-    let real_rustdoc_env = std::env::var_os("MANY_RUSTS_REAL_RUSTDOC");
+    let real_rustdoc_env = std::env::var_os("SHARDC_REAL_RUSTDOC");
     let path_env = std::env::var_os("PATH");
     let self_exe = std::env::current_exe().unwrap_or_default();
     resolve_real_rustdoc_with_env(
@@ -1165,8 +1165,8 @@ fn is_rustdoc_fast_probe(args: &[String]) -> bool {
     false
 }
 
-/// Executes the `many-rusts-rustdoc` wrapper: resolves real `rustdoc` (honoring non-wrapper
-/// `MANY_RUSTS_REAL_RUSTDOC` or scanning `PATH` skipping wrapper symlink/`current_exe`),
+/// Executes the `shardc-rustdoc` wrapper: resolves real `rustdoc` (honoring non-wrapper
+/// `SHARDC_REAL_RUSTDOC` or scanning `PATH` skipping wrapper symlink/`current_exe`),
 /// and for non-probe invocations (when `!config.client.disable`) probes an *already-running*
 /// daemon via the shared non-spawning helper `connect_running_daemon(config)` (NEVER calling
 /// `connect_or_spawn`), calls `hydrate_for_local_invocation(config, LocalInvocationKind::Rustdoc,
@@ -1202,7 +1202,7 @@ pub async fn run_rustdoc_wrapper(
                 return Ok(1);
             }
             Err(err) => {
-                eprintln!("many-rusts: pre-rustdoc hydration failed: {err:#}");
+                eprintln!("shardc: pre-rustdoc hydration failed: {err:#}");
                 return Ok(1);
             }
         }
@@ -1212,7 +1212,7 @@ pub async fn run_rustdoc_wrapper(
     let status = tokio::process::Command::new(&real_rustdoc)
         .args(args)
         .current_dir(cwd)
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -1274,7 +1274,7 @@ async fn discover_stubs_recursively(mut root: PathBuf) -> Vec<HydrateTarget> {
     .unwrap_or_default()
 }
 
-/// Implements `many-rusts hydrate [path]`: recursively discovers all `MRSTUB01` stubs under
+/// Implements `shardc hydrate [path]`: recursively discovers all `MRSTUB01` stubs under
 /// `path` (or defaults to `CARGO_TARGET_DIR` / `resolve_cargo_bwob_target_dir(cwd, None, None)` /
 /// `cwd.join("target/bwob")`), batch-hydrates them via the shared non-spawning
 /// `connect_running_daemon(config)` helper, otherwise calling `hydrate_stubs_direct` directly.
@@ -1289,13 +1289,13 @@ pub async fn run_hydrate(
     if !target_root.exists() {
         if explicit {
             eprintln!(
-                "many-rusts hydrate: path does not exist: {}",
+                "shardc hydrate: path does not exist: {}",
                 target_root.display()
             );
             return Ok(1);
         }
         println!(
-            "many-rusts hydrate: 0 stubs found under {} (nothing to hydrate)",
+            "shardc hydrate: 0 stubs found under {} (nothing to hydrate)",
             target_root.display()
         );
         return Ok(0);
@@ -1304,7 +1304,7 @@ pub async fn run_hydrate(
     let targets = discover_stubs_recursively(target_root.clone()).await;
     if targets.is_empty() {
         println!(
-            "many-rusts hydrate: 0 stubs found under {}",
+            "shardc hydrate: 0 stubs found under {}",
             target_root.display()
         );
         return Ok(0);
@@ -1317,7 +1317,7 @@ pub async fn run_hydrate(
             hydrated_bytes,
         } => {
             println!(
-                "many-rusts hydrate: hydrated {hydrated_count} stub(s) ({hydrated_bytes} bytes) under {}",
+                "shardc hydrate: hydrated {hydrated_count} stub(s) ({hydrated_bytes} bytes) under {}",
                 target_root.display()
             );
             Ok(0)
@@ -1680,11 +1680,11 @@ mod tests {
 
         let bin_dir = config.client_bin_dir();
         fs::create_dir_all(&bin_dir).unwrap();
-        let self_exe = dir.path().join("many-rusts");
+        let self_exe = dir.path().join("shardc");
         fs::write(&self_exe, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&self_exe, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let wrapper_symlink = bin_dir.join("many-rusts-rustdoc");
+        let wrapper_symlink = bin_dir.join("shardc-rustdoc");
         symlink(&self_exe, &wrapper_symlink).unwrap();
 
         let real_dir = dir.path().join("real-toolchain/bin");
@@ -1707,7 +1707,7 @@ mod tests {
 
         let path_env = std::env::join_paths([&bin_dir, &fake_path_dir, &real_dir]).unwrap();
 
-        // 1. Non-wrapper MANY_RUSTS_REAL_RUSTDOC is honored directly.
+        // 1. Non-wrapper SHARDC_REAL_RUSTDOC is honored directly.
         let resolved_explicit = resolve_real_rustdoc_with_env(
             &config,
             dir.path(),
@@ -1717,7 +1717,7 @@ mod tests {
         );
         assert_eq!(resolved_explicit, explicit_rustdoc);
 
-        // 2. Wrapper MANY_RUSTS_REAL_RUSTDOC is ignored and PATH scan skips wrapper to find real rustdoc.
+        // 2. Wrapper SHARDC_REAL_RUSTDOC is ignored and PATH scan skips wrapper to find real rustdoc.
         let resolved_skip_wrapper_env = resolve_real_rustdoc_with_env(
             &config,
             dir.path(),
@@ -1727,7 +1727,7 @@ mod tests {
         );
         assert_eq!(resolved_skip_wrapper_env, real_rustdoc);
 
-        // 3. No MANY_RUSTS_REAL_RUSTDOC -> PATH scan skips wrapper symlink / self_exe and finds real rustdoc.
+        // 3. No SHARDC_REAL_RUSTDOC -> PATH scan skips wrapper symlink / self_exe and finds real rustdoc.
         let resolved_from_path =
             resolve_real_rustdoc_with_env(&config, dir.path(), None, Some(&path_env), &self_exe);
         assert_eq!(resolved_from_path, real_rustdoc);

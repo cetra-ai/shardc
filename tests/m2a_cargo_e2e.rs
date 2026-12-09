@@ -5,12 +5,12 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -27,17 +27,17 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_BWOB",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_BWOB",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WORKSPACE_WRAPPER",
 ];
 
@@ -134,10 +134,10 @@ impl TestCluster {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(workspace_dir)
             .args(args)
-            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_many-rusts"))
-            .env("MANY_RUSTS_COORDINATOR", &self.coord_url)
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+            .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_shardc"))
+            .env("SHARDC_COORDINATOR", &self.coord_url)
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {

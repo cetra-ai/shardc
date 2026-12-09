@@ -6,7 +6,7 @@ Milestone 7c-1a eliminates full-blob RAM buffering and store-and-forward compres
 
 ## Prerequisites
 
-- Base commit: `main` at `4d6d0df` (includes Milestones 7a, 7b, and the `MANY_RUSTS_TRACE_FILE` profiler).
+- Base commit: `main` at `4d6d0df` (includes Milestones 7a, 7b, and the `SHARDC_TRACE_FILE` profiler).
 - Remote build/test host: `precision-5770-vm` (never run `cargo` locally on `ragnarok`).
 - No new external crate dependencies are required (`blake3`, `zstd`, `tempfile`, `tokio`, `tokio-stream`, `anyhow`, `async-trait`, `thiserror` are already in `Cargo.toml`).
 

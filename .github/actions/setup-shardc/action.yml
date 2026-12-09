@@ -1,5 +1,5 @@
-name: 'Setup many-rusts'
-description: 'Install a verified many-rusts binary and authenticate with a coordinator via a 0600 token file'
+name: 'Setup shardc'
+description: 'Install a verified shardc binary and authenticate with a coordinator via a 0600 token file'
 
 inputs:
   coordinator-url:
@@ -15,9 +15,9 @@ inputs:
   repository:
     description: 'GitHub repository hosting releases'
     required: false
-    default: 'shardc/many-rusts'
+    default: 'cetra-ai/shardc'
   download-base-url:
-    description: 'Optional override for MANY_RUSTS_DOWNLOAD_BASE_URL (private mirror or testing)'
+    description: 'Optional override for SHARDC_DOWNLOAD_BASE_URL (private mirror or testing)'
     required: false
     default: ''
   tls-ca-cert:
@@ -29,20 +29,20 @@ inputs:
     required: false
     default: 'false'
   configure-cargo:
-    description: 'When true, writes RUSTC_WRAPPER=many-rusts and CARGO_INCREMENTAL=0 to GITHUB_ENV'
+    description: 'When true, writes RUSTC_WRAPPER=shardc and CARGO_INCREMENTAL=0 to GITHUB_ENV'
     required: false
     default: 'true'
   run-doctor:
-    description: 'When true, runs many-rusts doctor after login to fail fast on connectivity or auth issues'
+    description: 'When true, runs shardc doctor after login to fail fast on connectivity or auth issues'
     required: false
     default: 'true'
 
 outputs:
   binary-path:
-    description: 'Path to the installed many-rusts binary'
+    description: 'Path to the installed shardc binary'
     value: ${{ steps.install.outputs.binary-path }}
   config-path:
-    description: 'Path to the generated many-rusts config file'
+    description: 'Path to the generated shardc config file'
     value: ${{ steps.auth.outputs.config-path }}
   token-file:
     description: 'Path to the 0600 bearer token file'
@@ -52,24 +52,24 @@ runs:
   using: 'composite'
   steps:
     - id: install
-      name: Install many-rusts
+      name: Install shardc
       shell: bash
       env:
-        MANY_RUSTS_VERSION: ${{ inputs.version }}
-        MANY_RUSTS_REPO: ${{ inputs.repository }}
-        MANY_RUSTS_DOWNLOAD_BASE_URL: ${{ inputs.download-base-url }}
+        SHARDC_VERSION: ${{ inputs.version }}
+        SHARDC_REPO: ${{ inputs.repository }}
+        SHARDC_DOWNLOAD_BASE_URL: ${{ inputs.download-base-url }}
       run: |
         set -euo pipefail
-        INSTALL_DIR="${RUNNER_TEMP}/many-rusts/bin"
-        MANY_RUSTS_INSTALL_DIR="$INSTALL_DIR" sh "${GITHUB_ACTION_PATH}/../../../scripts/install.sh"
+        INSTALL_DIR="${RUNNER_TEMP}/shardc/bin"
+        SHARDC_INSTALL_DIR="$INSTALL_DIR" sh "${GITHUB_ACTION_PATH}/../../../scripts/install.sh"
         printf '%s\n' "$INSTALL_DIR" >> "$GITHUB_PATH"
-        printf 'binary-path=%s/many-rusts\n' "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
+        printf 'binary-path=%s/shardc\n' "$INSTALL_DIR" >> "$GITHUB_OUTPUT"
 
     - id: auth
-      name: Authenticate many-rusts
+      name: Authenticate shardc
       shell: bash
       env:
-        _MANY_RUSTS_INPUT_TOKEN: ${{ inputs.token }}
+        _SHARDC_INPUT_TOKEN: ${{ inputs.token }}
         COORDINATOR_URL: ${{ inputs.coordinator-url }}
         TLS_CA_CERT: ${{ inputs.tls-ca-cert }}
         ALLOW_INSECURE: ${{ inputs.allow-insecure-http-token }}
@@ -78,21 +78,21 @@ runs:
       run: |
         set -euo pipefail
 
-        if [ -z "$_MANY_RUSTS_INPUT_TOKEN" ]; then
+        if [ -z "$_SHARDC_INPUT_TOKEN" ]; then
           printf 'error: token input must not be empty\n' >&2
           exit 1
         fi
-        case "$_MANY_RUSTS_INPUT_TOKEN" in
+        case "$_SHARDC_INPUT_TOKEN" in
           *$'\n'*|*$'\r'*)
             printf 'error: token input must not contain newline or carriage-return characters\n' >&2
             exit 1
             ;;
         esac
 
-        printf '::add-mask::%s\n' "$_MANY_RUSTS_INPUT_TOKEN"
+        printf '::add-mask::%s\n' "$_SHARDC_INPUT_TOKEN"
 
         umask 077
-        AUTH_DIR="${RUNNER_TEMP}/many-rusts/auth"
+        AUTH_DIR="${RUNNER_TEMP}/shardc/auth"
         mkdir -p "$AUTH_DIR"
         chmod 0700 "$AUTH_DIR"
 
@@ -107,11 +107,11 @@ runs:
           args+=(--allow-insecure-http-token)
         fi
 
-        printf '%s\n' "$_MANY_RUSTS_INPUT_TOKEN" | "$BIN_PATH" "${args[@]}"
+        printf '%s\n' "$_SHARDC_INPUT_TOKEN" | "$BIN_PATH" "${args[@]}"
 
-        printf 'MANY_RUSTS_CONFIG=%s\n' "$CONFIG_PATH" >> "$GITHUB_ENV"
+        printf 'SHARDC_CONFIG=%s\n' "$CONFIG_PATH" >> "$GITHUB_ENV"
         if [ "$CONFIGURE_CARGO" = "true" ]; then
-          printf 'RUSTC_WRAPPER=many-rusts\n' >> "$GITHUB_ENV"
+          printf 'RUSTC_WRAPPER=shardc\n' >> "$GITHUB_ENV"
           printf 'CARGO_INCREMENTAL=0\n' >> "$GITHUB_ENV"
         fi
 
@@ -119,7 +119,7 @@ runs:
         printf 'token-file=%s\n' "$TOKEN_PATH" >> "$GITHUB_OUTPUT"
 
     - id: doctor
-      name: Run many-rusts doctor
+      name: Run shardc doctor
       if: inputs.run-doctor == 'true'
       shell: bash
       env:

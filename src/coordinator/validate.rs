@@ -2,8 +2,8 @@ use crate::proto::{
     CANONICAL_PREFIX, EnvVar, ExecuteRequest, ExecuteShardsRequest, LinkMode, RemapOverride,
 };
 
-const CANONICAL_EMIT_DIR: &str = "/__many_rusts__/emit";
-const CANONICAL_ROOT_SLASH: &str = "/__many_rusts__/";
+const CANONICAL_EMIT_DIR: &str = "/__shardc__/emit";
+const CANONICAL_ROOT_SLASH: &str = "/__shardc__/";
 const MAX_ENV_KEY_LEN: usize = 128;
 
 const FORBIDDEN_ENV_KEYS_UPPER: &[&str] = &[
@@ -47,7 +47,7 @@ const FORBIDDEN_ENV_KEYS_UPPER: &[&str] = &[
     "BASH_ENV",
 ];
 
-const FORBIDDEN_ENV_PREFIXES_UPPER: &[&str] = &["LD_", "DYLD_", "MANY_RUSTS_"];
+const FORBIDDEN_ENV_PREFIXES_UPPER: &[&str] = &["LD_", "DYLD_", "SHARDC_"];
 
 const FORBIDDEN_CODEGEN_KEYS: &[&str] = &[
     "linker",
@@ -815,8 +815,8 @@ mod tests {
                 "--crate-type".to_string(),
                 "lib".to_string(),
                 "--out-dir".to_string(),
-                "/__many_rusts__/emit".to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/emit".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ],
             normalized_env: vec![EnvVar {
                 key: "CARGO_PKG_NAME".to_string(),
@@ -910,7 +910,7 @@ mod tests {
             (&["-"], LinkMode::None),
             (&["--", "-"], LinkMode::None),
             (&["/etc/passwd"], LinkMode::None),
-            (&["/__many_rusts__/src/../../etc/passwd"], LinkMode::None),
+            (&["/__shardc__/src/../../etc/passwd"], LinkMode::None),
             (&["src/lib.rs\n--evil"], LinkMode::None),
             (&["src/lib.rs\0"], LinkMode::None),
         ];
@@ -936,7 +936,7 @@ mod tests {
             "COLLECT_LTO_WRAPPER",
             "GNUTARGET",
             "LDEMULATION",
-            "many_rusts_auth_token",
+            "shardc_auth_token",
             "BAD=KEY",
             "",
         ] {
@@ -961,14 +961,14 @@ mod tests {
         // --- RemapOverride rejections ---
         assert!(
             validate_remap_overrides(&[RemapOverride {
-                from_canonical: "/__many_rusts__/src".to_string(),
+                from_canonical: "/__shardc__/src".to_string(),
                 to: "/client/src\n--evil".to_string(),
             }])
             .is_err()
         );
         assert!(
             validate_remap_overrides(&[RemapOverride {
-                from_canonical: "/__many_rusts__/src=bad".to_string(),
+                from_canonical: "/__shardc__/src=bad".to_string(),
                 to: "/client/src".to_string(),
             }])
             .is_err()
@@ -995,11 +995,11 @@ mod tests {
                     "-Z",
                     "embed-metadata=yes",
                     "--remap-path-prefix",
-                    "/__many_rusts__/src=/client/src",
+                    "/__shardc__/src=/client/src",
                     "-L",
-                    "dependency=/__many_rusts__/deps/0",
+                    "dependency=/__shardc__/deps/0",
                     "--extern",
-                    "bar=/__many_rusts__/deps/0/libbar.rlib",
+                    "bar=/__shardc__/deps/0/libbar.rlib",
                     "-C",
                     "metadata=1234abcd",
                     "-C",
@@ -1008,11 +1008,11 @@ mod tests {
                     "linker-plugin-lto",
                     "-l",
                     "framework=CoreFoundation",
-                    "/__many_rusts__/src/lib.rs",
+                    "/__shardc__/src/lib.rs",
                 ],
                 LinkMode::None,
             ),
-            // proc-macro with --out-dir /__many_rusts__/emit and safe link args
+            // proc-macro with --out-dir /__shardc__/emit and safe link args
             (
                 &[
                     "--crate-name",
@@ -1020,7 +1020,7 @@ mod tests {
                     "--crate-type",
                     "proc-macro",
                     "--out-dir",
-                    "/__many_rusts__/emit",
+                    "/__shardc__/emit",
                     "--emit=dep-info,link",
                     "--extern",
                     "proc_macro",
@@ -1045,13 +1045,13 @@ mod tests {
                     "bin",
                     "--edition=2024",
                     "--out-dir",
-                    "/__many_rusts__/emit",
+                    "/__shardc__/emit",
                     "-C",
                     "link-args=-Wl,-z,now -Wl,-Bsymbolic-functions -Wl,-Bdynamic -Wl,-O2 -Wl,--threads=4 -Wl,--build-id=sha1 -Wl,-z,max-page-size=65536 -Wl,-u,main_sym -Wl,--undefined=other$sym -rdynamic",
                     "-l",
                     "dylib:+verbatim=libcustom.so.1",
                     "--",
-                    "/__many_rusts__/src/main.rs",
+                    "/__shardc__/src/main.rs",
                 ],
                 LinkMode::ClientVirtualSysroot,
             ),
@@ -1070,7 +1070,7 @@ mod tests {
         let shards_req = ExecuteShardsRequest {
             base_request: Some(base_valid_request()),
             remap_overrides: vec![RemapOverride {
-                from_canonical: "/__many_rusts__/src".to_string(),
+                from_canonical: "/__shardc__/src".to_string(),
                 to: "/client/src".to_string(),
             }],
             ..Default::default()

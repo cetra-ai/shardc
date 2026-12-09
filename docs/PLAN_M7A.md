@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone 7a eliminates redundant C/C++ intermediate and duplicate-archive uploads from Cargo `OUT_DIR` and `-L native=` directories across both tree-bundle and legacy non-bundle input-collection paths, exposes a bounded `MANY_RUSTS_MAX_SOURCE_BYTES` client override, and injects `ZERO_AR_DATE=1` in `many-rusts cargo` for safe BSD/macOS archive determinism. Together, these changes keep large C-sys crates (`libsqlite3-sys`, `zstd-sys`, `ring`, `onig_sys`) remote-eligible within `max_source_bytes`, avoid double-uploading static archives, and prevent local-fallback Warm AC invalidation cascades.
+Milestone 7a eliminates redundant C/C++ intermediate and duplicate-archive uploads from Cargo `OUT_DIR` and `-L native=` directories across both tree-bundle and legacy non-bundle input-collection paths, exposes a bounded `SHARDC_MAX_SOURCE_BYTES` client override, and injects `ZERO_AR_DATE=1` in `shardc cargo` for safe BSD/macOS archive determinism. Together, these changes keep large C-sys crates (`libsqlite3-sys`, `zstd-sys`, `ring`, `onig_sys`) remote-eligible within `max_source_bytes`, avoid double-uploading static archives, and prevent local-fallback Warm AC invalidation cascades.
 
 ## Prerequisites
 
@@ -23,10 +23,10 @@ Milestone 7a eliminates redundant C/C++ intermediate and duplicate-archive uploa
 ## What It Is, and What It Is Not
 
 **What works when done:**
-- `ClientConfig` supports `out_dir_hygiene` (default `true`, env `MANY_RUSTS_OUT_DIR_HYGIENE`), `deterministic_build_scripts` (default `true`, env `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS`), and env `MANY_RUSTS_MAX_SOURCE_BYTES` validated `<= MAX_TREE_BUNDLE_EXTRACT_BYTES` (`256 MiB`).
+- `ClientConfig` supports `out_dir_hygiene` (default `true`, env `SHARDC_OUT_DIR_HYGIENE`), `deterministic_build_scripts` (default `true`, env `SHARDC_DETERMINISTIC_BUILD_SCRIPTS`), and env `SHARDC_MAX_SOURCE_BYTES` validated `<= MAX_TREE_BUNDLE_EXTRACT_BYTES` (`256 MiB`).
 - Both tree-bundle (`pack_directory` / `fingerprint_directory` / `TreeBundleCache`) and legacy non-bundle (`walk_source_tree` / `walk_source_tree_pending`) `OUT_DIR` collection uniformly skip `CMakeFiles/` directories (unless an ancestor of an explicit CLI keep-path), skip `*.o`, `*.obj`, `*.d`, `*.dep`, `*.pdb` files and symlinks (unless in `keep_rel_paths`), and deduplicate direct-child `*.a`/`*.lib` files and symlinks inside any `native_search_dirs` directory equal to or beneath `OUT_DIR` (unless in `keep_rel_paths`), without counting excluded files toward `max_source_bytes`.
 - `native_search_dirs` collection narrows `.o` sweeping to verbatim (`-l static:+verbatim=...`) and CLI-referenced files when `out_dir_hygiene` is enabled (retaining legacy `a | o | lib` sweeping when `out_dir_hygiene = false`).
-- `many-rusts cargo` sets `ZERO_AR_DATE=1` when `deterministic_build_scripts` is `true`, `disable` is `false`, and `ZERO_AR_DATE` is unset in the caller's environment.
+- `shardc cargo` sets `ZERO_AR_DATE=1` when `deterministic_build_scripts` is `true`, `disable` is `false`, and `ZERO_AR_DATE` is unset in the caller's environment.
 - Existing compile-error fallback (`src/client/rewrite.rs`) transparently falls back locally if a crate `include_bytes!`-references a filtered `OUT_DIR` intermediate.
 
 **What is out of scope:**
@@ -40,7 +40,7 @@ Milestone 7a eliminates redundant C/C++ intermediate and duplicate-archive uploa
 | ID | Summary |
 |---|---|
 | **D1** | Uniformly exclude C intermediates (`CMakeFiles/`, `*.o`, `*.obj`, `*.d`, `*.dep`, `*.pdb`) from `OUT_DIR` across bundle and non-bundle paths, narrow `native/` `.o` collection to verbatim/CLI-referenced files, and deduplicate `*.a`/`*.lib` directly inside any native search dir at/beneath `OUT_DIR`. |
-| **D2** | Inject only `ZERO_AR_DATE=1` (opt-out via `deterministic_build_scripts = true`) in `many-rusts cargo`; never inject `SOURCE_DATE_EPOCH`, `ARFLAGS`, or `CFLAGS`/`CXXFLAGS`. |
+| **D2** | Inject only `ZERO_AR_DATE=1` (opt-out via `deterministic_build_scripts = true`) in `shardc cargo`; never inject `SOURCE_DATE_EPOCH`, `ARFLAGS`, or `CFLAGS`/`CXXFLAGS`. |
 
 User answers recorded in `docs/DESIGN_COLD_BUILDS.md` §5: M7a approved without modification.
 
@@ -72,7 +72,7 @@ No new dependencies are added in Milestone 7a.
 ## Phase 7a.1 — Client Config Toggles & Bounded `max_source_bytes` Env Override
 
 ### Goal
-Add `out_dir_hygiene` and `deterministic_build_scripts` client config options, wire `MANY_RUSTS_OUT_DIR_HYGIENE`, `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS`, and `MANY_RUSTS_MAX_SOURCE_BYTES` env overrides, and validate `client.max_source_bytes <= MAX_TREE_BUNDLE_EXTRACT_BYTES`.
+Add `out_dir_hygiene` and `deterministic_build_scripts` client config options, wire `SHARDC_OUT_DIR_HYGIENE`, `SHARDC_DETERMINISTIC_BUILD_SCRIPTS`, and `SHARDC_MAX_SOURCE_BYTES` env overrides, and validate `client.max_source_bytes <= MAX_TREE_BUNDLE_EXTRACT_BYTES`.
 
 ### Edit
 - `src/config.rs`
@@ -111,9 +111,9 @@ Defaults in `impl Default for ClientConfig`:
 - `deterministic_build_scripts: true`
 
 Environment overrides in `Config::load_with_env`:
-- `MANY_RUSTS_MAX_SOURCE_BYTES` → `parse_env_int("MANY_RUSTS_MAX_SOURCE_BYTES", &val)?` → `config.client.max_source_bytes`
-- `MANY_RUSTS_OUT_DIR_HYGIENE` → `parse_env_bool("MANY_RUSTS_OUT_DIR_HYGIENE", &val)?` → `config.client.out_dir_hygiene`
-- `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS` → `parse_env_bool("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS", &val)?` → `config.client.deterministic_build_scripts`
+- `SHARDC_MAX_SOURCE_BYTES` → `parse_env_int("SHARDC_MAX_SOURCE_BYTES", &val)?` → `config.client.max_source_bytes`
+- `SHARDC_OUT_DIR_HYGIENE` → `parse_env_bool("SHARDC_OUT_DIR_HYGIENE", &val)?` → `config.client.out_dir_hygiene`
+- `SHARDC_DETERMINISTIC_BUILD_SCRIPTS` → `parse_env_bool("SHARDC_DETERMINISTIC_BUILD_SCRIPTS", &val)?` → `config.client.deterministic_build_scripts`
 
 Validation in `Config::load_with_env` (alongside the existing `anyhow::ensure!` checks at lines 310–324):
 ```rust
@@ -127,7 +127,7 @@ anyhow::ensure!(
 
 ### Steps
 1. Add `pub out_dir_hygiene: bool` and `pub deterministic_build_scripts: bool` to `ClientConfig` and set both to `true` in `ClientConfig::default()`.
-2. In `Config::load_with_env`, parse `MANY_RUSTS_MAX_SOURCE_BYTES` (via `parse_env_int`), `MANY_RUSTS_OUT_DIR_HYGIENE` (via `parse_env_bool`), and `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS` (via `parse_env_bool`).
+2. In `Config::load_with_env`, parse `SHARDC_MAX_SOURCE_BYTES` (via `parse_env_int`), `SHARDC_OUT_DIR_HYGIENE` (via `parse_env_bool`), and `SHARDC_DETERMINISTIC_BUILD_SCRIPTS` (via `parse_env_bool`).
 3. In `Config::load_with_env`'s trailing validation block, enforce `config.client.max_source_bytes <= crate::tree_bundle::MAX_TREE_BUNDLE_EXTRACT_BYTES`. (Note: `0` remains allowed as a valid `u64` if explicitly configured; values strictly greater than `256 * 1024 * 1024` return an error from both TOML and env.)
 4. Add unit tests in `src/config.rs` covering defaults, TOML overrides, env overrides, invalid values, and boundary validation.
 
@@ -135,11 +135,11 @@ anyhow::ensure!(
 - `config_m7a_out_dir_hygiene_and_deterministic_build_scripts_defaults_toml_and_env`:
   - `Config::default()` has `out_dir_hygiene == true` and `deterministic_build_scripts == true`.
   - TOML `[client]` setting both to `false` parses cleanly.
-  - Env vars `MANY_RUSTS_OUT_DIR_HYGIENE=1` and `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS=true` override TOML `false`.
+  - Env vars `SHARDC_OUT_DIR_HYGIENE=1` and `SHARDC_DETERMINISTIC_BUILD_SCRIPTS=true` override TOML `false`.
   - Empty string `""` parses as `Ok(false)` (matching `parse_env_bool`).
   - Invalid bool values (`"maybe"`, `"2"`) return `Err`.
 - `config_max_source_bytes_env_override_and_extract_limit_validation`:
-  - `MANY_RUSTS_MAX_SOURCE_BYTES` overrides both default (`64 MiB`) and TOML value.
+  - `SHARDC_MAX_SOURCE_BYTES` overrides both default (`64 MiB`) and TOML value.
   - Exact boundary `268435456` (`MAX_TREE_BUNDLE_EXTRACT_BYTES = 256 MiB`) succeeds via both TOML and env.
   - `268435457` (`MAX_TREE_BUNDLE_EXTRACT_BYTES + 1`) fails via both TOML and env.
   - Invalid integers (`"abc"`, `"-1"`, `""`) fail via env.
@@ -531,36 +531,36 @@ fn should_inject_zero_ar_date(
 ## Phase 7a.4 — End-to-End Tests for Milestone 7a
 
 ### Goal
-Add end-to-end integration tests verifying remote C-sys-like `OUT_DIR` hygiene, archive deduplication, `include_bytes!` automatic local fallback, `-l static:+verbatim=*.o` remote compilation, `MANY_RUSTS_OUT_DIR_HYGIENE=0` opt-out, and `many-rusts cargo` `ZERO_AR_DATE=1` behavior.
+Add end-to-end integration tests verifying remote C-sys-like `OUT_DIR` hygiene, archive deduplication, `include_bytes!` automatic local fallback, `-l static:+verbatim=*.o` remote compilation, `SHARDC_OUT_DIR_HYGIENE=0` opt-out, and `shardc cargo` `ZERO_AR_DATE=1` behavior.
 
 ### Edit
 - `tests/m7a_out_dir_hygiene_e2e.rs`
 
 ### Steps
-1. Create `tests/m7a_out_dir_hygiene_e2e.rs` following the harness conventions in `tests/m6a1_tree_bundles_e2e.rs` (sanitizing `MANY_RUSTS_OUT_DIR_HYGIENE`, `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS`, `MANY_RUSTS_MAX_SOURCE_BYTES`, `ZERO_AR_DATE` in `SANITIZED_ENV_VARS`, and shutting down the client daemon in `Drop`).
+1. Create `tests/m7a_out_dir_hygiene_e2e.rs` following the harness conventions in `tests/m6a1_tree_bundles_e2e.rs` (sanitizing `SHARDC_OUT_DIR_HYGIENE`, `SHARDC_DETERMINISTIC_BUILD_SCRIPTS`, `SHARDC_MAX_SOURCE_BYTES`, `ZERO_AR_DATE` in `SANITIZED_ENV_VARS`, and shutting down the client daemon in `Drop`).
 2. Implement 5 focused E2E tests (reusing a helper that spins up an in-process coordinator + worker with a `CasStore` / worker tree dir so tests can assert exact remote execution counts and extracted tree contents):
    - **Test 1 (`m7a_c_sys_out_dir_hygiene_compiles_remotely_under_tight_budget`)**:
      - Create a crate with a `build.rs` that writes a valid minimal static archive `libm7a.a` (compiled from a tiny C file with `cc` + `ar rcs`, or `rustc --crate-type staticlib` if `cc` is absent — check `cc`/`ar` are available on Linux, as already used in `tests/m6d2_external_libs_e2e.rs:1207-1226`), leaves a `2 MiB` `big_intermediate.o`, `foo.d`, `CMakeFiles/junk.o`, and `gen.rs` in `OUT_DIR`, and emits `cargo:rustc-link-search=native=<OUT_DIR>` + `cargo:rustc-link-lib=static=m7a`.
-     - Run `many-rusts cargo build` with `MANY_RUSTS_MAX_SOURCE_BYTES=524288` (`512 KiB`, smaller than the `2 MiB` `big_intermediate.o`).
+     - Run `shardc cargo build` with `SHARDC_MAX_SOURCE_BYTES=524288` (`512 KiB`, smaller than the `2 MiB` `big_intermediate.o`).
      - Assert build succeeds, crate compiled **remotely** (Action Cache populated / coordinator job executed), worker's extracted `OUT_DIR` tree contains `gen.rs` and does NOT contain `big_intermediate.o`, `foo.d`, `CMakeFiles`, or `libm7a.a`, and the built library links & passes `cargo test`.
    - **Test 2 (`m7a_include_bytes_filtered_dot_o_falls_back_locally`)**:
      - Create a crate whose `build.rs` writes `OUT_DIR/embedded.o` (small bytes) and whose `src/lib.rs` does `pub const EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded.o"));`.
-     - Run `many-rusts cargo test` with default `out_dir_hygiene = true`.
+     - Run `shardc cargo test` with default `out_dir_hygiene = true`.
      - Assert the build and test succeed cleanly (remote attempt sees missing `embedded.o`, existing compile-error fallback retries locally and succeeds).
    - **Test 3 (`m7a_verbatim_dot_o_compiles_remotely_under_hygiene`)**:
      - Create a crate whose `build.rs` compiles a tiny C file (`cc -c -fPIC ... -o <tmp.o>`) and packages it into a valid `ar` static archive named `custom.o` via `ar rcs <OUT_DIR>/custom.o <tmp.o>` (exporting `m7a_verbatim_val() -> i32` returning `42`) while also leaving an unreferenced `2 MiB` `stray.o` in `OUT_DIR`, emitting `cargo:rustc-link-search=native=<OUT_DIR>` and `cargo:rustc-link-lib=static:+verbatim=custom.o`. Because `custom.o` ends in `.o`, `out_dir_hygiene` excludes it from both `OUT_DIR` and extension-based `native_search_dirs` scanning, proving it is collected solely via `is_verbatim`, while `rustc` validly bundles and links the archive.
-     - Run `many-rusts cargo test` with `MANY_RUSTS_MAX_SOURCE_BYTES=524288`.
+     - Run `shardc cargo test` with `SHARDC_MAX_SOURCE_BYTES=524288`.
      - Assert the library compiles **remotely** (coordinator executes it, proving `custom.o` was collected via verbatim while `stray.o` was ignored) and the test asserts `m7a_verbatim_val() == 42`.
    - **Test 4 (`m7a_out_dir_hygiene_opt_out_disables_filtering`)**:
-     - Using the crate from Test 1 (`2 MiB` `big_intermediate.o`) with `MANY_RUSTS_MAX_SOURCE_BYTES=524288` and `MANY_RUSTS_OUT_DIR_HYGIENE=0`:
+     - Using the crate from Test 1 (`2 MiB` `big_intermediate.o`) with `SHARDC_MAX_SOURCE_BYTES=524288` and `SHARDC_OUT_DIR_HYGIENE=0`:
      - Assert the build still succeeds via local fallback (0 remote executions for that lib crate because unfiltered `OUT_DIR` exceeds `512 KiB`).
    - **Test 5 (`m7a_cargo_zero_ar_date_injection_and_overrides`)**:
      - Create a tiny crate whose `build.rs` writes `env::var("ZERO_AR_DATE").unwrap_or_else(|_| "UNSET".into())` to the file path specified in `M7A_ZERO_AR_DATE_OUT`.
-     - Run `many-rusts cargo check` under 4 env configs (with separate `CARGO_TARGET_DIR`s, output file paths, and `MANY_RUSTS_COORDINATOR` pointed at the in-process test coordinator so tests are hermetic and never contact any external coordinator on `127.0.0.1:9876`):
+     - Run `shardc cargo check` under 4 env configs (with separate `CARGO_TARGET_DIR`s, output file paths, and `SHARDC_COORDINATOR` pointed at the in-process test coordinator so tests are hermetic and never contact any external coordinator on `127.0.0.1:9876`):
        1. Default (`ZERO_AR_DATE` unset, `deterministic_build_scripts` default `true`) → `build.rs` observes `"1"`.
        2. Caller sets `ZERO_AR_DATE=0` → `build.rs` observes `"0"`.
-       3. `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS=0` (`ZERO_AR_DATE` unset) → `build.rs` observes `"UNSET"`.
-       4. `MANY_RUSTS_DISABLE=1` (`ZERO_AR_DATE` unset) → `build.rs` observes `"UNSET"`.
+       3. `SHARDC_DETERMINISTIC_BUILD_SCRIPTS=0` (`ZERO_AR_DATE` unset) → `build.rs` observes `"UNSET"`.
+       4. `SHARDC_DISABLE=1` (`ZERO_AR_DATE` unset) → `build.rs` observes `"UNSET"`.
 
 ### Done When
 - `cargo test --test m7a_out_dir_hygiene_e2e` passes.

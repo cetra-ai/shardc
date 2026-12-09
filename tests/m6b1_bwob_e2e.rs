@@ -7,15 +7,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use many_rusts::cas::CasBlobKey;
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
-use many_rusts::proto::{
+use shardc::cas::CasBlobKey;
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
     ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
@@ -24,8 +24,8 @@ use many_rusts::proto::{
     PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, UploadBlobResponse, execute_event,
 };
-use many_rusts::stub::{STUB_FILE_LEN, StubMetadata, read_stub_file};
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::stub::{STUB_FILE_LEN, StubMetadata, read_stub_file};
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -37,7 +37,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -49,24 +49,24 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -142,17 +142,17 @@ impl ClientTestEnv {
         }
     }
 
-    /// Builds a `many-rusts` command with sanitized environment, default-on BwoB
-    /// (does NOT set `MANY_RUSTS_BWOB=0`), and `MANY_RUSTS_COLOCATED_WORKER=1`.
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    /// Builds a `shardc` command with sanitized environment, default-on BwoB
+    /// (does NOT set `SHARDC_BWOB=0`), and `SHARDC_COLOCATED_WORKER=1`.
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -461,12 +461,12 @@ impl CasService for ProxyCasService {
     }
 
     type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
-        Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+        Result<shardc::proto::UploadBlobLiveAck, tonic::Status>,
     >;
 
     async fn upload_blob_live(
         &self,
-        _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+        _request: tonic::Request<tonic::Streaming<shardc::proto::BlobChunk>>,
     ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
         Err(tonic::Status::unimplemented(
             "UploadBlobLive not implemented",
@@ -557,8 +557,8 @@ impl CasService for ProxyCasService {
 
     async fn renew_session_lease(
         &self,
-        request: Request<many_rusts::proto::RenewSessionLeaseRequest>,
-    ) -> Result<Response<many_rusts::proto::RenewSessionLeaseResponse>, Status> {
+        request: Request<shardc::proto::RenewSessionLeaseRequest>,
+    ) -> Result<Response<shardc::proto::RenewSessionLeaseResponse>, Status> {
         self.client()
             .renew_session_lease(request.into_inner())
             .await
@@ -566,8 +566,8 @@ impl CasService for ProxyCasService {
 
     async fn release_session_lease(
         &self,
-        request: Request<many_rusts::proto::ReleaseSessionLeaseRequest>,
-    ) -> Result<Response<many_rusts::proto::ReleaseSessionLeaseResponse>, Status> {
+        request: Request<shardc::proto::ReleaseSessionLeaseRequest>,
+    ) -> Result<Response<shardc::proto::ReleaseSessionLeaseResponse>, Status> {
         self.client()
             .release_session_lease(request.into_inner())
             .await
@@ -846,7 +846,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
         "pub fn unused_fn() -> &'static str { \"unused-ok\" }\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -858,7 +858,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
 
     // 1a. Build all library crates only: zero intermediate .rlib/.rmeta downloads over the wire!
     let out_libs = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "--lib"],
         )
@@ -927,7 +927,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
     // 1b. Build app_bin: transparently hydrates crate_a and crate_b .rlibs on demand,
     // while crate_unused_lib remains unhydrated with 0 wire downloads.
     let out_bin = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -982,7 +982,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
 
     // 2. Second build must perform zero recompilations (preserved mtime keeps Cargo fingerprints).
     let out2 = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
@@ -995,7 +995,7 @@ async fn e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads() {
 
     // 3. Explicit --no-bwob builds into target/release with real (non-stub) .rlib files.
     let out3 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "--no-bwob", "cargo", "build", "--release"],
         )
@@ -1052,7 +1052,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
         "pub fn beta() -> u32 { lib_a::alpha() + 25 }\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", proxy.proxy_url),
@@ -1061,7 +1061,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
 
     // Client 1: cold default-on BwoB build into target/bwob.
     let out1 = env1
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "--lib"],
         )
@@ -1088,7 +1088,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
 
     // Client 2: separate client data_dir/daemon_socket running --no-bwob into target/release.
     let out2 = env2
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1132,7 +1132,7 @@ async fn e2e_bwob_action_cache_sharing_with_non_bwob_client() {
     proxy.clear_observations().await;
 
     let out3 = env3
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "--lib"],
         )
@@ -1227,7 +1227,7 @@ pub fn compute() -> i32 {
 "#,
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", proxy.proxy_url),
@@ -1238,11 +1238,11 @@ pub fn compute() -> i32 {
 
     // Step A: cargo check produces MRSTUB01 .rmeta stubs for ext_lib_a and ext_lib_b.
     let check_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "check"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "check"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&check_out, "many-rusts cargo check");
+    assert_output_ok(&check_out, "shardc cargo check");
 
     let ext_a_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rmeta");
     let ext_b_rmetas = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rmeta");
@@ -1254,27 +1254,27 @@ pub fn compute() -> i32 {
 
     // Step B: cargo doc --no-deps while ext_lib_a and ext_lib_b .rmetas are still stubs.
     let doc_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "doc", "--no-deps"],
         )
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doc_out, "many-rusts cargo doc --no-deps");
+    assert_output_ok(&doc_out, "shardc cargo doc --no-deps");
 
     for p in ext_a_rmetas.iter().chain(ext_b_rmetas.iter()) {
         assert_is_real_artifact(p);
     }
 
     // Step C: Build .rlibs as MRSTUB01 stubs first, then run cargo test --doc to exercise
-    // many-rusts-rustdoc --test linking hydration (including transitive ext_lib_a).
+    // shardc-rustdoc --test linking hydration (including transitive ext_lib_a).
     let lib_build_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&lib_build_out, "many-rusts cargo build --lib before doctest");
+    assert_output_ok(&lib_build_out, "shardc cargo build --lib before doctest");
 
     let ext_a_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_a", "rlib");
     let ext_b_rlibs = find_crate_artifacts(&bwob_debug_profile, "ext_lib_b", "rlib");
@@ -1292,11 +1292,11 @@ pub fn compute() -> i32 {
     }
 
     let doctest_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "test", "--doc"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "test", "--doc"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&doctest_out, "many-rusts cargo test --doc");
+    assert_output_ok(&doctest_out, "shardc cargo test --doc");
     let doctest_stdout = String::from_utf8_lossy(&doctest_out.stdout);
     assert!(
         doctest_stdout.contains("1 passed"),
@@ -1324,21 +1324,21 @@ pub fn compute() -> i32 {
 
     if has_clippy {
         let clean_out = env
-            .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "clean"])
+            .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "clean"])
             .output()
             .await
             .unwrap();
-        assert_output_ok(&clean_out, "many-rusts cargo clean before clippy");
+        assert_output_ok(&clean_out, "shardc cargo clean before clippy");
 
         let st_before_clippy = coord.status().await;
         proxy.clear_observations().await;
 
         let clippy_out = env
-            .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "clippy"])
+            .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "clippy"])
             .output()
             .await
             .unwrap();
-        assert_output_ok(&clippy_out, "many-rusts cargo clippy");
+        assert_output_ok(&clippy_out, "shardc cargo clippy");
 
         let st_after_clippy = coord.status().await;
         let lookups_before =
@@ -1377,7 +1377,7 @@ pub fn compute() -> i32 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_bwob_many_rusts_hydrate_materializes_all_stubs_preserving_mtime() {
+async fn e2e_bwob_shardc_hydrate_materializes_all_stubs_preserving_mtime() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url, Some("w-m6b1-t4"), 2);
     coord.wait_for_worker_count(1).await;
@@ -1406,7 +1406,7 @@ async fn e2e_bwob_many_rusts_hydrate_materializes_all_stubs_preserving_mtime() {
         "pub fn value() -> i32 { lib_a::seed() * 3 }\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
@@ -1414,7 +1414,7 @@ async fn e2e_bwob_many_rusts_hydrate_materializes_all_stubs_preserving_mtime() {
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let build_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
         .output()
         .await
         .unwrap();
@@ -1461,13 +1461,13 @@ async fn e2e_bwob_many_rusts_hydrate_materializes_all_stubs_preserving_mtime() {
         .map(|p| (p.clone(), fs::metadata(p).unwrap().modified().unwrap()))
         .collect();
 
-    // Run `many-rusts hydrate` with NO [path] argument (auto-discovers target/bwob).
+    // Run `shardc hydrate` with NO [path] argument (auto-discovers target/bwob).
     let hydrate_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "hydrate"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "hydrate"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&hydrate_out, "many-rusts hydrate");
+    assert_output_ok(&hydrate_out, "shardc hydrate");
 
     // Zero MRSTUB01 stubs must remain anywhere under target/bwob/.
     for entry in WalkDir::new(&bwob_root)
@@ -1498,7 +1498,7 @@ async fn e2e_bwob_many_rusts_hydrate_materializes_all_stubs_preserving_mtime() {
 
     // Follow-up cargo build --lib must do zero recompilations.
     let rebuild_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--lib"])
         .output()
         .await
         .unwrap();
@@ -1553,7 +1553,7 @@ async fn e2e_bwob_many_rusts_hydrate_materializes_all_stubs_preserving_mtime() {
     for key in SANITIZED_ENV_VARS {
         rustc_cmd.env_remove(key);
     }
-    rustc_cmd.env("MANY_RUSTS_COORDINATOR", "http://127.0.0.1:1");
+    rustc_cmd.env("SHARDC_COORDINATOR", "http://127.0.0.1:1");
     if env.pin_stable_toolchain {
         rustc_cmd.env("RUSTUP_TOOLCHAIN", "stable");
     }
@@ -1604,7 +1604,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
         ),
     );
     let out_a = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1631,7 +1631,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
     }
 
     // Step 2: Hold lib_b's remote Execute stream for 450ms via the proxy while
-    // colocated_worker=false (MANY_RUSTS_COLOCATED_WORKER=0) and speculative_hedge_delay_ms=20.
+    // colocated_worker=false (SHARDC_COLOCATED_WORKER=0) and speculative_hedge_delay_ms=20.
     proxy.clear_observations().await;
     proxy.set_execute_delay_ms(450);
 
@@ -1645,7 +1645,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
     );
     let started_step2 = Instant::now();
     let out_b = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1657,7 +1657,7 @@ async fn e2e_bwob_speculative_hedge_suppressed_on_stub_inputs() {
                 "lib_b",
             ],
         )
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        .env("SHARDC_COLOCATED_WORKER", "0")
         .output()
         .await
         .unwrap();
@@ -1729,7 +1729,7 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
         "fn main() { println!(\"{}\", lib_a::token()); }\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", coord1.coord_url),
@@ -1737,7 +1737,7 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let out_a = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_a"],
         )
@@ -1779,11 +1779,11 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
     // Case A: Remote-eligible downstream crate lib_b must fail with missing-stub diagnostic
     // and must NEVER upload lib_a's stub bytes into coord2 CAS.
     let out_b = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_b"],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord2.coord_url)
+        .env("SHARDC_COORDINATOR", &coord2.coord_url)
         .output()
         .await
         .unwrap();
@@ -1839,11 +1839,11 @@ async fn e2e_bwob_missing_cas_stub_exits_nonzero_with_diagnostic() {
     // Case B: Local-only binary app_bin must fail with missing-stub diagnostic
     // and must NOT invoke rustc against raw MRSTUB01 bytes.
     let out_bin = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_bin"],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord2.coord_url)
+        .env("SHARDC_COORDINATOR", &coord2.coord_url)
         .output()
         .await
         .unwrap();

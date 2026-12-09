@@ -1099,7 +1099,7 @@ release: 1.88.0
             DiscoveredToolchain {
                 info: second_info,
                 rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
-                cgu_plugin_path: Some(PathBuf::from("/cache/libmany_rusts_codegen.so")),
+                cgu_plugin_path: Some(PathBuf::from("/cache/libshardc_codegen.so")),
                 lld_bin: None,
                 llvm_lib_path: None,
                 rustup_toolchain_name: Some("nightly-2026-11-03".to_string()),
@@ -1110,7 +1110,7 @@ release: 1.88.0
         assert!(list[0].info.cgu_sharding_supported);
         assert_eq!(
             list[0].cgu_plugin_path.as_deref(),
-            Some(Path::new("/cache/libmany_rusts_codegen.so"))
+            Some(Path::new("/cache/libshardc_codegen.so"))
         );
         assert_eq!(
             list[0].rustup_toolchain_name.as_deref(),
@@ -1136,7 +1136,7 @@ release: 1.88.0
         assert!(list[0].info.cgu_sharding_supported);
         assert_eq!(
             list[0].cgu_plugin_path.as_deref(),
-            Some(Path::new("/cache/libmany_rusts_codegen.so"))
+            Some(Path::new("/cache/libshardc_codegen.so"))
         );
         assert_eq!(
             list[0].rustup_toolchain_name.as_deref(),
@@ -1337,7 +1337,7 @@ Available unstable options:
 
         // Non-nightly release must return false immediately without spawning rustc.
         assert!(!probe_parallel_frontend_support(
-            Path::new("/nonexistent/many_rusts_rustc"),
+            Path::new("/nonexistent/shardc_rustc"),
             "1.86.0"
         ));
     }

@@ -136,7 +136,7 @@ pub enum RemoteLinkKind {
     - Every `(name, is_verbatim)` in `&remote_link_static_libs` exists as `lib{name}.a` (or verbatim `name`) inside `native_search_dirs` (collecting `verbatim_static_files`)!
   - Compute `shardable_fallback: Option<ClassifiedLocalLink>` using the exact existing Milestone 5b logic (`is_compiled_emit && is_local_link_crate_type && !matches!(explicit_codegen_units, Some(0 | 1)) && !linker_plugin_lto && !explicit_lto_non_off`).
   - **Return precedence:**
-    - Note on ownership: because Pass 3 (`classify.rs:1316–1396`) currently moves `normalized_args`, `direct_externs`, `dep_search_dirs`, `input_rs_abs`, and `dag_ctx` into `ClassifiedLocalLink`, build `shardable_fallback` from cloned inputs (or build `remote` before consuming/stripping `normalized_args` for `shardable_fallback`) so BOTH `remote` (with `--out-dir /__many_rusts__/emit` prepended when `!saw_out_dir` AND shifting `remote.input_rs_arg_idx += 2` and each `remote.direct_externs[k].arg_idx += 2` matching Branches 1 & 2, keeping original `--emit` WITHOUT Milestone 5b's `--emit=dep-info,link` injection and keeping all in-target `-L native=` and `-l` flags intact) AND `shardable_fallback` (with Milestone 5b's linker-flag stripping and `--emit=dep-info,link` injection) are exact!
+    - Note on ownership: because Pass 3 (`classify.rs:1316–1396`) currently moves `normalized_args`, `direct_externs`, `dep_search_dirs`, `input_rs_abs`, and `dag_ctx` into `ClassifiedLocalLink`, build `shardable_fallback` from cloned inputs (or build `remote` before consuming/stripping `normalized_args` for `shardable_fallback`) so BOTH `remote` (with `--out-dir /__shardc__/emit` prepended when `!saw_out_dir` AND shifting `remote.input_rs_arg_idx += 2` and each `remote.direct_externs[k].arg_idx += 2` matching Branches 1 & 2, keeping original `--emit` WITHOUT Milestone 5b's `--emit=dep-info,link` injection and keeping all in-target `-L native=` and `-l` flags intact) AND `shardable_fallback` (with Milestone 5b's linker-flag stripping and `--emit=dep-info,link` injection) are exact!
     - If `remote_link_candidate` is eligible:
       - Return `Classification::RemoteLinkable { remote, shardable_fallback, dag_ctx }`.
     - Else if `let Some(local_link) = shardable_fallback`:
@@ -248,8 +248,8 @@ pub enum RemoteLinkKind {
 **Edit:**
 - `src/client/wrap.rs`
 - `tests/m2a_cargo_e2e.rs` (line `480–485`: update `e2e_cargo_proc_macro_local_and_consumer_remote` to expect `2` Action Cache entries (`my_macro` + `consumer`) under `#[cfg(all(target_os = "linux", target_env = "gnu"))]` and `1` otherwise, because global remote `proc-macro` now compiles `my_macro` remotely on Linux glibc!)
-- `tests/m6b1_bwob_e2e.rs` (lines `804–809`: add `exclude_crates = ["app_bin"]` in `e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads`'s `many-rusts.toml` so `app_bin` stays `LocalOnly` and continues testing Milestone 6b-1 selective on-demand hydration of `crate_a`/`crate_b` while keeping `crate_unused_lib` stubbed!)
-- `tests/m6b2_bwob_durability_e2e.rs` (lines `1018–1023`: add `exclude_crates = ["app_bin"]` in `e2e_m6b2_session_lease_protects_stubs_under_cas_pressure_and_releases_on_shutdown`'s `many-rusts.toml` so `app_bin` continues explicitly testing hydration from session-leased CAS blobs!)
+- `tests/m6b1_bwob_e2e.rs` (lines `804–809`: add `exclude_crates = ["app_bin"]` in `e2e_bwob_default_isolation_stubs_and_zero_intermediate_downloads`'s `shardc.toml` so `app_bin` stays `LocalOnly` and continues testing Milestone 6b-1 selective on-demand hydration of `crate_a`/`crate_b` while keeping `crate_unused_lib` stubbed!)
+- `tests/m6b2_bwob_durability_e2e.rs` (lines `1018–1023`: add `exclude_crates = ["app_bin"]` in `e2e_m6b2_session_lease_protects_stubs_under_cas_pressure_and_releases_on_shutdown`'s `shardc.toml` so `app_bin` continues explicitly testing hydration from session-leased CAS blobs!)
 
 **Contracts:**
 
@@ -321,7 +321,7 @@ fn is_native_linux_glibc_link_eligible(
 
 ## Phase 6c-b.5 — End-to-End Remote Linking Tests (`tests/m6c_remote_linking_e2e.rs`)
 
-**Goal:** Add comprehensive non-vacuous E2E integration tests verifying every Milestone 6c guarantee from `docs/DESIGN_BWOB.md` §6 against real `Coordinator`, `Worker`, `Daemon`, and `many-rusts cargo`.
+**Goal:** Add comprehensive non-vacuous E2E integration tests verifying every Milestone 6c guarantee from `docs/DESIGN_BWOB.md` §6 against real `Coordinator`, `Worker`, `Daemon`, and `shardc cargo`.
 
 **Edit:**
 - `tests/m6c_remote_linking_e2e.rs` (new)
@@ -329,14 +329,14 @@ fn is_native_linux_glibc_link_eligible(
 **Tests (`tests/m6c_remote_linking_e2e.rs`, gated at top of file with `#![cfg(all(target_os = "linux", target_env = "gnu"))]`)**:
 1. `e2e_m6c_remote_proc_macro_global_bwob_non_bwob_and_abi_safe_cache`:
    - Workspace with a real `proc-macro` crate (`my_macro` exporting `#[proc_macro] pub fn answer(_: TokenStream) -> TokenStream { "42".parse().unwrap() }`) + `lib_user` calling `my_macro::answer!()` + `app_bin`.
-   - **BwoB client (`env1` via `CountingGrpcProxy`):** runs `many-rusts cargo build --release -p lib_user` (unambiguously targeting `lib_user`!): asserts `my_macro`'s `.so` in `target/bwob/release/` is a **108-byte `MRSTUB01` stub** with `linked_glibc == Some(host_glibc)` AND `0` downloads/inlines of `my_macro`'s `.so` bytes over the wire, AND `lib_user` compiles remotely using `my_macro`'s stubbed `.so`!
-   - **Non-BwoB client (`env2` with `--no-bwob`):** runs `many-rusts --no-bwob cargo build --release -p my_macro` against the same Coordinator -> asserts **Action Cache hit** (`action_cache_hits` increases, `0` new misses) AND real materialized `0o755` `.so` on disk with `DagStore` `.glibc.json` recorded!
+   - **BwoB client (`env1` via `CountingGrpcProxy`):** runs `shardc cargo build --release -p lib_user` (unambiguously targeting `lib_user`!): asserts `my_macro`'s `.so` in `target/bwob/release/` is a **108-byte `MRSTUB01` stub** with `linked_glibc == Some(host_glibc)` AND `0` downloads/inlines of `my_macro`'s `.so` bytes over the wire, AND `lib_user` compiles remotely using `my_macro`'s stubbed `.so`!
+   - **Non-BwoB client (`env2` with `--no-bwob`):** runs `shardc --no-bwob cargo build --release -p my_macro` against the same Coordinator -> asserts **Action Cache hit** (`action_cache_hits` increases, `0` new misses) AND real materialized `0o755` `.so` on disk with `DagStore` `.glibc.json` recorded!
 2. `e2e_m6c_bwob_remote_bin_and_test_linking_zero_rlib_downloads_and_uncached`:
    - Multi-crate workspace (`lib_a -> lib_b -> app_bin` with a `#[test] fn it_works()` unit test).
-   - Runs `many-rusts cargo build --release` AND `many-rusts cargo test --release --no-run` through `CountingGrpcProxy` (recording `ExecuteRequest`s and `downloaded_digests`):
+   - Runs `shardc cargo build --release` AND `shardc cargo test --release --no-run` through `CountingGrpcProxy` (recording `ExecuteRequest`s and `downloaded_digests`):
      - Asserts `app_bin` and the `--test` binary were linked remotely (`link_mode == WORKER_NATIVE_LIBC`, `no_cache == true`, `omit_output_blobs == false`), materialized as real `0o755` executables, AND executing `target/bwob/release/app_bin` prints expected output!
      - Asserts `lib_a` and `lib_b` `.rlib`/`.rmeta` files STILL remain **108-byte `MRSTUB01` stubs** on disk and had **ZERO** client CAS downloads (proving end-to-end BwoB: only sources up, only final executable down!).
-     - Asserts Coordinator Action Cache did NOT store the linked `bin`: run `many-rusts cargo clean --release -p app_bin` (clearing both `app_bin` and `deps/app_bin*`!) and re-run `many-rusts cargo build --release -p app_bin` -> asserts `0` new linked-`bin` AC hits, while `many-rusts cargo check --release -p app_bin` (`link_mode == NONE`) DOES populate & hit Action Cache!
+     - Asserts Coordinator Action Cache did NOT store the linked `bin`: run `shardc cargo clean --release -p app_bin` (clearing both `app_bin` and `deps/app_bin*`!) and re-run `shardc cargo build --release -p app_bin` -> asserts `0` new linked-`bin` AC hits, while `shardc cargo check --release -p app_bin` (`link_mode == NONE`) DOES populate & hit Action Cache!
 3. `e2e_m6c_heterogeneous_dual_glibc_newer_laptop_older_worker_and_reverse_fallback`:
    - Derives `host = detect_glibc_version().unwrap()`, `older_glibc = (host.major, host.minor - 1)`, and `newer_glibc = (host.major, host.minor + 1)` dynamically so the test works on ANY Linux glibc host without hardcoding `2.35`/`2.39` or rewriting client requests!
    - Uses a `GlibcOverrideWorkerProxy` rewriting ONLY `WorkerRegister.glibc_version` and `JobCompleted.result.linked_glibc`:

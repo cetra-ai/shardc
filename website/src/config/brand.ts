@@ -9,10 +9,7 @@ export const BRAND = {
   /** Commercial brand name — update here to rename the whole site. */
   name: "shardc",
 
-  /**
-   * CLI binary name shown in terminal snippets and CI workflows.
-   * Note: the current repository binary is `many-rusts` until renamed.
-   */
+  /** CLI binary name shown in terminal snippets and CI workflows. */
   cli: "shardc",
 
   /** Primary product tagline used in metadata and footer. */
@@ -25,7 +22,7 @@ export const BRAND = {
   email: "hello@shardc.dev",
 
   /** Open-source / self-hosted repository URL. */
-  githubUrl: "https://github.com/sebastienchapuis/many-rusts",
+  githubUrl: "https://github.com/cetra-ai/shardc",
 
   /**
    * Plan CTA destinations — ready to swap in live Stripe Payment Links

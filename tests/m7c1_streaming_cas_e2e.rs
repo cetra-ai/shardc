@@ -9,18 +9,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use many_rusts::cas::encode_blob_chunks;
-use many_rusts::client::daemon::{
+use shardc::cas::encode_blob_chunks;
+use shardc::client::daemon::{
     DaemonClient, DaemonRequest, HydrateOutcome, HydrateTarget, RemoteDaemonOutcome,
     run_daemon_with_shutdown,
 };
-use many_rusts::client::trace::TraceRecord;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
-use many_rusts::proto::{
+use shardc::client::trace::TraceRecord;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::{
     ActionResult, BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
     BlobChunk, ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest,
     ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
@@ -31,8 +31,8 @@ use many_rusts::proto::{
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     UploadBlobResponse, execute_event,
 };
-use many_rusts::stub::{STUB_FILE_LEN, StubArtifactKind, StubMetadata, decode_stub, write_stub_atomic};
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::stub::{STUB_FILE_LEN, StubArtifactKind, StubMetadata, decode_stub, write_stub_atomic};
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -43,7 +43,7 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 const STAGING_FILE_PREFIX: &str = ".mr-stage-";
 
 const SANITIZED_ENV_VARS: &[&str] = &[
@@ -56,27 +56,27 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_MAX_SOURCE_BYTES",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_TRACE_FILE",
-    "MANY_RUSTS_CLIENT_CAS_POOL_SIZE",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_MAX_SOURCE_BYTES",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_TRACE_FILE",
+    "SHARDC_CLIENT_CAS_POOL_SIZE",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -152,14 +152,14 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -549,7 +549,7 @@ async fn m7c1_e2e_large_rlib_over_8mib_streams_end_to_end_with_hot_cache_disable
     let payload_len = 9 * 1024 * 1024 + 512 * 1024; // 9.5 MiB = 9_961_472 bytes
     create_large_payload_workspace(ws.path(), payload_len);
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -560,8 +560,8 @@ async fn m7c1_e2e_large_rlib_over_8mib_streams_end_to_end_with_hot_cache_disable
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let build_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-        .env("MANY_RUSTS_TRACE_FILE", "traces/large.jsonl")
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+        .env("SHARDC_TRACE_FILE", "traces/large.jsonl")
         .output()
         .await
         .unwrap();
@@ -625,7 +625,7 @@ async fn m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime() {
     let payload_len = 9 * 1024 * 1024 + 512 * 1024; // 9.5 MiB
     create_large_payload_workspace(ws.path(), payload_len);
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -636,11 +636,11 @@ async fn m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime() {
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let build_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "-p", "large_lib"],
         )
-        .env("MANY_RUSTS_TRACE_FILE", "traces/bwob.jsonl")
+        .env("SHARDC_TRACE_FILE", "traces/bwob.jsonl")
         .output()
         .await
         .unwrap();
@@ -695,11 +695,11 @@ async fn m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime() {
         .collect();
 
     let hydrate_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "hydrate"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "hydrate"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&hydrate_out, "many-rusts hydrate");
+    assert_output_ok(&hydrate_out, "shardc hydrate");
 
     for (rlib_stub, recorded_mtime) in &recorded_mtimes {
         let hydrated_len = fs::metadata(rlib_stub).unwrap().len();
@@ -751,12 +751,12 @@ async fn m7c1_e2e_legacy_coordinator_download_blob_fallback_hydrates_large_stub(
         }
 
         type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
-            Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+            Result<shardc::proto::UploadBlobLiveAck, tonic::Status>,
         >;
 
         async fn upload_blob_live(
             &self,
-            _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+            _request: tonic::Request<tonic::Streaming<shardc::proto::BlobChunk>>,
         ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
             Err(tonic::Status::unimplemented(
                 "UploadBlobLive not implemented",
@@ -968,12 +968,12 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
         }
 
         type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
-            Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+            Result<shardc::proto::UploadBlobLiveAck, tonic::Status>,
         >;
 
         async fn upload_blob_live(
             &self,
-            _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+            _request: tonic::Request<tonic::Streaming<shardc::proto::BlobChunk>>,
         ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
             Err(tonic::Status::unimplemented(
                 "UploadBlobLive not implemented",
@@ -1180,7 +1180,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
             "staged_disconnect_lib".to_string(),
             "--crate-type".to_string(),
             "rlib".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: Vec::new(),
@@ -1364,7 +1364,7 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
             "pub fn pool_cfg_val() -> i32 { 7 }\n",
         );
 
-        let cfg_path = ws.path().join("many-rusts.toml");
+        let cfg_path = ws.path().join("shardc.toml");
         write_file(
             &cfg_path,
             &format!(
@@ -1375,8 +1375,8 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
         let cfg_arg = cfg_path.to_str().unwrap();
 
         let build_out = env
-            .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-            .env("MANY_RUSTS_TRACE_FILE", "traces/subcase_a.jsonl")
+            .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+            .env("SHARDC_TRACE_FILE", "traces/subcase_a.jsonl")
             .output()
             .await
             .unwrap();
@@ -1398,7 +1398,7 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
         env.shutdown_daemon().await;
     }
 
-    // Sub-case B: fresh daemon socket/env, no cas_pool_size in TOML, env MANY_RUSTS_CLIENT_CAS_POOL_SIZE=2.
+    // Sub-case B: fresh daemon socket/env, no cas_pool_size in TOML, env SHARDC_CLIENT_CAS_POOL_SIZE=2.
     {
         proxy.accepted_conns.store(0, Ordering::SeqCst);
         let env = ClientTestEnv::new().await;
@@ -1412,7 +1412,7 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
             "pub fn pool_env_val() -> i32 { 11 }\n",
         );
 
-        let cfg_path = ws.path().join("many-rusts.toml");
+        let cfg_path = ws.path().join("shardc.toml");
         write_file(
             &cfg_path,
             &format!(
@@ -1423,15 +1423,15 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
         let cfg_arg = cfg_path.to_str().unwrap();
 
         let build_out = env
-            .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-            .env("MANY_RUSTS_TRACE_FILE", "traces/subcase_b.jsonl")
-            .env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", "2")
+            .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+            .env("SHARDC_TRACE_FILE", "traces/subcase_b.jsonl")
+            .env("SHARDC_CLIENT_CAS_POOL_SIZE", "2")
             .output()
             .await
             .unwrap();
         assert_output_ok(
             &build_out,
-            "sub-case B build with MANY_RUSTS_CLIENT_CAS_POOL_SIZE=2",
+            "sub-case B build with SHARDC_CLIENT_CAS_POOL_SIZE=2",
         );
 
         let records = parse_trace_jsonl(&ws.path().join("traces/subcase_b.jsonl"));
@@ -1444,17 +1444,17 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
         let conns = proxy.accepted_conns.load(Ordering::SeqCst);
         assert!(
             (3..=4).contains(&conns),
-            "expected 3..=4 proxy TCP connections for env MANY_RUSTS_CLIENT_CAS_POOL_SIZE=2, got {conns}"
+            "expected 3..=4 proxy TCP connections for env SHARDC_CLIENT_CAS_POOL_SIZE=2, got {conns}"
         );
 
         env.shutdown_daemon().await;
     }
 
-    // Sub-case C: invalid MANY_RUSTS_CLIENT_CAS_POOL_SIZE=0 fails subprocess config validation.
+    // Sub-case C: invalid SHARDC_CLIENT_CAS_POOL_SIZE=0 fails subprocess config validation.
     {
         let env = ClientTestEnv::new().await;
         let ws = TempDir::new().unwrap();
-        let cfg_path = ws.path().join("many-rusts.toml");
+        let cfg_path = ws.path().join("shardc.toml");
         write_file(
             &cfg_path,
             &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
@@ -1462,14 +1462,14 @@ async fn m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn() {
         let cfg_arg = cfg_path.to_str().unwrap();
 
         let bad_out = env
-            .many_rusts_command(ws.path(), &["--config", cfg_arg, "status"])
-            .env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", "0")
+            .shardc_command(ws.path(), &["--config", cfg_arg, "status"])
+            .env("SHARDC_CLIENT_CAS_POOL_SIZE", "0")
             .output()
             .await
             .unwrap();
         assert!(
             !bad_out.status.success(),
-            "expected non-zero exit for MANY_RUSTS_CLIENT_CAS_POOL_SIZE=0"
+            "expected non-zero exit for SHARDC_CLIENT_CAS_POOL_SIZE=0"
         );
         let stderr = String::from_utf8_lossy(&bad_out.stderr);
         assert!(

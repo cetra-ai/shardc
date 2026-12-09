@@ -4435,7 +4435,7 @@ mod tests {
             normalized_args: vec![
                 "--crate-type".to_string(),
                 "rlib".to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ],
             normalized_env: Vec::new(),
             input_manifest: Vec::new(),

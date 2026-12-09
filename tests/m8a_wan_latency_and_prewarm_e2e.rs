@@ -10,17 +10,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::cas::{CasBlobKey, decompress_chunk};
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::sysroot::build_client_base_sysroot;
-use many_rusts::client::trace::TraceRecord;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
-use many_rusts::proto::{
+use shardc::cas::{CasBlobKey, decompress_chunk};
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::sysroot::build_client_base_sysroot;
+use shardc::client::trace::TraceRecord;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
     ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
@@ -32,9 +32,9 @@ use many_rusts::proto::{
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     UploadBlobLiveAck, UploadBlobResponse, WorkerSummary,
 };
-use many_rusts::stub::{STUB_FILE_LEN, read_stub_file};
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
-use many_rusts::worker::toolchain::parse_rustc_vv;
+use shardc::stub::{STUB_FILE_LEN, read_stub_file};
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::worker::toolchain::parse_rustc_vv;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -46,7 +46,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -59,40 +59,40 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_CGU_SHARDING",
-    "MANY_RUSTS_WORKER_CGU_SHARDING",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-    "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES",
-    "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES",
-    "MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS",
-    "MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL",
-    "MANY_RUSTS_TRACE_FILE",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_WORK_DIR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_BWOB_LOCAL_OVERFLOW",
-    "MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES",
-    "MANY_RUSTS_DIRECT_FETCH",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+    "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+    "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
+    "SHARDC_CLIENT_CACHE_LINKED_BINARIES",
+    "SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS",
+    "SHARDC_CLIENT_WAN_ZSTD_LEVEL",
+    "SHARDC_TRACE_FILE",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_DIRECT_FETCH",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -171,16 +171,16 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
-            .env("MANY_RUSTS_BWOB", "1")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if let Some(ref hint) = self.toolchain_hint {
@@ -386,7 +386,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -1133,17 +1133,17 @@ async fn m8a_prepare_action_cold_and_warm_rpc_counts_and_trace() {
     let ws = TempDir::new().unwrap();
     write_large_asset_workspace(ws.path());
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Cold run #1 with MANY_RUSTS_TRACE_FILE set.
+    // 1. Cold run #1 with SHARDC_TRACE_FILE set.
     let mut cmd1 =
-        env1.many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
-    cmd1.env("MANY_RUSTS_TRACE_FILE", "traces/m8a.jsonl");
+        env1.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
+    cmd1.env("SHARDC_TRACE_FILE", "traces/m8a.jsonl");
     let out1 = cmd1.output().await.unwrap();
     assert_output_ok(&out1, "m8a t1 cold cargo build --release");
 
@@ -1194,9 +1194,9 @@ async fn m8a_prepare_action_cold_and_warm_rpc_counts_and_trace() {
 
     let target2_bwob = ws.path().join("target2/bwob");
     let mut cmd2 =
-        env2.many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
+        env2.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
     cmd2.env("CARGO_TARGET_DIR", &target2_bwob)
-        .env("MANY_RUSTS_TRACE_FILE", "traces/m8a.jsonl");
+        .env("SHARDC_TRACE_FILE", "traces/m8a.jsonl");
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "m8a t1 warm cargo build --release");
 
@@ -1301,7 +1301,7 @@ async fn m8a_legacy_coordinator_unimplemented_prepare_action_fallback() {
     let ws = TempDir::new().unwrap();
     write_large_asset_workspace(ws.path());
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
@@ -1310,7 +1310,7 @@ async fn m8a_legacy_coordinator_unimplemented_prepare_action_fallback() {
 
     // 1. Cold build: PrepareAction returns UNIMPLEMENTED once; lib_dep + app_bin fall back cleanly.
     let out1 = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
@@ -1357,7 +1357,7 @@ async fn m8a_legacy_coordinator_unimplemented_prepare_action_fallback() {
     let st_before_warm = coord.status().await;
     let target2_bwob = ws.path().join("target2/bwob");
     let mut cmd2 =
-        env.many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
+        env.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
     cmd2.env("CARGO_TARGET_DIR", &target2_bwob);
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "m8a t2 warm build reusing same daemon channel");
@@ -1395,7 +1395,7 @@ async fn m8a_legacy_coordinator_unimplemented_prepare_action_fallback() {
     let gar_before_extra = client_proxy.get_action_result_calls();
     let find_before_extra = client_proxy.find_missing_calls();
     let out_extra = env
-        .many_rusts_command(
+        .shardc_command(
             ws_extra.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "lib_dep"],
         )
@@ -1456,16 +1456,16 @@ async fn m8a_async_sysroot_prewarm_uploads_base_bundle_before_final_link() {
     let ws = TempDir::new().unwrap();
     write_large_asset_workspace(ws.path());
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Run `many-rusts cargo check --release`: triggers async PrewarmSysroot without running any bin link.
+    // 1. Run `shardc cargo check --release`: triggers async PrewarmSysroot without running any bin link.
     let check_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "check", "--release"],
         )
@@ -1541,7 +1541,7 @@ async fn m8a_async_sysroot_prewarm_uploads_base_bundle_before_final_link() {
     // 4. Subsequent `cargo build --release` links `app_bin` via ClientVirtualSysroot without re-uploading base sysroot.
     client_proxy.clear_observations().await;
     let build_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release"],
         )
@@ -1608,7 +1608,7 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
     let ws = TempDir::new().unwrap();
     write_wan_zstd_workspace(ws.path());
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
@@ -1617,7 +1617,7 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
 
     // 1. Cold build populates Coordinator CAS and Action Cache with `app_bin`.
     let out1 = env1
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
@@ -1686,10 +1686,10 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
 
     let target2_bwob = ws.path().join("target2/bwob");
     let mut cmd2 =
-        env2.many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
+        env2.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
     cmd2.env("CARGO_TARGET_DIR", &target2_bwob)
-        .env("MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS", "0")
-        .env("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL", "6");
+        .env("SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS", "0")
+        .env("SHARDC_CLIENT_WAN_ZSTD_LEVEL", "6");
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "m8a t4 warm build with wan_zstd_level=6");
 
@@ -1763,10 +1763,10 @@ async fn m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cach
 
     let target3_bwob = ws.path().join("target3/bwob");
     let mut cmd3 =
-        env3.many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
+        env3.shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"]);
     cmd3.env("CARGO_TARGET_DIR", &target3_bwob)
-        .env("MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS", "0")
-        .env("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL", "6");
+        .env("SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS", "0")
+        .env("SHARDC_CLIENT_WAN_ZSTD_LEVEL", "6");
     let out3 = cmd3.output().await.unwrap();
     assert_output_ok(&out3, "m8a t4 second warm build hitting upgraded hot cache");
 

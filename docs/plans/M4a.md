@@ -11,13 +11,13 @@ Milestone 4a optimizes cold distributed build latency and real-world Cargo multi
 ## Prerequisites
 
 - Stage 1 + Speculative Local Hedging merged on `main` at `71bd02c`.
-- Fresh worktree `/home/sebastien/travaux/many-rusts/.claude/worktrees/m4a` on branch `milestone/m4a`.
+- Fresh worktree `/home/sebastien/travaux/shardc/.claude/worktrees/m4a` on branch `milestone/m4a`.
 - Baseline green: `RUSTFLAGS="-D warnings" cargo test` (128/128 passed), `cargo clippy --all-targets -- -D warnings` (0 warnings), `RUSTUP_TOOLCHAIN=stable cargo check --all-targets` (0 warnings).
 
 ## Read First
 
 - [docs/DESIGN.md](../../docs/DESIGN.md) — §3.2.B (DAG & Cargo pipelining), §3.2.C (Coordinator CAS & streaming `Execute`), §5 (Milestone 4).
-- [proto/many_rusts.proto](../../proto/many_rusts.proto) — lines 115–241.
+- [proto/shardc.proto](../../proto/shardc.proto) — lines 115–241.
 - [src/cas.rs](../../src/cas.rs), [src/proto.rs](../../src/proto.rs), [src/config.rs](../../src/config.rs).
 - [src/coordinator/state.rs](../../src/coordinator/state.rs), [src/coordinator/service.rs](../../src/coordinator/service.rs).
 - [src/worker/executor.rs](../../src/worker/executor.rs), [src/worker/runner.rs](../../src/worker/runner.rs).
@@ -71,7 +71,7 @@ Phase 4 (End-to-End Integration Tests: tests/m4a_perf_pipelining_e2e.rs)
 **Goal:** Add all M4a additive proto3 fields/messages once, implement BLAKE3-verified inline small input/output blobs across Client/Coordinator/Worker, remove redundant worker `FindMissingBlobs` on output uploads, add Coordinator's bounded RAM `HotChunkCache` synchronized with `CasStore` LRU, and offload `UploadBlob`/Worker `DownloadBlob` decompression & CAS writes to `spawn_blocking`.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/proto.rs`
 - `src/config.rs`
 - `src/cas.rs`
@@ -87,7 +87,7 @@ Phase 4 (End-to-End Integration Tests: tests/m4a_perf_pipelining_e2e.rs)
 
 ### Contracts
 
-#### 1. `proto/many_rusts.proto` (additive proto3 changes — edited once for all of M4a)
+#### 1. `proto/shardc.proto` (additive proto3 changes — edited once for all of M4a)
 - Shared type:
   ```protobuf
   message InlineBlob {
@@ -187,7 +187,7 @@ Phase 4 (End-to-End Integration Tests: tests/m4a_perf_pipelining_e2e.rs)
   pub const MAX_INLINE_OUTPUT_FILE_BYTES: usize = 256 * 1024;
   pub const MAX_INLINE_OUTPUT_TOTAL_BYTES: usize = 1024 * 1024;
   ```
-- In `src/config.rs`, add `pub hot_cache_max_bytes: u64` to `CoordinatorConfig` (default: `256 * 1024 * 1024`; `0` disables RAM hot-tier) and env override `MANY_RUSTS_COORDINATOR_HOT_CACHE_MAX_BYTES`.
+- In `src/config.rs`, add `pub hot_cache_max_bytes: u64` to `CoordinatorConfig` (default: `256 * 1024 * 1024`; `0` disables RAM hot-tier) and env override `SHARDC_COORDINATOR_HOT_CACHE_MAX_BYTES`.
 
 #### 3. `src/cas.rs` — `CasStore::touch_if_present` & Bounded RAM `HotChunkCache`
 - Add in-memory LRU touch method to `CasStore` (zero disk syscalls, safe on async threads):
@@ -356,7 +356,7 @@ Phase 4 (End-to-End Integration Tests: tests/m4a_perf_pipelining_e2e.rs)
 
 ### Steps
 
-1. Update `proto/many_rusts.proto`, `src/proto.rs`, and `src/config.rs`.
+1. Update `proto/shardc.proto`, `src/proto.rs`, and `src/config.rs`.
 2. Add `CasStore::touch_if_present` and `HotChunkCache` (including `max_bytes`, `remove`, duplicate-key replacement) in `src/cas.rs` with unit tests (`hot_chunk_cache_lru_eviction_and_size_cap`).
 3. Update `src/coordinator/state.rs` and `src/coordinator/service.rs` with `hot_cache`, streaming `spawn_blocking` `upload_blob` (explicit EOF sentinel), RAM-first `download_blob` (synchronized with `cas.touch_if_present`), inline input/output ingest & emission with proper pin lifetimes, and placeholder `JobPipelinedMetadata` arm.
 4. Update `src/worker/executor.rs` and `src/worker/runner.rs` with `inline_outputs` partitioning, direct `GrpcOutputUploader` (no `FindMissingBlobs`), inline input ingestion in `pull_missing_inputs`, `spawn_blocking` chunk decompression/commit in `download_blob_into_cas`, and updated unit tests.
@@ -665,7 +665,7 @@ Phase 4 (End-to-End Integration Tests: tests/m4a_perf_pipelining_e2e.rs)
       (base * tf) / (1.0 + rtt_ms / 100.0)
   }
   ```
-- In `cluster_status`: report `speed_score: w.last_speed_score * w.throughput_factor` on `WorkerSummary` so `many-rusts status` shows real observed throughput-adjusted speed!
+- In `cluster_status`: report `speed_score: w.last_speed_score * w.throughput_factor` on `WorkerSummary` so `shardc status` shows real observed throughput-adjusted speed!
 
 ### Steps
 
@@ -696,14 +696,14 @@ Phase 4 (End-to-End Integration Tests: tests/m4a_perf_pipelining_e2e.rs)
 - `tests/m4a_perf_pipelining_e2e.rs` (new)
 
 ### Tests (`tests/m4a_perf_pipelining_e2e.rs`)
-All tests use `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`, isolate `CARGO_HOME`, `XDG_CONFIG_HOME`, `MANY_RUSTS_DAEMON_SOCKET`, `MANY_RUSTS_DATA_DIR`, and `MANY_RUSTS_HEDGE_DELAY_MS` in per-test `TempDir`s, set `RUSTUP_TOOLCHAIN=stable` when available, and clean up daemons/workers/coordinators cleanly.
+All tests use `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`, isolate `CARGO_HOME`, `XDG_CONFIG_HOME`, `SHARDC_DAEMON_SOCKET`, `SHARDC_DATA_DIR`, and `SHARDC_HEDGE_DELAY_MS` in per-test `TempDir`s, set `RUSTUP_TOOLCHAIN=stable` when available, and clean up daemons/workers/coordinators cleanly.
 
 1. `e2e_m4a_inline_small_blobs_and_hot_cache_hit`:
    - Compiles a small standalone `rlib` through the local daemon + Coordinator + real Worker, verifying `exit_code == 0`, valid `.rlib` + `.d` on disk, Action Cache populated, and `coord.state.hot_cache.stats()` populated on large-blob `UploadBlob` + `DownloadBlob` (verifying `hits >= 1` on repeated `DownloadBlob`).
 2. `e2e_m4a_pipelined_metadata_arrives_before_completed_and_cancels_hedge`:
    - Uses a deterministic synchronization gate (`Arc<tokio::sync::Notify>` or `oneshot` channel `release_completed_tx` / `release_completed_rx`):
      - Mock worker (advertising `discover_toolchains()`, `speed_score = 0.0`) receives `AssignJob`, immediately emits `JobPipelinedMetadata` (with real pre-compiled `.rmeta` inline blob + `"emit":"metadata"` JSON line), and then **awaits `release_completed_rx`** before sending `JobCompleted` (with both `.rmeta` and `.rlib` outputs and stderr containing both `"emit":"metadata"` and `"emit":"link"`).
-     - Uses a fake `rustc` script whose basename is literally `rustc` (e.g. `bin_dir.join("rustc")`, since `ProbeCache::probe_driver` rejects other basenames; handles `-V`/`-vV`/`--print sysroot`, writing a marker file if ever invoked as a compile/hedge), starts the daemon explicitly beforehand (so cold daemon spawn doesn't race the hedge timer), and runs `many-rusts wrap` (streaming stdio) with `--emit=dep-info,metadata,link --error-format=json --json=artifacts` and `MANY_RUSTS_HEDGE_DELAY_MS=300`.
+     - Uses a fake `rustc` script whose basename is literally `rustc` (e.g. `bin_dir.join("rustc")`, since `ProbeCache::probe_driver` rejects other basenames; handles `-V`/`-vV`/`--print sysroot`, writing a marker file if ever invoked as a compile/hedge), starts the daemon explicitly beforehand (so cold daemon spawn doesn't race the hedge timer), and runs `shardc wrap` (streaming stdio) with `--emit=dep-info,metadata,link --error-format=json --json=artifacts` and `SHARDC_HEDGE_DELAY_MS=300`.
      - Test polls for `.rmeta` appearing on disk (with 5s timeout); once observed on disk, sleeps 450ms (`> 300ms` hedge delay) while `JobCompleted` is STILL gated, verifies the hedge marker file does NOT exist (proving hedge was cancelled!), and then releases `release_completed_tx` so `JobCompleted` finishes!
      - Asserts:
        - `.rmeta` appeared on disk BEFORE `JobCompleted` was released (100% deterministic proof of live pipelining!).
@@ -711,7 +711,7 @@ All tests use `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`, iso
        - Final `stderr` contains the `"emit":"metadata"` JSON line **exactly once** (not duplicated on `Completed`!), plus `"emit":"link"`.
        - Build exits `0` with both `.rmeta` and `.rlib` on disk and DAG entries recorded.
 3. `e2e_m4a_cargo_multi_layer_workspace_pipelined_build`:
-   - Builds a 3-layer Cargo workspace (`layer1 -> layer2 -> layer3 -> app`) with `many-rusts cargo build --release` against 1 Coordinator + 2 real Workers (`MANY_RUSTS_COLOCATED_WORKER=1`), verifying exit 0, exact binary output, `action_cache_entries >= 3`, and warm rebuild cache hits.
+   - Builds a 3-layer Cargo workspace (`layer1 -> layer2 -> layer3 -> app`) with `shardc cargo build --release` against 1 Coordinator + 2 real Workers (`SHARDC_COLOCATED_WORKER=1`), verifying exit 0, exact binary output, `action_cache_entries >= 3`, and warm rebuild cache hits.
 4. `e2e_m4a_continuous_rtt_and_throughput_ewma_adaptation`:
    - Connects 2 mock workers (`w-a`, `w-b`, identical initial `speed_score = 4.0`, `rtt_ms = 1.0`, `max_concurrent_jobs = 2`).
    - Sends `WorkerHeartbeat { ping_seq: 1, ... }` from `w-a` and asserts `HeartbeatAck { ping_seq: 1 }` is received immediately.

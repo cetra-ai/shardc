@@ -6,13 +6,13 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::trace::TraceRecord;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::trace::TraceRecord;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -33,26 +33,26 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_MAX_SOURCE_BYTES",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_TRACE_FILE",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_MAX_SOURCE_BYTES",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_TRACE_FILE",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -128,14 +128,14 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -394,7 +394,7 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
         "fn main() {\n    println!(\"trace-ok:{}\", traced_lib::traced_val());\n}\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -404,11 +404,11 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Cold build with relative MANY_RUSTS_TRACE_FILE=traces/build.jsonl and BwoB enabled.
+    // 1. Cold build with relative SHARDC_TRACE_FILE=traces/build.jsonl and BwoB enabled.
     let cold_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-        .env("MANY_RUSTS_TRACE_FILE", "traces/build.jsonl")
-        .env("MANY_RUSTS_BWOB", "1")
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+        .env("SHARDC_TRACE_FILE", "traces/build.jsonl")
+        .env("SHARDC_BWOB", "1")
         .output()
         .await
         .unwrap();
@@ -451,7 +451,7 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
 
     let cold_count = cold_records.len();
 
-    // 2. Plain cargo clean (without MANY_RUSTS_TRACE_FILE set), removing target/ including target/bwob.
+    // 2. Plain cargo clean (without SHARDC_TRACE_FILE set), removing target/ including target/bwob.
     let mut clean_cmd = Command::new("cargo");
     clean_cmd.current_dir(ws.path()).arg("clean");
     for key in SANITIZED_ENV_VARS {
@@ -465,11 +465,11 @@ async fn m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl() {
     assert_output_ok(&clean_out, "plain cargo clean");
     assert!(!ws.path().join("target").exists());
 
-    // 3. Warm rebuild appending to the same relative MANY_RUSTS_TRACE_FILE.
+    // 3. Warm rebuild appending to the same relative SHARDC_TRACE_FILE.
     let warm_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-        .env("MANY_RUSTS_TRACE_FILE", "traces/build.jsonl")
-        .env("MANY_RUSTS_BWOB", "1")
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+        .env("SHARDC_TRACE_FILE", "traces/build.jsonl")
+        .env("SHARDC_BWOB", "1")
         .output()
         .await
         .unwrap();
@@ -513,7 +513,7 @@ async fn m7_trace_forced_fallback_and_unset_zero_file() {
         "pub fn hello_fallback() -> i32 { 12345 }\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -523,12 +523,12 @@ async fn m7_trace_forced_fallback_and_unset_zero_file() {
     );
     let cfg_arg = cfg_path.to_str().unwrap();
 
-    // 1. Force input_collection_failed fallback with MANY_RUSTS_MAX_SOURCE_BYTES=1.
+    // 1. Force input_collection_failed fallback with SHARDC_MAX_SOURCE_BYTES=1.
     let fb_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-        .env("MANY_RUSTS_TRACE_FILE", "traces/fallback.jsonl")
-        .env("MANY_RUSTS_MAX_SOURCE_BYTES", "1")
-        .env("MANY_RUSTS_BWOB", "0")
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+        .env("SHARDC_TRACE_FILE", "traces/fallback.jsonl")
+        .env("SHARDC_MAX_SOURCE_BYTES", "1")
+        .env("SHARDC_BWOB", "0")
         .output()
         .await
         .unwrap();
@@ -552,20 +552,20 @@ async fn m7_trace_forced_fallback_and_unset_zero_file() {
     );
     assert_eq!(lib_rec.exit_code, 0);
 
-    // 2. Clean and rebuild with MANY_RUSTS_TRACE_FILE unset: verify zero trace files created.
+    // 2. Clean and rebuild with SHARDC_TRACE_FILE unset: verify zero trace files created.
     fs::remove_dir_all(ws.path().join("target")).unwrap();
     fs::remove_dir_all(ws.path().join("traces")).unwrap();
 
     let unset_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-        .env("MANY_RUSTS_BWOB", "0")
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+        .env("SHARDC_BWOB", "0")
         .output()
         .await
         .unwrap();
     assert_output_ok(&unset_out, "unset trace_file build");
     assert!(
         !ws.path().join("traces").exists(),
-        "expected no traces directory when MANY_RUSTS_TRACE_FILE is unset"
+        "expected no traces directory when SHARDC_TRACE_FILE is unset"
     );
 
     env.shutdown_daemon().await;

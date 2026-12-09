@@ -1,8 +1,8 @@
-# Milestone 8c-1 Plan: `many-rusts-cc` Preprocessed C/C++ Action Cache for `build.rs` (`cc-rs`)
+# Milestone 8c-1 Plan: `shardc-cc` Preprocessed C/C++ Action Cache for `build.rs` (`cc-rs`)
 
 ## Summary
 
-Milestone 8c-1 adds transparent, content-addressed C/C++ compilation caching for `build.rs` (`cc-rs`) via single-token `argv[0]` shims (`many-rusts-cc` and `many-rusts-cxx`) injected safely for host builds by `many-rusts cargo`. Eligible single-translation-unit `-c` invocations preprocess locally with `-E -Wdate-time` (stripping `-w`/`-Wno-date-time` during `-E` so `__DATE__`/`__TIME__`/`__TIMESTAMP__` are reliably detected, preserving `#line` markers, and generating local depfiles), normalize workspace/`OUT_DIR`/`CARGO_HOME` paths, and look up / populate a server-enforced, isolated SQLite `c_action_cache` table backed by Coordinator CAS — cutting Warm AC C compilation in `libsqlite3-sys` and `zstd-sys` from ~26–29s to `<1s` without touching Rust `action_cache` entries or clobbering user `CC`/`CXX` or cross-compilers.
+Milestone 8c-1 adds transparent, content-addressed C/C++ compilation caching for `build.rs` (`cc-rs`) via single-token `argv[0]` shims (`shardc-cc` and `shardc-cxx`) injected safely for host builds by `shardc cargo`. Eligible single-translation-unit `-c` invocations preprocess locally with `-E -Wdate-time` (stripping `-w`/`-Wno-date-time` during `-E` so `__DATE__`/`__TIME__`/`__TIMESTAMP__` are reliably detected, preserving `#line` markers, and generating local depfiles), normalize workspace/`OUT_DIR`/`CARGO_HOME` paths, and look up / populate a server-enforced, isolated SQLite `c_action_cache` table backed by Coordinator CAS — cutting Warm AC C compilation in `libsqlite3-sys` and `zstd-sys` from ~26–29s to `<1s` without touching Rust `action_cache` entries or clobbering user `CC`/`CXX` or cross-compilers.
 
 **Prerequisites:**
 - `main` at `d4c2751` (after M8b, M8d, and M8a merged and approved [DESIGN_M8_WAN_AND_CACHING.md](DESIGN_M8_WAN_AND_CACHING.md)).
@@ -10,7 +10,7 @@ Milestone 8c-1 adds transparent, content-addressed C/C++ compilation caching for
 
 **Read first:**
 - `docs/DESIGN_M8_WAN_AND_CACHING.md` (§3.3, §4 D2/D3/D4, §5 Q2, §6 Milestone 2)
-- `proto/many_rusts.proto` (`OutputFile`, `InlineBlob`, `ExecutionService`)
+- `proto/shardc.proto` (`OutputFile`, `InlineBlob`, `ExecutionService`)
 - `src/action_cache.rs` (`ActionCache::open`, `ActionCacheInner`, `get`, `put`, LRU eviction)
 - `src/config.rs` (`ClientConfig`, `CoordinatorConfig`, `Config::load_with_env`)
 - `src/cas.rs` (`encode_inline_blob`, `decode_inline_blob`, `hash_file_streaming`, `CasStore::pin_with_size`)
@@ -25,8 +25,8 @@ Milestone 8c-1 adds transparent, content-addressed C/C++ compilation caching for
 ## What It Is, and What It Is Not
 
 **What works when done:**
-- `many-rusts cargo` creates atomic single-token `many-rusts-cc` and `many-rusts-cxx` symlinks in `config.client_bin_dir()` and injects `HOST_CC`/`CC_<host_triple_underscores>` (and `HOST_CXX`/`CXX_<host_triple_underscores>`) **only** when `client.cache_c_compiles = true`, `!client.disable`, `!effective_no_cache`, `!config.client.coordinator_url.trim().is_empty()`, `!is_non_project_cargo_invocation(cargo_args)`, and none of the user's `CC`/`HOST_CC`/`TARGET_CC`/`CC_<host-triple>`/`CC_<host_triple_underscores>` (symmetrically for `CXX`) is already set.
-- `many-rusts-cc` / `many-rusts-cxx` intercepts eligible single-file `-c -o <obj>` C/C++ compiles (`.c`, `.cc`, `.cpp`, `.cxx`, `.C`), runs local `-E -Wdate-time` preprocessing (stripping `-w`/`-Wno-date-time` during `-E` and bypassing cache on `__DATE__`/`__TIME__`/`__TIMESTAMP__`), normalizes `# <line> "<path>"` / `#line <line> "<path>"` directives, generates local `-MD`/`-MMD -MF <depfile>` depfiles (`-MT <obj>`), hashes compiler identity + normalized compile flags + post-`-E` env vars + preprocessed source, and hits/writes the Coordinator's isolated `c_action_cache` via the local daemon (with inline fast path `<= 256 KiB` and streaming CAS for large `.o` files up to `64 MiB`).
+- `shardc cargo` creates atomic single-token `shardc-cc` and `shardc-cxx` symlinks in `config.client_bin_dir()` and injects `HOST_CC`/`CC_<host_triple_underscores>` (and `HOST_CXX`/`CXX_<host_triple_underscores>`) **only** when `client.cache_c_compiles = true`, `!client.disable`, `!effective_no_cache`, `!config.client.coordinator_url.trim().is_empty()`, `!is_non_project_cargo_invocation(cargo_args)`, and none of the user's `CC`/`HOST_CC`/`TARGET_CC`/`CC_<host-triple>`/`CC_<host_triple_underscores>` (symmetrically for `CXX`) is already set.
+- `shardc-cc` / `shardc-cxx` intercepts eligible single-file `-c -o <obj>` C/C++ compiles (`.c`, `.cc`, `.cpp`, `.cxx`, `.C`), runs local `-E -Wdate-time` preprocessing (stripping `-w`/`-Wno-date-time` during `-E` and bypassing cache on `__DATE__`/`__TIME__`/`__TIMESTAMP__`), normalizes `# <line> "<path>"` / `#line <line> "<path>"` directives, generates local `-MD`/`-MMD -MF <depfile>` depfiles (`-MT <obj>`), hashes compiler identity + normalized compile flags + post-`-E` env vars + preprocessed source, and hits/writes the Coordinator's isolated `c_action_cache` via the local daemon (with inline fast path `<= 256 KiB` and streaming CAS for large `.o` files up to `64 MiB`).
 - Ineligible invocations (`.S`/`.s` assembly, `--version`/`-v` probes, `-o /dev/null`, linking, `@response` files, `-save-temps`, driver overrides `-B`/`-specs=`/`--sysroot=`/`-isysroot`, stdin `-`, PCH / `-x` non-C/C++, coverage/profile/split-dwarf/modules, multi-file compiles) pass through directly to the real host compiler with zero caching interference and never acquire Rust jobserver permits.
 - Coordinator stores C object cache entries in a completely separate SQLite table (`c_action_cache`), enforces `max_cached_c_object_bytes` (default `64 MiB`), `MAX_C_OBJECT_STDIO_BYTES` (`64 KiB`), single non-executable `.o` output verified via `cas.pin_with_size`, and `allow_client_c_cache_writes` (default `true`).
 - Legacy coordinators returning `UNIMPLEMENTED` degrade cleanly to local C compilation with exit code `0`.
@@ -42,7 +42,7 @@ Milestone 8c-1 adds transparent, content-addressed C/C++ compilation caching for
 
 | ID | Summary |
 |---|---|
-| **D2** (`DESIGN_M8_WAN_AND_CACHING.md`) | Single-token `argv[0]` shims (`many-rusts-cc`/`many-rusts-cxx`) injected via host-scoped `HOST_CC`/`CC_<host_triple_underscores>` only when no user `CC`/`HOST_CC`/`TARGET_CC`/`CC_<host-triple>`/`CC_<host_triple_underscores>` is set (symmetrically for `CXX`). |
+| **D2** (`DESIGN_M8_WAN_AND_CACHING.md`) | Single-token `argv[0]` shims (`shardc-cc`/`shardc-cxx`) injected via host-scoped `HOST_CC`/`CC_<host_triple_underscores>` only when no user `CC`/`HOST_CC`/`TARGET_CC`/`CC_<host-triple>`/`CC_<host_triple_underscores>` is set (symmetrically for `CXX`). |
 | **D3** (`DESIGN_M8_WAN_AND_CACHING.md`) | M8c-1 uses local `-E -Wdate-time` (stripping `-w`/`-Wno-date-time` during `-E`, preserving `#line` markers, never `-P`), excludes `.S`/`.s` assembly, generates `-MD`/`-MMD -MF` depfiles locally with `-MT <obj>`, and hashes compiler identity + normalized flags + post-`-E` env + preprocessed BLAKE3. |
 | **D4** (`DESIGN_M8_WAN_AND_CACHING.md`) | Server-enforced isolated `c_action_cache` SQLite table accessed exclusively via `GetCObjectResult` / `PutCObjectResult` on `ExecutionService`, with `max_cached_c_object_bytes = 64 MiB`, `64 KiB` stdio cap, `cas.pin_with_size` verification, and `allow_client_c_cache_writes` toggle. |
 
@@ -76,7 +76,7 @@ Phase 8c1.4 (tests/m8c1_cc_action_cache_e2e.rs + full verification)
 **Goal:** Add `GetCObjectResult` and `PutCObjectResult` to `ExecutionService`, add M8c-1 config knobs and shared constants, add the isolated `c_action_cache` SQLite table in `src/action_cache.rs`, implement validated server handlers in `src/coordinator/service.rs`, and update all 32 existing mock/proxy `impl ExecutionService` sites.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/action_cache.rs`
 - `src/coordinator/service.rs`
@@ -96,7 +96,7 @@ Phase 8c1.4 (tests/m8c1_cc_action_cache_e2e.rs + full verification)
 
 ### Contracts
 
-**`proto/many_rusts.proto`:**
+**`proto/shardc.proto`:**
 ```protobuf
 message CObjectResult {
   int32 exit_code = 1;
@@ -140,10 +140,10 @@ Add to `service ExecutionService`:
   pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
   ```
 - `ClientConfig`:
-  - `pub cache_c_compiles: bool` (default `true`, env `MANY_RUSTS_CLIENT_CACHE_C_COMPILES` via `parse_env_bool`).
+  - `pub cache_c_compiles: bool` (default `true`, env `SHARDC_CLIENT_CACHE_C_COMPILES` via `parse_env_bool`).
 - `CoordinatorConfig`:
-  - `pub max_cached_c_object_bytes: u64` (default `DEFAULT_MAX_CACHED_C_OBJECT_BYTES`, env `MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES` via `parse_env_int`; `0` valid = disabled).
-  - `pub allow_client_c_cache_writes: bool` (default `true`, env `MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES` via `parse_env_bool`).
+  - `pub max_cached_c_object_bytes: u64` (default `DEFAULT_MAX_CACHED_C_OBJECT_BYTES`, env `SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES` via `parse_env_int`; `0` valid = disabled).
+  - `pub allow_client_c_cache_writes: bool` (default `true`, env `SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES` via `parse_env_bool`).
 
 **`src/action_cache.rs`:**
 - Schema added inside `ActionCache::open`:
@@ -199,7 +199,7 @@ Add to `service ExecutionService`:
 
 ### Steps
 
-1. Update `proto/many_rusts.proto` with the 5 new messages and 2 `ExecutionService` RPCs.
+1. Update `proto/shardc.proto` with the 5 new messages and 2 `ExecutionService` RPCs.
 2. Update `src/config.rs` with the 2 exported constants, 3 new fields, defaults, env overrides, and unit test.
 3. Update `src/action_cache.rs` with `c_action_cache` schema, combined `last_ts_ns` init, CRUD + LRU methods, and isolation unit tests.
 4. Implement `get_c_object_result` and `put_c_object_result` on `ExecutionServiceImpl` in `src/coordinator/service.rs`, plus comprehensive Coordinator unit tests.
@@ -351,7 +351,7 @@ pub async fn put_c_object(
    - On transport error: call `state.evict_channel(&coordinator_url, channel_gen).await` and return `stored: false`.
    - On any other error (`InvalidArgument`, `FailedPrecondition`, etc.): log debug and return `stored: false`.
    - Return `DaemonResponse::CObjectStored { stored: resp.into_inner().stored }`.
-4. Implement `DaemonClient::get_c_object` (keeping UDS stream open inside `UdsClaimGuard` on `CObjectHit`, returning `Ok(None)` on `CObjectMiss`) and `DaemonClient::put_c_object` (returning `Ok(stored)`). Also in `DaemonClient::connect_or_spawn` (`src/client/daemon.rs:6666`), canonicalize `exe` (`let exe = std::fs::canonicalize(&exe).unwrap_or(exe);`) before `tokio::process::Command::new(exe)` so daemon auto-spawn from `many-rusts-cc`/`many-rusts-cxx` symlinks on macOS (`_NSGetExecutablePath`) launches the real `many-rusts` binary instead of re-entering `Invocation::CcWrapper`.
+4. Implement `DaemonClient::get_c_object` (keeping UDS stream open inside `UdsClaimGuard` on `CObjectHit`, returning `Ok(None)` on `CObjectMiss`) and `DaemonClient::put_c_object` (returning `Ok(stored)`). Also in `DaemonClient::connect_or_spawn` (`src/client/daemon.rs:6666`), canonicalize `exe` (`let exe = std::fs::canonicalize(&exe).unwrap_or(exe);`) before `tokio::process::Command::new(exe)` so daemon auto-spawn from `shardc-cc`/`shardc-cxx` symlinks on macOS (`_NSGetExecutablePath`) launches the real `shardc` binary instead of re-entering `Invocation::CcWrapper`.
 5. Add unit test in `src/client/daemon.rs` covering inline round-trip, large (`> 256 KiB`) CAS-streamed round-trip with `UdsClaimGuard` handoff, orphan cleanup on disconnect before claim, and generation-keyed `UNIMPLEMENTED` fallback.
 
 ### Tests
@@ -367,7 +367,7 @@ pub async fn put_c_object(
 
 ## Phase 8c1.3 — `src/client/cc_wrap.rs`, CLI `argv[0]` Dispatch, and `cargo_cmd.rs` Shim Injection
 
-**Goal:** Implement the `many-rusts-cc` / `many-rusts-cxx` compiler wrapper in a dedicated `src/client/cc_wrap.rs` module, wire `argv[0]` dispatch in `cli.rs` / `main.rs`, and wire host-scoped shim injection in `cargo_cmd.rs` without clobbering user `CC`/`CXX` or cross-target builds.
+**Goal:** Implement the `shardc-cc` / `shardc-cxx` compiler wrapper in a dedicated `src/client/cc_wrap.rs` module, wire `argv[0]` dispatch in `cli.rs` / `main.rs`, and wire host-scoped shim injection in `cargo_cmd.rs` without clobbering user `CC`/`CXX` or cross-target builds.
 
 **Edit:**
 - `src/client/cc_wrap.rs` *(new)*
@@ -387,17 +387,17 @@ pub async fn put_c_object(
   },
   ```
 - In `parse_invocation` (strictly before `wrapper_mode_env`):
-  - `Some("many-rusts-cc")` → `Ok(Invocation::CcWrapper { is_cxx: false, args: raw_args[1..].to_vec() })`
-  - `Some("many-rusts-cxx")` → `Ok(Invocation::CcWrapper { is_cxx: true, args: raw_args[1..].to_vec() })`
+  - `Some("shardc-cc")` → `Ok(Invocation::CcWrapper { is_cxx: false, args: raw_args[1..].to_vec() })`
+  - `Some("shardc-cxx")` → `Ok(Invocation::CcWrapper { is_cxx: true, args: raw_args[1..].to_vec() })`
 - Update all 10 exhaustive `match` arms in `src/cli.rs` unit tests (`L174, 189, 216, 254, 271, 283, 297, 330, 382, 405`).
 
 **`src/main.rs`:**
 - Include `Invocation::CcWrapper { .. }` in `is_wrapper` (default tracing `"warn"`).
-- Dispatch `Invocation::CcWrapper { is_cxx, args }` reusing existing `cwd` (`src/main.rs:48`) → `let config = Config::load(None)?; rt.block_on(many_rusts::client::cc_wrap::run_cc_wrapper(&config, is_cxx, &args, &cwd))`.
+- Dispatch `Invocation::CcWrapper { is_cxx, args }` reusing existing `cwd` (`src/main.rs:48`) → `let config = Config::load(None)?; rt.block_on(shardc::client::cc_wrap::run_cc_wrapper(&config, is_cxx, &args, &cwd))`.
 
 **`src/client/cargo_cmd.rs`:**
 - Add `pub fn ensure_cc_wrapper_symlinks(bin_dir: &Path, self_exe: &Path) -> anyhow::Result<(PathBuf, PathBuf)>`:
-  - Matches `ensure_rustdoc_wrapper_symlink`: `std::fs::create_dir_all(bin_dir)?`, canonicalize `bin_dir` and `self_exe` (with lexical fallback), check existing `read_link`, and atomically install `many-rusts-cc` and `many-rusts-cxx` via unique `.many-rusts-{cc,cxx}.tmp.<pid>.<uuid>` + `fs::rename`.
+  - Matches `ensure_rustdoc_wrapper_symlink`: `std::fs::create_dir_all(bin_dir)?`, canonicalize `bin_dir` and `self_exe` (with lexical fallback), check existing `read_link`, and atomically install `shardc-cc` and `shardc-cxx` via unique `.shardc-{cc,cxx}.tmp.<pid>.<uuid>` + `fs::rename`.
 - Add pure helper for env injection gating:
   ```rust
   pub fn should_inject_cc_wrapper_for_family(
@@ -418,12 +418,12 @@ pub async fn put_c_object(
     - If `should_inject_cc_wrapper_for_family(true, &triple, ...)`: set `HOST_CXX` and `CXX_<triple_underscores>` to `&cxx_link`.
 
 **`src/client/cc_wrap.rs`:**
-- Domain constant: `const CC_CACHE_KEY_DOMAIN: &str = "many-rusts-cc-key-v1";`
+- Domain constant: `const CC_CACHE_KEY_DOMAIN: &str = "shardc-cc-key-v1";`
 - Tracked post-`-E` env vars (sorted, hashed with presence + value):
   `const POST_PREPROCESS_ENV_VARS: &[&str] = &["COMPILER_PATH", "GCC_EXEC_PREFIX", "IPHONEOS_DEPLOYMENT_TARGET", "MACOSX_DEPLOYMENT_TARGET", "SDKROOT", "SOURCE_DATE_EPOCH"];`
 - **PATH resolution (`resolve_real_compiler(is_cxx: bool, cwd: &Path, client_bin_dir: &Path, self_exe: &Path, path_env: Option<&OsStr>) -> anyhow::Result<PathBuf>`):**
   - Candidate list in priority order: `["cc", "gcc", "clang"]` (`!is_cxx`) and `["c++", "g++", "clang++"]` (`is_cxx`).
-  - For each candidate name in order, iterate `std::env::split_paths(path_env)`: resolve relative entries against `cwd`, check `candidate_path` is an executable file (`is_executable_file` logic matching `src/client/hydrate.rs:1065`), and skip if basename is `"many-rusts-cc"` / `"many-rusts-cxx"`, or `fs::canonicalize(&candidate_path)` matches `fs::canonicalize(self_exe)` or `client_bin_dir.join("many-rusts-cc")` / `client_bin_dir.join("many-rusts-cxx")`. Return the first valid executable.
+  - For each candidate name in order, iterate `std::env::split_paths(path_env)`: resolve relative entries against `cwd`, check `candidate_path` is an executable file (`is_executable_file` logic matching `src/client/hydrate.rs:1065`), and skip if basename is `"shardc-cc"` / `"shardc-cxx"`, or `fs::canonicalize(&candidate_path)` matches `fs::canonicalize(self_exe)` or `client_bin_dir.join("shardc-cc")` / `client_bin_dir.join("shardc-cxx")`. Return the first valid executable.
 - **Types (in full):**
   ```rust
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,7 +491,7 @@ pub async fn put_c_object(
   - For existing user `-fdebug-prefix-map=old=new` / `-ffile-prefix-map=old=new` flags, normalize `old` against the root table (boundary-aware).
   - When `inv.debuginfo_enabled`: if `identity.supports_debug_prefix_map`, append `-fdebug-prefix-map=<root>=<placeholder>` in **`roots.iter().rev()` order** (shortest root first, longest root last, since GCC applies the last matching `-fdebug-prefix-map` rule!) on local compile; for `cache_key`, collect active placeholder names (never real local root paths!) deduplicated and **sorted in fixed canonical order** (`["/__mr_out__", "/__mr_target__", "/__mr_manifest__", "/__mr_cargo_home__", "/__mr_cwd__"]` filtered to active placeholders, independent of local path lengths!). If `!identity.supports_debug_prefix_map`, bypass cache and run locally.
   - `compute_cc_cache_key`: BLAKE3 with length-prefixed framing (`u64` LE length + bytes, matching `src/action_key.rs`) over:
-    1. `CC_CACHE_KEY_DOMAIN` (`"many-rusts-cc-key-v1"`)
+    1. `CC_CACHE_KEY_DOMAIN` (`"shardc-cc-key-v1"`)
     2. `identity.version_banner`, `identity.target_triple`, `identity.default_defines_digest`
     3. `inv.language_mode`
     4. `normalized_compile_flags` (count + each flag)
@@ -519,7 +519,7 @@ pub async fn put_c_object(
 3. Wire `ensure_cc_wrapper_symlinks`, `should_inject_cc_wrapper_for_family`, and host-triple capture in `src/client/cargo_cmd.rs`, plus unit tests verifying symlink atomicity, recursion guard, and user-`CC`/`CXX` non-clobbering (all 5 env var spellings!).
 
 ### Tests
-- `cli::tests::cli_dispatches_many_rusts_cc_and_cxx_before_wrapper_mode`
+- `cli::tests::cli_dispatches_shardc_cc_and_cxx_before_wrapper_mode`
 - `client::cargo_cmd::tests::ensure_cc_wrapper_symlinks_and_env_gating_respects_all_user_cc_spellings`
 - `client::cc_wrap::tests::classify_cc_args_accepts_c_cpp_and_rejects_asm_dev_null_probes_driver_flags_and_md_without_mf`
 - `client::cc_wrap::tests::normalize_preprocessed_lines_rewrites_out_dir_respects_boundaries_and_preserves_line_numbers`
@@ -530,7 +530,7 @@ pub async fn put_c_object(
 - `cargo test --lib cli::tests`, `cargo test --lib client::cargo_cmd::tests`, `cargo test --lib client::cc_wrap::tests` pass.
 - `cargo clippy --all-targets -- -D warnings` passes.
 
-**Commit:** `feat(m8c-1): add many-rusts-cc/cxx C/C++ preprocessing wrapper and cargo shim injection`
+**Commit:** `feat(m8c-1): add shardc-cc/cxx C/C++ preprocessing wrapper and cargo shim injection`
 
 ---
 
@@ -544,13 +544,13 @@ pub async fn put_c_object(
 ### Steps
 
 1. Create `tests/m8c1_cc_action_cache_e2e.rs` with a minimal real Cargo project whose `build.rs` invokes `HOST_CC`/`CC_<host_triple_underscores>`/`CC` (mirroring `cc-rs` precedence) via `std::process::Command` + `ar rcs` to link a static archive into a Rust binary — avoiding any network `crates.io` dependency.
-2. In the test command builder helper, strip the standard Cargo/`MANY_RUSTS_*` sanitization list (matching `tests/m8b_binary_action_cache_e2e.rs:60-110`, e.g., `MANY_RUSTS_CONFIG`, `MANY_RUSTS_DISABLE`, `MANY_RUSTS_NO_CACHE`, `MANY_RUSTS_COORDINATOR`, `CARGO_TARGET_DIR`, `RUSTC_WRAPPER`, `OUT_DIR`, `CARGO_MANIFEST_DIR`) PLUS the 13 C-specific static vars (`CC`, `CXX`, `HOST_CC`, `HOST_CXX`, `TARGET_CC`, `TARGET_CXX`, `CFLAGS`, `CXXFLAGS`, `DEPENDENCIES_OUTPUT`, `SUNPRO_DEPENDENCIES`, `MANY_RUSTS_CLIENT_CACHE_C_COMPILES`, `MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES`, `MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES`) PLUS the 4 runtime-formatted host-triple env vars (`CC_<host-triple>`, `CC_<host_triple_underscores>`, `CXX_<host-triple>`, `CXX_<host_triple_underscores>`).
+2. In the test command builder helper, strip the standard Cargo/`SHARDC_*` sanitization list (matching `tests/m8b_binary_action_cache_e2e.rs:60-110`, e.g., `SHARDC_CONFIG`, `SHARDC_DISABLE`, `SHARDC_NO_CACHE`, `SHARDC_COORDINATOR`, `CARGO_TARGET_DIR`, `RUSTC_WRAPPER`, `OUT_DIR`, `CARGO_MANIFEST_DIR`) PLUS the 13 C-specific static vars (`CC`, `CXX`, `HOST_CC`, `HOST_CXX`, `TARGET_CC`, `TARGET_CXX`, `CFLAGS`, `CXXFLAGS`, `DEPENDENCIES_OUTPUT`, `SUNPRO_DEPENDENCIES`, `SHARDC_CLIENT_CACHE_C_COMPILES`, `SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES`, `SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES`) PLUS the 4 runtime-formatted host-triple env vars (`CC_<host-triple>`, `CC_<host_triple_underscores>`, `CXX_<host-triple>`, `CXX_<host_triple_underscores>`).
 3. Implement all 5 E2E tests below.
 4. Run `cargo test --test m8c1_cc_action_cache_e2e` and `cargo clippy --all-targets -- -D warnings` on `precision-5770-vm` (parent will run full regression suite across all 28+ suites + `aarch64`).
 
 ### Tests
 1. `m8c1_e2e_cc_warm_ac_hit_across_clean_target_dirs_and_isolated_from_rust_ac`:
-   - Cold build in `target1/` compiles a C file via `many-rusts-cc` (`PutCObjectResult` called, `c_entry_count == 1`, Rust `action_cache` unaffected).
+   - Cold build in `target1/` compiles a C file via `shardc-cc` (`PutCObjectResult` called, `c_entry_count == 1`, Rust `action_cache` unaffected).
    - Warm build in fresh `target2/` (different `OUT_DIR` & `CARGO_TARGET_DIR`) hits `GetCObjectResult` (`hit == true`, zero `PutCObjectResult`), links the cached `.o` into the Rust binary, and runs it cleanly with expected output.
 2. `m8c1_e2e_large_c_object_over_256kib_streams_via_cas`:
    - C file defining a **non-zero-initialized** runtime-used static byte array (e.g., generated `const unsigned char BIG_BLOB[330000] = { 1, 2, ... };` so it lands in `.rodata`/`.data`, NOT `.bss`!), asserting the compiled `.o` file size is strictly `> MAX_INLINE_OUTPUT_FILE_BYTES` (`256 KiB`). Cold build uploads `.o` via CAS (`PutCObjectResult.inline_object == None`), warm build in `target2/` hits `GetCObjectResult` (`inline_object == None`, downloads via `DownloadBlob`), links and runs cleanly.
@@ -561,8 +561,8 @@ pub async fn put_c_object(
 4. `m8c1_e2e_policy_caps_client_opt_out_and_user_cc_preserved`:
    - `allow_client_c_cache_writes = false`: cold build succeeds, `PutCObjectResult` returns `stored: false`, `c_entry_count == 0`.
    - `max_cached_c_object_bytes = 64` (smaller than `.o`): `PutCObjectResult` rejects/skips cleanly, build still succeeds locally.
-   - `MANY_RUSTS_CLIENT_CACHE_C_COMPILES=0`: `HOST_CC`/`CC_<triple>` not injected, zero C cache RPCs.
-   - User-set `CC=<custom_wrapper>` (a tiny sentinel shell script invoking `cc`): `many-rusts cargo` does NOT inject `HOST_CC` or `CC_<triple>`, and the user's sentinel `CC` is actually invoked.
+   - `SHARDC_CLIENT_CACHE_C_COMPILES=0`: `HOST_CC`/`CC_<triple>` not injected, zero C cache RPCs.
+   - User-set `CC=<custom_wrapper>` (a tiny sentinel shell script invoking `cc`): `shardc cargo` does NOT inject `HOST_CC` or `CC_<triple>`, and the user's sentinel `CC` is actually invoked.
 5. `m8c1_e2e_legacy_coordinator_unimplemented_falls_back_locally`:
    - Coordinator proxy returning `Status::unimplemented` for `GetCObjectResult` and `PutCObjectResult`: build succeeds cleanly with exit code `0`, and subsequent `.c` files in the same build short-circuit locally via `c_object_cache_unsupported`.
 
@@ -570,4 +570,4 @@ pub async fn put_c_object(
 - `cargo test --test m8c1_cc_action_cache_e2e` passes (5/5).
 - `cargo clippy --all-targets -- -D warnings` passes.
 
-**Commit:** `test(m8c-1): add end-to-end tests for many-rusts-cc C/C++ Action Cache`
+**Commit:** `test(m8c-1): add end-to-end tests for shardc-cc C/C++ Action Cache`

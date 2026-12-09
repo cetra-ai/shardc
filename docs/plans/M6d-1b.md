@@ -8,7 +8,7 @@ The plan runs in **6 small, focused phases across 4 waves** (with 3-way parallel
 1. **Phase `6d-1b.1`:** Additive proto3 `ToolchainInfo.supports_sysroot_lld_linking = 8`, `Config::worker_bin_dir()`, and mechanical updates to all 36 `ToolchainInfo` struct literals.
 2. **Wave 2 (3 parallel phases with disjoint Edit lists):**
    - **Phase `6d-1b.2`:** Coordinator `ClientVirtualSysroot` scheduling (`worker_matches_spec`, `wait_queue`, `auto_install_targets`) and `"sysroot"` `TreeBundle` manifest validation.
-   - **Phase `6d-1b.3`:** Worker `rust-lld`/`ld.lld` probing & OR-aggregation, `"sysroot"` sandbox extraction, internal `many-rusts-lld-driver` (`argv[0]` dispatch before Tokio runtime), and `executor.rs` / `runner.rs` `ClientVirtualSysroot` execution + `linked_glibc` recording.
+   - **Phase `6d-1b.3`:** Worker `rust-lld`/`ld.lld` probing & OR-aggregation, `"sysroot"` sandbox extraction, internal `shardc-lld-driver` (`argv[0]` dispatch before Tokio runtime), and `executor.rs` / `runner.rs` `ClientVirtualSysroot` execution + `linked_glibc` recording.
    - **Phase `6d-1b.4`:** Client daemon `ClusterCapabilities::{has_sysroot_lld_worker, min_native_linking_glibc}`, lazy per-target `BaseSysrootBundle` cache (`GetBaseSysroot`), `InputSource::InMemory`, and `linked_glibc` compatibility checks.
 3. **Wave 3 (Phase `6d-1b.5`):** Client `wrap.rs` artifact-aware mode precedence (`bin`/`--test` prefers `CLIENT_VIRTUAL_SYSROOT`; `proc-macro` prefers `WORKER_NATIVE_LIBC` iff `min_native_linking_glibc <= client_glibc`, else `CLIENT_VIRTUAL_SYSROOT`), `"sysroot"` attachment on daemon & direct paths, and M6c E2E proxy updates so M6c tests keep testing `WORKER_NATIVE_LIBC` explicitly.
 4. **Wave 4 (Phase `6d-1b.6`):** Milestone 6d-1 E2E test suite (`tests/m6d1_sysroot_lld_e2e.rs`).
@@ -30,7 +30,7 @@ The plan runs in **6 small, focused phases across 4 waves** (with 3-way parallel
 ## What it is, and what it is not
 
 **What it is:**
-- End-to-end `LinkMode::ClientVirtualSysroot` linking for native Linux glibc `bin`, `--test`, and `proc-macro` crates using the Milestone 6d-1a Client Base Sysroot `TreeBundle` and an internal `many-rusts-lld-driver` invoking `rust-lld` / `ld.lld --sysroot=<sandbox>/sysroot` with zero host `/usr/lib` paths.
+- End-to-end `LinkMode::ClientVirtualSysroot` linking for native Linux glibc `bin`, `--test`, and `proc-macro` crates using the Milestone 6d-1a Client Base Sysroot `TreeBundle` and an internal `shardc-lld-driver` invoking `rust-lld` / `ld.lld --sysroot=<sandbox>/sysroot` with zero host `/usr/lib` paths.
 - Artifact-aware mode precedence over Milestone 6c (`bin`/`--test` prefers `CLIENT_VIRTUAL_SYSROOT`; `proc-macro` prefers `WORKER_NATIVE_LIBC` when `worker_glibc <= client_glibc` workers exist, else `CLIENT_VIRTUAL_SYSROOT`).
 - ABI-safe Action Cache sharing for `CLIENT_VIRTUAL_SYSROOT` `proc-macro` crates (keyed by `link_mode = 2` + `sysroot` `TreeBundle` digest, with `ActionResult.linked_glibc = Some(client_glibc)`).
 
@@ -42,7 +42,7 @@ The plan runs in **6 small, focused phases across 4 waves** (with 3-way parallel
 | ID | Summary |
 |---|---|
 | `DESIGN_BWOB` §3.2.E / M6d-1 | Per-toolchain `ToolchainInfo.supports_sysroot_lld_linking = 8` (OR-aggregated across duplicate sysroots and honored during worker sysroot selection); `sysroot/` sandbox path isolated from `deps/*.so` `dlopen` checks. |
-| `DESIGN_BWOB` §3.2.E / M6d-1 | Internal `cc`-to-`ld.lld` thin driver (`many-rusts-lld-driver`, `argv[0]` dispatch) supporting `@<rsp>`, ignoring `-fuse-ld=*`/`-B*`/`-m64`/`-m32`/`-nodefaultlibs`, PIE/non-PIE/`-shared` CRT flavors, `--sysroot=<sandbox>/sysroot`, and zero host `/usr/lib`. |
+| `DESIGN_BWOB` §3.2.E / M6d-1 | Internal `cc`-to-`ld.lld` thin driver (`shardc-lld-driver`, `argv[0]` dispatch) supporting `@<rsp>`, ignoring `-fuse-ld=*`/`-B*`/`-m64`/`-m32`/`-nodefaultlibs`, PIE/non-PIE/`-shared` CRT flavors, `--sysroot=<sandbox>/sysroot`, and zero host `/usr/lib`. |
 | `DESIGN_BWOB` §3.2.E / M6d-1 | Artifact-aware mode precedence: `bin`/`--test` prefers `CLIENT_VIRTUAL_SYSROOT` over `WORKER_NATIVE_LIBC`; `proc-macro` prefers `WORKER_NATIVE_LIBC` whenever `worker_glibc <= client_glibc` workers exist, else `CLIENT_VIRTUAL_SYSROOT`. |
 | `DESIGN_BWOB` §3.2.E / M6d-1 | `CLIENT_VIRTUAL_SYSROOT` `bin`/`--test` remains uncached (`no_cache = true`, `omit_output_blobs = false`); `proc-macro` is cacheable (keyed by `link_mode = 2` + `sysroot` digest in `input_manifest`, recording `ActionResult.linked_glibc = Some(client_glibc)`). |
 
@@ -79,7 +79,7 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
 **Goal:** Add additive proto3 field `ToolchainInfo.supports_sysroot_lld_linking = 8`, add `Config::worker_bin_dir()`, and update all 36 `ToolchainInfo { ... }` struct literals so the workspace compiles cleanly.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/client/cargo_cmd.rs`
 - `src/client/daemon.rs`
@@ -94,7 +94,7 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
 - `tests/m4b_cross_compile_e2e.rs`
 
 **Contracts:**
-1. `proto/many_rusts.proto` (`ToolchainInfo`):
+1. `proto/shardc.proto` (`ToolchainInfo`):
    ```protobuf
    message ToolchainInfo {
      string rustc_release = 1;
@@ -116,7 +116,7 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
 3. All 36 `ToolchainInfo { ... }` literals across the Edit list add `supports_sysroot_lld_linking: false` (actual probing is added in Phase `6d-1b.3`).
 
 **Steps:**
-1. Add `bool supports_sysroot_lld_linking = 8;` to `ToolchainInfo` in `proto/many_rusts.proto`.
+1. Add `bool supports_sysroot_lld_linking = 8;` to `ToolchainInfo` in `proto/shardc.proto`.
 2. Add `Config::worker_bin_dir(&self) -> PathBuf` in `src/config.rs` (right next to `client_bin_dir()`).
 3. Update all 36 `ToolchainInfo { ... }` struct literals across the Edit list.
 
@@ -202,9 +202,9 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
 
 ---
 
-## Phase 6d-1b.3 — Worker `lld` Probe, `"sysroot"` Sandbox, `many-rusts-lld-driver` & Executor Integration
+## Phase 6d-1b.3 — Worker `lld` Probe, `"sysroot"` Sandbox, `shardc-lld-driver` & Executor Integration
 
-**Goal:** Probe `rust-lld`/`ld.lld` per worker toolchain, allow `"sysroot"` `TreeBundle` extraction in worker sandboxes, implement the internal `many-rusts-lld-driver` (`argv[0]` dispatch), and wire `LinkMode::ClientVirtualSysroot` execution + `linked_glibc` reporting in `executor.rs` and `runner.rs`.
+**Goal:** Probe `rust-lld`/`ld.lld` per worker toolchain, allow `"sysroot"` `TreeBundle` extraction in worker sandboxes, implement the internal `shardc-lld-driver` (`argv[0]` dispatch), and wire `LinkMode::ClientVirtualSysroot` execution + `linked_glibc` reporting in `executor.rs` and `runner.rs`.
 
 **Edit:**
 - `src/worker/lld_driver.rs` (new)
@@ -223,16 +223,16 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
 
 2. `src/cli.rs` & `src/main.rs`:
    - Add `LldDriver { args: Vec<String> }` variant to `Invocation` in `src/cli.rs` (update the 10 exhaustive `match` arms in `src/cli.rs` tests at lines `163, 178, 205, 243, 258, 268, 280, 311, 353, 370`).
-   - In `parse_invocation(raw_args, wrapper_mode_env)`: check `argv[0]` basename `Some("many-rusts-lld-driver")` right alongside `Some("many-rusts-rustdoc")` **BEFORE** `wrapper_mode_env` and `Cli::try_parse_from`, returning `Ok(Invocation::LldDriver { args: raw_args[1..].to_vec() })`.
-   - In `src/main.rs` (`run()`): match `Invocation::LldDriver { args }` synchronously **BEFORE** `init_tracing` and `tokio::runtime::Builder`, returning `Ok(many_rusts::worker::lld_driver::run_lld_driver_from_env(&args))` so `main()` exits cleanly with flushed stdio and zero Tokio runtime overhead!
+   - In `parse_invocation(raw_args, wrapper_mode_env)`: check `argv[0]` basename `Some("shardc-lld-driver")` right alongside `Some("shardc-rustdoc")` **BEFORE** `wrapper_mode_env` and `Cli::try_parse_from`, returning `Ok(Invocation::LldDriver { args: raw_args[1..].to_vec() })`.
+   - In `src/main.rs` (`run()`): match `Invocation::LldDriver { args }` synchronously **BEFORE** `init_tracing` and `tokio::runtime::Builder`, returning `Ok(shardc::worker::lld_driver::run_lld_driver_from_env(&args))` so `main()` exits cleanly with flushed stdio and zero Tokio runtime overhead!
 
 3. `src/worker/lld_driver.rs` public API & exact translation rules:
    ```rust
-   pub const ENV_LLD_BIN: &str = "MANY_RUSTS_LLD_BIN";
-   pub const ENV_SYSROOT_DIR: &str = "MANY_RUSTS_SYSROOT_DIR";
-   pub const ENV_RUSTC_SYSROOT: &str = "MANY_RUSTS_RUSTC_SYSROOT";
-   pub const ENV_LLD_FALLBACK_FILE: &str = "MANY_RUSTS_LLD_FALLBACK_FILE";
-   pub const LLD_DRIVER_BIN_NAME: &str = "many-rusts-lld-driver";
+   pub const ENV_LLD_BIN: &str = "SHARDC_LLD_BIN";
+   pub const ENV_SYSROOT_DIR: &str = "SHARDC_SYSROOT_DIR";
+   pub const ENV_RUSTC_SYSROOT: &str = "SHARDC_RUSTC_SYSROOT";
+   pub const ENV_LLD_FALLBACK_FILE: &str = "SHARDC_LLD_FALLBACK_FILE";
+   pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
    #[derive(Debug, thiserror::Error)]
    pub enum LldDriverError {
@@ -246,7 +246,7 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
        MissingNonPieCrt,
    }
 
-   /// Atomically creates or updates `<canonical_bin_dir>/many-rusts-lld-driver` pointing to
+   /// Atomically creates or updates `<canonical_bin_dir>/shardc-lld-driver` pointing to
    /// absolutized `self_exe` (unique temp symlink + rename, mirroring `ensure_rustdoc_wrapper_symlink`).
    /// After `std::fs::create_dir_all(bin_dir)`, canonicalizes `bin_dir` via `std::fs::canonicalize`
    /// so the returned path is always absolute (working even when worker `--data-dir` is relative and
@@ -277,7 +277,7 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
    /// and `"` -> `\"` escapes, separated by `\n`) compatible with `ld.lld @<rsp>`.
    pub fn format_gnu_response_file(args: &[String]) -> String;
 
-   /// Entry point invoked synchronously from `main.rs` when `argv[0]` is `many-rusts-lld-driver`.
+   /// Entry point invoked synchronously from `main.rs` when `argv[0]` is `shardc-lld-driver`.
    /// - Reads `ENV_LLD_BIN`, `ENV_SYSROOT_DIR`, `ENV_RUSTC_SYSROOT`, optional `ENV_LLD_FALLBACK_FILE`.
    /// - Loads & validates `SysrootMetadata` via `crate::client::sysroot::load_sysroot_metadata`.
    /// - Calls `translate_cc_args_to_lld`. On **any** error (missing/invalid env vars,
@@ -414,11 +414,11 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
 3. Update `src/worker/toolchain.rs` (`lld_bin` probing & `merge_into_existing`), `src/worker/sandbox.rs` (`"sysroot"` support), `src/worker/executor.rs` (`SysrootLldConfig`, `-C linker=`, fallback sentinel, `linked_glibc`), `src/worker/runner.rs` (OR-aggregation, symlink setup, `find_matching_toolchain`), and `tests/m6a1_tree_bundles_e2e.rs` (`ExecutionContext` literal).
 
 **Tests:**
-- `cli::tests::cli_dispatches_many_rusts_lld_driver_before_wrapper_mode`
+- `cli::tests::cli_dispatches_shardc_lld_driver_before_wrapper_mode`
 - `worker::lld_driver::tests::translate_cc_args_pie_non_pie_shared_rsp_and_rejections` (verifies PIE, non-PIE, missing non-PIE CRT error, `-shared` with `--version-script`, `@rsp` expansion & depth limit, `format_gnu_response_file` quoting, `-Wl,` splitting including `-Wl,-pie`/`-Wl,-L,...`, `-B*`/`-fuse-ld=*`/`-m64`/`-nodefaultlibs` stripping, `prefix_args == ["-flavor", "gnu"]` only for `rust-lld`, `-L` sandbox+rustlib allowlist rejecting `/usr/lib`, and fail-closed rejection of `-static`/`-T`/`--sysroot`/`--dynamic-linker`/`-I`).
 - `worker::toolchain::tests` & `worker::runner::tests` (OR-aggregation of `supports_sysroot_lld_linking` across duplicate sysroots + `find_matching_toolchain` for `ClientVirtualSysroot`).
 - `worker::sandbox::tests` (`"sysroot"` `TreeBundle` extraction succeeds and path traversal / overlap rejected).
-- `worker::executor::tests::execute_client_virtual_sysroot_links_runnable_bin_and_records_client_glibc` (`#[cfg(all(target_os = "linux", target_env = "gnu"))]`): builds a real `BaseSysrootBundle`, unpacks into sandbox `sysroot/`, executes real `rustc --crate-type bin` through `LocalProcessExecutor` with `LinkMode::ClientVirtualSysroot` and `many-rusts-lld-driver` (pointing at current test binary? Note: during `cargo test`, `current_exe()` is the test runner binary, NOT the `many-rusts` binary — so for the unit test, invoke `translate_cc_args_to_lld` directly OR verify `executor.rs` with a small shell wrapper script invoking `rust-lld` / verifying sentinel fallback & `linked_glibc`, while full `many-rusts` binary `argv[0]` dispatch is verified end-to-end in Phase `6d-1b.6`!).
+- `worker::executor::tests::execute_client_virtual_sysroot_links_runnable_bin_and_records_client_glibc` (`#[cfg(all(target_os = "linux", target_env = "gnu"))]`): builds a real `BaseSysrootBundle`, unpacks into sandbox `sysroot/`, executes real `rustc --crate-type bin` through `LocalProcessExecutor` with `LinkMode::ClientVirtualSysroot` and `shardc-lld-driver` (pointing at current test binary? Note: during `cargo test`, `current_exe()` is the test runner binary, NOT the `shardc` binary — so for the unit test, invoke `translate_cc_args_to_lld` directly OR verify `executor.rs` with a small shell wrapper script invoking `rust-lld` / verifying sentinel fallback & `linked_glibc`, while full `shardc` binary `argv[0]` dispatch is verified end-to-end in Phase `6d-1b.6`!).
 
 **Done when:**
 - On `precision-5770-vm`:
@@ -613,21 +613,21 @@ Wave 4:                                  6d-1b.6 (tests/m6d1_sysroot_lld_e2e.rs)
 **Contracts & Tests (all gated `#[cfg(all(target_os = "linux", target_env = "gnu"))]` with clean no-op/skip on other OSes):**
 
 **Critical Harness Invariants (MUST follow in `tests/m6d1_sysroot_lld_e2e.rs`):**
-- **Worker `many-rusts-lld-driver` target binary:** Spawn workers via `many_rusts::worker::run_worker_with_shutdown_with_driver_exe(&worker_cfg, shutdown_rx, Some(PathBuf::from(env!("CARGO_BIN_EXE_many-rusts"))))` (NOT `run_worker_with_shutdown` which passes `None` to avoid symlinking the `libtest` binary!). That way `<worker_bin_dir>/many-rusts-lld-driver` points to the real compiled `many-rusts` binary!
-- **Pass `--release` on ALL `many-rusts cargo build --release` and `many-rusts cargo test --release --no-run` invocations** (with `CARGO_INCREMENTAL` removed from child env, matching `tests/m6c_remote_linking_e2e.rs`), so Cargo does not inject `-C incremental=...` which classifies workspace crates as `LocalOnly`!
+- **Worker `shardc-lld-driver` target binary:** Spawn workers via `shardc::worker::run_worker_with_shutdown_with_driver_exe(&worker_cfg, shutdown_rx, Some(PathBuf::from(env!("CARGO_BIN_EXE_shardc"))))` (NOT `run_worker_with_shutdown` which passes `None` to avoid symlinking the `libtest` binary!). That way `<worker_bin_dir>/shardc-lld-driver` points to the real compiled `shardc` binary!
+- **Pass `--release` on ALL `shardc cargo build --release` and `shardc cargo test --release --no-run` invocations** (with `CARGO_INCREMENTAL` removed from child env, matching `tests/m6c_remote_linking_e2e.rs`), so Cargo does not inject `-C incremental=...` which classifies workspace crates as `LocalOnly`!
 - **Worker glibc spoofing proxy:** When spoofing worker `glibc_version = Some(GlibcVersion { major: 2, minor: 99 })`, overwrite **ONLY** `Register.glibc_version` (Coordinator automatically surfaces it in `GetClusterStatus`); do **NOT** overwrite `JobCompleted.result.linked_glibc` (so `ClientVirtualSysroot` legitimately reports the client's real glibc from `sysroot/metadata.json`!).
 - **Walk `<profile_dir>` recursively** for built artifacts (Cargo 1.100+ `build-dir` layout).
 
 1. **`e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_virtual_sysroot`:**
-   - Starts Coordinator + real Worker (`driver_target_exe = Some(MANY_RUSTS_BIN)`) whose `Register.glibc_version` is spoofed to `GlibcVersion { major: 2, minor: 99 }` via proxy (strictly newer than the real client glibc so `WORKER_NATIVE_LIBC` CANNOT match!).
-   - Builds a multi-crate workspace (`my_macro` `proc-macro`, `core_lib` `rlib`, `app_bin` `bin` + `#[test]` calling `my_macro!` and `core_lib`) under default-on BwoB (`many-rusts cargo build --release` + `many-rusts cargo test --release --no-run`).
+   - Starts Coordinator + real Worker (`driver_target_exe = Some(SHARDC_BIN)`) whose `Register.glibc_version` is spoofed to `GlibcVersion { major: 2, minor: 99 }` via proxy (strictly newer than the real client glibc so `WORKER_NATIVE_LIBC` CANNOT match!).
+   - Builds a multi-crate workspace (`my_macro` `proc-macro`, `core_lib` `rlib`, `app_bin` `bin` + `#[test]` calling `my_macro!` and `core_lib`) under default-on BwoB (`shardc cargo build --release` + `shardc cargo test --release --no-run`).
    - Verifies via proxy spy:
      - `my_macro`, `app_bin`, and `--test` ALL executed remotely with `LinkMode::ClientVirtualSysroot` and attached `"sysroot"` `InputKind::TreeBundle`!
      - Zero intermediate `.rlib` downloads occurred (`BatchDownloadBlobs` / `DownloadBlob` fetched zero `.rlib` digests)!
      - `app_bin` and the test binary are real runnable ELF64 executables (`0o755`), NOT stubs — **executes both** and asserts exit `0` + expected stdout!
 
 2. **`e2e_m6d1_artifact_aware_precedence_proc_macro_native_bin_virtual_sysroot`:**
-   - Starts Coordinator + real Worker (`driver_target_exe = Some(MANY_RUSTS_BIN)`) with its genuine glibc (`worker_glibc == client_glibc`, advertising BOTH `supports_native_linking = true` AND `supports_sysroot_lld_linking = true`).
+   - Starts Coordinator + real Worker (`driver_target_exe = Some(SHARDC_BIN)`) with its genuine glibc (`worker_glibc == client_glibc`, advertising BOTH `supports_native_linking = true` AND `supports_sysroot_lld_linking = true`).
    - Builds workspace with `my_macro` (`proc-macro`) and `app_bin` (`bin`) under default-on BwoB (`--release`).
    - Verifies:
      - `my_macro` selected `LinkMode::WorkerNativeLibc` (keeping older/equal LTS workers utilized without sysroot upload overhead!).

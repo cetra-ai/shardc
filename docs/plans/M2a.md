@@ -2,28 +2,28 @@
 
 ## Summary
 
-Upgrade `many-rusts` from M1's standalone single-file `rlib` wrapper into a full-fidelity `RUSTC_WRAPPER` capable of remotely compiling real multi-crate Linux Cargo projects (`cargo build`, `cargo build --release`, `cargo check`, `cargo test --no-run`) on stable Rust. Adds `@<file>` response-file expansion, the complete 3-step `rustc` invocation classifier, strict `rustc` environment allowlist + `<OUT_DIR>/../output` `cargo:rustc-env` capture, lock-free path-independent persistent transitive DAG tracking (with real-time local JSON `stderr` artifact interception for Cargo pipelining), multi-root input collection (`CARGO_MANIFEST_DIR`, `OUT_DIR`, indexed `deps/<idx>` and `native/<idx>`), recursive JSON `stderr` & `.d`/`# env-dep:` rewriting with silent `option_env!` mismatch guards, intelligent compile-error local fallback, and real multi-crate Cargo E2E tests.
+Upgrade `shardc` from M1's standalone single-file `rlib` wrapper into a full-fidelity `RUSTC_WRAPPER` capable of remotely compiling real multi-crate Linux Cargo projects (`cargo build`, `cargo build --release`, `cargo check`, `cargo test --no-run`) on stable Rust. Adds `@<file>` response-file expansion, the complete 3-step `rustc` invocation classifier, strict `rustc` environment allowlist + `<OUT_DIR>/../output` `cargo:rustc-env` capture, lock-free path-independent persistent transitive DAG tracking (with real-time local JSON `stderr` artifact interception for Cargo pipelining), multi-root input collection (`CARGO_MANIFEST_DIR`, `OUT_DIR`, indexed `deps/<idx>` and `native/<idx>`), recursive JSON `stderr` & `.d`/`# env-dep:` rewriting with silent `option_env!` mismatch guards, intelligent compile-error local fallback, and real multi-crate Cargo E2E tests.
 
 ## Prerequisites
 
 - Milestone 1 complete and verified on `milestone/m1` (`4f49c01`; 43/43 tests passing, 0 warnings).
-- Branch `milestone/m2a` checked out in `/home/sebastien/travaux/many-rusts/.claude/worktrees/m1`.
+- Branch `milestone/m2a` checked out in `/home/sebastien/travaux/shardc/.claude/worktrees/m1`.
 
 ## Read First
 
-- [DESIGN.md](file:///home/sebastien/travaux/many-rusts/.claude/worktrees/m1/docs/DESIGN.md) — §3.2.B (Wrapper Shim, Transitive DAG Tracker, Invocation Classification, Input Collection & Environment, Canonical Path Virtualization, Output Materialization, Fallback Contract), §5 (Milestone 2a).
+- [DESIGN.md](file:///home/sebastien/travaux/shardc/.claude/worktrees/m1/docs/DESIGN.md) — §3.2.B (Wrapper Shim, Transitive DAG Tracker, Invocation Classification, Input Collection & Environment, Canonical Path Virtualization, Output Materialization, Fallback Contract), §5 (Milestone 2a).
 - Existing code: `Cargo.toml`, `src/client/mod.rs`, `src/client/wrap.rs`, `src/worker/executor.rs`, `src/config.rs`, `src/proto.rs`.
 
 ## What It Is, and What It Is Not
 
 - **What works when done:**
-  - `RUSTC_WRAPPER=/path/to/many-rusts cargo build` / `cargo build --release` / `cargo check` / `cargo test --no-run` works reliably on real multi-crate Linux Cargo workspaces (including crates with `build.rs` + `OUT_DIR` codegen + `cargo:rustc-env`, `proc-macro` crates compiled locally and invoked by remote `rlib`s, non-incremental `cargo check` on `--crate-type bin`, and local incremental dev builds preserved untouched).
+  - `RUSTC_WRAPPER=/path/to/shardc cargo build` / `cargo build --release` / `cargo check` / `cargo test --no-run` works reliably on real multi-crate Linux Cargo workspaces (including crates with `build.rs` + `OUT_DIR` codegen + `cargo:rustc-env`, `proc-macro` crates compiled locally and invoked by remote `rlib`s, non-incremental `cargo check` on `--crate-type bin`, and local incremental dev builds preserved untouched).
   - Transitive dependencies are tracked cleanly via lock-free per-digest DAG files under `<data_dir>/client/dag/` without scanning `target/deps`.
   - `# env-dep:` verification prevents silent `option_env!` miscompiles and infinite Cargo dirty loops.
   - All existing M1 unit and E2E tests (`tests/m1_e2e.rs`) continue passing unchanged.
 - **What is out of scope (deferred to later milestones):**
-  - Persistent local client daemon, UDS, racy-mtime file hash cache, probe cache, local CPU semaphore, epoch-based local FIFO jobserver, `Ctrl-C` cancellation, `many-rusts cargo` (`M2b`).
-  - Multi-worker scheduling, heartbeat leases, `TryLocal`, worker jobserver, retries, `many-rusts status` enhancements, `--auto-install-toolchains`, LAN benchmarks (`M3`).
+  - Persistent local client daemon, UDS, racy-mtime file hash cache, probe cache, local CPU semaphore, epoch-based local FIFO jobserver, `Ctrl-C` cancellation, `shardc cargo` (`M2b`).
+  - Multi-worker scheduling, heartbeat leases, `TryLocal`, worker jobserver, retries, `shardc status` enhancements, `--auto-install-toolchains`, LAN benchmarks (`M3`).
 
 ## Decisions This Plan Relies On
 
@@ -135,8 +135,8 @@ pub struct ClassifiedRemote {
     pub is_proc_macro_crate: bool,
     pub json_artifacts_requested: bool,
     pub direct_externs: Vec<DirectExtern>,
-    pub dep_search_dirs: Vec<SearchDir>,    // mapped to /__many_rusts__/deps/<idx>
-    pub native_search_dirs: Vec<SearchDir>, // mapped to /__many_rusts__/native/<idx>
+    pub dep_search_dirs: Vec<SearchDir>,    // mapped to /__shardc__/deps/<idx>
+    pub native_search_dirs: Vec<SearchDir>, // mapped to /__shardc__/native/<idx>
     pub verbatim_static_files: Vec<String>, // filenames from `-l static:+verbatim=<name>`
     pub normalized_args: Vec<String>,       // --out-dir normalized/injected before `--`, external -L native stripped, -L rewritten, --remap-path-prefix translated/dropped
 }
@@ -182,11 +182,11 @@ Exact rules in `src/client/classify.rs`:
        - Any `-o` / `-o<path>` or `--emit=<kind>=<path>` (containing `=` inside any comma-separated emit item).
        - Malformed empty path arguments (`--remap-path-prefix =<to>`, `-L <kind>=`, `--extern name=`) → `LocalOnly`.
      - `-L` classification (matching the 5 known prefixes `dependency=`, `crate=`, `native=`, `framework=`, `all=` via `strip_prefix` rather than blind `split_once('=')` so directories containing `=` are not misparsed; rejecting empty dir as `LocalOnly`; using already-known `derived_target_root`, `cargo_target_dir_norm`, and `out_dir_env_norm`; deduplicating `dep_search_dirs` and `native_search_dirs` by normalized path and reusing existing `idx`):
-       - `-L dependency=<dir>`: **always allowed** (rewritten to `["-L", "dependency=/__many_rusts__/deps/<idx>"]`).
+       - `-L dependency=<dir>`: **always allowed** (rewritten to `["-L", "dependency=/__shardc__/deps/<idx>"]`).
        - `-L framework=<dir>`: always `LocalOnly`.
-       - `-L crate=<dir>`: `LocalOnly` if outside `derived_target_root`, `cargo_target_dir_norm`, and `OUT_DIR`; else allowed in `deps/<idx>` and rewritten to `["-L", "crate=/__many_rusts__/deps/<idx>"]`.
+       - `-L crate=<dir>`: `LocalOnly` if outside `derived_target_root`, `cargo_target_dir_norm`, and `OUT_DIR`; else allowed in `deps/<idx>` and rewritten to `["-L", "crate=/__shardc__/deps/<idx>"]`.
        - `-L native=<dir>`: if inside `derived_target_root`, `cargo_target_dir_norm`, or `OUT_DIR`, map to `native/<idx>`; if outside, **strip** from `normalized_args`.
-       - Unqualified `-L <dir>` / `-L all=<dir>`: `LocalOnly` if outside allowed target roots and `OUT_DIR`; if inside, assign both `deps/<dep_idx>` and `native/<nat_idx>` and rewrite into **both** `["-L", "dependency=/__many_rusts__/deps/<dep_idx>", "-L", "native=/__many_rusts__/native/<nat_idx>"]`.
+       - Unqualified `-L <dir>` / `-L all=<dir>`: `LocalOnly` if outside allowed target roots and `OUT_DIR`; if inside, assign both `deps/<dep_idx>` and `native/<nat_idx>` and rewrite into **both** `["-L", "dependency=/__shardc__/deps/<dep_idx>", "-L", "native=/__shardc__/native/<nat_idx>"]`.
      - `-l` static bundling: during Pass 2, parse `-l [<KIND>[:<MODIFIERS>]=]<NAME>[:<RENAME>]`: scan comma-separated modifiers in order (`+bundle`/`-bundle`, `+verbatim`/`-verbatim`), strip `:<RENAME>`; whenever `<KIND> == "static"` and bundling is enabled (not `-bundle`), if `is_verbatim` and `<NAME>` contains `/` or `..` mark `LocalOnly`, else push a pending `(name, is_verbatim)` entry (validated in Pass 3 after ALL `-L` flags have been seen!).
      - `--extern` parsing: split value on first `=` **before** parsing `:` modifiers (`noprelude:`, `priv:`, `force:`):
        - If `=` present: parse `DirectExtern` (path resolved via `lexical_normalize(&cwd.join(path))`).
@@ -194,10 +194,10 @@ Exact rules in `src/client/classify.rs`:
      - `--remap-path-prefix <from>=<to>`:
        - Split on the **last** `=` via `rsplit_once('=')`.
        - Resolve relative `<from>` via `lexical_normalize(&cwd.join(from))`.
-       - Evaluate overlap independently against `out_dir_env_norm` (`/__many_rusts__/out`) and `manifest_dir_norm` (`/__many_rusts__/src`):
+       - Evaluate overlap independently against `out_dir_env_norm` (`/__shardc__/out`) and `manifest_dir_norm` (`/__shardc__/src`):
          - Helper `join_remap_target(to, rel_suffix)`: if `rel_suffix` is empty return `to`; if `to` is empty return `rel_suffix`; else `format!("{}/{}", to.trim_end_matches('/'), rel_suffix)`.
-         - If `root.starts_with(from)`: emit `--remap-path-prefix /__many_rusts__/{out,src}=<join_remap_target(to, rel_suffix)>`.
-         - Else if `from.starts_with(root)`: emit `--remap-path-prefix /__many_rusts__/{out,src}/<subpath>=<to>`.
+         - If `root.starts_with(from)`: emit `--remap-path-prefix /__shardc__/{out,src}=<join_remap_target(to, rel_suffix)>`.
+         - Else if `from.starts_with(root)`: emit `--remap-path-prefix /__shardc__/{out,src}/<subpath>=<to>`.
        - If `<from>` overlaps neither root, **drop** the flag from `normalized_args`.
    - **Pass 3 (Post-loop validation & emit/crate-type rules):**
      - Verify positional `.rs` input count == 1, and when `manifest_dir_norm` is `Some(mdir)`, verify `input_rs_abs.starts_with(mdir)` (else `LocalOnly`).
@@ -205,7 +205,7 @@ Exact rules in `src/client/classify.rs`:
      - **Metadata-only fast path:** If `--emit` is present and non-empty AND every kind is in `{"metadata", "dep-info"}` → `RemoteEligible { is_metadata_only: true, ... }` (even if `--crate-type` is `bin` or omitted!).
      - **Compiled library path:** Otherwise, if `--emit` is omitted OR every kind is in `{"dep-info", "metadata", "link"}`, require `crate_types` non-empty AND every type in `{"lib", "rlib"}` → `RemoteEligible { is_metadata_only: false, ... }`.
      - Otherwise → `LocalOnly`.
-     - **`--out-dir` normalization:** If `--out-dir` was present, it was already rewritten in Pass 2 to `["--out-dir", "/__many_rusts__/emit"]`; if omitted, prepend `["--out-dir", "/__many_rusts__/emit"]` at index 0 (shifting `input_rs_arg_idx += 2` and every `DirectExtern.arg_idx += 2`) so it never lands after `--`.
+     - **`--out-dir` normalization:** If `--out-dir` was present, it was already rewritten in Pass 2 to `["--out-dir", "/__shardc__/emit"]`; if omitted, prepend `["--out-dir", "/__shardc__/emit"]` at index 0 (shifting `input_rs_arg_idx += 2` and every `DirectExtern.arg_idx += 2`) so it never lands after `--`.
 
 #### `src/client/env.rs`
 ```rust
@@ -229,7 +229,7 @@ Exact rules in `src/client/env.rs`:
    - For each extracted key, look up its **live value** in `client_env` (ignoring if absent).
 3. **Path value normalization (for `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH`, `OUT_DIR`, and `cargo:rustc-env` values):**
    - Lexically normalize `out_dir` and `manifest_dir` (guarding `root != Path::new("/")`).
-   - Check `out_dir` (`/__many_rusts__/out`) **FIRST**, then `manifest_dir` (`/__many_rusts__/src`) — critical because root-manifest packages nest `OUT_DIR` inside `CARGO_MANIFEST_DIR`!
+   - Check `out_dir` (`/__shardc__/out`) **FIRST**, then `manifest_dir` (`/__shardc__/src`) — critical because root-manifest packages nest `OUT_DIR` inside `CARGO_MANIFEST_DIR`!
    - Normalize exact matches and path-boundary prefix matches (`val == root` or `val.starts_with(format!("{root}/"))`).
 4. Return sorted by `(key, value)` with deduplicated keys.
 
@@ -242,11 +242,11 @@ Exact rules in `src/client/env.rs`:
 - `classify_response_file_expansion_and_cycle_guard`: expands nested `@file.rsp` before Step 2 overrides (verifies `-C incremental=...` inside `@file` triggers `LocalOnly`), rejects cyclic `@file`.
 - `classify_metadata_only_bin_and_compiled_rlib_precedence`: `cargo check` (`--crate-type bin --emit=dep-info,metadata`) is `RemoteEligible { is_metadata_only: true }`, while `-C incremental=...` on the same check is `LocalOnly`; `--crate-type rlib,cdylib` with `link` is `LocalOnly`.
 - `classify_search_dirs_and_static_bundling`: strips external `-L native=/usr/lib`, splits in-target unqualified `-L`, rejects missing bundling `-l static=z`, accepts `-l static:-bundle=z`, accepts `-l static:+verbatim=custom.obj` found in in-target `-L native=`.
-- `classify_remap_path_prefix_multi_root_and_drop`: `<from> == CARGO_MANIFEST_DIR` with nested `OUT_DIR` emits both `/__many_rusts__/src=...` and `/__many_rusts__/out=...`; unrelated host prefix is dropped; `--remap-path-scope=debuginfo` is `LocalOnly`.
+- `classify_remap_path_prefix_multi_root_and_drop`: `<from> == CARGO_MANIFEST_DIR` with nested `OUT_DIR` emits both `/__shardc__/src=...` and `/__shardc__/out=...`; unrelated host prefix is dropped; `--remap-path-scope=debuginfo` is `LocalOnly`.
 - `classify_extern_modifiers_and_sysroot_bare`: accepts `--extern noprelude:core=/p/libcore.rlib` and bare `--extern proc_macro`; rejects bare `--extern serde`.
 - `classify_dag_local_context_for_proc_macro_and_incremental`: extracts `is_proc_macro_crate = true`, `json_artifacts_requested = true` from comma-separated `--json=diagnostic-rendered-ansi,artifacts`, and direct extern paths even when returning `LocalOnly`.
 - `env_allowlist_excludes_build_rs_and_shell_noise`: excludes `OPT_LEVEL`, `DEBUG`, `HOST`, `TARGET`, `DEP_FOO_ROOT`, `CARGO_MAKEFLAGS`, `LD_LIBRARY_PATH`, `AWS_SECRET_ACCESS_KEY`; includes `CARGO_PKG_NAME`, `CARGO_BIN_NAME`, `CARGO_FEATURE_DEFAULT`, `RUSTC_BOOTSTRAP`.
-- `env_build_script_rustc_env_and_nested_out_dir_precedence`: parses `cargo:rustc-env=` and `cargo::rustc-env=` from `<OUT_DIR>/../output`, reads live override from `client_env`, and normalizes a path inside nested `OUT_DIR` to `/__many_rusts__/out/...` (not `/__many_rusts__/src/target/...`).
+- `env_build_script_rustc_env_and_nested_out_dir_precedence`: parses `cargo:rustc-env=` and `cargo::rustc-env=` from `<OUT_DIR>/../output`, reads live override from `client_env`, and normalizes a path inside nested `OUT_DIR` to `/__shardc__/out/...` (not `/__shardc__/src/target/...`).
 
 ### Done When
 - `RUSTFLAGS="-D warnings" cargo test -- client::classify:: client::env::` passes.
@@ -301,7 +301,7 @@ pub struct ResolvedDepFile {
 pub struct ResolvedDeps {
     pub files: Vec<ResolvedDepFile>,
     pub direct_dep_entries: Vec<DepEntry>,                 // direct --extern DepEntry list for recording remote outputs in DagStore
-    pub direct_extern_canonical: HashMap<PathBuf, String>, // client extern path -> "/__many_rusts__/deps/<idx>/<filename>"
+    pub direct_extern_canonical: HashMap<PathBuf, String>, // client extern path -> "/__shardc__/deps/<idx>/<filename>"
     pub extra_dep_dirs: Vec<SearchDir>,                    // if a direct --extern resided outside explicit -L dependency= dirs
     pub has_so_inputs: bool,
 }
@@ -328,8 +328,8 @@ Exact `DagStore` rules:
 - `resolve_transitive_closure`:
   - Uses a local per-call `HashMap<PathBuf, String>` hash memo to avoid hashing the same file twice, and a `seen_canonical: HashSet<String>` to deduplicate `files` across **both** the initial `direct_externs` loop and the BFS loop (preventing duplicate `canonical_path` `EEXIST` errors in `SandboxManager::materialize`).
   - Maintains `dir_list: Vec<SearchDir>` starting from `dep_search_dirs`. If a `DirectExtern.path`'s parent directory is not yet in `dir_list`, allocates `next_idx = dir_list.iter().map(|d| d.idx + 1).max().unwrap_or(0)` and appends `SearchDir { path: parent, idx: next_idx }` (also recorded in `extra_dep_dirs`).
-  - For each `DirectExtern`: hashes `ext.path` (returning `None` if missing/unreadable), computes `kind = ArtifactKind::from_path(&ext.path)`, `is_so = matches!(kind, ArtifactKind::So)`, `is_executable = is_so || (fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111 != 0)`, records `DepEntry { filename, digest, artifact_kind: kind }` in `direct_dep_entries` (deduplicated by `(filename, digest)`), maps `ext.path -> /__many_rusts__/deps/<idx>/<filename>`, adds `ResolvedDepFile` (if `seen_canonical.insert(canonical_path)`), and pushes its `digest` onto the BFS work queue (deduplicated via `visited_digests`).
-  - BFS over the queue: loads `self.load(&digest)` — if `None` (artifact compiled outside `many-rusts`, missing from DAG cache!), immediately returns `None` (triggers local fallback!). For each `DepEntry`: searches `dir_list` in order for `dir.path.join(&entry.filename)` whose `hash_file` equals `entry.digest`. If no directory contains a matching file with the exact `entry.digest`, immediately returns `None` (triggers local fallback!). Otherwise computes `is_so` and `is_executable` via the same rule, adds `ResolvedDepFile` (if `seen_canonical.insert(canonical_path)`), and pushes `entry.digest` to BFS queue if unvisited.
+  - For each `DirectExtern`: hashes `ext.path` (returning `None` if missing/unreadable), computes `kind = ArtifactKind::from_path(&ext.path)`, `is_so = matches!(kind, ArtifactKind::So)`, `is_executable = is_so || (fs::metadata(&ext.path).ok()?.permissions().mode() & 0o111 != 0)`, records `DepEntry { filename, digest, artifact_kind: kind }` in `direct_dep_entries` (deduplicated by `(filename, digest)`), maps `ext.path -> /__shardc__/deps/<idx>/<filename>`, adds `ResolvedDepFile` (if `seen_canonical.insert(canonical_path)`), and pushes its `digest` onto the BFS work queue (deduplicated via `visited_digests`).
+  - BFS over the queue: loads `self.load(&digest)` — if `None` (artifact compiled outside `shardc`, missing from DAG cache!), immediately returns `None` (triggers local fallback!). For each `DepEntry`: searches `dir_list` in order for `dir.path.join(&entry.filename)` whose `hash_file` equals `entry.digest`. If no directory contains a matching file with the exact `entry.digest`, immediately returns `None` (triggers local fallback!). Otherwise computes `is_so` and `is_executable` via the same rule, adds `ResolvedDepFile` (if `seen_canonical.insert(canonical_path)`), and pushes `entry.digest` to BFS queue if unvisited.
   - Sets `has_so_inputs = true` if any resolved file has `ArtifactKind::So` (`filename.ends_with(".so")`).
 
 #### `src/client/collect.rs`
@@ -435,7 +435,7 @@ pub fn should_fallback_on_compile_error(
 ```
 
 Exact rules in `src/client/rewrite.rs`:
-1. **`PathMapping::replacement_pairs()`:** Builds canonical prefix pairs (`/__many_rusts__/src`, `/__many_rusts__/out`, `/__many_rusts__/emit`, `/__many_rusts__/deps/<idx>`, `/__many_rusts__/native/<idx>`) sorted **longest-prefix-first** so `deps/10` is always checked before `deps/1`.
+1. **`PathMapping::replacement_pairs()`:** Builds canonical prefix pairs (`/__shardc__/src`, `/__shardc__/out`, `/__shardc__/emit`, `/__shardc__/deps/<idx>`, `/__shardc__/native/<idx>`) sorted **longest-prefix-first** so `deps/10` is always checked before `deps/1`.
 2. **`rewrite_prefixes_boundary_safe`:** Same ANSI CSI left-boundary + path-boundary right-boundary semantics proven in M1 (moving the helper into `rewrite.rs` so `wrap.rs` reuses it cleanly in Phase 4).
 3. **`rewrite_stderr`:** Splits `stderr` line-by-line preserving each line's exact original line ending (`\n` or `\r\n` or none). For each line:
    - If the trimmed line starts with `{` and parses via `serde_json::from_slice::<serde_json::Value>`: recursively visit **every** `Value::String(s)` leaf (covering `file_name`, `artifact`, `rendered`, `message`, `children[*].spans[*].file_name`, `expansion.span.file_name`, etc.), rewrite canonical prefixes in `s`, re-serialize via `serde_json::to_vec`, and re-append the preserved line ending.
@@ -446,7 +446,7 @@ Exact rules in `src/client/rewrite.rs`:
    - Lines starting with `# env-dep:`:
      - Strip trailing `\n`/`\r\n` before parsing rest after `# env-dep:`: if `=` present → `(key, Some(unescape_env_dep(raw_val)))`, else → `(key, None)`.
      - Use a **single-pass** unescaper for `rustc`'s `# env-dep:` escaping (`\\` → `\`, `\n` → newline, `\r` → CR) so `\\n` unescapes to literal `\n` (backslash + `n`), not backslash + newline.
-     - If `remote_val` is `Some(v)`, rewrite canonical `/__many_rusts__/...` prefixes in `v` back to client paths!
+     - If `remote_val` is `Some(v)`, rewrite canonical `/__shardc__/...` prefixes in `v` back to client paths!
      - Compare `(key, rewritten_remote_val)` against `client_env.get(key)`:
        - **Mismatch guard:** If `client_env.get(key).map(String::as_str) != rewritten_remote_val.as_deref()`, return `Err(EnvDepMismatch { ... })`!
      - Re-escape (`\` → `\\`, newline → `\n`, CR → `\r`) and emit the rewritten `# env-dep:` line with its preserved line ending.
@@ -547,7 +547,7 @@ Exact wiring in `src/client/wrap.rs`:
      - If `None` → `run_local_with_dag`.
    - If `resolved_deps.has_so_inputs` and `detect_glibc_version().is_none()` → `run_local_with_dag`.
    - Collect inputs via `collect_cargo_inputs(&classified, &resolved_deps, manifest_dir, out_dir_env, config.client.max_source_bytes)` → if `None`, `run_local_with_dag`.
-   - **Arg rewriting order (critical!):** FIRST rewrite `classified.normalized_args[classified.input_rs_arg_idx]` to `/__many_rusts__/src/<rel_rs_canonical>` AND rewrite every `DirectExtern` arg at `ext.arg_idx` to its resolved canonical path `/__many_rusts__/deps/<idx>/<filename>` (preserving `prefix_with_eq` and `attached_eq`). ONLY AFTER all index-based rewrites complete, splice any `resolved_deps.extra_dep_dirs` (`["-L", "dependency=/__many_rusts__/deps/<idx>"]`) before `"--"` (or at index 0)!
+   - **Arg rewriting order (critical!):** FIRST rewrite `classified.normalized_args[classified.input_rs_arg_idx]` to `/__shardc__/src/<rel_rs_canonical>` AND rewrite every `DirectExtern` arg at `ext.arg_idx` to its resolved canonical path `/__shardc__/deps/<idx>/<filename>` (preserving `prefix_with_eq` and `attached_eq`). ONLY AFTER all index-based rewrites complete, splice any `resolved_deps.extra_dep_dirs` (`["-L", "dependency=/__shardc__/deps/<idx>"]`) before `"--"` (or at index 0)!
    - Collect env via `collect_normalized_env(client_env, manifest_dir, out_dir_env, &config.client.forward_env)`.
    - Build `ExecuteRequest` and `PathMapping` (including **both** `classified.dep_search_dirs` and `resolved_deps.extra_dep_dirs` in `PathMapping.dep_dirs`!).
    - Define ONE shared post-completion helper `finalize_remote_success(cas_client, &result, &mapping, client_env, &dag_store, &resolved_deps.direct_dep_entries)`:
@@ -586,20 +586,20 @@ Exact wiring in `src/client/wrap.rs`:
 
 ## Phase 5: Real Multi-Crate Cargo E2E Integration Tests
 
-- **Goal:** Prove end-to-end that `RUSTC_WRAPPER=/path/to/many-rusts` reliably compiles, caches, checks, and tests real multi-crate Linux Cargo workspaces (including `build.rs` + `OUT_DIR` + `cargo:rustc-env`, `proc-macro` consumers, incremental dev builds, non-incremental `cargo check` on bins, and `# env-dep:` fallback).
+- **Goal:** Prove end-to-end that `RUSTC_WRAPPER=/path/to/shardc` reliably compiles, caches, checks, and tests real multi-crate Linux Cargo workspaces (including `build.rs` + `OUT_DIR` + `cargo:rustc-env`, `proc-macro` consumers, incremental dev builds, non-incremental `cargo check` on bins, and `# env-dep:` fallback).
 - **Edit:**
   - `tests/m2a_cargo_e2e.rs`
 
 ### Contracts
-- Uses `env!("CARGO_BIN_EXE_many-rusts")` as `RUSTC_WRAPPER`, spinning up an in-process Coordinator (`127.0.0.1:0`) and Worker (`max_concurrent_jobs = 1`, `worker.allow_root = true` mirroring `tests/m1_e2e.rs`, isolated `TempDir` data dirs), waiting for worker readiness via `GetClusterStatus`.
+- Uses `env!("CARGO_BIN_EXE_shardc")` as `RUSTC_WRAPPER`, spinning up an in-process Coordinator (`127.0.0.1:0`) and Worker (`max_concurrent_jobs = 1`, `worker.allow_root = true` mirroring `tests/m1_e2e.rs`, isolated `TempDir` data dirs), waiting for worker readiness via `GetClusterStatus`.
 - **Async runtime & non-blocking `cargo` execution (critical!):** Annotate tests with `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]` AND spawn every `cargo` subprocess using **`tokio::process::Command`** awaited via `.output().await` (NEVER blocking `std::process::Command`, which would starve the in-process Coordinator/Worker!).
-- Sets `MANY_RUSTS_COORDINATOR`, `MANY_RUSTS_DATA_DIR` (separate client `TempDir`!), and `XDG_CONFIG_HOME` (empty subdir inside client `TempDir` so host `~/.config/many-rusts/config.toml` never interferes), and runs real `cargo` subprocesses in a temporary multi-crate workspace fixture.
-- **Env sanitization in test helper:** Explicitly `.env_remove(...)` `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_TARGET`, `MANY_RUSTS_DISABLE`, `MANY_RUSTS_NO_CACHE`, `MANY_RUSTS_CONFIG`, `MANY_RUSTS_WRAPPER_MODE`, `RUSTC_WORKSPACE_WRAPPER` on spawned `cargo` commands so outer `RUSTFLAGS="-D warnings" cargo test` or developer shell Cargo env overrides never leak into fixture builds.
+- Sets `SHARDC_COORDINATOR`, `SHARDC_DATA_DIR` (separate client `TempDir`!), and `XDG_CONFIG_HOME` (empty subdir inside client `TempDir` so host `~/.config/shardc/config.toml` never interferes), and runs real `cargo` subprocesses in a temporary multi-crate workspace fixture.
+- **Env sanitization in test helper:** Explicitly `.env_remove(...)` `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_TARGET`, `SHARDC_DISABLE`, `SHARDC_NO_CACHE`, `SHARDC_CONFIG`, `SHARDC_WRAPPER_MODE`, `RUSTC_WORKSPACE_WRAPPER` on spawned `cargo` commands so outer `RUSTFLAGS="-D warnings" cargo test` or developer shell Cargo env overrides never leak into fixture builds.
 
 ### Tests (`tests/m2a_cargo_e2e.rs`)
 1. `e2e_cargo_workspace_release_build_and_cache_hit`:
    - Multi-crate workspace: `core_lib` (rlib), `mid_lib` (rlib depending on `core_lib`), `app` (bin depending on `mid_lib`).
-   - Runs `cargo build --release` with `RUSTC_WRAPPER=many-rusts`.
+   - Runs `cargo build --release` with `RUSTC_WRAPPER=shardc`.
    - Asserts `app` binary executes and prints expected output, AND Coordinator `action_cache_entries >= 2` (proving both `core_lib` and `mid_lib` compiled remotely!).
    - Runs `cargo clean` + stops the worker (verifying `workers.is_empty()`), then runs `cargo build --release` again → succeeds via Action Cache (`action_cache_hits >= 2`) and produces working `app` binary!
 2. `e2e_cargo_build_rs_out_dir_and_rustc_env`:

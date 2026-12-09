@@ -13,7 +13,7 @@ Milestone 5b extends Stage 2b-2's nightly `-Z codegen-backend` CGU sharding to l
 ## Read First
 
 - [docs/DESIGN_STAGE2B.md](../DESIGN_STAGE2B.md) — §3.4 (Client-Assembler Sharding for Local-Linked Targets), §3.5 (Protocol Surface), §4 (Decisions), §6 (Milestone 5b).
-- [proto/many_rusts.proto](../../proto/many_rusts.proto) — `ExecutionService`, `ShardSpec`, `ShardCompleted`, `ShardCompileError`.
+- [proto/shardc.proto](../../proto/shardc.proto) — `ExecutionService`, `ShardSpec`, `ShardCompleted`, `ShardCompileError`.
 - [src/client/classify.rs](../../src/client/classify.rs) — `Classification`, `ClassifiedRemote`, `DagLocalContext`, `crate_time_key`, `-l`/`-L`/`-C`/`--emit`/`--crate-type`/`--test`/`--remap-path-prefix`.
 - [src/client/rewrite.rs](../../src/client/rewrite.rs) — `rewrite_dep_info_and_verify_env`, `rewrite_stderr`, `should_fallback_on_compile_error`.
 - [src/worker/executor.rs](../../src/worker/executor.rs) & [src/worker/runner.rs](../../src/worker/runner.rs) — `ShardExecutionConfig`, `LocalProcessExecutor::execute`, `run_worker_with_shutdown`, `run_assigned_job`.
@@ -41,7 +41,7 @@ Milestone 5b extends Stage 2b-2's nightly `-Z codegen-backend` CGU sharding to l
 |---|---|
 | D-5b-1 | **Crate-kind bucket in `crate_time_key` (Design §3.4):** Extend `crate_time_key` with `CrateTimeKind::{Lib, Bin, Test}` (`"lib"` \| `"bin"` \| `"test"`, bucketing `dylib`/`cdylib` into `Bin` and `--test` into `Test`) so `lib` and `bin` targets of the same package never collide. |
 | D-5b-2 | **Pre-flight local plugin readiness (Design §3.4):** Verify/build the client plugin under `<data_dir>/client/codegen-plugins/` BEFORE calling `ExecuteShards` so missing client `rustc-dev` never reserves and cancels remote workers. |
-| D-5b-3 | **Uncached path parity via `RemapOverride` + relative root `.rs` (Design §3.4):** When `client_cwd == client_src_root` and root `.rs` is relative, keep root `.rs` relative on remote shards (`cwd = sandbox.src_dir`) and apply `remap_overrides` (`/__many_rusts__/src -> client_src_root`, `/__many_rusts__/out -> client_out_dir`) after the default remap and before user `--remap-path-prefix`. When `client_src_root` is a subdir of `client_cwd` (workspace member, e.g. `crates/foo`) and root `.rs` is relative, pass `/__many_rusts__/src/<rel_rs>` and remap `/__many_rusts__/src -> <rel_from_cwd>` so `file!()` matches Local Shard 0 identically. |
+| D-5b-3 | **Uncached path parity via `RemapOverride` + relative root `.rs` (Design §3.4):** When `client_cwd == client_src_root` and root `.rs` is relative, keep root `.rs` relative on remote shards (`cwd = sandbox.src_dir`) and apply `remap_overrides` (`/__shardc__/src -> client_src_root`, `/__shardc__/out -> client_out_dir`) after the default remap and before user `--remap-path-prefix`. When `client_src_root` is a subdir of `client_cwd` (workspace member, e.g. `crates/foo`) and root `.rs` is relative, pass `/__shardc__/src/<rel_rs>` and remap `/__shardc__/src -> <rel_from_cwd>` so `file!()` matches Local Shard 0 identically. |
 | D-5b-4 | **Mandatory `.d` `# env-dep:` verification (Design §3.4):** Remote M5b shards always emit `dep-info` and extract normalized `# env-dep:` lines from `sandbox.emit_dir/*.d` (missing `.d` → `ExecutionError`). Client runs `verify_env_dep_lines` against `client_env` before sending `READY` to Local Shard 0; any mismatch aborts Local Shard 0 and falls back cleanly to stock local `rustc`. |
 | D-5b-5 | **Buffered Local Shard 0 stdio & DAG recording (Design §3.4):** Local Shard 0 runs with `Stdio::piped()` under a `LocalPermitHandle` from the daemon's `EpochJobserver` and flushes stdout/stderr (after recording any `--json=artifacts` DAG entries such as `dylib`) ONLY on non-aborted exit. |
 | D-5b-6 | **Co-located worker self-exclusion (Design §3.4):** Worker persists its active `worker_id` atomically to `<data_dir>/worker/worker_id`; when `client.colocated_worker = true`, client passes `config.worker.worker_id` or the persisted file contents as `exclude_worker_id` in `ExecuteShardsRequest`. |
@@ -74,7 +74,7 @@ Phase 5b.5 (Client-Assembler nightly E2E integration tests)
 
 | Phase | Files Touched |
 |---|---|
-| 5b.1 | `proto/many_rusts.proto`, `src/config.rs`, `src/client/classify.rs`, `src/client/rewrite.rs`, `src/worker/executor.rs`, `src/worker/runner.rs`, `src/coordinator/state.rs`, `src/coordinator/service.rs`, `src/client/daemon.rs`, `src/client/wrap.rs`, `tests/m4a2_sched_opt_e2e.rs`, `tests/m5a2_remote_rlib_sharding_e2e.rs` |
+| 5b.1 | `proto/shardc.proto`, `src/config.rs`, `src/client/classify.rs`, `src/client/rewrite.rs`, `src/worker/executor.rs`, `src/worker/runner.rs`, `src/coordinator/state.rs`, `src/coordinator/service.rs`, `src/client/daemon.rs`, `src/client/wrap.rs`, `tests/m4a2_sched_opt_e2e.rs`, `tests/m5a2_remote_rlib_sharding_e2e.rs` |
 | 5b.2 | `src/worker/executor.rs`, `src/worker/runner.rs` |
 | 5b.3 | `src/coordinator/state.rs`, `src/coordinator/service.rs` |
 | 5b.4 | `src/client/classify.rs`, `src/client/daemon.rs`, `src/client/wrap.rs` |
@@ -86,7 +86,7 @@ Phase 5b.5 (Client-Assembler nightly E2E integration tests)
 
 - **Goal:** Add all additive M5b proto3 messages and the `ExecutionService::ExecuteShards` RPC, extend `crate_time_key` with `CrateTimeKind`, factor `verify_env_dep_lines` in `src/client/rewrite.rs`, persist worker `worker_id` to `<data_dir>/worker/worker_id`, and apply mechanical updates so the workspace compiles cleanly.
 - **Edit:**
-  - `proto/many_rusts.proto`
+  - `proto/shardc.proto`
   - `src/config.rs`
   - `src/client/classify.rs`
   - `src/client/rewrite.rs`
@@ -101,7 +101,7 @@ Phase 5b.5 (Client-Assembler nightly E2E integration tests)
 
 ### Contracts & Exact Bodies
 
-1. **`proto/many_rusts.proto` (strictly additive proto3 extensions):**
+1. **`proto/shardc.proto` (strictly additive proto3 extensions):**
    - Add `RemapOverride`:
      ```protobuf
      message RemapOverride {
@@ -218,7 +218,7 @@ Phase 5b.5 (Client-Assembler nightly E2E integration tests)
 
 ### Steps
 
-1. Update `proto/many_rusts.proto`.
+1. Update `proto/shardc.proto`.
 2. Update `src/config.rs` (`worker_id_file_path`) and `src/worker/runner.rs` (persist `worker_id` atomically on startup).
 3. Update `CrateTimeKind` and `crate_time_key` in `src/client/classify.rs` and all call sites (`wrap.rs`, `classify.rs` tests, `tests/m4a2_sched_opt_e2e.rs`, `tests/m5a2_remote_rlib_sharding_e2e.rs`).
 4. Factor and export `verify_env_dep_lines` in `src/client/rewrite.rs`.
@@ -228,7 +228,7 @@ Phase 5b.5 (Client-Assembler nightly E2E integration tests)
 ### Tests
 
 - `classify_crate_time_key_separates_lib_bin_and_test` (`src/client/classify.rs`): verifies `Lib`, `Bin`, and `Test` produce distinct keys for the same `crate_name`/`opt_level`/`target_triple`.
-- `rewrite_verify_env_dep_lines_matches_and_detects_mismatch_and_canonical_paths` (`src/client/rewrite.rs`): verifies matching present/absent env vars, canonical `/__many_rusts__/out/...` path rewriting in env values, mismatch detection (`option_env!` present locally vs absent remotely and vice versa), and malformed non-`# env-dep:` line rejection.
+- `rewrite_verify_env_dep_lines_matches_and_detects_mismatch_and_canonical_paths` (`src/client/rewrite.rs`): verifies matching present/absent env vars, canonical `/__shardc__/out/...` path rewriting in env values, mismatch detection (`option_env!` present locally vs absent remotely and vice versa), and malformed non-`# env-dep:` line rejection.
 - `config_worker_id_file_path_under_worker_role_dir` (`src/config.rs`): verifies `<data_dir>/worker/worker_id`.
 
 ### Done When (on `precision-5770-vm`)
@@ -253,7 +253,7 @@ RUSTUP_TOOLCHAIN=1.99.1 cargo check --all-targets
 ### Contracts & Exact Bodies
 
 1. **`src/worker/executor.rs` (`LocalProcessExecutor::execute`):**
-   - Right after pushing the default `--remap-path-prefix <sandbox_root_str>=/__many_rusts__` (and before `-Z codegen-backend=...` / `final_args.extend(expanded_args)`):
+   - Right after pushing the default `--remap-path-prefix <sandbox_root_str>=/__shardc__` (and before `-Z codegen-backend=...` / `final_args.extend(expanded_args)`):
      ```rust
      if let Some(ref shard_cfg) = ctx.shard_execution {
          for (from_canonical, to) in &shard_cfg.remap_overrides {
@@ -263,7 +263,7 @@ RUSTUP_TOOLCHAIN=1.99.1 cargo check --all-targets
          }
      }
      ```
-     *(Because `final_args` runs `[default remap, remap_overrides..., -Z/-C..., expanded_args...]`, `remap_overrides` override the default `/__many_rusts__` remap for `<sandbox>/src` and `<sandbox>/out`, while any user `--remap-path-prefix` inside `expanded_args` still wins last-match-wins!)*
+     *(Because `final_args` runs `[default remap, remap_overrides..., -Z/-C..., expanded_args...]`, `remap_overrides` override the default `/__shardc__` remap for `<sandbox>/src` and `<sandbox>/out`, while any user `--remap-path-prefix` inside `expanded_args` still wins last-match-wins!)*
    - Helper `fn collect_shard_env_dep_lines(emit_dir: &Path, sandbox_root_str: &str) -> Result<Vec<String>, String>`:
      1. Walks `emit_dir` (`WalkDir::new(emit_dir).follow_links(false)`), collecting all regular files whose path ends with `".d"`, sorted lexicographically for determinism.
      2. If no `.d` files are found, returns `Err("shard missing expected .d dep-info file for env-dep verification".to_string())`.
@@ -291,7 +291,7 @@ RUSTUP_TOOLCHAIN=1.99.1 cargo check --all-targets
 
 ### Tests
 
-- `executor_shard_collect_env_dep_lines_normalizes_paths_and_requires_d_file` (`src/worker/executor.rs`): verifies `# env-dep:` extraction, `sandbox_root` (including spaces) normalization to `/__many_rusts__`, deduplication, and `Err` when `emit_dir` contains no `.d` file.
+- `executor_shard_collect_env_dep_lines_normalizes_paths_and_requires_d_file` (`src/worker/executor.rs`): verifies `# env-dep:` extraction, `sandbox_root` (including spaces) normalization to `/__shardc__`, deduplication, and `Err` when `emit_dir` contains no `.d` file.
 - `executor_shard_applies_remap_overrides_before_user_args_and_collects_env_deps` (`src/worker/executor.rs`): runs a fake `rustc` script (or real `rustc`) verifying `--remap-path-prefix` ordering (`default` → `remap_overrides` → user `--remap-path-prefix`) and `ShardCompleted.env_dep_lines` output.
 
 ### Done When (on `precision-5770-vm`)
@@ -658,21 +658,21 @@ RUSTUP_TOOLCHAIN=1.99.1 cargo check --all-targets
 ### Steps
 
 1. Create `tests/m5b_client_assembler_e2e.rs` with `find_nightly_with_rustc_dev()` (must execute completely on `precision-5770-vm` with zero skips).
-2. Implement the 3 comprehensive integration tests below using real Coordinator, real nightly Workers (started sequentially), real `many-rusts` daemon, and real `many-rusts cargo` invocations.
+2. Implement the 3 comprehensive integration tests below using real Coordinator, real nightly Workers (started sequentially), real `shardc` daemon, and real `shardc cargo` invocations.
 
 ### Tests
 
 1. `e2e_m5b_cargo_nightly_release_bin_cdylib_and_test_sharded_with_file_parity`:
-   - Starts 1 Coordinator (`cgu_shard_min_duration_ms = 0`, `cgu_max_shards = 4`) + 2 real nightly Workers sequentially + real `many-rusts` daemon (`cgu_sharding = true`).
+   - Starts 1 Coordinator (`cgu_shard_min_duration_ms = 0`, `cgu_max_shards = 4`) + 2 real nightly Workers sequentially + real `shardc` daemon (`cgu_sharding = true`).
    - Builds a workspace with a heavy 6-submodule `bin` crate (`#[inline(never)]`, cross-CGU `pub(crate)` calls, printing computed total `656` AND `file!()` from both root `src/main.rs` and a submodule `src/sub.rs`, plus unit tests run via `cargo test --release`) and a `cdylib` crate.
-   - Runs `many-rusts cargo build --release` AND `many-rusts cargo test --release` (pinned to the discovered nightly toolchain, `MANY_RUSTS_CGU_SHARDING=1`).
+   - Runs `shardc cargo build --release` AND `shardc cargo test --release` (pinned to the discovered nightly toolchain, `SHARDC_CGU_SHARDING=1`).
    - Asserts:
      - Client plugin exists under `<client_data_dir>/client/codegen-plugins/`, at least one worker's `worker_cas_dir().join("blobs")` is non-empty, AND `coord.status().await.cas_blob_count` increased beyond input blobs (proving remote shards actually executed rather than silently falling back locally!).
      - `bin` executes and prints exact `656` AND exact `file!()` strings matching a stock `rustc` build, `cdylib` `.so`/`.dylib` is produced, and `cargo test --release` passes!
-   - Also verifies `CrateTimeStore` behavior with `cgu_shard_min_duration_ms = 2000`: cold build with `MANY_RUSTS_CGU_SHARDING=1` runs unsharded locally and writes `crate_time_key(..., CrateTimeKind::Bin, ...)` on daemon shutdown; re-running with a pre-seeded `4500ms` (`samples = 1`) `Bin` entry runs sharded and keeps `ewma_ms == 4500.0 && samples == 1` after daemon shutdown!
+   - Also verifies `CrateTimeStore` behavior with `cgu_shard_min_duration_ms = 2000`: cold build with `SHARDC_CGU_SHARDING=1` runs unsharded locally and writes `crate_time_key(..., CrateTimeKind::Bin, ...)` on daemon shutdown; re-running with a pre-seeded `4500ms` (`samples = 1`) `Bin` entry runs sharded and keeps `ewma_ms == 4500.0 && samples == 1` after daemon shutdown!
 2. `e2e_m5b_option_env_mismatch_aborts_local_shard0_and_falls_back_cleanly`:
    - Starts 1 Coordinator (`cgu_shard_min_duration_ms = 0`) + 1 real nightly Worker.
-   - Builds a 6-submodule `bin` crate calling `option_env!("MANY_RUSTS_TEST_LOCAL_SECRET")` with `MANY_RUSTS_TEST_LOCAL_SECRET=top-secret-42` in the client environment (not forwarded).
+   - Builds a 6-submodule `bin` crate calling `option_env!("SHARDC_TEST_LOCAL_SECRET")` with `SHARDC_TEST_LOCAL_SECRET=top-secret-42` in the client environment (not forwarded).
    - Asserts client plugin exists under `<client_data_dir>/client/codegen-plugins/` and the worker's `worker_cas_dir().join("blobs")` is non-empty (proving the remote shard actually compiled and returned `# env-dep:` before the client aborted Local Shard 0), Client-Assembler detected the mismatch before `READY` and fell back to stock local `rustc`, and executing the built binary prints `"top-secret-42"`!
 3. `e2e_m5b_remote_shard_failure_compile_error_and_colocated_worker_exclusion`:
    - **Subtest A (remote shard infra failure):** 1 Coordinator (`cgu_shard_min_duration_ms = 0`) + 1 scripted mock Worker (advertising matching nightly toolchain with `cgu_sharding_supported = true` and high `speed_score` so it passes `1.67 * mock_speed > local_speed`) returning `JobError("simulated remote shard crash")` → verifies Client-Assembler aborts Local Shard 0 cleanly, discards buffered stdio, falls back to stock local `rustc`, and produces a working binary!

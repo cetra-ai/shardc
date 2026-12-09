@@ -451,7 +451,7 @@ mod linux {
             .arg("-print-search-dirs")
             .env("LC_ALL", "C")
             .env("LANG", "C")
-            .env_remove("MANY_RUSTS_AUTH_TOKEN")
+            .env_remove("SHARDC_AUTH_TOKEN")
             .stdin(Stdio::null())
             .output()
             .context("failed to execute `cc -print-search-dirs`")?;
@@ -482,7 +482,7 @@ mod linux {
             .arg(format!("-print-file-name={name}"))
             .env("LC_ALL", "C")
             .env("LANG", "C")
-            .env_remove("MANY_RUSTS_AUTH_TOKEN")
+            .env_remove("SHARDC_AUTH_TOKEN")
             .stdin(Stdio::null())
             .output()
             .ok()?;

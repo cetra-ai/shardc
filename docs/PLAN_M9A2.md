@@ -37,7 +37,7 @@ Milestone M9a-2 enforces strict multi-tenant data isolation across Coordinator s
 
 **Out of scope:**
 - Worker `bwrap` OS sandboxing and server-side arg/env allowlist (M9b-1 / M9b-2).
-- `many-rusts prewarm` CLI & D17 ActionKey `v3` canonicalization (M9c, deferred).
+- `shardc prewarm` CLI & D17 ActionKey `v3` canonicalization (M9c, deferred).
 - Weighted fair-share scheduling, per-tenant private CAS soft-LRU eviction enforcement (including `delete_if_unpinned`, `remove_namespace_digest`, `is_unreferenced`), and SQLite usage rollups (M9d).
 
 ## Decisions this plan relies on
@@ -215,8 +215,8 @@ Phases **9a2.1** and **9a2.2** have completely disjoint **Edit** lists and run i
      pub max_sessions_per_tenant: usize,    // default: DEFAULT_MAX_SESSIONS_PER_TENANT
      ```
    - Env overrides in `Config::load_with_env`:
-     - `MANY_RUSTS_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES` (`u64`)
-     - `MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT` (`usize`, validated `>= 1`)
+     - `SHARDC_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES` (`u64`)
+     - `SHARDC_COORDINATOR_MAX_SESSIONS_PER_TENANT` (`usize`, validated `>= 1`)
    - Validation in `Config::load_with_env`:
      `anyhow::ensure!(config.coordinator.max_sessions_per_tenant >= 1, "coordinator.max_sessions_per_tenant must be >= 1");`
    - Path helper on `Config`:

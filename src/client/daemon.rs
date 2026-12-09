@@ -8108,51 +8108,51 @@ impl DaemonClient {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .env_remove("MANY_RUSTS_WRAPPER_MODE")
-                .env_remove("MANY_RUSTS_DISABLE")
-                .env_remove("MANY_RUSTS_CONFIG");
+                .env_remove("SHARDC_WRAPPER_MODE")
+                .env_remove("SHARDC_DISABLE")
+                .env_remove("SHARDC_CONFIG");
             if let Some(ref dd) = data_dir {
-                cmd.env("MANY_RUSTS_DATA_DIR", dd);
+                cmd.env("SHARDC_DATA_DIR", dd);
             } else {
-                cmd.env_remove("MANY_RUSTS_DATA_DIR");
+                cmd.env_remove("SHARDC_DATA_DIR");
             }
             if let Some(mj) = max_local_jobs {
-                cmd.env("MANY_RUSTS_MAX_LOCAL_JOBS", mj.to_string());
+                cmd.env("SHARDC_MAX_LOCAL_JOBS", mj.to_string());
             } else {
-                cmd.env_remove("MANY_RUSTS_MAX_LOCAL_JOBS");
+                cmd.env_remove("SHARDC_MAX_LOCAL_JOBS");
             }
-            cmd.env_remove("MANY_RUSTS_TLS_CA_CERT")
-                .env_remove("MANY_RUSTS_AUTH_TOKEN_FILE");
+            cmd.env_remove("SHARDC_TLS_CA_CERT")
+                .env_remove("SHARDC_AUTH_TOKEN_FILE");
             if let Some(ref ca) = tls_ca_cert {
-                cmd.env("MANY_RUSTS_CLIENT_TLS_CA_CERT", ca);
+                cmd.env("SHARDC_CLIENT_TLS_CA_CERT", ca);
             } else {
-                cmd.env_remove("MANY_RUSTS_CLIENT_TLS_CA_CERT");
+                cmd.env_remove("SHARDC_CLIENT_TLS_CA_CERT");
             }
             if let Some(ref tf) = auth_token_file {
-                cmd.env("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE", tf);
+                cmd.env("SHARDC_CLIENT_AUTH_TOKEN_FILE", tf);
             } else {
-                cmd.env_remove("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE");
+                cmd.env_remove("SHARDC_CLIENT_AUTH_TOKEN_FILE");
             }
             if let Some(ref tok) = auth_token_env {
-                cmd.env("MANY_RUSTS_AUTH_TOKEN", tok.as_str());
+                cmd.env("SHARDC_AUTH_TOKEN", tok.as_str());
             } else {
-                cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+                cmd.env_remove("SHARDC_AUTH_TOKEN");
             }
             cmd.env(
-                "MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN",
+                "SHARDC_ALLOW_INSECURE_HTTP_TOKEN",
                 allow_insecure_http_token.to_string(),
             );
-            cmd.env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", cas_pool_size.to_string());
-            cmd.env("MANY_RUSTS_CLIENT_DIRECT_FETCH", direct_fetch.to_string());
+            cmd.env("SHARDC_CLIENT_CAS_POOL_SIZE", cas_pool_size.to_string());
+            cmd.env("SHARDC_CLIENT_DIRECT_FETCH", direct_fetch.to_string());
             cmd.env(
-                "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS",
+                "SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS",
                 direct_fetch_connect_timeout_ms.to_string(),
             );
             cmd.env(
-                "MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS",
+                "SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS",
                 wan_rtt_threshold_ms.to_string(),
             );
-            cmd.env("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL", wan_zstd_level.to_string());
+            cmd.env("SHARDC_CLIENT_WAN_ZSTD_LEVEL", wan_zstd_level.to_string());
             // SAFETY: `setsid()` is async-signal-safe and detaches the spawned daemon into
             // its own session so terminal signals sent to a foreground job do not kill it.
             unsafe {
@@ -8164,7 +8164,7 @@ impl DaemonClient {
                 });
             }
             cmd.spawn()
-                .context("failed to spawn many-rusts daemon process")?;
+                .context("failed to spawn shardc daemon process")?;
             Ok(())
         })
         .await
@@ -10223,7 +10223,7 @@ esac
         });
 
         let src_dir = tempfile::tempdir().unwrap();
-        let dep_bytes = b"shared-dependency-rlib-bytes-for-many-rusts".to_vec();
+        let dep_bytes = b"shared-dependency-rlib-bytes-for-shardc".to_vec();
         let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
         let dep_path = src_dir.path().join("libdep.rlib");
         std::fs::write(&dep_path, &dep_bytes).unwrap();
@@ -10241,7 +10241,7 @@ esac
                 crate_name.to_string(),
                 "--crate-type".to_string(),
                 "rlib".to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ],
             normalized_env: Vec::new(),
             input_manifest: vec![
@@ -10955,7 +10955,7 @@ esac
                 "rlib".to_string(),
                 "-C".to_string(),
                 "opt-level=3".to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ],
             normalized_env: Vec::new(),
             input_manifest: Vec::<InputFile>::new(),
@@ -11533,7 +11533,7 @@ esac
                 None,
                 true,
                 vec![WireRemapOverride {
-                    from_canonical: "/__many_rusts__/src".to_string(),
+                    from_canonical: "/__shardc__/src".to_string(),
                     to: "/work/app".to_string(),
                 }],
             )
@@ -13433,7 +13433,7 @@ esac
                             event: Some(execute_event::Event::PipelinedMetadata(
                                 PipelinedMetadataEvent {
                                     metadata: Some(rmeta.clone()),
-                                    json_artifact_line: br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rmeta","emit":"metadata"}"#.to_vec(),
+                                    json_artifact_line: br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rmeta","emit":"metadata"}"#.to_vec(),
                                 },
                             )),
                             inline_blobs: Vec::new(),
@@ -13485,7 +13485,7 @@ esac
 
         let rmeta_digest = blake3::hash(b"remote-rmeta").to_hex().to_string();
         let rlib_digest = blake3::hash(b"remote-rlib").to_hex().to_string();
-        let inline_d_bytes = b"/__many_rusts__/emit/libfoo.rlib: /__many_rusts__/src/lib.rs\n".to_vec();
+        let inline_d_bytes = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/lib.rs\n".to_vec();
         let inline_d_digest = blake3::hash(&inline_d_bytes).to_hex().to_string();
         let cas_d_bytes = vec![b'd'; 256 * 1024];
         let cas_d_digest = blake3::hash(&cas_d_bytes).to_hex().to_string();
@@ -19907,7 +19907,7 @@ esac
                 "demo_crate".to_string(),
                 "--crate-type".to_string(),
                 crate_type.to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ];
             let action_key = crate::action_key::compute_action_key(&req);
             let out = execute_remote_pipeline(

@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone 7e-2 extends M7e-1 cross-arch LLVM bitcode CGU sharding to **non-LTO `bin` and `--test` targets** using `LinkMode::ClientVirtualSysroot`, unlocking native `aarch64` workers (`macbook-m4-vm`) for monolithic binaries/tests while staying 100% BwoB with zero local `.rlib` hydration and preserving `no_cache = true` for linked binaries. Shard 0 runs `rustc` with `-C linker-plugin-lto -C no-prepopulate-passes -C lto=no -C embed-bitcode=yes -C linker=many-rusts-lld-driver`, dispatches `.rcgu.bc` CGUs dynamically to remote bitcode workers (which need no sysroot, no `ld.lld`, and no host ABI), coordinates with `many-rusts-lld-driver` over a local Unix domain socket to swap every bitcode `.o` (including the allocator shim) for compiled native ELF `.o`s while stripping LTO linker flags (`-plugin-opt=*`, `--lto-*`, `-flto*`), and links remotely via `ld.lld` + client virtual sysroot (preserving reactive `LinkFallback` sysroot augmentation and M7c-2 overlapped live upload!).
+Milestone 7e-2 extends M7e-1 cross-arch LLVM bitcode CGU sharding to **non-LTO `bin` and `--test` targets** using `LinkMode::ClientVirtualSysroot`, unlocking native `aarch64` workers (`macbook-m4-vm`) for monolithic binaries/tests while staying 100% BwoB with zero local `.rlib` hydration and preserving `no_cache = true` for linked binaries. Shard 0 runs `rustc` with `-C linker-plugin-lto -C no-prepopulate-passes -C lto=no -C embed-bitcode=yes -C linker=shardc-lld-driver`, dispatches `.rcgu.bc` CGUs dynamically to remote bitcode workers (which need no sysroot, no `ld.lld`, and no host ABI), coordinates with `shardc-lld-driver` over a local Unix domain socket to swap every bitcode `.o` (including the allocator shim) for compiled native ELF `.o`s while stripping LTO linker flags (`-plugin-opt=*`, `--lto-*`, `-flto*`), and links remotely via `ld.lld` + client virtual sysroot (preserving reactive `LinkFallback` sysroot augmentation and M7c-2 overlapped live upload!).
 
 ## Prerequisites
 
@@ -27,7 +27,7 @@ Milestone 7e-2 extends M7e-1 cross-arch LLVM bitcode CGU sharding to **non-LTO `
 - `analyze_bitcode_sharding` accepts `LinkMode::ClientVirtualSysroot` non-LTO (`lto = off` / unset) `bin` and `--test` targets (strictly excluding `proc-macro`, `LinkMode::WorkerNativeLibc`, `-C lto=thin/fat/yes`, `-C codegen-units=1`, `-C opt-level=0`), sets `codegen_spec.embed_bitcode = false` for `bin`/`test` (avoiding wasted ThinLTO embedding), and `compute_bitcode_sharded_action_key` returns `None` for non-`LinkMode::None` requests (preserving `no_cache = true` for linked binaries).
 - Client `wrap.rs` enables `allow_cgu_sharding` for non-proc-macro `ClientVirtualSysroot` invocations (both daemon and direct non-daemon paths), keeping `omit_output_blobs = false` and `no_cache = true`.
 - Coordinator `run_bitcode_sharded_attempt` forwards genuine `JobEvent::LinkFallback` (with `missing_native_libs`) directly to the client for reactive sysroot augmentation while falling back to unsharded remote `ClientVirtualSysroot` on bitcode infrastructure errors (`JobEvent::Failed`), and accepts overlapped M7c-2 live uploads via `verify_and_pin_outputs_or_live`.
-- `many-rusts-lld-driver` supports opt-in UDS `.o`-swap IPC (`MANY_RUSTS_LLD_BITCODE_IPC_SOCKET`) + LTO flag stripping (`-plugin-opt=*`, `--plugin-opt=*`, `--lto-*`, `-lto-*`, `-flto*`), detecting bitcode `.o`s via `LLVM_BITCODE_MAGIC`, swapping them for compiled ELF `.o`s from Shard 0 (including compiling the allocator shim locally on Shard 0), and separating bitcode IPC errors (`MANY_RUSTS_LLD_BITCODE_ERROR_FILE` → `ExecutionError`) from genuine sysroot/linker `LinkFallback` (`MANY_RUSTS_LLD_FALLBACK_FILE`).
+- `shardc-lld-driver` supports opt-in UDS `.o`-swap IPC (`SHARDC_LLD_BITCODE_IPC_SOCKET`) + LTO flag stripping (`-plugin-opt=*`, `--plugin-opt=*`, `--lto-*`, `-lto-*`, `-flto*`), detecting bitcode `.o`s via `LLVM_BITCODE_MAGIC`, swapping them for compiled ELF `.o`s from Shard 0 (including compiling the allocator shim locally on Shard 0), and separating bitcode IPC errors (`SHARDC_LLD_BITCODE_ERROR_FILE` → `ExecutionError`) from genuine sysroot/linker `LinkFallback` (`SHARDC_LLD_FALLBACK_FILE`).
 - 4-test end-to-end suite (`tests/m7e2_bwob_bin_bitcode_sharding_e2e.rs`) covering cross-arch BwoB `bin` & `--test` sharding, reactive `LinkFallback` sysroot augmentation, Shard 0 disconnect fallback to unsharded remote `ClientVirtualSysroot`, and `-C lto=thin` exclusion (paired with unit tests in `lld_driver.rs` & `executor.rs` covering UDS `.o`-swap & `bc_lld_err.txt` vs `LinkFallback` separation).
 
 **What is out of scope:**
@@ -126,7 +126,7 @@ In `src/coordinator/service.rs`:
 ## Phase 7e2.2 — `lld_driver` UDS Bitcode `.o` Swap, LTO Flag Stripping & Shard 0 `ClientVirtualSysroot` Execution
 
 ### Goal
-Add opt-in LTO flag stripping and UDS `.o`-swap IPC in `many-rusts-lld-driver`, and wire Shard 0's UDS listener, allocator-shim local compile fallback, error sentinel separation, and `ClientVirtualSysroot` toolchain/overlap support in `src/worker/executor.rs` and `src/worker/runner.rs`.
+Add opt-in LTO flag stripping and UDS `.o`-swap IPC in `shardc-lld-driver`, and wire Shard 0's UDS listener, allocator-shim local compile fallback, error sentinel separation, and `ClientVirtualSysroot` toolchain/overlap support in `src/worker/executor.rs` and `src/worker/runner.rs`.
 
 ### Edit
 - `src/worker/lld_driver.rs`
@@ -137,8 +137,8 @@ Add opt-in LTO flag stripping and UDS `.o`-swap IPC in `many-rusts-lld-driver`, 
 
 In `src/worker/lld_driver.rs`:
 - New constants:
-  - `pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "MANY_RUSTS_LLD_BITCODE_IPC_SOCKET";`
-  - `pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "MANY_RUSTS_LLD_BITCODE_ERROR_FILE";`
+  - `pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "SHARDC_LLD_BITCODE_IPC_SOCKET";`
+  - `pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "SHARDC_LLD_BITCODE_ERROR_FILE";`
 - Wire JSON protocol structs (`#[derive(Debug, Serialize, Deserialize)]`):
   ```rust
   #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -231,10 +231,10 @@ Verify end-to-end BwoB `ClientVirtualSysroot` cross-arch bitcode sharding for no
 
 ### Contracts & Tests
 
-Create `tests/m7e2_bwob_bin_bitcode_sharding_e2e.rs` (starting with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` matching `tests/m6d1_sysroot_lld_e2e.rs:1`!) with 4 end-to-end tests (reusing `TestCoordinator` / `WritableTempDir` / `run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(MANY_RUSTS_BIN)))` from `tests/m6d1_sysroot_lld_e2e.rs:270,339` — NOT `run_worker_with_shutdown`, which would symlink `many-rusts-lld-driver` to the test harness binary! — plus `ClientTestEnv` / `build_base_sysroot` and `tests/m6d2_external_libs_e2e.rs:1726` `#[link(name = "...")]` + `LD_LIBRARY_PATH` pattern for Test 2, with `enable_bitcode_sharding = true`, `cgu_shard_min_duration_ms = 0`, selecting/waiting for a host toolchain having **BOTH** `bitcode_sharding_supported && llvm_lib_path.is_file()` AND `supports_sysroot_lld_linking && lld_bin.is_file()`, and passing `RUSTUP_TOOLCHAIN` if set):
+Create `tests/m7e2_bwob_bin_bitcode_sharding_e2e.rs` (starting with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` matching `tests/m6d1_sysroot_lld_e2e.rs:1`!) with 4 end-to-end tests (reusing `TestCoordinator` / `WritableTempDir` / `run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(SHARDC_BIN)))` from `tests/m6d1_sysroot_lld_e2e.rs:270,339` — NOT `run_worker_with_shutdown`, which would symlink `shardc-lld-driver` to the test harness binary! — plus `ClientTestEnv` / `build_base_sysroot` and `tests/m6d2_external_libs_e2e.rs:1726` `#[link(name = "...")]` + `LD_LIBRARY_PATH` pattern for Test 2, with `enable_bitcode_sharding = true`, `cgu_shard_min_duration_ms = 0`, selecting/waiting for a host toolchain having **BOTH** `bitcode_sharding_supported && llvm_lib_path.is_file()` AND `supports_sysroot_lld_linking && lld_bin.is_file()`, and passing `RUSTUP_TOOLCHAIN` if set):
 1. **`m7e2_e2e_bwob_cargo_release_bin_and_test_cross_arch_bitcode_sharded_zero_rlib_downloads`:**
    - Starts real host worker (`RealWorkerHandle`, with `rust-lld` + `libLLVM.so`) + simulated opposite-arch remote bitcode worker (`host_triple = opposite_triple`, `target_triples = [opposite_triple]`, `supports_sysroot_lld_linking = false`, `supports_tree_bundles = false`, `bitcode_sharding_supported = true`, `llvm_targets` containing host arch, invoking real `compile_bc_to_obj` and recording compiled `cgu_id`s!).
-   - Builds a Cargo workspace (`lib_dep` + `app_bin` with multiple modules + a separate multi-module integration test `tests/it_test.rs`) with `many-rusts cargo build --release` AND `many-rusts cargo test --release --no-run` under **BwoB (`MANY_RUSTS_BWOB=1`)**:
+   - Builds a Cargo workspace (`lib_dep` + `app_bin` with multiple modules + a separate multi-module integration test `tests/it_test.rs`) with `shardc cargo build --release` AND `shardc cargo test --release --no-run` under **BwoB (`SHARDC_BWOB=1`)**:
      - Asserts `lib_dep.rlib` remains a BwoB stub on client disk (zero `.rlib` hydration!),
      - Snapshots compiled `cgu_id`s between `cargo build` and `cargo test` and asserts the simulated opposite-arch worker compiled `>= 1` CGU for `app_bin` AND `>= 1` CGU for `it_test` (despite having NO `lld` and NO `tree_bundles`!),
      - Runs both the linked `app_bin` executable AND the linked `it_test` binary on the host and verifies expected output & exit code 0!

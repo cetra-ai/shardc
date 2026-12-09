@@ -1817,7 +1817,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 tracing::warn!(
                     error = %err,
                     bin_dir = %config.worker_bin_dir().display(),
-                    "failed to create many-rusts-lld-driver symlink; disabling ClientVirtualSysroot linking"
+                    "failed to create shardc-lld-driver symlink; disabling ClientVirtualSysroot linking"
                 );
                 None
             }
@@ -6028,7 +6028,7 @@ mod tests {
         );
         assert_eq!(
             ensure_worker_target_arg(
-                vec!["--".into(), "/__many_rusts__/src/lib.rs".into()],
+                vec!["--".into(), "/__shardc__/src/lib.rs".into()],
                 "x86_64-unknown-linux-gnu",
                 "aarch64-apple-darwin",
             ),
@@ -6036,7 +6036,7 @@ mod tests {
                 "--target".to_string(),
                 "aarch64-apple-darwin".to_string(),
                 "--".to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ]
         );
         // No-op when worker_host == target.
@@ -6224,7 +6224,7 @@ mod tests {
                 parallel_frontend_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
-            cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libmany_rusts_codegen.so")),
+            cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libshardc_codegen.so")),
             lld_bin: supported.then(|| PathBuf::from("/tmp/rust-lld")),
             llvm_lib_path: supported.then(|| PathBuf::from("/tmp/libLLVM.so.22")),
             rustup_toolchain_name: None,

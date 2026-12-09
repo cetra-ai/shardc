@@ -1,24 +1,24 @@
-# Milestone 2b Plan: Local Client Daemon, Caches & `many-rusts cargo`
+# Milestone 2b Plan: Local Client Daemon, Caches & `shardc cargo`
 
 ## Summary
 
-Deliver the production-fast local client experience: a reusable shared epoch-based named-FIFO jobserver (`src/jobserver.rs`, also reused by Milestone 3's Worker), a racy-mtime `(dev, ino, ctime_nsec, mtime_nsec, size)` file hash cache and revalidated `rustc -vV`/glibc probe cache (`src/client/cache.rs`), a lockfile-guarded auto-spawned Unix domain socket local daemon (`src/client/daemon.rs`) with per-URL persistent Coordinator gRPC channel pooling and end-to-end `Ctrl-C` job cancellation, wrapper shim integration (`src/client/wrap.rs`, `src/client/dag.rs`, `src/client/collect.rs`), the `many-rusts cargo <args...>` parallelism-amplifying launcher (`src/client/cargo_cmd.rs`), and end-to-end tests (`tests/m2b_daemon_cargo_e2e.rs`).
+Deliver the production-fast local client experience: a reusable shared epoch-based named-FIFO jobserver (`src/jobserver.rs`, also reused by Milestone 3's Worker), a racy-mtime `(dev, ino, ctime_nsec, mtime_nsec, size)` file hash cache and revalidated `rustc -vV`/glibc probe cache (`src/client/cache.rs`), a lockfile-guarded auto-spawned Unix domain socket local daemon (`src/client/daemon.rs`) with per-URL persistent Coordinator gRPC channel pooling and end-to-end `Ctrl-C` job cancellation, wrapper shim integration (`src/client/wrap.rs`, `src/client/dag.rs`, `src/client/collect.rs`), the `shardc cargo <args...>` parallelism-amplifying launcher (`src/client/cargo_cmd.rs`), and end-to-end tests (`tests/m2b_daemon_cargo_e2e.rs`).
 
 ## Prerequisites
 
 - Milestone 2a complete and verified on `milestone/m2a` (`7279989`; 70/70 tests passing, 0 warnings).
-- Branch `milestone/m2b` checked out in `/home/sebastien/travaux/many-rusts/.claude/worktrees/m1`.
+- Branch `milestone/m2b` checked out in `/home/sebastien/travaux/shardc/.claude/worktrees/m1`.
 
 ## Read First
 
-- [DESIGN.md](file:///home/sebastien/travaux/many-rusts/.claude/worktrees/m1/docs/DESIGN.md) — §3.1 (Topology), §3.2.A (`many-rusts cargo`), §3.2.B (Local Client Daemon, Epoch-Based Bounded Jobserver, Cancellation, Hash & Probe Caches), §3.3 (Configuration & Socket Defaults), §5 (Milestone 2b).
+- [DESIGN.md](file:///home/sebastien/travaux/shardc/.claude/worktrees/m1/docs/DESIGN.md) — §3.1 (Topology), §3.2.A (`shardc cargo`), §3.2.B (Local Client Daemon, Epoch-Based Bounded Jobserver, Cancellation, Hash & Probe Caches), §3.3 (Configuration & Socket Defaults), §5 (Milestone 2b).
 - Existing code: `src/lib.rs`, `src/cli.rs`, `src/config.rs`, `src/main.rs`, `src/client/wrap.rs`, `src/client/classify.rs`, `src/client/dag.rs`, `src/client/collect.rs`, `tests/m2a_cargo_e2e.rs`.
 
 ## What It Is, and What It Is Not
 
 - **What works when done:**
-  - `many-rusts cargo <args...>` automatically propagates `--config`/`--no-cache`, sets `RUSTC_WRAPPER`, amplifies `CARGO_BUILD_JOBS` from live Coordinator `GetClusterStatus` (respecting `colocated_worker`, `max_cargo_jobs`, user `-j`, and `MANY_RUSTS_DISABLE=1`), and exits with `cargo`'s exact exit code.
-  - Wrapper shims auto-spawn a single lockfile-guarded local daemon (`many-rusts daemon`) on a verified Unix domain socket (idle timeout 10m), reusing persistent per-URL Coordinator gRPC channels, cached file hashes (`FileHashCache` wired into DAG & input collection), and revalidated `rustc -vV`/glibc probes.
+  - `shardc cargo <args...>` automatically propagates `--config`/`--no-cache`, sets `RUSTC_WRAPPER`, amplifies `CARGO_BUILD_JOBS` from live Coordinator `GetClusterStatus` (respecting `colocated_worker`, `max_cargo_jobs`, user `-j`, and `SHARDC_DISABLE=1`), and exits with `cargo`'s exact exit code.
+  - Wrapper shims auto-spawn a single lockfile-guarded local daemon (`shardc daemon`) on a verified Unix domain socket (idle timeout 10m), reusing persistent per-URL Coordinator gRPC channels, cached file hashes (`FileHashCache` wired into DAG & input collection), and revalidated `rustc -vV`/glibc probes.
   - Fast compiler probes bypass the daemon completely; all other local/fallback `rustc` runs execute directly under the wrapper shim using a UDS-leased permit and shared epoch-based named-FIFO jobserver (zero steady-state oversubscription, non-stalling rotation on UDS disconnect or signal-killed child).
   - Killing/interrupting a wrapper shim (`Ctrl-C` / `SIGKILL`) disconnects its UDS, immediately cancelling the daemon's gRPC `Execute` stream → Coordinator `CancelJob` → Worker process-group kill.
   - Periodic pruning cleans expired `<data_dir>/client/dag/` files (30-day TTL).
@@ -30,10 +30,10 @@ Deliver the production-fast local client experience: a reusable shared epoch-bas
 | ID | Summary |
 |---|---|
 | D1 | Shared epoch-based named-FIFO jobserver (`--jobserver-auth=fifo:<path>` via `CARGO_MAKEFLAGS`): single `Arc<AsyncFd<OwnedFd>>` per epoch + `watch::channel<u64>` generation wakeup (zero lost wakeups, zero `EPOLLET` races); blocking-read 1 token byte per spawned child via `guard.try_io(...)`; on active-epoch child abnormal disconnect or `ExitStatus::signal().is_some()`, mark epoch draining and immediately open a fresh epoch FIFO seeded with `N - total_draining_children` tokens; draining child exits never re-rotate and inject `+1` token into the *current* active epoch FIFO. |
-| D2 | Daemon UDS path: `MANY_RUSTS_DAEMON_SOCKET` override, else `$XDG_RUNTIME_DIR/many-rusts/daemon.sock`, else `/tmp/many-rusts-<uid>/daemon.sock` (created with `DirBuilder::mode(0o700)`, verified real dir + `uid` + `0o700`); lockfile (`flock(LOCK_EX)` with `O_CLOEXEC`) race-free auto-spawn. |
+| D2 | Daemon UDS path: `SHARDC_DAEMON_SOCKET` override, else `$XDG_RUNTIME_DIR/shardc/daemon.sock`, else `/tmp/shardc-<uid>/daemon.sock` (created with `DirBuilder::mode(0o700)`, verified real dir + `uid` + `0o700`); lockfile (`flock(LOCK_EX)` with `O_CLOEXEC`) race-free auto-spawn. |
 | D3 | File hash cache keyed on `(dev, ino, full_ctime_nsec, full_mtime_nsec, size)` with 1-second racy-mtime guard; `rustc -vV` probe cache (bounded 512 entries) keyed on resolved `driver_path` stat + env + `cwd` and revalidated against `<sysroot>/bin/rustc`, `$RUSTUP_HOME/settings.toml`, nearest ancestor `rust-toolchain[.toml]`, and 3s TTL. |
 | D4 | Binary UDS payload framing for `output_blobs` immediately after the JSON `ExecuteRemoteResult` frame (1x wire size, zero JSON integer-array bloat). |
-| D5 | `many-rusts cargo`: `MANY_RUSTS_DISABLE=1` execs `cargo` untouched; propagates resolved `--config` → `MANY_RUSTS_CONFIG`, `--no-cache` → `MANY_RUSTS_NO_CACHE=1`; scans args up to `--` for `-j`/`--jobs`; sets `CARGO_BUILD_JOBS = min(cluster_cores + local_cores, max_cargo_jobs)` (when `!colocated_worker` and `cluster_cores > 0`) or `min(max(cluster_cores, local_cores), max_cargo_jobs)` (when `colocated_worker` and `cluster_cores > local_cores`). |
+| D5 | `shardc cargo`: `SHARDC_DISABLE=1` execs `cargo` untouched; propagates resolved `--config` → `SHARDC_CONFIG`, `--no-cache` → `SHARDC_NO_CACHE=1`; scans args up to `--` for `-j`/`--jobs`; sets `CARGO_BUILD_JOBS = min(cluster_cores + local_cores, max_cargo_jobs)` (when `!colocated_worker` and `cluster_cores > 0`) or `min(max(cluster_cores, local_cores), max_cargo_jobs)` (when `colocated_worker` and `cluster_cores > local_cores`). |
 | D6 | No new crates needed — built entirely on existing workspace dependencies (`tokio`, `tonic`, `libc`, `serde`, `serde_json`, `blake3`, `clap`, `uuid`). |
 
 ## Dependency Graph
@@ -45,7 +45,7 @@ Phase 1 (EpochJobserver, Client Caches, Config/CLI Socket Support)
 Phase 2 (Lockfile-Guarded UDS Daemon Server & DaemonClient)
    │
    ▼
-Phase 3 (Wire Wrapper Shim/DAG/Collector to Daemon + `many-rusts cargo` + main.rs + M2a test isolation)
+Phase 3 (Wire Wrapper Shim/DAG/Collector to Daemon + `shardc cargo` + main.rs + M2a test isolation)
    │
    ▼
 Phase 4 (Milestone 2b E2E Integration Tests)
@@ -208,7 +208,7 @@ Exact rules in `src/client/cache.rs`:
 - **`prune_expired_dag_files(dag_dir, max_age)`:** Recursively walks `dag_dir` via `walkdir::WalkDir::new(dag_dir)` (since `DagStore` shards files 2 levels deep `<dag_dir>/<ab>/<cd>/<digest>.json`), deletes `.json` regular files whose `mtime` is older than `max_age`, returns count deleted (ignores `NotFound`/errors safely).
 
 #### `src/config.rs`, `src/cli.rs`, `src/main.rs`
-- In `ClientConfig` (`src/config.rs`): add `pub daemon_socket: Option<PathBuf>` (default `None`), overridable via `MANY_RUSTS_DAEMON_SOCKET` in `load_with_env`.
+- In `ClientConfig` (`src/config.rs`): add `pub daemon_socket: Option<PathBuf>` (default `None`), overridable via `SHARDC_DAEMON_SOCKET` in `load_with_env`.
 - Add methods on `Config`:
   ```rust
   pub fn resolved_daemon_socket(&self) -> anyhow::Result<PathBuf>;
@@ -220,8 +220,8 @@ Exact rules in `src/client/cache.rs`:
   ```
   Exact directory creation & permission verification:
   - If `self.client.daemon_socket` is `Some(p)`: `if let Some(parent) = p.parent() && !parent.as_os_str().is_empty() { fs::create_dir_all(parent)?; }` (never `chmod` arbitrary parent dirs like `/tmp`!) and return `Ok(p.clone())`.
-  - Else if `xdg_runtime_dir` is `Some(dir)` and `!dir.as_os_str().is_empty()` and `dir.is_dir()`: create `<dir>/many-rusts` via `DirBuilder::new().mode(0o700).create(&sub)` (ignoring `AlreadyExists`), return `<sub/daemon.sock>`.
-  - Else: `uid = unsafe { libc::geteuid() }`; `dir = tmp_base.join(format!("many-rusts-{uid}"))`; create via `DirBuilder::new().mode(0o700).create(&dir)` (ignoring `AlreadyExists` — NEVER `set_permissions` on a pre-existing dir!); inspect `meta = fs::symlink_metadata(&dir)?` and verify `meta.file_type().is_dir()` (rejects symlinks!), `meta.uid() == uid`, and `(meta.mode() & 0o777) == 0o700` (returning error if tampered with!). Return `dir.join("daemon.sock")`.
+  - Else if `xdg_runtime_dir` is `Some(dir)` and `!dir.as_os_str().is_empty()` and `dir.is_dir()`: create `<dir>/shardc` via `DirBuilder::new().mode(0o700).create(&sub)` (ignoring `AlreadyExists`), return `<sub/daemon.sock>`.
+  - Else: `uid = unsafe { libc::geteuid() }`; `dir = tmp_base.join(format!("shardc-{uid}"))`; create via `DirBuilder::new().mode(0o700).create(&dir)` (ignoring `AlreadyExists` — NEVER `set_permissions` on a pre-existing dir!); inspect `meta = fs::symlink_metadata(&dir)?` and verify `meta.file_type().is_dir()` (rejects symlinks!), `meta.uid() == uid`, and `(meta.mode() & 0o777) == 0o700` (returning error if tampered with!). Return `dir.join("daemon.sock")`.
 - In `src/cli.rs`: update `Command::Daemon` to:
   ```rust
   Daemon {
@@ -245,7 +245,7 @@ Exact rules in `src/client/cache.rs`:
 - `file_hash_cache_racy_mtime_guard_and_hit`: tests a fresh file (<1s mtime) re-hashing on overwrite, and an older file (`File::set_modified(SystemTime::now() - Duration::from_secs(5))`) incrementing `cache.hits()`.
 - `probe_cache_invalidates_on_rust_toolchain_toml_edit`: uses a tiny executable `TempDir/bin/rustc` script (basename `"rustc"`, returning valid `-V`, `-vV`, and `--print sysroot` pointing to a dummy `TempDir/sysroot/bin/rustc` while appending a line to a probe-count file ONLY on `-vV`, 100% offline with zero `rustup` calls!), edits `rust-toolchain.toml` to a **different byte length**, and asserts probe execution count goes `1` (cold) → `1` (cache hit) → `2` (invalidated immediately after edit).
 - `prune_expired_dag_files_removes_old_keeps_new`: creates nested sharded `<ab>/<cd>/<digest>.json` files via `DagStore::record` (backdating one via `File::set_modified`) and verifies pruning removes expired entries and keeps fresh ones.
-- `config_resolved_daemon_socket_verifies_tmp_permissions`: uses `resolved_daemon_socket_with_env` on a `TempDir` (no `unsafe set_var` / no mutating `/tmp`) to verify `0o700` dir creation, rejection of `0o755` tampered dir, rejection of symlinked dir, and explicit `MANY_RUSTS_DAEMON_SOCKET` override.
+- `config_resolved_daemon_socket_verifies_tmp_permissions`: uses `resolved_daemon_socket_with_env` on a `TempDir` (no `unsafe set_var` / no mutating `/tmp`) to verify `0o700` dir creation, rejection of `0o755` tampered dir, rejection of symlinked dir, and explicit `SHARDC_DAEMON_SOCKET` override.
 
 ### Done When
 - `RUSTFLAGS="-D warnings" cargo test -- jobserver:: client::cache:: config:: cli::` passes.
@@ -404,7 +404,7 @@ Exact daemon behaviors:
    - Fast path: try `UnixStream::connect(&socket_path).await`; if `Ok`, return immediately.
    - Slow path: normalize `socket_parent = socket_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf()`, call `fs::create_dir_all(&socket_parent)?`, open `socket_parent.join("daemon.lock")` via `std::fs::OpenOptions` (sets `O_CLOEXEC` automatically on Linux so the spawned daemon never inherits `LOCK_EX`!), acquire `libc::flock(file.as_raw_fd(), libc::LOCK_EX)` (retrying `EINTR`!) inside `spawn_blocking`, and **return the locked `std::fs::File`** so `LOCK_EX` stays held across the double-check, spawn, and 3s readiness poll!
    - Under lock: re-check `UnixStream::connect(&socket_path).await`. If still not connectable, remove stale `socket_path` if present, invoke `spawn_fn(socket_path.clone()).await?`, and poll `UnixStream::connect(&socket_path)` every 25ms up to 3 seconds before releasing the lock.
-   - `connect_or_spawn(config)` delegates to `connect_or_spawn_with` spawning `std::env::current_exe()?` with `["daemon", "--socket", socket_path, "--idle-timeout", idle_secs]`, `.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())`, `.env_remove("MANY_RUSTS_WRAPPER_MODE").env_remove("MANY_RUSTS_DISABLE").env_remove("MANY_RUSTS_CONFIG")` (so wrapper mode or broken `MANY_RUSTS_CONFIG` never breaks daemon startup!), setting `MANY_RUSTS_DATA_DIR` / `MANY_RUSTS_MAX_LOCAL_JOBS` when configured, and `unsafe { cmd.pre_exec(|| { if unsafe { libc::setsid() } == -1 { return Err(std::io::Error::last_os_error()); } Ok(()) }) }`.
+   - `connect_or_spawn(config)` delegates to `connect_or_spawn_with` spawning `std::env::current_exe()?` with `["daemon", "--socket", socket_path, "--idle-timeout", idle_secs]`, `.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())`, `.env_remove("SHARDC_WRAPPER_MODE").env_remove("SHARDC_DISABLE").env_remove("SHARDC_CONFIG")` (so wrapper mode or broken `SHARDC_CONFIG` never breaks daemon startup!), setting `SHARDC_DATA_DIR` / `SHARDC_MAX_LOCAL_JOBS` when configured, and `unsafe { cmd.pre_exec(|| { if unsafe { libc::setsid() } == -1 { return Err(std::io::Error::last_os_error()); } Ok(()) }) }`.
 3. **Per-URL gRPC channel pool (64 MiB limits):**
    - `channels: Mutex<HashMap<String, Channel>>`. Every `CasServiceClient` and `ExecutionServiceClient` MUST set `.max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES).max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)`.
    - Evict cached `Channel` for `coordinator_url` on gRPC transport errors (`Unavailable`/`Unknown`/connection reset).
@@ -444,9 +444,9 @@ Exact daemon behaviors:
 
 ---
 
-## Phase 3: Wire Wrapper Shim / DAG / Collector to Daemon & Implement `many-rusts cargo`
+## Phase 3: Wire Wrapper Shim / DAG / Collector to Daemon & Implement `shardc cargo`
 
-- **Goal:** Wire `FileHashCache` (`DaemonClient::hash_files`), `ProbeCache`, UDS jobserver permits, and cancellable `ExecuteRemote` into the client pipeline (`dag.rs`, `collect.rs`, `wrap.rs`), implement `many-rusts cargo` (`src/client/cargo_cmd.rs`), wire `Command::Daemon` + `Command::Cargo` in `src/main.rs`, and isolate `tests/m2a_cargo_e2e.rs` per-test daemon sockets.
+- **Goal:** Wire `FileHashCache` (`DaemonClient::hash_files`), `ProbeCache`, UDS jobserver permits, and cancellable `ExecuteRemote` into the client pipeline (`dag.rs`, `collect.rs`, `wrap.rs`), implement `shardc cargo` (`src/client/cargo_cmd.rs`), wire `Command::Daemon` + `Command::Cargo` in `src/main.rs`, and isolate `tests/m2a_cargo_e2e.rs` per-test daemon sockets.
 - **Edit:**
   - `src/client/dag.rs`
   - `src/client/collect.rs`
@@ -468,7 +468,7 @@ Exact daemon behaviors:
   - Add `pub blob_paths: HashMap<String, PathBuf>` to `CollectedCargoInputs` (mapping every regular `InputFile.digest` to its client disk path!).
   - Keep synchronous `collect_cargo_inputs(...)` (populating both `blob_bytes` and `blob_paths`) untouched for `daemon == None` tests.
   - Add `pub async fn collect_cargo_inputs_with_daemon(..., daemon: &DaemonClient) -> Option<CollectedCargoInputs>`:
-    - Two-step async collector (handling **both** `manifest_dir == Some` and standalone `manifest_dir == None` as used by `many-rusts wrap rustc ...`!):
+    - Two-step async collector (handling **both** `manifest_dir == Some` and standalone `manifest_dir == None` as used by `shardc wrap rustc ...`!):
       1. Walk `CARGO_MANIFEST_DIR`, `OUT_DIR`, and `native_search_dirs` first (enforcing `max_source_bytes` on `meta.len()`, validating symlinks and `saw_input_rs`), recording pending regular file paths + metadata without reading file bytes into RAM!
       2. Batch-hash all pending regular file paths in **one** `daemon.hash_files(&pending_paths).await` call (falling back to `DagStore::hash_file` if UDS errors), build `input_manifest` and `blob_paths` (including `resolved_deps.files` via `dep.digest -> dep.local_path` without loading `.rlib`/`.so` bytes into shim RAM!), leaving `blob_bytes` empty!
 
@@ -519,8 +519,8 @@ Exact `run_cargo` behavior:
 2. Build `cmd = tokio::process::Command::new("cargo")`, `.args(cargo_args)`, `.current_dir(cwd)`, inherited stdio.
 3. Propagate into spawned `cargo` env:
    - `RUSTC_WRAPPER = std::env::current_exe()?`.
-   - If `cli_config_path` is `Some(p)`: resolve relative `p` against `cwd` (`lexical_normalize(&cwd.join(p))`) and set `MANY_RUSTS_CONFIG`.
-   - If `cli_no_cache` is `true`: set `MANY_RUSTS_NO_CACHE = "1"`.
+   - If `cli_config_path` is `Some(p)`: resolve relative `p` against `cwd` (`lexical_normalize(&cwd.join(p))`) and set `SHARDC_CONFIG`.
+   - If `cli_no_cache` is `true`: set `SHARDC_NO_CACHE = "1"`.
 4. Parallelism amplification (non-fatal on any daemon/Coordinator failure — leave `CARGO_BUILD_JOBS` unset and still spawn `cargo`!):
    - Scan `cargo_args` up to `"--"` via `cargo_args_specify_jobs` (matching `"-j"`, `"--jobs"`, `"-j..."`, `"--jobs=..."`).
    - If `!cargo_args_specify_jobs(cargo_args)` AND `std::env::var_os("CARGO_BUILD_JOBS").is_none()`:
@@ -535,16 +535,16 @@ Exact `run_cargo` behavior:
 #### `src/main.rs` & `tests/m2a_cargo_e2e.rs`
 - In `src/main.rs`:
   - Set `is_wrapper = true` (default `warn` tracing) for `Invocation::Wrapper`, `Command::Wrap`, and `Command::Cargo`.
-  - Wire `Command::Daemon { socket, idle_timeout }` → `many_rusts::client::daemon::run_daemon(&config, socket.as_deref(), idle_timeout)`.
-  - Wire `Command::Cargo { args }` → `many_rusts::client::cargo_cmd::run_cargo(&config, cli.config.as_deref(), cli.no_cache, &args, &cwd)`.
+  - Wire `Command::Daemon { socket, idle_timeout }` → `shardc::client::daemon::run_daemon(&config, socket.as_deref(), idle_timeout)`.
+  - Wire `Command::Cargo { args }` → `shardc::client::cargo_cmd::run_cargo(&config, cli.config.as_deref(), cli.no_cache, &args, &cwd)`.
 - In `tests/m2a_cargo_e2e.rs`:
-  - Add `daemon_socket: PathBuf` (`client_dir.path().join("daemon.sock")`) to `TestCluster`, pass `MANY_RUSTS_DAEMON_SOCKET` in `cargo_command`, sanitize `MANY_RUSTS_COLOCATED_WORKER`, `MANY_RUSTS_MAX_LOCAL_JOBS`, `MANY_RUSTS_MAX_CARGO_JOBS`, add `async fn shutdown(&self)` calling `let _ = DaemonClient::for_socket(&self.daemon_socket).shutdown().await;`, call `cluster.shutdown().await` at the end of all 6 tests, AND send a best-effort synchronous UDS `Shutdown` frame in `Drop for TestCluster` so panicking tests never leak orphan daemons!
+  - Add `daemon_socket: PathBuf` (`client_dir.path().join("daemon.sock")`) to `TestCluster`, pass `SHARDC_DAEMON_SOCKET` in `cargo_command`, sanitize `SHARDC_COLOCATED_WORKER`, `SHARDC_MAX_LOCAL_JOBS`, `SHARDC_MAX_CARGO_JOBS`, add `async fn shutdown(&self)` calling `let _ = DaemonClient::for_socket(&self.daemon_socket).shutdown().await;`, call `cluster.shutdown().await` at the end of all 6 tests, AND send a best-effort synchronous UDS `Shutdown` frame in `Drop for TestCluster` so panicking tests never leak orphan daemons!
 
 ### Steps
 1. Update `src/client/dag.rs` (`resolve_transitive_closure_with_daemon`) and `src/client/collect.rs` (`blob_paths`, `collect_cargo_inputs_with_daemon`).
 2. Update `src/client/wrap.rs` with `is_fast_probe`, shared `materialize_remote_outputs`, `DaemonClient` integration, and `run_wrap_with_daemon`.
 3. Implement `src/client/cargo_cmd.rs` and wire `src/main.rs`.
-4. Update `tests/m2a_cargo_e2e.rs` with per-test `MANY_RUSTS_DAEMON_SOCKET` isolation and shutdown cleanup.
+4. Update `tests/m2a_cargo_e2e.rs` with per-test `SHARDC_DAEMON_SOCKET` isolation and shutdown cleanup.
 
 ### Tests
 - `cargo_args_specify_jobs_stops_at_double_dash`: verifies `-j 4`, `-j4`, `--jobs=8`, `--jobs 8` detected before `--`, while `test -- -j 1` returns `false`.
@@ -557,40 +557,40 @@ Exact `run_cargo` behavior:
 - `cargo clippy --all-targets -- -D warnings` passes with 0 warnings.
 
 ### Commit
-`feat(m2b): integrate wrapper shim with local daemon and implement many-rusts cargo`
+`feat(m2b): integrate wrapper shim with local daemon and implement shardc cargo`
 
 ---
 
 ## Phase 4: Milestone 2b E2E Integration Tests
 
-- **Goal:** Verify the complete M2b local daemon + `many-rusts cargo` + `CARGO_BUILD_JOBS` amplification + epoch jobserver recovery + end-to-end `Ctrl-C` cancellation stack with real integration tests.
+- **Goal:** Verify the complete M2b local daemon + `shardc cargo` + `CARGO_BUILD_JOBS` amplification + epoch jobserver recovery + end-to-end `Ctrl-C` cancellation stack with real integration tests.
 - **Edit:**
   - `tests/m2b_daemon_cargo_e2e.rs`
 
 ### Contracts
-- All tests use `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`, `tokio::process::Command`, isolated `TempDir` for `MANY_RUSTS_DATA_DIR`, `MANY_RUSTS_DAEMON_SOCKET`, `XDG_CONFIG_HOME`, `CARGO_HOME`, sanitized env vars (`RUSTFLAGS`, `CARGO_BUILD_JOBS`, etc.), and `RUSTUP_TOOLCHAIN=stable` when available.
+- All tests use `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]`, `tokio::process::Command`, isolated `TempDir` for `SHARDC_DATA_DIR`, `SHARDC_DAEMON_SOCKET`, `XDG_CONFIG_HOME`, `CARGO_HOME`, sanitized env vars (`RUSTFLAGS`, `CARGO_BUILD_JOBS`, etc.), and `RUSTUP_TOOLCHAIN=stable` when available.
 - Every test explicitly shuts down its per-test daemon (`DaemonClient::for_socket(sock).shutdown().await`) before exiting.
 
 ### Tests (`tests/m2b_daemon_cargo_e2e.rs`)
-1. `e2e_many_rusts_cargo_builds_workspace_and_propagates_config`:
+1. `e2e_shardc_cargo_builds_workspace_and_propagates_config`:
    - Writes an explicit temp `config.toml` (relative path tested too!) pointing `client.coordinator_url` at the in-process Coordinator.
-   - Explicitly `.env_remove("MANY_RUSTS_COORDINATOR")` and `.env_remove("RUSTC_WRAPPER")` on the spawned `many-rusts` command so host env cannot mask `--config` propagation!
-   - Runs `many-rusts --config <tmp.toml> cargo build --release` on a 3-crate workspace (`core_lib` → `mid_lib` → `app`).
-   - Verifies daemon auto-spawned at `MANY_RUSTS_DAEMON_SOCKET`, `core_lib` + `mid_lib` compiled remotely (`action_cache_entries >= 2`), and `app` runs and prints expected output.
-   - Runs `many-rusts --config <tmp.toml> --no-cache cargo build --release` after `cargo clean` and verifies `--no-cache` propagated (0 cache hits!).
-2. `e2e_many_rusts_cargo_amplifies_build_jobs_from_cluster`:
+   - Explicitly `.env_remove("SHARDC_COORDINATOR")` and `.env_remove("RUSTC_WRAPPER")` on the spawned `shardc` command so host env cannot mask `--config` propagation!
+   - Runs `shardc --config <tmp.toml> cargo build --release` on a 3-crate workspace (`core_lib` → `mid_lib` → `app`).
+   - Verifies daemon auto-spawned at `SHARDC_DAEMON_SOCKET`, `core_lib` + `mid_lib` compiled remotely (`action_cache_entries >= 2`), and `app` runs and prints expected output.
+   - Runs `shardc --config <tmp.toml> --no-cache cargo build --release` after `cargo clean` and verifies `--no-cache` propagated (0 cache hits!).
+2. `e2e_shardc_cargo_amplifies_build_jobs_from_cluster`:
    - Registers a mock worker advertising `max_concurrent_jobs = 12` (with host toolchains, replying `JobExecutionError` to any unexpected `AssignJob`).
-   - In the temp `config.toml`, sets `max_cargo_jobs = (local_cores + 12).max(64)` and sanitizes `CARGO_BUILD_JOBS`, `MANY_RUSTS_COLOCATED_WORKER`, `MANY_RUSTS_MAX_CARGO_JOBS`, `MANY_RUSTS_MAX_LOCAL_JOBS`, and `RUSTC`.
-   - Runs `many-rusts --config <tmp.toml> cargo build --release` on a **binary-only crate** (`src/main.rs` + `build.rs`, NO `src/lib.rs`, so nothing dispatches to the mock worker!) whose `build.rs` writes `std::env::var("NUM_JOBS")` to a file, and asserts **exact equality**: `num_jobs == compute_cargo_build_jobs(12, local_cores, max_cargo_jobs, false).unwrap()` (strictly `local_cores + 12 > local_cores` on every host, never false-passing on high-core machines!).
-3. `e2e_many_rusts_cargo_disable_passthrough`:
-   - Runs `MANY_RUSTS_DISABLE=1 many-rusts cargo build --release`; verifies build succeeds locally, Coordinator sees `action_cache_entries == 0` and `cas_blob_count == 0`, and no daemon socket was created.
+   - In the temp `config.toml`, sets `max_cargo_jobs = (local_cores + 12).max(64)` and sanitizes `CARGO_BUILD_JOBS`, `SHARDC_COLOCATED_WORKER`, `SHARDC_MAX_CARGO_JOBS`, `SHARDC_MAX_LOCAL_JOBS`, and `RUSTC`.
+   - Runs `shardc --config <tmp.toml> cargo build --release` on a **binary-only crate** (`src/main.rs` + `build.rs`, NO `src/lib.rs`, so nothing dispatches to the mock worker!) whose `build.rs` writes `std::env::var("NUM_JOBS")` to a file, and asserts **exact equality**: `num_jobs == compute_cargo_build_jobs(12, local_cores, max_cargo_jobs, false).unwrap()` (strictly `local_cores + 12 > local_cores` on every host, never false-passing on high-core machines!).
+3. `e2e_shardc_cargo_disable_passthrough`:
+   - Runs `SHARDC_DISABLE=1 shardc cargo build --release`; verifies build succeeds locally, Coordinator sees `action_cache_entries == 0` and `cas_blob_count == 0`, and no daemon socket was created.
 4. `e2e_ctrl_c_shim_kill_cancels_remote_worker_job`:
    - Registers a mock Worker on the in-process Coordinator advertising `discover_toolchains()` + `detect_glibc_version()` that holds an assigned job open until it receives `CancelJob`.
-   - Spawns a real `many-rusts wrap rustc ...` shim connected to the test daemon, waits until the mock Worker receives `AssignJob`, then kills the shim process (`SIGKILL`).
+   - Spawns a real `shardc wrap rustc ...` shim connected to the test daemon, waits until the mock Worker receives `AssignJob`, then kills the shim process (`SIGKILL`).
    - Asserts the mock Worker receives `CancelJob` within 2 seconds!
 5. `e2e_local_jobserver_recovers_after_signal_kill`:
    - Starts daemon with `max_local_jobs = 2` and a tiny executable script driver (`#!/bin/sh`) that writes `$CARGO_MAKEFLAGS` and `$$` to a `.tmp` file then atomically `mv`s it to the marker file (no torn reads!) and finishes with `exec sleep 5` (so killing `$$` terminates `sleep` directly with zero orphan processes).
-   - Spawns a `many-rusts wrap <script>` shim, waits for the marker file (confirming permit acquired and extracting Epoch 1's FIFO path), sends `SIGKILL` to the shim (and kills the script PID), **polls until `!Path::new(&epoch1_fifo).exists()`** (up to 2s, confirming epoch rotation completed cleanly without racing!), then spawns two concurrent `many-rusts wrap <fast_script>` shims and asserts both complete cleanly using a **new** rotated FIFO path!
+   - Spawns a `shardc wrap <script>` shim, waits for the marker file (confirming permit acquired and extracting Epoch 1's FIFO path), sends `SIGKILL` to the shim (and kills the script PID), **polls until `!Path::new(&epoch1_fifo).exists()`** (up to 2s, confirming epoch rotation completed cleanly without racing!), then spawns two concurrent `shardc wrap <fast_script>` shims and asserts both complete cleanly using a **new** rotated FIFO path!
 
 ### Steps
 1. Implement `tests/m2b_daemon_cargo_e2e.rs` with all 5 E2E tests and guaranteed daemon shutdown cleanup.
@@ -602,4 +602,4 @@ Exact `run_cargo` behavior:
 - `cargo build --release` succeeds cleanly.
 
 ### Commit
-`test(m2b): add local daemon, many-rusts cargo, and cancellation E2E tests`
+`test(m2b): add local daemon, shardc cargo, and cancellation E2E tests`

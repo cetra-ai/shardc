@@ -7,7 +7,7 @@ Milestone 6d-1 is split cleanly into two sub-milestones across the greenfield/in
   1. **Phase `6d-1a.1` (`src/elf_stub.rs`, `src/lib.rs`):** Linux ELF64 (`ET_DYN`, LE & BE) Interface-Stub `.so` synthesizer matching LLVM `ld.lld`'s `SharedFile` contract (zero-byte `SHT_NOBITS` placeholder sections preserving `sh_flags`/`sh_addr`/`sh_size`/`sh_addralign`, `PT_GNU_RELRO`, `PT_DYNAMIC` with `DT_SONAME` + basename fallback and omitted `DT_NEEDED`, `.dynsym`/`.dynstr` preserving `st_value`/`st_size`/`st_visibility`/`st_shndx` while omitting `SHN_UNDEF`, `.gnu.version`/`.gnu.version_d`, `.hash` + `.gnu.hash`, zero code/data payload bytes) plus ELF64 `PT_INTERP` reader, verified live against real host `libc.so.6`/`libm.so.6`/`libgcc_s.so.1` and `rust-lld`!
   2. **Phase `6d-1a.2` (`src/client/linker_script.rs`, `src/client/mod.rs`):** Recursive GNU linker script parser and `=/...` sysroot-rooted rewriter supporting `OUTPUT_FORMAT`, `GROUP`, `INPUT`, `AS_NEEDED`, `-l<name>`, comments, and quoted paths while failing closed on unsupported directives (`SECTIONS`, `MEMORY`, `VERSION`, etc.).
   3. **Phase `6d-1a.3` (`src/client/sysroot.rs`, `src/client/mod.rs`):** Cached Client Base Sysroot `TreeBundle` builder (`SysrootMetadata` in `metadata.json`, PIE & non-PIE CRT objects in `crt/`, compiler runtime archives + standard C runtime `.so` stubs / rewritten scripts / verbatim `.a` archives in `lib/`), verified by unpacking to a read-only directory and linking & executing a real binary with `rust-lld --sysroot=...`!
-- **Milestone 6d-1b (follow-up plan drafted from compiled 6d-1a code):** `ToolchainInfo.supports_sysroot_lld_linking`, worker `sysroot/` sandbox + internal `many-rusts-lld-driver` (`argv[0]` dispatch), Coordinator scheduler & `auto_install_targets`, client daemon `GetBaseSysroot` cache + artifact-aware mode precedence over Milestone 6c, and Milestone 6d-1 E2E tests (`tests/m6d1_sysroot_lld_e2e.rs`).
+- **Milestone 6d-1b (follow-up plan drafted from compiled 6d-1a code):** `ToolchainInfo.supports_sysroot_lld_linking`, worker `sysroot/` sandbox + internal `shardc-lld-driver` (`argv[0]` dispatch), Coordinator scheduler & `auto_install_targets`, client daemon `GetBaseSysroot` cache + artifact-aware mode precedence over Milestone 6c, and Milestone 6d-1 E2E tests (`tests/m6d1_sysroot_lld_e2e.rs`).
 
 ## Prerequisites
 
@@ -27,7 +27,7 @@ Milestone 6d-1 is split cleanly into two sub-milestones across the greenfield/in
 - Complete, zero-dependency, `rust-lld`-verified ELF64 Interface Stub `.so` synthesizer, GNU linker script `=/...` rewriter, and Client Base Sysroot `TreeBundle` builder (`metadata.json`, `crt/`, `lib/`).
 
 **What it is not (deferred to Milestone 6d-1b / 6d-2):**
-- Proto3 `supports_sysroot_lld_linking`, worker `sysroot/` sandbox & `many-rusts-lld-driver`, Coordinator scheduler matching, client daemon caching & mode precedence (Milestone 6d-1b).
+- Proto3 `supports_sysroot_lld_linking`, worker `sysroot/` sandbox & `shardc-lld-driver`, Coordinator scheduler matching, client daemon caching & mode precedence (Milestone 6d-1b).
 - External non-runtime system library resolution (`-lssl`, `-lpq`, `-lsqlite3`, etc.) (Milestone 6d-2).
 
 ## Decisions this plan relies on

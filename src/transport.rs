@@ -203,7 +203,7 @@ fn compute_transport_fingerprint(
     allow_insecure_http_token: bool,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"many-rusts-transport-v1\0");
+    hasher.update(b"shardc-transport-v1\0");
     match ca_cert_pem {
         Some(pem) => {
             hasher.update(&[1]);
@@ -403,7 +403,7 @@ impl CoordinatorClientTransport {
 
         if !is_https && self.auth_token.is_some() && !self.allow_insecure_http_token {
             anyhow::bail!(
-                "refusing to send bearer auth token over plaintext http:// coordinator URL {coordinator_url:?}; use https:// or set allow_insecure_http_token = true (MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN=1)"
+                "refusing to send bearer auth token over plaintext http:// coordinator URL {coordinator_url:?}; use https:// or set allow_insecure_http_token = true (SHARDC_ALLOW_INSECURE_HTTP_TOKEN=1)"
             );
         }
 
@@ -866,7 +866,7 @@ mod tests {
         let mut wrong_req = Request::new(());
         wrong_req.metadata_mut().insert(
             "authorization",
-            MetadataValue::try_from("Bearer mr_live_deadbeef").unwrap(),
+            MetadataValue::try_from("Bearer sc_live_deadbeef").unwrap(),
         );
         assert_eq!(
             mt.call(wrong_req).unwrap_err().code(),

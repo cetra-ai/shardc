@@ -11,21 +11,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::trace::TraceRecord;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::trace::TraceRecord;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-use many_rusts::proto::{MAX_INLINE_OUTPUT_FILE_BYTES, WorkerSummary};
-use many_rusts::proto::{
+use shardc::proto::{MAX_INLINE_OUTPUT_FILE_BYTES, WorkerSummary};
+use shardc::proto::{
     ClusterStatus, FindMissingBlobsRequest, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES,
     WorkerToCoordinator,
 };
-use many_rusts::transport::{CoordinatorChannel, CoordinatorClientTransport};
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::transport::{CoordinatorChannel, CoordinatorClientTransport};
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -35,7 +35,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 const SECRET_TOKEN: &str = "m8e-secret-token-0123456789";
 const WRONG_TOKEN: &str = "m8e-wrong-token-9876543210";
 
@@ -51,51 +51,51 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
     "XDG_CONFIG_HOME",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_CGU_SHARDING",
-    "MANY_RUSTS_WORKER_CGU_SHARDING",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-    "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES",
-    "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES",
-    "MANY_RUSTS_CLIENT_CACHE_C_COMPILES",
-    "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS",
-    "MANY_RUSTS_TRACE_FILE",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_WORK_DIR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_BWOB_LOCAL_OVERFLOW",
-    "MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES",
-    "MANY_RUSTS_DIRECT_FETCH",
-    "MANY_RUSTS_COORDINATOR_TLS_CERT",
-    "MANY_RUSTS_COORDINATOR_TLS_KEY",
-    "MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_TLS_CA_CERT",
-    "MANY_RUSTS_CLIENT_TLS_CA_CERT",
-    "MANY_RUSTS_WORKER_TLS_CA_CERT",
-    "MANY_RUSTS_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_WORKER_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_AUTH_TOKEN",
-    "MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+    "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+    "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
+    "SHARDC_CLIENT_CACHE_LINKED_BINARIES",
+    "SHARDC_CLIENT_CACHE_C_COMPILES",
+    "SHARDC_CLIENT_ASYNC_C_CACHE_PUTS",
+    "SHARDC_TRACE_FILE",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_DIRECT_FETCH",
+    "SHARDC_COORDINATOR_TLS_CERT",
+    "SHARDC_COORDINATOR_TLS_KEY",
+    "SHARDC_COORDINATOR_AUTH_TOKEN_FILE",
+    "SHARDC_TLS_CA_CERT",
+    "SHARDC_CLIENT_TLS_CA_CERT",
+    "SHARDC_WORKER_TLS_CA_CERT",
+    "SHARDC_AUTH_TOKEN_FILE",
+    "SHARDC_CLIENT_AUTH_TOKEN_FILE",
+    "SHARDC_WORKER_AUTH_TOKEN_FILE",
+    "SHARDC_AUTH_TOKEN",
+    "SHARDC_ALLOW_INSECURE_HTTP_TOKEN",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -143,7 +143,7 @@ fn generate_ephemeral_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             "-days",
             "1",
             "-subj",
-            "/CN=many-rusts-test-ca",
+            "/CN=shardc-test-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -479,7 +479,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -572,16 +572,16 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
-            .env("MANY_RUSTS_BWOB", "1")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if let Some(ref hint) = self.toolchain_hint {
@@ -656,7 +656,7 @@ async fn m8e_e2e_https_and_bearer_token_full_build_and_status() {
         "fn main() {\n    println!(\"{}\", greeter::greet());\n}\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -669,7 +669,7 @@ async fn m8e_e2e_https_and_bearer_token_full_build_and_status() {
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let status_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "status"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "status"])
         .output()
         .await
         .unwrap();
@@ -686,13 +686,13 @@ async fn m8e_e2e_https_and_bearer_token_full_build_and_status() {
 
     let target1 = ws.path().join("target1");
     let trace1 = ws.path().join("traces/cold.jsonl");
-    let mut cmd1 = env.many_rusts_command(
+    let mut cmd1 = env.shardc_command(
         ws.path(),
         &["--config", cfg_arg, "--bwob", "cargo", "build"],
     );
     cmd1.env("CARGO_TARGET_DIR", &target1)
-        .env("MANY_RUSTS_TRACE_FILE", &trace1)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &trace1)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let out1 = cmd1.output().await.unwrap();
     assert_output_ok(&out1, "m8e t1 cold cargo build");
 
@@ -718,13 +718,13 @@ async fn m8e_e2e_https_and_bearer_token_full_build_and_status() {
 
     let target2 = ws.path().join("target2");
     let trace2 = ws.path().join("traces/warm.jsonl");
-    let mut cmd2 = env.many_rusts_command(
+    let mut cmd2 = env.shardc_command(
         ws.path(),
         &["--config", cfg_arg, "--bwob", "cargo", "build"],
     );
     cmd2.env("CARGO_TARGET_DIR", &target2)
-        .env("MANY_RUSTS_TRACE_FILE", &trace2)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &trace2)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let out2 = cmd2.output().await.unwrap();
     assert_output_ok(&out2, "m8e t1 warm cargo build");
 
@@ -806,7 +806,7 @@ async fn m8e_e2e_rejects_missing_or_wrong_bearer_token() {
 
     // 1a. CLI status with no token must fail with Unauthenticated.
     let out_no_token = env
-        .many_rusts_command(ws.path(), &["--config", no_auth_cfg.to_str().unwrap(), "status"])
+        .shardc_command(ws.path(), &["--config", no_auth_cfg.to_str().unwrap(), "status"])
         .output()
         .await
         .unwrap();
@@ -845,7 +845,7 @@ async fn m8e_e2e_rejects_missing_or_wrong_bearer_token() {
 
     // 2a. CLI status with wrong token file must fail with Unauthenticated.
     let out_wrong_token = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", wrong_auth_cfg.to_str().unwrap(), "status"],
         )
@@ -923,9 +923,9 @@ async fn m8e_e2e_fail_closed_token_over_http_without_override() {
     );
     let http_cfg_arg = http_cfg.to_str().unwrap();
 
-    // Without override, sending MANY_RUSTS_AUTH_TOKEN over http:// must fail closed.
-    let mut denied_cmd = env.many_rusts_command(ws.path(), &["--config", http_cfg_arg, "status"]);
-    denied_cmd.env("MANY_RUSTS_AUTH_TOKEN", SECRET_TOKEN);
+    // Without override, sending SHARDC_AUTH_TOKEN over http:// must fail closed.
+    let mut denied_cmd = env.shardc_command(ws.path(), &["--config", http_cfg_arg, "status"]);
+    denied_cmd.env("SHARDC_AUTH_TOKEN", SECRET_TOKEN);
     let denied_out = denied_cmd.output().await.unwrap();
     assert!(
         !denied_out.status.success(),
@@ -937,13 +937,13 @@ async fn m8e_e2e_fail_closed_token_over_http_without_override() {
         "expected plaintext http:// refusal message in stderr, got:\n{denied_stderr}"
     );
 
-    // With MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN=1, status succeeds.
-    let mut allowed_cmd = env.many_rusts_command(ws.path(), &["--config", http_cfg_arg, "status"]);
+    // With SHARDC_ALLOW_INSECURE_HTTP_TOKEN=1, status succeeds.
+    let mut allowed_cmd = env.shardc_command(ws.path(), &["--config", http_cfg_arg, "status"]);
     allowed_cmd
-        .env("MANY_RUSTS_AUTH_TOKEN", SECRET_TOKEN)
-        .env("MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN", "1");
+        .env("SHARDC_AUTH_TOKEN", SECRET_TOKEN)
+        .env("SHARDC_ALLOW_INSECURE_HTTP_TOKEN", "1");
     let allowed_out = allowed_cmd.output().await.unwrap();
-    assert_output_ok(&allowed_out, "status with MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN=1");
+    assert_output_ok(&allowed_out, "status with SHARDC_ALLOW_INSECURE_HTTP_TOKEN=1");
     let allowed_stdout = String::from_utf8_lossy(&allowed_out.stdout);
     assert!(
         allowed_stdout.contains(&auth_http_coord.coord_url),
@@ -951,13 +951,13 @@ async fn m8e_e2e_fail_closed_token_over_http_without_override() {
     );
 
     // Non-vacuous connect_or_spawn $XDG_CONFIG_HOME isolation check:
-    // Write a decoy auth_token_file in $XDG_CONFIG_HOME/many-rusts/config.toml (with
-    // allow_insecure_http_token = false). When `many-rusts --config <no-auth-http-cfg> cargo check`
+    // Write a decoy auth_token_file in $XDG_CONFIG_HOME/shardc/config.toml (with
+    // allow_insecure_http_token = false). When `shardc --config <no-auth-http-cfg> cargo check`
     // spawns the daemon, the daemon must pass `--config /dev/null` and ignore the decoy XDG config,
     // allowing GetClusterStatus over http:// against an unauthenticated coordinator to return Ok(Some(_)).
     let unauth_coord = TestCoordinator::start_http_unauth().await;
     let env_iso = ClientTestEnv::new_with_stable_fallback().await;
-    let decoy_xdg_cfg = env_iso.xdg_config_home.join("many-rusts/config.toml");
+    let decoy_xdg_cfg = env_iso.xdg_config_home.join("shardc/config.toml");
     write_file(
         &decoy_xdg_cfg,
         &format!(
@@ -979,7 +979,7 @@ async fn m8e_e2e_fail_closed_token_over_http_without_override() {
     );
 
     let check_out = env_iso
-        .many_rusts_command(
+        .shardc_command(
             ws_iso.path(),
             &[
                 "--config",
@@ -998,7 +998,7 @@ async fn m8e_e2e_fail_closed_token_over_http_without_override() {
         .await;
     assert!(
         matches!(status_res, Ok(Some(_))),
-        "expected spawned daemon to ignore decoy $XDG_CONFIG_HOME/many-rusts/config.toml and return Ok(Some(_)), got {status_res:?}"
+        "expected spawned daemon to ignore decoy $XDG_CONFIG_HOME/shardc/config.toml and return Ok(Some(_)), got {status_res:?}"
     );
 
     env_iso.shutdown_daemon().await;
@@ -1040,8 +1040,8 @@ async fn m8e_e2e_auth_token_stripped_from_build_rs_child_env() {
         &ws.path().join("build.rs"),
         r#"fn main() {
     assert!(
-        std::env::var_os("MANY_RUSTS_AUTH_TOKEN").is_none(),
-        "MANY_RUSTS_AUTH_TOKEN leaked into build.rs child environment!"
+        std::env::var_os("SHARDC_AUTH_TOKEN").is_none(),
+        "SHARDC_AUTH_TOKEN leaked into build.rs child environment!"
     );
     println!("cargo:rustc-cfg=m8e_build_rs_scrubbed");
 }
@@ -1059,8 +1059,8 @@ pub fn value() -> u32 {
     );
 
     // Intentionally omit auth_token_file from config.toml so authentication relies
-    // solely on MANY_RUSTS_AUTH_TOKEN in the parent environment.
-    let cfg_path = ws.path().join("many-rusts.toml");
+    // solely on SHARDC_AUTH_TOKEN in the parent environment.
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -1071,7 +1071,7 @@ pub fn value() -> u32 {
     );
     let trace_path = ws.path().join("traces/build_rs_scrub.jsonl");
 
-    let mut cmd = env.many_rusts_command(
+    let mut cmd = env.shardc_command(
         ws.path(),
         &[
             "--config",
@@ -1081,11 +1081,11 @@ pub fn value() -> u32 {
             "build",
         ],
     );
-    cmd.env("MANY_RUSTS_AUTH_TOKEN", SECRET_TOKEN)
-        .env("MANY_RUSTS_TRACE_FILE", &trace_path)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+    cmd.env("SHARDC_AUTH_TOKEN", SECRET_TOKEN)
+        .env("SHARDC_TRACE_FILE", &trace_path)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let out = cmd.output().await.unwrap();
-    assert_output_ok(&out, "m8e t4 cargo build with MANY_RUSTS_AUTH_TOKEN");
+    assert_output_ok(&out, "m8e t4 cargo build with SHARDC_AUTH_TOKEN");
 
     let records = parse_trace_jsonl(&trace_path);
     let lib_records: Vec<&TraceRecord> = records
@@ -1159,7 +1159,7 @@ async fn m8e_e2e_https_coordinator_rejects_http_direct_blob_hint() {
         "fn main() {\n    println!(\"m8e-direct-hint-guard-ok\");\n}\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -1172,7 +1172,7 @@ async fn m8e_e2e_https_coordinator_rejects_http_direct_blob_hint() {
     let target1 = ws.path().join("target1");
     let trace_path = ws.path().join("traces/direct_guard.jsonl");
 
-    let mut cmd = env.many_rusts_command(
+    let mut cmd = env.shardc_command(
         ws.path(),
         &[
             "--config",
@@ -1183,8 +1183,8 @@ async fn m8e_e2e_https_coordinator_rejects_http_direct_blob_hint() {
         ],
     );
     cmd.env("CARGO_TARGET_DIR", &target1)
-        .env("MANY_RUSTS_TRACE_FILE", &trace_path)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &trace_path)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let out = cmd.output().await.unwrap();
     assert_output_ok(&out, "m8e t5 cargo build");
 

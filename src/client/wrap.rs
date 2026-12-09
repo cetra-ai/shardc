@@ -283,7 +283,7 @@ pub async fn run_wrap(
         .any(|key| std::env::var_os(key).is_some_and(|v| v.into_string().is_err()));
     let client_env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| k != "MANY_RUSTS_AUTH_TOKEN")
+        .filter(|(k, _)| k != "SHARDC_AUTH_TOKEN")
         .collect();
     let out = if config.client.disable || is_fast_probe(args) {
         let (outcome, reason) = if config.client.disable {
@@ -3302,7 +3302,7 @@ async fn run_speculative_local(
         return Err(err.into());
     }
     let staging_dir = match tempfile::Builder::new()
-        .prefix(".many-rusts-hedge-")
+        .prefix(".shardc-hedge-")
         .tempdir_in(emit_root)
     {
         Ok(dir) => dir,
@@ -3324,7 +3324,7 @@ async fn run_speculative_local(
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
-    cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+    cmd.env_remove("SHARDC_AUTH_TOKEN");
     let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
     makeflags.push(permit.fifo_path());
     cmd.env_remove("MAKEFLAGS")
@@ -3886,7 +3886,7 @@ async fn run_local_with_dag(
             }
             Err(err) => {
                 return Ok(error_wrap_output(
-                    format!("many-rusts: pre-local hydration failed: {err:#}"),
+                    format!("shardc: pre-local hydration failed: {err:#}"),
                     stream_stdio,
                 ));
             }
@@ -3919,7 +3919,7 @@ async fn run_local_with_dag(
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
-    cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+    cmd.env_remove("SHARDC_AUTH_TOKEN");
     if let Some(ref p) = permit {
         cmd.env_remove("MAKEFLAGS")
             .env_remove("CARGO_MAKEFLAGS")
@@ -4269,7 +4269,7 @@ async fn try_client_assembler_sharding(
                 t.set_outcome("error", Some("hydration_failed".to_string()));
             }
             return Ok(Some(error_wrap_output(
-                format!("many-rusts: pre-local hydration failed: {err:#}"),
+                format!("shardc: pre-local hydration failed: {err:#}"),
                 stream_stdio,
             )));
         }
@@ -4736,7 +4736,7 @@ async fn try_client_assembler_sharding(
     if !inherit_os_env {
         cmd.env_clear().envs(client_env);
     }
-    cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+    cmd.env_remove("SHARDC_AUTH_TOKEN");
     let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
     makeflags.push(permit.fifo_path());
     cmd.env_remove("MAKEFLAGS")
@@ -5387,7 +5387,7 @@ async fn verify_driver_and_probe(
     if !inherit_os_env {
         v_cmd.env_clear().envs(client_env);
     }
-    v_cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+    v_cmd.env_remove("SHARDC_AUTH_TOKEN");
     let v_out = v_cmd.output().await.ok()?;
     if !v_out.status.success() {
         return None;
@@ -5402,7 +5402,7 @@ async fn verify_driver_and_probe(
     if !inherit_os_env {
         vv_cmd.env_clear().envs(client_env);
     }
-    vv_cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+    vv_cmd.env_remove("SHARDC_AUTH_TOKEN");
     let vv_out = vv_cmd.output().await.ok()?;
     if !vv_out.status.success() {
         return None;
@@ -6569,7 +6569,7 @@ mod tests {
         assert!(
             ok1.normalized_args
                 .windows(2)
-                .any(|w| w == ["--out-dir", "/__many_rusts__/emit"])
+                .any(|w| w == ["--out-dir", "/__shardc__/emit"])
         );
 
         let Classification::RemoteEligible(ok2) = classify_rustc_args(
@@ -6592,7 +6592,7 @@ mod tests {
         assert_eq!(ok2.client_out_dir, cwd);
         assert!(
             ok2.normalized_args
-                .starts_with(&["--out-dir".to_string(), "/__many_rusts__/emit".to_string()])
+                .starts_with(&["--out-dir".to_string(), "/__shardc__/emit".to_string()])
         );
         assert_eq!(ok2.normalized_args[ok2.input_rs_arg_idx], "lib.rs");
 
@@ -6610,7 +6610,7 @@ mod tests {
         assert!(
             ok_dd
                 .normalized_args
-                .starts_with(&["--out-dir".to_string(), "/__many_rusts__/emit".to_string()])
+                .starts_with(&["--out-dir".to_string(), "/__shardc__/emit".to_string()])
         );
         let dd_pos = ok_dd
             .normalized_args
@@ -6687,23 +6687,23 @@ mod tests {
             native_dirs: Vec::new(),
         };
 
-        let stderr_in = b"error: mismatch\n --> /__many_rusts__/src/lib.rs:2:5\n  note: /__many_rusts__/src2/other.rs /__many_rusts__/emit/libfoo.rlib\n";
+        let stderr_in = b"error: mismatch\n --> /__shardc__/src/lib.rs:2:5\n  note: /__shardc__/src2/other.rs /__shardc__/emit/libfoo.rlib\n";
         let stderr_out = rewrite_stderr(stderr_in, &mapping);
         let stderr_str = String::from_utf8(stderr_out).unwrap();
         assert!(stderr_str.contains("/tmp/my proj/src/lib.rs:2:5"));
         assert!(stderr_str.contains("/tmp/my out/libfoo.rlib"));
-        assert!(stderr_str.contains("/__many_rusts__/src2/other.rs"));
+        assert!(stderr_str.contains("/__shardc__/src2/other.rs"));
 
         let mut env = HashMap::new();
         env.insert("SRC".to_string(), "/tmp/my proj/src".to_string());
-        let dep_in = b"/__many_rusts__/emit/libfoo.rlib: /__many_rusts__/src/lib.rs /__many_rusts__/src2/keep.rs\n\n/__many_rusts__/src/lib.rs:\n# env-dep:SRC=/__many_rusts__/src\n";
+        let dep_in = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/lib.rs /__shardc__/src2/keep.rs\n\n/__shardc__/src/lib.rs:\n# env-dep:SRC=/__shardc__/src\n";
         let dep_out = rewrite_dep_info_and_verify_env(dep_in, &mapping, &env).unwrap();
         let dep_str = String::from_utf8(dep_out).unwrap();
         assert!(dep_str.contains("/tmp/my\\ out/libfoo.rlib: /tmp/my\\ proj/src/lib.rs"));
-        assert!(dep_str.contains("/__many_rusts__/src2/keep.rs"));
+        assert!(dep_str.contains("/__shardc__/src2/keep.rs"));
         assert!(dep_str.contains("# env-dep:SRC=/tmp/my proj/src\n"));
 
-        let ansi_stderr = b"\x1b[0m/__many_rusts__/src/lib.rs:3:1\n";
+        let ansi_stderr = b"\x1b[0m/__shardc__/src/lib.rs:3:1\n";
         let ansi_out = rewrite_stderr(ansi_stderr, &mapping);
         assert_eq!(
             String::from_utf8(ansi_out).unwrap(),
@@ -7103,7 +7103,7 @@ mod tests {
         //    ActionResult.outputs; `# env-dep:` mismatch must abort BEFORE writing `stale.rlib`!
         let rlib_bytes = b"stale remote rlib";
         let rlib_digest = blake3::hash(rlib_bytes).to_hex().to_string();
-        let d_bytes = b"/__many_rusts__/emit/libstale.rlib: /__many_rusts__/src/lib.rs\n# env-dep:UNFORWARDED_UNIT_TEST_FLAG\n";
+        let d_bytes = b"/__shardc__/emit/libstale.rlib: /__shardc__/src/lib.rs\n# env-dep:UNFORWARDED_UNIT_TEST_FLAG\n";
         let d_digest = blake3::hash(d_bytes).to_hex().to_string();
 
         let mut upload_map = HashMap::new();
@@ -7336,7 +7336,7 @@ mod tests {
     fn wrap_rewrite_args_for_staging_out_dir_handles_variants_and_rsp() {
         let tmp = TempDir::new().unwrap();
         let cwd = tmp.path();
-        let staging = cwd.join("out/.many-rusts-hedge-xyz");
+        let staging = cwd.join("out/.shardc-hedge-xyz");
         let staging_str = staging.to_string_lossy().into_owned();
 
         // 1. Separate `--out-dir <dir>`
@@ -8364,7 +8364,7 @@ mod tests {
         let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
 
         let dep_bytes =
-            b"/__many_rusts__/emit/libbwob_dep.rlib: /__many_rusts__/src/lib.rs\n# env-dep:EXPECTED_FLAG=yes\n"
+            b"/__shardc__/emit/libbwob_dep.rlib: /__shardc__/src/lib.rs\n# env-dep:EXPECTED_FLAG=yes\n"
                 .to_vec();
         let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
 
@@ -8374,7 +8374,7 @@ mod tests {
         let result = ActionResult {
             exit_code: 0,
             stdout: Vec::new(),
-            stderr: b"note: /__many_rusts__/src/lib.rs\n".to_vec(),
+            stderr: b"note: /__shardc__/src/lib.rs\n".to_vec(),
             outputs: vec![
                 OutputFile {
                     rel_path: "libbwob_dep.rlib".to_string(),

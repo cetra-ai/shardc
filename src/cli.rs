@@ -27,7 +27,7 @@ pub enum Invocation {
 }
 
 #[derive(Debug, Clone, clap::Parser)]
-#[command(name = "many-rusts", version, about = "Distributed Rust compilation")]
+#[command(name = "shardc", version, about = "Distributed Rust compilation")]
 pub struct Cli {
     #[arg(long, global = false)]
     pub config: Option<PathBuf>,
@@ -306,23 +306,23 @@ pub fn parse_invocation(
         .first()
         .and_then(|a| Path::new(a).file_name())
         .and_then(|n| n.to_str());
-    if argv0_name == Some("many-rusts-rustdoc") {
+    if argv0_name == Some("shardc-rustdoc") {
         return Ok(Invocation::Rustdoc {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("many-rusts-lld-driver") {
+    if argv0_name == Some("shardc-lld-driver") {
         return Ok(Invocation::LldDriver {
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("many-rusts-cc") {
+    if argv0_name == Some("shardc-cc") {
         return Ok(Invocation::CcWrapper {
             is_cxx: false,
             args: raw_args[1..].to_vec(),
         });
     }
-    if argv0_name == Some("many-rusts-cxx") {
+    if argv0_name == Some("shardc-cxx") {
         return Ok(Invocation::CcWrapper {
             is_cxx: true,
             args: raw_args[1..].to_vec(),
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn cli_auto_detects_rustc_wrapper() {
         let inv = parse_invocation(
-            &args(&["many-rusts", "/usr/bin/rustc", "--crate-name", "foo"]),
+            &args(&["shardc", "/usr/bin/rustc", "--crate-name", "foo"]),
             false,
         )
         .unwrap();
@@ -396,7 +396,7 @@ mod tests {
         }
 
         let inv2 = parse_invocation(
-            &args(&["many-rusts", "clippy-driver", "--crate-name", "bar"]),
+            &args(&["shardc", "clippy-driver", "--crate-name", "bar"]),
             false,
         )
         .unwrap();
@@ -427,7 +427,7 @@ mod tests {
 
         let exe_str = exe.to_string_lossy().to_string();
         let inv3 = parse_invocation(
-            &args(&["many-rusts", &exe_str, "--version"]),
+            &args(&["shardc", &exe_str, "--version"]),
             false,
         )
         .unwrap();
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn cli_rejects_unknown_non_executable_subcommand() {
-        let err = parse_invocation(&args(&["many-rusts", "foobar"]), false).unwrap_err();
+        let err = parse_invocation(&args(&["shardc", "foobar"]), false).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 
@@ -456,7 +456,7 @@ mod tests {
     fn cli_parses_global_flags_before_subcommand() {
         let inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "--config",
                 "/tmp/a.toml",
                 "--no-cache",
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn cli_cargo_and_wrap_pass_help_and_version_verbatim() {
         let inv_cargo =
-            parse_invocation(&args(&["many-rusts", "cargo", "--help"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "cargo", "--help"]), false).unwrap();
         match inv_cargo {
             Invocation::Command(cli) => match cli.command {
                 Command::Cargo { args } => assert_eq!(args, vec!["--help"]),
@@ -505,7 +505,7 @@ mod tests {
         }
 
         let inv_wrap =
-            parse_invocation(&args(&["many-rusts", "wrap", "rustc", "-V"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "wrap", "rustc", "-V"]), false).unwrap();
         match inv_wrap {
             Invocation::Command(cli) => match cli.command {
                 Command::Wrap { args } => assert_eq!(args, vec!["rustc", "-V"]),
@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn cli_wrapper_mode_env_forces_wrapper() {
-        let inv = parse_invocation(&args(&["many-rusts", "status"]), true).unwrap();
+        let inv = parse_invocation(&args(&["shardc", "status"]), true).unwrap();
         match inv {
             Invocation::Wrapper { rustc_path, args } => {
                 assert_eq!(rustc_path, PathBuf::from("status"));
@@ -541,7 +541,7 @@ mod tests {
     fn cli_parses_daemon_flags() {
         let inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "daemon",
                 "--socket",
                 "/tmp/custom.sock",
@@ -574,7 +574,7 @@ mod tests {
     fn cli_parses_worker_auto_install_and_worker_id() {
         let inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "worker",
                 "--coordinator",
                 "http://10.0.0.1:9876",
@@ -634,7 +634,7 @@ mod tests {
         }
 
         let inv_default =
-            parse_invocation(&args(&["many-rusts", "worker"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "worker"]), false).unwrap();
         match inv_default {
             Invocation::Command(cli) => match cli.command {
                 Command::Worker {
@@ -660,9 +660,9 @@ mod tests {
     }
 
     #[test]
-    fn cli_dispatches_many_rusts_rustdoc_before_wrapper_mode_and_parses_bwob_hydrate() {
+    fn cli_dispatches_shardc_rustdoc_before_wrapper_mode_and_parses_bwob_hydrate() {
         let rustdoc_inv = parse_invocation(
-            &args(&["/some/dir/many-rusts-rustdoc", "--test", "src/lib.rs"]),
+            &args(&["/some/dir/shardc-rustdoc", "--test", "src/lib.rs"]),
             true,
         )
         .unwrap();
@@ -674,7 +674,7 @@ mod tests {
         }
 
         let no_bwob_inv =
-            parse_invocation(&args(&["many-rusts", "--no-bwob", "cargo", "build"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "--no-bwob", "cargo", "build"]), false).unwrap();
         match no_bwob_inv {
             Invocation::Command(cli) => {
                 assert!(!cli.bwob);
@@ -685,7 +685,7 @@ mod tests {
         }
 
         let bwob_inv =
-            parse_invocation(&args(&["many-rusts", "--bwob", "cargo", "build"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "--bwob", "cargo", "build"]), false).unwrap();
         match bwob_inv {
             Invocation::Command(cli) => {
                 assert!(cli.bwob);
@@ -695,14 +695,14 @@ mod tests {
         }
 
         let conflict_err = parse_invocation(
-            &args(&["many-rusts", "--bwob", "--no-bwob", "cargo", "build"]),
+            &args(&["shardc", "--bwob", "--no-bwob", "cargo", "build"]),
             false,
         )
         .unwrap_err();
         assert_eq!(conflict_err.kind(), clap::error::ErrorKind::ArgumentConflict);
 
         let hydrate_path_inv =
-            parse_invocation(&args(&["many-rusts", "hydrate", "target/bwob"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "hydrate", "target/bwob"]), false).unwrap();
         match hydrate_path_inv {
             Invocation::Command(cli) => match cli.command {
                 Command::Hydrate { path } => {
@@ -714,7 +714,7 @@ mod tests {
         }
 
         let hydrate_default_inv =
-            parse_invocation(&args(&["many-rusts", "hydrate"]), false).unwrap();
+            parse_invocation(&args(&["shardc", "hydrate"]), false).unwrap();
         match hydrate_default_inv {
             Invocation::Command(cli) => match cli.command {
                 Command::Hydrate { path } => {
@@ -727,9 +727,9 @@ mod tests {
     }
 
     #[test]
-    fn cli_dispatches_many_rusts_lld_driver_before_wrapper_mode() {
+    fn cli_dispatches_shardc_lld_driver_before_wrapper_mode() {
         let lld_inv = parse_invocation(
-            &args(&["/some/dir/many-rusts-lld-driver", "-pie", "main.o", "-o", "app"]),
+            &args(&["/some/dir/shardc-lld-driver", "-pie", "main.o", "-o", "app"]),
             true,
         )
         .unwrap();
@@ -742,9 +742,9 @@ mod tests {
     }
 
     #[test]
-    fn cli_dispatches_many_rusts_cc_and_cxx_before_wrapper_mode() {
+    fn cli_dispatches_shardc_cc_and_cxx_before_wrapper_mode() {
         let cc_inv = parse_invocation(
-            &args(&["/some/dir/many-rusts-cc", "-c", "foo.c", "-o", "foo.o"]),
+            &args(&["/some/dir/shardc-cc", "-c", "foo.c", "-o", "foo.o"]),
             true,
         )
         .unwrap();
@@ -757,7 +757,7 @@ mod tests {
         }
 
         let cxx_inv = parse_invocation(
-            &args(&["many-rusts-cxx", "-std=c++17", "-c", "bar.cpp", "-o", "bar.o"]),
+            &args(&["shardc-cxx", "-std=c++17", "-c", "bar.cpp", "-o", "bar.o"]),
             true,
         )
         .unwrap();
@@ -774,7 +774,7 @@ mod tests {
     fn cli_parses_tls_and_auth_flags_for_coordinator_worker_status_and_cargo() {
         let coord_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "coordinator",
                 "--listen",
                 "0.0.0.0:9443",
@@ -818,7 +818,7 @@ mod tests {
 
         let worker_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "worker",
                 "--coordinator",
                 "https://coord.example:9443",
@@ -849,7 +849,7 @@ mod tests {
 
         let status_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "status",
                 "--coordinator",
                 "https://coord.example:9443",
@@ -879,7 +879,7 @@ mod tests {
 
         let cargo_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "--tls-ca-cert",
                 "/etc/mr/ca.pem",
                 "--auth-token-file",
@@ -911,7 +911,7 @@ mod tests {
     fn cli_parses_multitenant_coordinator_worker_token_and_whoami_commands() {
         let coord_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "coordinator",
                 "--multi-tenant",
                 "--auth-db",
@@ -937,7 +937,7 @@ mod tests {
 
         let worker_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "worker",
                 "--tenant-pool",
                 "org-a",
@@ -968,7 +968,7 @@ mod tests {
 
         let coord_sandbox_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "coordinator",
                 "--require-sandboxed-workers",
                 "false",
@@ -991,7 +991,7 @@ mod tests {
 
         let create_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "token",
                 "create",
                 "--role",
@@ -1039,7 +1039,7 @@ mod tests {
 
         let list_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "token",
                 "list",
                 "--include-revoked",
@@ -1080,7 +1080,7 @@ mod tests {
 
         let revoke_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "token",
                 "revoke",
                 "tok_abc123",
@@ -1113,7 +1113,7 @@ mod tests {
 
         let rotate_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "token",
                 "rotate",
                 "tok_abc123",
@@ -1150,7 +1150,7 @@ mod tests {
 
         let whoami_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "whoami",
                 "--coordinator",
                 "https://coord.example:9443",
@@ -1183,7 +1183,7 @@ mod tests {
     fn cli_parses_usage_and_coordinator_metrics_listen() {
         let coord_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "coordinator",
                 "--metrics-listen",
                 "127.0.0.1:9090",
@@ -1203,7 +1203,7 @@ mod tests {
 
         let usage_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "usage",
                 "--coordinator",
                 "https://coord.example:9443",
@@ -1242,7 +1242,7 @@ mod tests {
             other => panic!("expected Command, got {other:?}"),
         }
 
-        let usage_default = parse_invocation(&args(&["many-rusts", "usage"]), false).unwrap();
+        let usage_default = parse_invocation(&args(&["shardc", "usage"]), false).unwrap();
         match usage_default {
             Invocation::Command(cli) => match cli.command {
                 Command::Usage {
@@ -1271,16 +1271,16 @@ mod tests {
         for wrapper_mode in [false, true] {
             let inv = parse_invocation(
                 &args(&[
-                    "many-rusts",
+                    "shardc",
                     "__internal-bitcode-compile",
                     "--llvm-lib",
                     "/sysroot/lib/libLLVM.so.19",
                     "--input",
-                    "/__many_rusts__/in/input.bc",
+                    "/__shardc__/in/input.bc",
                     "--spec",
-                    "/__many_rusts__/in/spec.json",
+                    "/__shardc__/in/spec.json",
                     "--output",
-                    "/__many_rusts__/out/output.o",
+                    "/__shardc__/out/output.o",
                 ]),
                 wrapper_mode,
             )
@@ -1293,11 +1293,11 @@ mod tests {
                             "--llvm-lib",
                             "/sysroot/lib/libLLVM.so.19",
                             "--input",
-                            "/__many_rusts__/in/input.bc",
+                            "/__shardc__/in/input.bc",
                             "--spec",
-                            "/__many_rusts__/in/spec.json",
+                            "/__shardc__/in/spec.json",
                             "--output",
-                            "/__many_rusts__/out/output.o",
+                            "/__shardc__/out/output.o",
                         ]
                     );
                 }
@@ -1319,7 +1319,7 @@ mod tests {
     fn cli_parses_login_init_and_doctor_and_blocks_raw_token_arg() {
         let login_stdin_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "login",
                 "--coordinator",
                 "https://coord.example:9443",
@@ -1359,7 +1359,7 @@ mod tests {
         }
 
         let login_file_inv = parse_invocation(
-            &args(&["many-rusts", "login", "--token-file", "/tmp/in-token"]),
+            &args(&["shardc", "login", "--token-file", "/tmp/in-token"]),
             false,
         )
         .unwrap();
@@ -1380,7 +1380,7 @@ mod tests {
 
         let conflict_err = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "login",
                 "--token-stdin",
                 "--token-file",
@@ -1392,7 +1392,7 @@ mod tests {
         assert_eq!(conflict_err.kind(), clap::error::ErrorKind::ArgumentConflict);
 
         let raw_token_err = parse_invocation(
-            &args(&["many-rusts", "login", "--token", "secret-value"]),
+            &args(&["shardc", "login", "--token", "secret-value"]),
             false,
         )
         .unwrap_err();
@@ -1400,7 +1400,7 @@ mod tests {
 
         let init_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "init",
                 "--dir",
                 "/tmp/my-workspace",
@@ -1431,7 +1431,7 @@ mod tests {
 
         let doctor_inv = parse_invocation(
             &args(&[
-                "many-rusts",
+                "shardc",
                 "doctor",
                 "--coordinator",
                 "https://coord.example:9443",

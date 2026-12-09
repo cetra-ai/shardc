@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone 4b enables `many-rusts` to compile and run natively on macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`) and distribute pure-Rust library/metadata builds across heterogeneous hosts (e.g., Apple Silicon MacBook clients dispatching to Linux x86_64 workers that have `rust-std` for `aarch64-apple-darwin` installed, with zero Apple SDK required). It fixes macOS runtime portability (`prctl`, `statfs`/`MNT_NOEXEC`, split RO/WO FIFO jobserver for `kqueue`, `$XDG_*` config/cache precedence), relaxes host-triple matching when no host-ABI `.so`/`.dylib` inputs are present, canonicalizes `--target` stripping/injection and `ActionKey` v2 for cross-host Action Cache sharing, enables cross-target `--auto-install-toolchains`, handles macOS Cargo flags (`-C split-debuginfo=unpacked|packed`, `-L framework=`), tracks `.dylib` proc-macros in the DAG, and updates `many-rusts cargo` / `many-rusts status` for cross-target clusters.
+Milestone 4b enables `shardc` to compile and run natively on macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`) and distribute pure-Rust library/metadata builds across heterogeneous hosts (e.g., Apple Silicon MacBook clients dispatching to Linux x86_64 workers that have `rust-std` for `aarch64-apple-darwin` installed, with zero Apple SDK required). It fixes macOS runtime portability (`prctl`, `statfs`/`MNT_NOEXEC`, split RO/WO FIFO jobserver for `kqueue`, `$XDG_*` config/cache precedence), relaxes host-triple matching when no host-ABI `.so`/`.dylib` inputs are present, canonicalizes `--target` stripping/injection and `ActionKey` v2 for cross-host Action Cache sharing, enables cross-target `--auto-install-toolchains`, handles macOS Cargo flags (`-C split-debuginfo=unpacked|packed`, `-L framework=`), tracks `.dylib` proc-macros in the DAG, and updates `shardc cargo` / `shardc status` for cross-target clusters.
 
 ## Prerequisites
 
@@ -13,7 +13,7 @@ Milestone 4b enables `many-rusts` to compile and run natively on macOS (`aarch64
 ## Read First
 
 - [docs/DESIGN.md](../../docs/DESIGN.md) — classifier rules, DAG tracker, Action Cache key, cross-compilation design.
-- [proto/many_rusts.proto](../../proto/many_rusts.proto) — `ExecuteRequest`, `InstallToolchain`, `ToolchainInfo`.
+- [proto/shardc.proto](../../proto/shardc.proto) — `ExecuteRequest`, `InstallToolchain`, `ToolchainInfo`.
 - [src/action_key.rs](../../src/action_key.rs) — `compute_action_key`.
 - [src/config.rs](../../src/config.rs) — `Config::load_with_env`, `resolved_data_dir`, `resolved_daemon_socket`.
 - [src/jobserver.rs](../../src/jobserver.rs) — `Epoch`, `create_epoch`, `EpochJobserver`.
@@ -30,13 +30,13 @@ Milestone 4b enables `many-rusts` to compile and run natively on macOS (`aarch64
 ## What It Is, and What It Is Not
 
 **What works when Milestone 4b is done:**
-- `many-rusts` compiles and runs cleanly on both Linux and macOS (client, daemon, coordinator, worker).
+- `shardc` compiles and runs cleanly on both Linux and macOS (client, daemon, coordinator, worker).
 - Pure-Rust crates (`--crate-type lib` / `rlib` and metadata-only `cargo check`) targeting `aarch64-apple-darwin` (or any installed rustup target such as `wasm32-unknown-unknown`, `x86_64-unknown-linux-musl`) execute on Linux workers with mismatched `host_triple` (`x86_64-unknown-linux-gnu`) whenever `rust-std` for `target_triple` is installed on the worker.
 - macOS dev `cargo build` (on registry deps / `CARGO_INCREMENTAL=0`) and `cargo check` work out of the box despite Cargo passing `-C split-debuginfo=unpacked` and `-L framework=...`.
 - Pure-Rust cross-host Action Cache entries are shared across `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` clients compiling for the same `target_triple` (`ActionKey` v2).
 - Crates depending on `.dylib` proc-macros are strictly host-ABI-isolated: routed only to matching-host macOS workers if available, never routed to Linux workers, never triggering `InstallToolchain` on Linux workers, and seamlessly falling back locally on macOS.
 - Linux workers with `--auto-install-toolchains` automatically run `rustup target add <target_triple>` for pure-Rust cross-host requests (without falsely attempting to download foreign-host toolchains when `RUSTUP_TOOLCHAIN` carries a `-<host_triple>` suffix).
-- `many-rusts cargo` amplifies `CARGO_BUILD_JOBS` based on workers supporting the effective build `target_triple` (`--target` CLI flag, `CARGO_BUILD_TARGET`, or client `host_triple`), and `many-rusts status` displays extra cross-targets per worker toolchain.
+- `shardc cargo` amplifies `CARGO_BUILD_JOBS` based on workers supporting the effective build `target_triple` (`--target` CLI flag, `CARGO_BUILD_TARGET`, or client `host_triple`), and `shardc status` displays extra cross-targets per worker toolchain.
 
 **What it is NOT (out of scope):**
 - Distributing crates that consume macOS `.dylib` proc-macros onto Linux workers (empirically impossible: `rustc` embeds the proc-macro `SVH` into consumer `.rlib`s, causing `E0463` on macOS local linking against `lib*.dylib`).
@@ -50,9 +50,9 @@ Milestone 4b enables `many-rusts` to compile and run natively on macOS (`aarch64
 |---|---|
 | D-M4b-1 | **Pure-Rust cross-compilation only (Option 2a-1):** Linux workers compile pure-Rust `rlib`/`rmeta` crates for `aarch64-apple-darwin` (no Apple SDK). Crates with `.so`/`.dylib` inputs set `requires_host_abi = true` and only match workers with `tc.host_triple == req.host_triple`. |
 | D-M4b-2 | **Authoritative `requires_host_abi` & `.so`-only `needs_glibc`:** Both Coordinator and Worker derive `requires_host_abi` directly from `input_manifest` (`.so` or `.dylib`), while `needs_glibc` stays strictly `.so`-only so macOS `.dylib` requests never require Linux glibc. |
-| D-M4b-3 | **Canonical `--target` & `ActionKey` v2:** Client always strips `--target` from `normalized_args`; Worker injects `--target <req.target_triple>` before `--` whenever `tc.host_triple != req.target_triple` (and `--target` is not already present). `ActionKey` v2 (`"many-rusts-action-key-v2"`) hashes `requires_host_abi` and omits `req.host_triple` when `!requires_host_abi`. |
+| D-M4b-3 | **Canonical `--target` & `ActionKey` v2:** Client always strips `--target` from `normalized_args`; Worker injects `--target <req.target_triple>` before `--` whenever `tc.host_triple != req.target_triple` (and `--target` is not already present). `ActionKey` v2 (`"shardc-action-key-v2"`) hashes `requires_host_abi` and omits `req.host_triple` when `!requires_host_abi`. |
 | D-M4b-4 | **macOS `-C split-debuginfo` & `-L framework=`:** Strip `-L framework=<dir>` (system frameworks are resolved at final local link time on macOS, never during `lib`/`rlib`/metadata compilation). Allow `-C split-debuginfo=unpacked|packed` on `*-apple-*` targets (empirically verified: Mach-O emits `.rcgu.o` in `emit/` with zero worker paths embedded) and any valid mode on metadata-only (`cargo check`) builds; keep non-`off` local-only on non-Apple compiled builds. |
-| D-M4b-5 | **macOS daemon socket & XDG paths:** Keep `/tmp/many-rusts-<uid>/daemon.sock` fallback (avoids `$TMPDIR` fragmentation across GUI/SSH sessions and macOS's 104-byte `sun_path` limit). Check `$XDG_CONFIG_HOME` / `$XDG_CACHE_HOME` explicitly before falling back to `dirs::config_dir()` / `dirs::cache_dir()`. |
+| D-M4b-5 | **macOS daemon socket & XDG paths:** Keep `/tmp/shardc-<uid>/daemon.sock` fallback (avoids `$TMPDIR` fragmentation across GUI/SSH sessions and macOS's 104-byte `sun_path` limit). Check `$XDG_CONFIG_HOME` / `$XDG_CACHE_HOME` explicitly before falling back to `dirs::config_dir()` / `dirs::cache_dir()`. |
 | D-M4b-6 | **Split RO/WO FIFO fds in `EpochJobserver`:** Open separate `O_RDONLY \| O_NONBLOCK \| O_CLOEXEC` (for `AsyncFd` readability) and `O_WRONLY \| O_NONBLOCK \| O_CLOEXEC` (for writes / keeping a writer open) instead of a single `O_RDWR` fd to avoid macOS XNU `kqueue` `EVFILT_READ` quirks on `O_RDWR` FIFOs. |
 
 ## Versions
@@ -77,7 +77,7 @@ Phase 4b.4 (cross-compilation & cross-host E2E integration tests)
 | Phase | Files Touched |
 |---|---|
 | 4b.1 | `src/client/wrap.rs`, `src/worker/sandbox.rs`, `src/worker/toolchain.rs`, `src/jobserver.rs`, `src/config.rs` |
-| 4b.2 | `proto/many_rusts.proto`, `src/action_key.rs`, `src/coordinator/state.rs`, `src/coordinator/service.rs`, `src/worker/runner.rs`, `src/worker/toolchain.rs` |
+| 4b.2 | `proto/shardc.proto`, `src/action_key.rs`, `src/coordinator/state.rs`, `src/coordinator/service.rs`, `src/worker/runner.rs`, `src/worker/toolchain.rs` |
 | 4b.3 | `src/client/classify.rs`, `src/client/dag.rs`, `src/client/wrap.rs`, `src/client/cargo_cmd.rs`, `docs/DESIGN.md` |
 | 4b.4 | `tests/m4b_cross_compile_e2e.rs` |
 
@@ -232,7 +232,7 @@ Phase 4b.4 (cross-compilation & cross-host E2E integration tests)
          .filter(|s| !s.is_empty())
          .map(PathBuf::from)
          .or_else(dirs::config_dir)
-         .map(|d| d.join("many-rusts").join("config.toml"));
+         .map(|d| d.join("shardc").join("config.toml"));
      ```
    - Add `resolved_data_dir_with_env(&self, env: &dyn Fn(&str) -> Option<String>) -> PathBuf`:
      ```rust
@@ -247,11 +247,11 @@ Phase 4b.4 (cross-compilation & cross-host E2E integration tests)
                  .map(PathBuf::from)
                  .or_else(dirs::cache_dir)
                  .unwrap_or_else(|| PathBuf::from("/tmp"))
-                 .join("many-rusts")
+                 .join("shardc")
          })
      }
      ```
-   - Keep `resolved_daemon_socket` / `resolved_daemon_socket_with_env` unchanged (`/tmp/many-rusts-<uid>/daemon.sock` fallback when `XDG_RUNTIME_DIR` is unset).
+   - Keep `resolved_daemon_socket` / `resolved_daemon_socket_with_env` unchanged (`/tmp/shardc-<uid>/daemon.sock` fallback when `XDG_RUNTIME_DIR` is unset).
 
 ### Steps
 
@@ -264,7 +264,7 @@ Phase 4b.4 (cross-compilation & cross-host E2E integration tests)
 
 ### Tests
 
-- `config_honors_xdg_config_and_cache_home_overrides` (`src/config.rs`): verifies `Config::load_with_env` reads `<XDG_CONFIG_HOME>/many-rusts/config.toml` when neither CLI path nor `MANY_RUSTS_CONFIG` is set, and `resolved_data_dir_with_env` returns `<XDG_CACHE_HOME>/many-rusts` when `data_dir` is `None` while respecting explicit `data_dir` precedence over `XDG_CACHE_HOME`.
+- `config_honors_xdg_config_and_cache_home_overrides` (`src/config.rs`): verifies `Config::load_with_env` reads `<XDG_CONFIG_HOME>/shardc/config.toml` when neither CLI path nor `SHARDC_CONFIG` is set, and `resolved_data_dir_with_env` returns `<XDG_CACHE_HOME>/shardc` when `data_dir` is `None` while respecting explicit `data_dir` precedence over `XDG_CACHE_HOME`.
 - `jobserver_split_fifo_supports_external_writer_return_and_epoch_rotation` (`src/jobserver.rs`): acquires all tokens, opens the FIFO path from an external `std::fs::OpenOptions` writer (simulating a child `rustc` returning a token), verifies an awaiting `acquire()` wakes up and succeeds, and verifies abnormal release rotates epochs cleanly without leaking fds or stale FIFOs.
 - Existing tests in `jobserver`, `config`, `sandbox`, `toolchain`, `wrap` all remain green.
 
@@ -284,7 +284,7 @@ RUSTUP_TOOLCHAIN=stable cargo check --all-targets
 
 - **Goal:** Allow pure-Rust requests (`requires_host_abi == false`) to schedule on and share Action Cache entries across mismatched-host workers, inject `--target` on cross-host workers, and support cross-target `InstallToolchain` while strictly isolating `.so`/`.dylib` host-ABI jobs.
 - **Edit:**
-  - `proto/many_rusts.proto`
+  - `proto/shardc.proto`
   - `src/action_key.rs`
   - `src/coordinator/state.rs`
   - `src/coordinator/service.rs`
@@ -293,7 +293,7 @@ RUSTUP_TOOLCHAIN=stable cargo check --all-targets
 
 ### Contracts & Exact Bodies
 
-1. **`proto/many_rusts.proto` (`InstallToolchain`):**
+1. **`proto/shardc.proto` (`InstallToolchain`):**
    Add field `7` (additive proto3):
    ```protobuf
    message InstallToolchain {
@@ -329,7 +329,7 @@ RUSTUP_TOOLCHAIN=stable cargo check --all-targets
    ```rust
    let requires_host_abi = request_requires_host_abi(req);
 
-   write_str(&mut h, "many-rusts-action-key-v2");
+   write_str(&mut h, "shardc-action-key-v2");
    write_u32(&mut h, req.protocol_version);
    write_str(&mut h, &req.rustc_release);
    write_str(&mut h, &req.rustc_commit_hash);
@@ -457,7 +457,7 @@ RUSTUP_TOOLCHAIN=stable cargo check --all-targets
 
 ### Steps
 
-1. Update `proto/many_rusts.proto` to add `bool requires_host_abi = 7;` to `InstallToolchain`.
+1. Update `proto/shardc.proto` to add `bool requires_host_abi = 7;` to `InstallToolchain`.
 2. Update `src/action_key.rs` with `request_requires_host_abi`, `request_needs_glibc`, and `compute_action_key` v2.
 3. Update `src/coordinator/state.rs` and `src/coordinator/service.rs` for cross-host matching, `.so`/`.dylib` host-ABI isolation, and cross-target `InstallToolchain`.
 4. Update `src/worker/runner.rs` for cross-host `find_matching_toolchain`, `ensure_worker_target_arg`, and `InstallToolchain` already-installed check.
@@ -490,7 +490,7 @@ RUSTUP_TOOLCHAIN=stable cargo check --all-targets
 
 ## Phase 4b.3 — macOS Client Classification, `.dylib` DAG Tracking & Target-Aware `cargo` / `status`
 
-- **Goal:** Make the client classifier, DAG store, wrapper, `many-rusts cargo`, and `many-rusts status` handle macOS Cargo builds and cross-target clusters seamlessly.
+- **Goal:** Make the client classifier, DAG store, wrapper, `shardc cargo`, and `shardc status` handle macOS Cargo builds and cross-target clusters seamlessly.
 - **Edit:**
   - `src/client/classify.rs`
   - `src/client/dag.rs`
@@ -700,8 +700,8 @@ RUSTUP_TOOLCHAIN=stable cargo check --all-targets
 
 ### Steps
 
-1. Create `tests/m4b_cross_compile_e2e.rs` reusing the real Coordinator + real Worker harness patterns from `tests/m3_cluster_e2e.rs` and `tests/m4a2_sched_opt_e2e.rs`, and `tests/m3_cluster_e2e.rs`'s `MockWorkerHandle` pattern (exposing `install_rx`, configurable `auto_install_toolchains`, and configurable `glibc_version`) for Tests 3–4. Sanitize spawned `cargo` env by removing `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_TARGET`, `CARGO_BUILD_JOBS`, `MAKEFLAGS`, `CARGO_MAKEFLAGS`, `MFLAGS`, `RUSTUP_TOOLCHAIN`, `RUSTC`, `MANY_RUSTS_*`, `RUSTC_WORKSPACE_WRAPPER`. Use `edition = "2021"` in fixture `Cargo.toml` files.
-2. Implement helper `find_toolchain_with_target(target: &str) -> Option<DiscoveredToolchain>` using `many_rusts::worker::toolchain::discover_toolchains()`, returning the first discovered toolchain whose `info.target_triples` contains `target`. Test 1 pins `RUSTC=<tc.rustc_bin>` (with `RUSTUP_TOOLCHAIN` removed) so Cargo and the real Worker are guaranteed to use the exact same toolchain with `aarch64-apple-darwin` installed, and sets `MANY_RUSTS_COLOCATED_WORKER=1` and `MANY_RUSTS_HEDGE_DELAY_MS=0` so tiny test crates always execute remotely instead of falling back via `PreferLocal` or winning a speculative local hedge.
+1. Create `tests/m4b_cross_compile_e2e.rs` reusing the real Coordinator + real Worker harness patterns from `tests/m3_cluster_e2e.rs` and `tests/m4a2_sched_opt_e2e.rs`, and `tests/m3_cluster_e2e.rs`'s `MockWorkerHandle` pattern (exposing `install_rx`, configurable `auto_install_toolchains`, and configurable `glibc_version`) for Tests 3–4. Sanitize spawned `cargo` env by removing `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_BUILD_INCREMENTAL`, `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`, `CARGO_BUILD_TARGET`, `CARGO_BUILD_JOBS`, `MAKEFLAGS`, `CARGO_MAKEFLAGS`, `MFLAGS`, `RUSTUP_TOOLCHAIN`, `RUSTC`, `SHARDC_*`, `RUSTC_WORKSPACE_WRAPPER`. Use `edition = "2021"` in fixture `Cargo.toml` files.
+2. Implement helper `find_toolchain_with_target(target: &str) -> Option<DiscoveredToolchain>` using `shardc::worker::toolchain::discover_toolchains()`, returning the first discovered toolchain whose `info.target_triples` contains `target`. Test 1 pins `RUSTC=<tc.rustc_bin>` (with `RUSTUP_TOOLCHAIN` removed) so Cargo and the real Worker are guaranteed to use the exact same toolchain with `aarch64-apple-darwin` installed, and sets `SHARDC_COLOCATED_WORKER=1` and `SHARDC_HEDGE_DELAY_MS=0` so tiny test crates always execute remotely instead of falling back via `PreferLocal` or winning a speculative local hedge.
 3. Implement a `recv_terminal_execute_event` helper that returns the full `ExecuteEvent` (preserving `remote_duration_ms`) for Test 2.
 4. Write the 4 integration tests listed below.
 
@@ -711,14 +711,14 @@ RUSTUP_TOOLCHAIN=stable cargo check --all-targets
    - Calls `find_toolchain_with_target("aarch64-apple-darwin")`; if `None`, returns early with an informative `eprintln!` (on hosts with `rust-std-aarch64-apple-darwin`, runs completely).
    - Creates a 2-crate pure-Rust Cargo workspace (`core_lib` → `mid_lib`, `--crate-type lib`).
    - Starts real Coordinator + real Linux Worker.
-   - Runs `CARGO_INCREMENTAL=0 cargo build --target aarch64-apple-darwin` through `many-rusts` with `RUSTC=<tc.rustc_bin>`, `MANY_RUSTS_COLOCATED_WORKER=1`, `MANY_RUSTS_HEDGE_DELAY_MS=0` (exercises `-C split-debuginfo=unpacked`, canonical `--target` stripping + worker `--target` injection, `.rmeta` pipelining, and `.rcgu.o` materialization); asserts success, `action_cache_entries >= 2`, and `libmid_lib-*.rlib` exists in `target/aarch64-apple-darwin/debug/deps`.
+   - Runs `CARGO_INCREMENTAL=0 cargo build --target aarch64-apple-darwin` through `shardc` with `RUSTC=<tc.rustc_bin>`, `SHARDC_COLOCATED_WORKER=1`, `SHARDC_HEDGE_DELAY_MS=0` (exercises `-C split-debuginfo=unpacked`, canonical `--target` stripping + worker `--target` injection, `.rmeta` pipelining, and `.rcgu.o` materialization); asserts success, `action_cache_entries >= 2`, and `libmid_lib-*.rlib` exists in `target/aarch64-apple-darwin/debug/deps`.
    - Runs `cargo clean` + second `CARGO_INCREMENTAL=0 cargo build --target aarch64-apple-darwin`; asserts `action_cache_hits >= 2`.
    - Runs `cargo build --release --target aarch64-apple-darwin` and `CARGO_INCREMENTAL=0 cargo check --target aarch64-apple-darwin` (same env); asserts both succeed with remote cache population.
 2. `e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_shares_action_cache`:
    - Starts real Coordinator + real Worker; selects `worker_tc = find_toolchain_with_target("aarch64-apple-darwin").unwrap_or_else(|| discover_toolchains().into_iter().next().expect("at least one local toolchain"))`.
    - Picks `target = "aarch64-apple-darwin"` if present in `worker_tc.info.target_triples`, else `worker_tc.info.host_triple` (so this test ALWAYS runs even on CI machines without `aarch64-apple-darwin`, while exercising real `--target aarch64-apple-darwin` injection whenever any installed toolchain supports it).
    - Picks `client1_host = if worker_tc.info.host_triple == "aarch64-apple-darwin" { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }` and `client2_host = worker_tc.info.host_triple.clone()` so the test exercises true cross-host scheduling and Action Cache sharing on both Linux and macOS hosts.
-   - Uploads a minimal `src/lib.rs` to CAS and sends Request 1 with `host_triple = client1_host`, `target_triple = target`, `client_glibc = None`, and `normalized_args = ["--crate-name", "cross_demo", "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", "/__many_rusts__/emit", "/__many_rusts__/src/lib.rs"]` (explicitly omitting `--target`, simulating a native foreign-host client!).
+   - Uploads a minimal `src/lib.rs` to CAS and sends Request 1 with `host_triple = client1_host`, `target_triple = target`, `client_glibc = None`, and `normalized_args = ["--crate-name", "cross_demo", "--crate-type", "lib", "--emit=dep-info,metadata,link", "--out-dir", "/__shardc__/emit", "/__shardc__/src/lib.rs"]` (explicitly omitting `--target`, simulating a native foreign-host client!).
    - Asserts `Execute` succeeds on the real Worker (`exit_code == 0`, `.rlib` output present).
    - Sends Request 2 with `host_triple = client2_host` and identical `target_triple`, `normalized_args`, and inputs; asserts an immediate Action Cache hit (`action_cache_hits >= 1`, `ev.remote_duration_ms == 0`).
 3. `e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_install`:

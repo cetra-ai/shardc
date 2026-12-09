@@ -125,7 +125,7 @@ Phases run sequentially on `.claude/worktrees/m8g` because Phase 8g.2 consumes P
      - If `options.input_rs.is_some()`: run the `.rs` byte scanner across the deterministic 3-step scope below so `found_bin_exe_prefix` / `found_tmpdir` are always computed (preserving M8f even when `auto_discovery == false`), while **general discovered env literals** from Layer 2 are only used when `options.auto_discovery == true`.
    - **Layers 1, 2 (general literals), 3 (`options.learned_keys`), and 4 (`proc_macro_ecosystem_env_keys`):** only applied when `options.auto_discovery == true`.
    - **`blocked_secret_keys` precedence (strict):**
-     - First skip any key with `is_hard_denied_env(k)` (so `MANY_RUSTS_AUTH_TOKEN` is NEVER added to `blocked_secret_keys` and never triggers a misleading opt-in warning).
+     - First skip any key with `is_hard_denied_env(k)` (so `SHARDC_AUTH_TOKEN` is NEVER added to `blocked_secret_keys` and never triggers a misleading opt-in warning).
      - Skip any key absent from `client_env`, already in `is_allowlisted_cargo_env(k)`, in `build_script_keys`, or in explicit `forward_env`.
      - If a key discovered by Layers 1, 2, 3, or 4 fails `is_auto_forward_allowed_env(k)` and satisfies `is_secret_env(k)`, insert it into a `BTreeSet<String>` and return it as `blocked_secret_keys` (sorted & deduplicated).
 
@@ -139,7 +139,7 @@ Phases run sequentially on `.claude/worktrees/m8g` because Phase 8g.2 consumes P
    - `is_host_noise_env(key: &str) -> bool`:
      - Return `false` immediately for `key.starts_with("CARGO_BIN_EXE_") || key == "CARGO_TARGET_TMPDIR" || is_allowlisted_cargo_env(key)`.
      - Return `true` if `key` matches: `"PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "TERM" | "PWD" | "OLDPWD" | "SHLVL" | "TMPDIR" | "TEMP" | "TMP" | "DISPLAY" | "WAYLAND_DISPLAY" | "LANG" | "LS_COLORS" | "COLORTERM" | "RUSTUP_HOME" | "CARGO_HOME" | "CARGO" | "RUSTC" | "RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER" | "EDITOR" | "VISUAL" | "PAGER" | "HOSTNAME" | "MAIL" | "WINDOWID"`
-     - OR starts with any of: `"XDG_"`, `"DBUS_"`, `"LC_"`, `"LD_"`, `"DYLD_"`, `"TMUX"`, `"VSCODE_"`, `"KITTY_"`, `"ANTIGRAVITY_"`, `"TERM_"`, `"MANY_RUSTS_"`.
+     - OR starts with any of: `"XDG_"`, `"DBUS_"`, `"LC_"`, `"LD_"`, `"DYLD_"`, `"TMUX"`, `"VSCODE_"`, `"KITTY_"`, `"ANTIGRAVITY_"`, `"TERM_"`, `"SHARDC_"`.
 
 3. **Layer 1 — `discover_cargo_config_env_keys(manifest_dir: &Path, client_env: &HashMap<String, String>) -> (HashSet<String>, HashSet<String>)`:**
    - Returns `(keys, relative_path_keys)`.
@@ -237,7 +237,7 @@ Phases run sequentially on `.claude/worktrees/m8g` because Phase 8g.2 consumes P
 - `client::env::tests::secret_and_host_noise_guards_classify_correctly`: verifies suffix/infix/prefix secrets (`AWS_SECRET_ACCESS_KEY`, `MY_API_KEY`, `API_KEY_PROD`, `SECRET_KEY`, `PASSWORD_FILE`, `TOKEN_VALUE`, `PRIVATE_KEY_PEM`, `AUTH_HEADER`, `CREDENTIAL_PATH`, `DATABASE_URL`, `GITHUB_TOKEN`, `APP_PASSWORD`) are blocked by `is_secret_env`; host noise (`HOME`, `USER`, `PATH`, `XDG_RUNTIME_DIR`, `TMUX_PANE`) is blocked by `is_host_noise_env`; safe vars (`GIT_SHA`, `CI`, `SQLX_OFFLINE`, `BUILD_TAG`, `CARGO_BIN_EXE_app`, `CARGO_TARGET_TMPDIR`) are allowed by `is_auto_forward_allowed_env`.
 - `client::env::tests::discovers_project_cargo_config_env_and_skips_cargo_home`: nested project with `.cargo/config.toml` `[env]` (including a `relative = true` entry under `manifest_dir` and a secret-named entry) plus a separate `$CARGO_HOME/config.toml` decoy `[env]` key; asserts project non-secret key is discovered (and `relative = true` path normalized), secret key lands in `blocked_secret_keys`, and `$CARGO_HOME` key is skipped.
 - `client::env::tests::rs_byte_scanner_parses_env_and_option_env_with_comments_chars_raw_idents_and_nested_macros`: verifies `env!("A")`, `std::env!("B")`, `core::option_env!(r#"C"#)`, `option_env!["D"]`, `let q = '"'; let sq = '\''; let uq = '\u{10_FFFF}'; let bq = b'"'; let _ = r#type; let _s: &'static str = "x"; env!("AFTER_TRAPS")`, and `env!(concat!("CARGO_BIN_EXE_", "foo"))` are extracted; `// env!("COMMENTED")`, `/* /* nested */ env!("BLOCK") */`, `"env!(\"IN_STR\")"`, and `my_env!("WRONG")` are ignored!
-- `client::env::tests::auto_discovery_false_preserves_m8f_bin_exe_and_blocks_general_scan`: verifies `auto_discovery: false` still forwards `CARGO_BIN_EXE_*` when referenced in `input_rs`, omits general `env!("MY_TAG")` / `.cargo/config.toml` / proc-macro / learned keys, and never includes `MANY_RUSTS_AUTH_TOKEN` or already-forwarded keys in `blocked_secret_keys`.
+- `client::env::tests::auto_discovery_false_preserves_m8f_bin_exe_and_blocks_general_scan`: verifies `auto_discovery: false` still forwards `CARGO_BIN_EXE_*` when referenced in `input_rs`, omits general `env!("MY_TAG")` / `.cargo/config.toml` / proc-macro / learned keys, and never includes `SHARDC_AUTH_TOKEN` or already-forwarded keys in `blocked_secret_keys`.
 - `client::env::tests::proc_macro_ecosystem_allowlist_gates_by_direct_extern`: asserts `SQLX_OFFLINE` is forwarded when `direct_extern_crates` contains `"sqlx_macros"` and omitted when absent.
 - `client::env::tests::learned_keys_forwarded_and_secrets_still_blocked`: asserts `options.learned_keys` forwards non-secret keys present in `client_env` and puts secret keys into `blocked_secret_keys` unless also in explicit `forward_env`.
 - `client::rewrite::tests::extract_missing_compile_env_keys_parses_plain_and_json_stderr`: verifies both plain-text and JSON `rustc` diagnostics with multiple missing env vars return exact deduplicated keys present in `client_env`.
@@ -267,9 +267,9 @@ Phases run sequentially on `.claude/worktrees/m8g` because Phase 8g.2 consumes P
    - Add `pub auto_env_discovery: bool` to `ClientConfig` (default: `true`).
    - Env override in `Config::load_with_env`:
      ```rust
-     if let Some(val) = env("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY") {
+     if let Some(val) = env("SHARDC_CLIENT_AUTO_ENV_DISCOVERY") {
          config.client.auto_env_discovery =
-             parse_env_bool("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY", &val)?;
+             parse_env_bool("SHARDC_CLIENT_AUTO_ENV_DISCOVERY", &val)?;
      }
      ```
    - Add path helper right next to `client_crate_times_path`:
@@ -474,7 +474,7 @@ Phases run sequentially on `.claude/worktrees/m8g` because Phase 8g.2 consumes P
          - Then run existing `missing_native_libs` reactive sysroot retry and finally `break 'reactive AttemptOutcome::Fallback { missing_native_libs, missing_env_keys }`.
 
 **Steps:**
-1. Update `src/config.rs` with `ClientConfig.auto_env_discovery`, env var `MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY`, and `client_learned_env_path()`, plus unit test.
+1. Update `src/config.rs` with `ClientConfig.auto_env_discovery`, env var `SHARDC_CLIENT_AUTO_ENV_DISCOVERY`, and `client_learned_env_path()`, plus unit test.
 2. Implement `LearnedEnvStore` (matching `CrateTimeStore` atomic persistence & sanitization) and unit tests in `src/client/cache.rs`.
 3. Update `src/client/daemon.rs` with `coordinator_connect_timeout`, `LearnedEnvStore` field + all 3 flush hooks, `GetLearnedEnv`/`RecordLearnedEnv` UDS RPCs, `DaemonClient` methods, and unit tests.
 4. Update `src/client/wrap.rs` with `https://` 10s connect timeout (`run_status` & `try_remote_execute`), `crate_learned_env_key`, `EnvDiscoveryOptions` wiring in both `run_wrap` and `try_client_assembler_sharding`, `missing_env_keys` extraction & propagation across all hedge/non-hedge sites, reactive env retry, and unit tests.
@@ -507,14 +507,14 @@ Phases run sequentially on `.claude/worktrees/m8g` because Phase 8g.2 consumes P
 - `tests/m8g_auto_env_discovery_e2e.rs` (new)
 
 **Steps:**
-1. Create `tests/m8g_auto_env_discovery_e2e.rs` gated with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` (matching `tests/m8b_binary_action_cache_e2e.rs` and `tests/m8a_wan_latency_and_prewarm_e2e.rs`), reusing `TestCoordinator` + `RealWorkerHandle` (`run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(MANY_RUSTS_BIN)))`, `worker.allow_root = true`, awaiting `wait_for_worker_sysroot_lld_ready`) + `ClientTestEnv` (isolated per-test `daemon_socket`, `Drop` shutdown, `MANY_RUSTS_COLOCATED_WORKER=1`, and `SANITIZED_ENV_VARS` clearing `MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY`, `MANY_RUSTS_TRACE_FILE`, `MANY_RUSTS_CLIENT_CACHE_C_COMPILES`, and all test `M8G_*` vars) behind a recording proxy that records `PrepareAction` calls (`skip_action_cache`, `is_linked_binary`), `Execute` requests (including `normalized_env` and crate name), and worker `AssignJob` calls.
+1. Create `tests/m8g_auto_env_discovery_e2e.rs` gated with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` (matching `tests/m8b_binary_action_cache_e2e.rs` and `tests/m8a_wan_latency_and_prewarm_e2e.rs`), reusing `TestCoordinator` + `RealWorkerHandle` (`run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(SHARDC_BIN)))`, `worker.allow_root = true`, awaiting `wait_for_worker_sysroot_lld_ready`) + `ClientTestEnv` (isolated per-test `daemon_socket`, `Drop` shutdown, `SHARDC_COLOCATED_WORKER=1`, and `SANITIZED_ENV_VARS` clearing `SHARDC_CLIENT_AUTO_ENV_DISCOVERY`, `SHARDC_TRACE_FILE`, `SHARDC_CLIENT_CACHE_C_COMPILES`, and all test `M8G_*` vars) behind a recording proxy that records `PrepareAction` calls (`skip_action_cache`, `is_linked_binary`), `Execute` requests (including `normalized_env` and crate name), and worker `AssignJob` calls.
 2. Implement **3 E2E tests:**
    - **Test 1 — `m8g_e2e_cargo_config_env_and_source_scan_first_try_remote`**:
      - Workspace with `.cargo/config.toml` `[env]` defining `M8G_CFG_TAG = "from-cfg"`, plus ad-hoc shell vars `M8G_SHELL_SHA = "abc1234"` and `M8G_OPT_BANNER = "hi-m8g"` on `cmd`.
      - `src/main.rs` prints `format!("{}:{}:{}", env!(concat!("M8G_CFG_", "TAG")), env!("M8G_SHELL_SHA"), option_env!("M8G_OPT_BANNER").unwrap_or("none"))` (using `concat!` for `M8G_CFG_TAG` so Layer 1 `.cargo/config.toml` discovery is proven end-to-end independently of Layer 2 on attempt #1!).
-     - Run `many-rusts --config <cfg> --bwob cargo build` with explicit `CARGO_TARGET_DIR=target1` and `MANY_RUSTS_TRACE_FILE`.
+     - Run `shardc --config <cfg> --bwob cargo build` with explicit `CARGO_TARGET_DIR=target1` and `SHARDC_TRACE_FILE`.
      - Assert: exit 0, trace for `app` shows `outcome == "remote_miss"` and `fallback_reason.is_none()`, recorded `ExecuteRequest` count for `app` is **1** (proving zero compile-error retry — all 3 vars discovered upfront!), and executing `target1/debug/app` prints `"from-cfg:abc1234:hi-m8g"`.
-     - Run `many-rusts --config <cfg> --bwob cargo build` into `CARGO_TARGET_DIR=target2` with fresh daemon `env2`: assert Warm AC hit (`outcome == "remote_hit"`, 0 new worker `AssignJob`s)!
+     - Run `shardc --config <cfg> --bwob cargo build` into `CARGO_TARGET_DIR=target2` with fresh daemon `env2`: assert Warm AC hit (`outcome == "remote_hit"`, 0 new worker `AssignJob`s)!
    - **Test 2 — `m8g_e2e_macro_generated_env_learns_retries_and_persists`**:
      - Workspace with a `macro_rules!` that builds env var names dynamically using `concat!`:
        - `env!(concat!("M8G_DYN_", "FIRST"))`

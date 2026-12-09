@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: ${BRAND.cli}-build/setup-${BRAND.cli}@v1
+      - uses: cetra-ai/shardc/.github/actions/setup-${BRAND.cli}@v1
         with:
           token: \${{ secrets.${tokenEnvVar} }}
       - run: ${BRAND.cli} cargo test --release`;
@@ -448,7 +448,7 @@ jobs:
               <h2 class="text-sm font-semibold text-white">Create API Token</h2>
               <p class="text-xs text-zinc-400">Issue scoped credentials for developer laptops or CI runners.</p>
             </div>
-            <span class="font-mono text-[11px] text-zinc-500">Prefix: <code class="text-zinc-300">mr_live_*</code></span>
+            <span class="font-mono text-[11px] text-zinc-500">Prefix: <code class="text-zinc-300">sc_live_*</code></span>
           </div>
 
           <form id="create-token-form" class="mt-4 grid gap-3 sm:grid-cols-12 sm:items-end">
@@ -578,7 +578,7 @@ jobs:
     <span class="text-zinc-400">steps:</span>
       - <span class="text-zinc-400">uses:</span> actions/checkout@v4
       - <span class="text-zinc-400">uses:</span> dtolnay/rust-toolchain@stable
-      - <span class="text-zinc-400">uses:</span> <span class="text-orange-400">{BRAND.cli}-build/setup-{BRAND.cli}@v1</span>
+      - <span class="text-zinc-400">uses:</span> <span class="text-orange-400">cetra-ai/shardc/.github/actions/setup-{BRAND.cli}@v1</span>
         <span class="text-zinc-400">with:</span>
           <span class="text-zinc-400">token:</span> <span class="text-emerald-400">${"{{ secrets." + tokenEnvVar + " }}"}</span>
       - <span class="text-zinc-400">run:</span> <span class="font-medium text-white">{BRAND.cli} cargo test --release</span></code></pre>

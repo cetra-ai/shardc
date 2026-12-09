@@ -18,7 +18,7 @@ pub const MAX_TREE_BUNDLE_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
 const KIND_REGULAR_NON_EXEC: u8 = 0;
 const KIND_REGULAR_EXEC: u8 = 1;
 const KIND_SYMLINK: u8 = 2;
-const STAT_FINGERPRINT_DOMAIN: &str = "many-rusts-tree-stat-v1";
+const STAT_FINGERPRINT_DOMAIN: &str = "shardc-tree-stat-v1";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]

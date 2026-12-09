@@ -6,21 +6,21 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::wrap::run_wrap_captured;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::wrap::run_wrap_captured;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, AssignJob, CancelJob, ClusterStatus, ExecuteEvent, ExecuteRequest,
     GetClusterStatusRequest, InstallToolchain, JobCompleted, JobExecutionError,
     MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, ToolchainInfo, UpdateToolchains,
     WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, coordinator_to_worker, execute_event,
     worker_to_coordinator,
 };
-use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::toolchain::{detect_glibc_version, discover_toolchains};
+use shardc::worker::run_worker_with_shutdown;
+use shardc::worker::toolchain::{detect_glibc_version, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -41,24 +41,24 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -134,15 +134,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -516,12 +516,12 @@ fn make_rs_request(
         normalized_args: vec![
             "--crate-type".to_string(),
             "rlib".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
-        input_manifest: vec![many_rusts::proto::InputFile {
+        input_manifest: vec![shardc::proto::InputFile {
             canonical_path: "src/lib.rs".to_string(),
-            kind: many_rusts::proto::InputKind::Regular as i32,
+            kind: shardc::proto::InputKind::Regular as i32,
             is_executable: false,
             digest,
             symlink_target: String::new(),
@@ -538,7 +538,7 @@ fn make_rs_request(
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
-        link_mode: many_rusts::proto::LinkMode::None as i32,
+        link_mode: shardc::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
         source_bytes: 0,
@@ -654,9 +654,9 @@ async fn e2e_multi_worker_parallel_workspace_build() {
     create_fanout_workspace(ws.path());
 
     let out1 = env
-        .many_rusts_command(ws.path(), &["cargo", "build", "--release"])
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
+        .shardc_command(ws.path(), &["cargo", "build", "--release"])
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
         .output()
         .await
         .unwrap();
@@ -674,14 +674,14 @@ async fn e2e_multi_worker_parallel_workspace_build() {
     );
 
     let status_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["status", "--coordinator", &coord.coord_url],
         )
         .output()
         .await
         .unwrap();
-    assert_output_ok(&status_out, "many-rusts status");
+    assert_output_ok(&status_out, "shardc status");
     let status_stdout = String::from_utf8_lossy(&status_out.stdout);
     assert!(
         status_stdout.contains("Online workers: 2"),
@@ -699,17 +699,17 @@ async fn e2e_multi_worker_parallel_workspace_build() {
     );
 
     let clean_out = env
-        .many_rusts_command(ws.path(), &["cargo", "clean"])
+        .shardc_command(ws.path(), &["cargo", "clean"])
         .output()
         .await
         .unwrap();
-    assert_output_ok(&clean_out, "many-rusts cargo clean");
+    assert_output_ok(&clean_out, "shardc cargo clean");
     assert!(!app_bin.exists());
 
     let out2 = env
-        .many_rusts_command(ws.path(), &["cargo", "build", "--release"])
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
+        .shardc_command(ws.path(), &["cargo", "build", "--release"])
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
         .output()
         .await
         .unwrap();
@@ -1297,7 +1297,7 @@ async fn e2e_speculative_hedge_beats_stalled_worker_and_cancels_remote() {
 
     let out_dir_str = out_dir.to_string_lossy().to_string();
     let shim_child = env
-        .many_rusts_command(
+        .shardc_command(
             proj.path(),
             &[
                 "wrap",
@@ -1314,8 +1314,8 @@ async fn e2e_speculative_hedge_beats_stalled_worker_and_cancels_remote() {
                 "lib.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "200")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "200")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1345,7 +1345,7 @@ async fn e2e_speculative_hedge_beats_stalled_worker_and_cancels_remote() {
 
     let dep_contents = fs::read_to_string(&dep_path).unwrap();
     assert!(
-        !dep_contents.contains(".many-rusts-hedge-"),
+        !dep_contents.contains(".shardc-hedge-"),
         "dep-info leaked staging path:\n{dep_contents}"
     );
     assert!(
@@ -1357,7 +1357,7 @@ async fn e2e_speculative_hedge_beats_stalled_worker_and_cancels_remote() {
     for entry in fs::read_dir(&out_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(
-            !name.starts_with(".many-rusts-hedge-"),
+            !name.starts_with(".shardc-hedge-"),
             "lingering staging directory {name} in {}",
             out_dir.display()
         );
@@ -1449,7 +1449,7 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
     fs::set_permissions(&fake_rustc, fs::Permissions::from_mode(0o755)).unwrap();
 
     let shim_child = env
-        .many_rusts_command(
+        .shardc_command(
             proj.path(),
             &[
                 "wrap",
@@ -1465,9 +1465,9 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
                 "lib.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "50")
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "50")
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1486,14 +1486,14 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
             .any(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with(".many-rusts-hedge-")
+                    .starts_with(".shardc-hedge-")
             });
         if has_staging {
             break;
         }
         assert!(
             Instant::now() < hedge_deadline,
-            "timed out waiting for .many-rusts-hedge-* staging dir in {}",
+            "timed out waiting for .shardc-hedge-* staging dir in {}",
             out_dir.display()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1544,7 +1544,7 @@ async fn e2e_speculative_hedge_killed_cleanly_when_remote_wins() {
     for entry in fs::read_dir(&out_dir).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(
-            !name.starts_with(".many-rusts-hedge-"),
+            !name.starts_with(".shardc-hedge-"),
             "lingering staging directory {name} in {}",
             out_dir.display()
         );

@@ -7,23 +7,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use many_rusts::client::cache::{CRATE_TIME_STORE_VERSION, CrateTimeEntry, PersistedCrateTimesV2};
-use many_rusts::client::classify::{CrateTimeKind, crate_time_key};
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::client::cache::{CRATE_TIME_STORE_VERSION, CrateTimeEntry, PersistedCrateTimesV2};
+use shardc::client::classify::{CrateTimeKind, crate_time_key};
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     AssignJob, ClusterStatus, GetClusterStatusRequest, JobExecutionError, MAX_GRPC_MESSAGE_BYTES,
     ShardCompileError, ShardRole, ToolchainInfo, WorkerHeartbeat, WorkerRegister,
     WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
 };
-use many_rusts::worker::codegen_plugin::{
+use shardc::worker::codegen_plugin::{
     cached_plugin_path, ensure_plugin_built, is_nightly_release, sysroot_has_rustc_dev,
 };
-use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::toolchain::{DiscoveredToolchain, detect_glibc_version, discover_toolchains};
+use shardc::worker::run_worker_with_shutdown;
+use shardc::worker::toolchain::{DiscoveredToolchain, detect_glibc_version, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, UnixStream};
 use tokio::process::{Child, Command};
@@ -33,7 +33,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -46,29 +46,29 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_CGU_SHARDING",
-    "MANY_RUSTS_WORKER_CGU_SHARDING",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_WORK_DIR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+    "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -77,7 +77,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "MFLAGS",
     "CARGO_MANIFEST_DIR",
     "OUT_DIR",
-    "MANY_RUSTS_TEST_LOCAL_SECRET",
+    "SHARDC_TEST_LOCAL_SECRET",
 ];
 
 const SIX_SUBMODULE_COMPUTE_BODY: &str = r#"
@@ -157,7 +157,7 @@ async fn get_or_build_shared_plugin(tc: &DiscoveredToolchain) -> PathBuf {
             let tc = tc.clone();
             tokio::task::spawn_blocking(move || {
                 let cache_dir = std::env::temp_dir()
-                    .join(format!("many-rusts-m5b-plugin-{}", std::process::id()));
+                    .join(format!("shardc-m5b-plugin-{}", std::process::id()));
                 fs::create_dir_all(&cache_dir).unwrap();
                 let plugin = ensure_plugin_built(
                     &cache_dir,
@@ -279,15 +279,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         cmd
@@ -315,7 +315,7 @@ async fn spawn_daemon_and_wait(
     cwd: &Path,
     extra_env: &[(&str, &str)],
 ) -> ChildGuard {
-    let mut cmd = env.many_rusts_command(
+    let mut cmd = env.shardc_command(
         cwd,
         &[
             "daemon",
@@ -432,7 +432,7 @@ impl TestCoordinator {
         &mut self,
         worker_id: &str,
         tc: &DiscoveredToolchain,
-    ) -> many_rusts::proto::WorkerSummary {
+    ) -> shardc::proto::WorkerSummary {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             let st = self.status().await;
@@ -872,21 +872,21 @@ pub extern "C" fn cdylib_compute(x: u64) -> u64 {{
         ws.path(),
         &[
             ("RUSTUP_TOOLCHAIN", nightly_toolchain),
-            ("MANY_RUSTS_COORDINATOR", &coord.coord_url),
-            ("MANY_RUSTS_HEDGE_DELAY_MS", "500"),
-            ("MANY_RUSTS_CGU_SHARDING", "1"),
-            ("MANY_RUSTS_COLOCATED_WORKER", "0"),
+            ("SHARDC_COORDINATOR", &coord.coord_url),
+            ("SHARDC_HEDGE_DELAY_MS", "500"),
+            ("SHARDC_CGU_SHARDING", "1"),
+            ("SHARDC_COLOCATED_WORKER", "0"),
         ],
     )
     .await;
 
     let sharded_build = env
-        .many_rusts_command(ws.path(), &["cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["cargo", "build", "--release"])
         .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-        .env("MANY_RUSTS_CGU_SHARDING", "1")
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "500")
+        .env("SHARDC_CGU_SHARDING", "1")
+        .env("SHARDC_COLOCATED_WORKER", "0")
         .output()
         .await
         .unwrap();
@@ -937,14 +937,14 @@ pub extern "C" fn cdylib_compute(x: u64) -> u64 {{
         cdylib_path.display()
     );
 
-    // Run `many-rusts cargo test --release` (--test target sharded).
+    // Run `shardc cargo test --release` (--test target sharded).
     let sharded_test = env
-        .many_rusts_command(ws.path(), &["cargo", "test", "--release"])
+        .shardc_command(ws.path(), &["cargo", "test", "--release"])
         .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-        .env("MANY_RUSTS_CGU_SHARDING", "1")
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "500")
+        .env("SHARDC_CGU_SHARDING", "1")
+        .env("SHARDC_COLOCATED_WORKER", "0")
         .output()
         .await
         .unwrap();
@@ -1005,22 +1005,22 @@ fn main() {{
         ws2.path(),
         &[
             ("RUSTUP_TOOLCHAIN", nightly_toolchain),
-            ("MANY_RUSTS_COORDINATOR", &coord2.coord_url),
-            ("MANY_RUSTS_HEDGE_DELAY_MS", "500"),
-            ("MANY_RUSTS_CGU_SHARDING", "1"),
-            ("MANY_RUSTS_COLOCATED_WORKER", "0"),
+            ("SHARDC_COORDINATOR", &coord2.coord_url),
+            ("SHARDC_HEDGE_DELAY_MS", "500"),
+            ("SHARDC_CGU_SHARDING", "1"),
+            ("SHARDC_COLOCATED_WORKER", "0"),
         ],
     )
     .await;
 
     // Cold build: no CrateTimeStore entry yet -> estimated_duration_ms == 0 < 2000 -> unsharded local build.
     let cold_build = env2
-        .many_rusts_command(ws2.path(), &["cargo", "build", "--release"])
+        .shardc_command(ws2.path(), &["cargo", "build", "--release"])
         .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
-        .env("MANY_RUSTS_COORDINATOR", &coord2.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-        .env("MANY_RUSTS_CGU_SHARDING", "1")
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        .env("SHARDC_COORDINATOR", &coord2.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "500")
+        .env("SHARDC_CGU_SHARDING", "1")
+        .env("SHARDC_COLOCATED_WORKER", "0")
         .output()
         .await
         .unwrap();
@@ -1099,21 +1099,21 @@ fn main() {{
         ws2.path(),
         &[
             ("RUSTUP_TOOLCHAIN", nightly_toolchain),
-            ("MANY_RUSTS_COORDINATOR", &coord2.coord_url),
-            ("MANY_RUSTS_HEDGE_DELAY_MS", "500"),
-            ("MANY_RUSTS_CGU_SHARDING", "1"),
-            ("MANY_RUSTS_COLOCATED_WORKER", "0"),
+            ("SHARDC_COORDINATOR", &coord2.coord_url),
+            ("SHARDC_HEDGE_DELAY_MS", "500"),
+            ("SHARDC_CGU_SHARDING", "1"),
+            ("SHARDC_COLOCATED_WORKER", "0"),
         ],
     )
     .await;
 
     let seeded_build = env2
-        .many_rusts_command(ws2.path(), &["cargo", "build", "--release"])
+        .shardc_command(ws2.path(), &["cargo", "build", "--release"])
         .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
-        .env("MANY_RUSTS_COORDINATOR", &coord2.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-        .env("MANY_RUSTS_CGU_SHARDING", "1")
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        .env("SHARDC_COORDINATOR", &coord2.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "500")
+        .env("SHARDC_CGU_SHARDING", "1")
+        .env("SHARDC_COLOCATED_WORKER", "0")
         .output()
         .await
         .unwrap();
@@ -1190,7 +1190,7 @@ async fn e2e_m5b_option_env_mismatch_aborts_local_shard0_and_falls_back_cleanly(
 
 fn main() {{
     let total = compute(5);
-    let secret = option_env!("MANY_RUSTS_TEST_LOCAL_SECRET").unwrap_or("missing");
+    let secret = option_env!("SHARDC_TEST_LOCAL_SECRET").unwrap_or("missing");
     println!("{{total}}:{{secret}}");
 }}
 "#
@@ -1203,22 +1203,22 @@ fn main() {{
         ws.path(),
         &[
             ("RUSTUP_TOOLCHAIN", nightly_toolchain),
-            ("MANY_RUSTS_COORDINATOR", &coord.coord_url),
-            ("MANY_RUSTS_HEDGE_DELAY_MS", "500"),
-            ("MANY_RUSTS_CGU_SHARDING", "1"),
-            ("MANY_RUSTS_COLOCATED_WORKER", "0"),
+            ("SHARDC_COORDINATOR", &coord.coord_url),
+            ("SHARDC_HEDGE_DELAY_MS", "500"),
+            ("SHARDC_CGU_SHARDING", "1"),
+            ("SHARDC_COLOCATED_WORKER", "0"),
         ],
     )
     .await;
 
     let build = env
-        .many_rusts_command(ws.path(), &["cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["cargo", "build", "--release"])
         .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-        .env("MANY_RUSTS_CGU_SHARDING", "1")
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
-        .env("MANY_RUSTS_TEST_LOCAL_SECRET", "top-secret-42")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "500")
+        .env("SHARDC_CGU_SHARDING", "1")
+        .env("SHARDC_COLOCATED_WORKER", "0")
+        .env("SHARDC_TEST_LOCAL_SECRET", "top-secret-42")
         .output()
         .await
         .unwrap();
@@ -1342,21 +1342,21 @@ fn main() {{
             ws.path(),
             &[
                 ("RUSTUP_TOOLCHAIN", nightly_toolchain),
-                ("MANY_RUSTS_COORDINATOR", &coord.coord_url),
-                ("MANY_RUSTS_HEDGE_DELAY_MS", "500"),
-                ("MANY_RUSTS_CGU_SHARDING", "1"),
-                ("MANY_RUSTS_COLOCATED_WORKER", "0"),
+                ("SHARDC_COORDINATOR", &coord.coord_url),
+                ("SHARDC_HEDGE_DELAY_MS", "500"),
+                ("SHARDC_CGU_SHARDING", "1"),
+                ("SHARDC_COLOCATED_WORKER", "0"),
             ],
         )
         .await;
 
         let build = env
-            .many_rusts_command(ws.path(), &["cargo", "build", "--release"])
+            .shardc_command(ws.path(), &["cargo", "build", "--release"])
             .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
-            .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-            .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-            .env("MANY_RUSTS_CGU_SHARDING", "1")
-            .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+            .env("SHARDC_COORDINATOR", &coord.coord_url)
+            .env("SHARDC_HEDGE_DELAY_MS", "500")
+            .env("SHARDC_CGU_SHARDING", "1")
+            .env("SHARDC_COLOCATED_WORKER", "0")
             .output()
             .await
             .unwrap();
@@ -1454,16 +1454,16 @@ fn main() {{
             ws.path(),
             &[
                 ("RUSTUP_TOOLCHAIN", nightly_toolchain),
-                ("MANY_RUSTS_COORDINATOR", &coord.coord_url),
-                ("MANY_RUSTS_HEDGE_DELAY_MS", "500"),
-                ("MANY_RUSTS_CGU_SHARDING", "1"),
-                ("MANY_RUSTS_COLOCATED_WORKER", "0"),
+                ("SHARDC_COORDINATOR", &coord.coord_url),
+                ("SHARDC_HEDGE_DELAY_MS", "500"),
+                ("SHARDC_CGU_SHARDING", "1"),
+                ("SHARDC_COLOCATED_WORKER", "0"),
             ],
         )
         .await;
 
         let wrap_out = env
-            .many_rusts_command(
+            .shardc_command(
                 ws.path(),
                 &[
                     "wrap",
@@ -1486,10 +1486,10 @@ fn main() {{
             )
             .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
             .env("CARGO_MANIFEST_DIR", ws.path())
-            .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-            .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-            .env("MANY_RUSTS_CGU_SHARDING", "1")
-            .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+            .env("SHARDC_COORDINATOR", &coord.coord_url)
+            .env("SHARDC_HEDGE_DELAY_MS", "500")
+            .env("SHARDC_CGU_SHARDING", "1")
+            .env("SHARDC_COLOCATED_WORKER", "0")
             .output()
             .await
             .unwrap();
@@ -1576,21 +1576,21 @@ fn main() {{
             ws.path(),
             &[
                 ("RUSTUP_TOOLCHAIN", nightly_toolchain),
-                ("MANY_RUSTS_COORDINATOR", &coord.coord_url),
-                ("MANY_RUSTS_HEDGE_DELAY_MS", "500"),
-                ("MANY_RUSTS_CGU_SHARDING", "1"),
-                ("MANY_RUSTS_COLOCATED_WORKER", "1"),
+                ("SHARDC_COORDINATOR", &coord.coord_url),
+                ("SHARDC_HEDGE_DELAY_MS", "500"),
+                ("SHARDC_CGU_SHARDING", "1"),
+                ("SHARDC_COLOCATED_WORKER", "1"),
             ],
         )
         .await;
 
         let build = env
-            .many_rusts_command(ws.path(), &["cargo", "build", "--release"])
+            .shardc_command(ws.path(), &["cargo", "build", "--release"])
             .env("RUSTUP_TOOLCHAIN", nightly_toolchain)
-            .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-            .env("MANY_RUSTS_HEDGE_DELAY_MS", "500")
-            .env("MANY_RUSTS_CGU_SHARDING", "1")
-            .env("MANY_RUSTS_COLOCATED_WORKER", "1")
+            .env("SHARDC_COORDINATOR", &coord.coord_url)
+            .env("SHARDC_HEDGE_DELAY_MS", "500")
+            .env("SHARDC_CGU_SHARDING", "1")
+            .env("SHARDC_COLOCATED_WORKER", "1")
             .output()
             .await
             .unwrap();

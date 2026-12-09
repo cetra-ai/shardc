@@ -4,7 +4,7 @@
 
 Crate-level distribution (Stage 1 + Stage 2a) scales linearly across wide Cargo dependency graphs, but hits a fundamental Amdahl ceiling whenever a single heavy crate sits on the critical path:
 - Large library crates (`syn`, `tokio`, `regex-automata`, `clap_builder`, large workspace monolith libraries) spend 80–90% of their compile time inside LLVM optimization and code generation across 16–256 Codegen Units (CGUs) on a single worker.
-- Final linkable crates (`--crate-type bin`, `dylib`, `cdylib`, `--test`, e.g., `many-rusts` itself) currently run entirely on the client machine so they can access the local system linker and native/framework libraries, leaving all remote worker cores idle during the final 10–30 seconds of a build.
+- Final linkable crates (`--crate-type bin`, `dylib`, `cdylib`, `--test`, e.g., `shardc` itself) currently run entirely on the client machine so they can access the local system linker and native/framework libraries, leaving all remote worker cores idle during the final 10–30 seconds of a build.
 
 Stage 2b-2 adds **optional, nightly-only intra-crate CGU sharding** via a lightweight `-Z codegen-backend` wrapper around stock `rustc_codegen_llvm`, allowing a single heavy crate's LLVM codegen units to be compiled in parallel across `K` machines while **transparently keeping stable Rust users, small crates, and incompatible toolchains on the existing crate-level distributed path**.
 
@@ -14,11 +14,11 @@ Stage 2b-2 adds **optional, nightly-only intra-crate CGU sharding** via a lightw
 
 ### Goals
 1. **Zero regression for stable Rust and small crates:**
-   - Building `many-rusts` itself continues to require only **stable Rust** (single binary, zero extra executables to ship).
+   - Building `shardc` itself continues to require only **stable Rust** (single binary, zero extra executables to ship).
    - Stable Rust user projects automatically skip CGU sharding with zero overhead and use the exact existing crate-level pipeline (`.rmeta` pipelining, Action Cache, LPT scheduling, tail hedging, cross-compilation).
    - Small crates below a configurable compile-time threshold (using the existing persisted per-crate EWMA history) skip CGU sharding so replicated frontend overhead never slows down fast crates, and zero Action Cache sharing is lost for unsharded builds.
 2. **Embedded, zero-manual-setup plugin lifecycle with graceful degradation (Milestone 5a-1):**
-   - The `rustc_private` plugin source is embedded directly inside the `many-rusts` binary and compiled on demand once per `(rustc_commit_hash, host_triple, plugin_source_hash)` when a nightly toolchain has `rustc-dev` installed (auto-installable when `--auto-install-toolchains` is enabled).
+   - The `rustc_private` plugin source is embedded directly inside the `shardc` binary and compiled on demand once per `(rustc_commit_hash, host_triple, plugin_source_hash)` when a nightly toolchain has `rustc-dev` installed (auto-installable when `--auto-install-toolchains` is enabled).
    - If `rustc-dev` is absent, or a future nightly changes an internal `rustc_private` API and plugin compilation fails, the node caches `cgu_sharding_supported = false` for that commit and silently falls back to crate-level execution.
 3. **Parallelize heavy nightly `rlib` crates across multiple workers (Milestone 5a-2):**
    - Coordinator atomically reserves `K` eligible workers (`2 <= K <= max_shards`), each compiling a deterministic `1/K` slice of the crate's CGUs using stock `rustc_codegen_llvm`, then assembles the genuine `.rlib` + `.rmeta` + `.d` on Shard 0 and stores the result in the Action Cache without fracturing unsharded cache keys.
@@ -41,7 +41,7 @@ Stage 2b-2 adds **optional, nightly-only intra-crate CGU sharding** via a lightw
 
 ### 3.1 Embedded `CodegenBackend` Plugin (Replicated-Frontend + Filtered CGUs)
 
-A minimal `rustc_private` dynamic library (`libmany_rusts_codegen.{so,dylib}`), compiled from source embedded inside `many-rusts`, wraps stock `LlvmCodegenBackend`:
+A minimal `rustc_private` dynamic library (`libshardc_codegen.{so,dylib}`), compiled from source embedded inside `shardc`, wraps stock `LlvmCodegenBackend`:
 
 - **Passthrough delegation:** All metadata, target configuration, diagnostics, version/pass queries, and linking delegate directly to stock `LlvmCodegenBackend`.
 - **Deterministic CGU partitioning hook (`CodegenBackend::provide`):**
@@ -77,7 +77,7 @@ A minimal `rustc_private` dynamic library (`libmany_rusts_codegen.{so,dylib}`), 
     - Newly auto-installed nightly toolchains attempt non-fatal `rustup component add rustc-dev --toolchain <spec>` before plugin compilation.
     - On worker startup, pre-existing minimal nightly toolchains missing `rustc-dev` also attempt a background non-fatal `rustup component add rustc-dev` (guarded by the same per-commit deduplication) so existing nightlies gain sharding support automatically without waiting for `InstallToolchain`.
 - **Capability advertisement & sysroot selection:**
-  - `ToolchainInfo` gains an additive boolean `cgu_sharding_supported` (default `false`), surfaced in `many-rusts status`.
+  - `ToolchainInfo` gains an additive boolean `cgu_sharding_supported` (default `false`), surfaced in `shardc status`.
   - When aggregating duplicate sysroots into `ToolchainInfo`, `cgu_sharding_supported` is ORed across sysroots matching the same `(rustc_release, commit_hash, host_triple, llvm_version)`.
   - Worker toolchain selection for sharded jobs requires selecting a sysroot that actually has a ready cached plugin (never picking a non-plugin sysroot for a sharded assignment).
 
@@ -120,8 +120,8 @@ Client ──ExecuteRequest (nightly, allow_cgu_sharding)──▶ Coordinator
 - **LTO, SVH, and Two-Key Action Cache Isolation (zero cache fracture):**
   - **LTO rule:** At effective `opt-level >= 1` (`1`, `2`, `3`, `s`, `z`, including `-O`, `-C opt_level=`, `--codegen=`, last-flag-wins) when no explicit `-C lto` was passed, all `K` shards inject `-C lto=off` (empirically required because `ThinLocal` LTO dead-strips cross-shard `pub(crate)` symbols). At `opt-level == 0` or explicit `-C lto=off`, no flag is injected.
   - **SVH & pipelining rule:** Because `-Z codegen-backend` and `-C lto=off` alter `rustc`'s SVH, sharded `AssignJob`s always set `disable_pipelining = true`. Shard 0 emits `.rmeta` and `.rlib` atomically with identical SVH; downstream stock `rustc` crates link cleanly against them.
-  - **Two-key Action Cache contract (100% `many-rusts-action-key-v2` compatible):**
-    - `K_normal` is the **unchanged** existing `many-rusts-action-key-v2` key.
+  - **Two-key Action Cache contract (100% `shardc-action-key-v2` compatible):**
+    - `K_normal` is the **unchanged** existing `shardc-action-key-v2` key.
     - `K_sharded_lto_off` is a secondary key derived only when the invocation is shard-eligible at effective `opt-level >= 1` without explicit `-C lto` (using a distinct domain tag).
     - **Write-what-you-ran:** Coordinator writes to `K_sharded_lto_off` **only** when the job actually ran sharded with injected `-C lto=off`. All unsharded runs (small crates, `< 2` workers, fallback retries) and `opt-level == 0` / explicit `-C lto=off` sharded runs write to `K_normal`.
     - **Dual lookup:** `GetActionResultRequest` gains an additive optional `secondary_action_key`. Clients with `allow_cgu_sharding = true` check `K_normal` first (100% reuse of unsharded / CI `ThinLocal` artifacts) and fall back to `K_sharded_lto_off` in the same 1-RTT lookup (and in `Execute`). Clients with `allow_cgu_sharding = false` query and store **only** `K_normal`.
@@ -160,7 +160,7 @@ Client (local Shard 0/K, Assemble)             Coordinator                     R
 ```
 
 - **Classification & `CrateTimeStore` extension:**
-  - Extend `crate_time_key` with a crate-kind bucket (`lib` vs `bin` vs `test`) so `lib` and `bin` targets of the same package (e.g., `many-rusts`) never collide, and record local compile durations for eligible local-linked targets in `CrateTimeStore` (skipping overwrite on sharded Milestone 5b completions to prevent threshold oscillation, matching Milestone 5a-2).
+  - Extend `crate_time_key` with a crate-kind bucket (`lib` vs `bin` vs `test`) so `lib` and `bin` targets of the same package (e.g., `shardc`) never collide, and record local compile durations for eligible local-linked targets in `CrateTimeStore` (skipping overwrite on sharded Milestone 5b completions to prevent threshold oscillation, matching Milestone 5a-2).
   - Add a `ShardableLocalLink` classification path distinct from hard `LocalOnly` rules:
     - Hard local-only rules that STILL disable Milestone 5b sharding: **all Stage 1 hard local-only overrides** (except `--test` and `{bin, dylib, cdylib}` crate types — specifically retaining `-C incremental=...`, `-C target-cpu=native`, `-C save-temps`, `-C profile-use`, `-C profile-sample-use`, `--sysroot`, `--target <path.json>`, `-o`, `--emit=<kind>=<path>`, `--remap-path-scope` != `all`, external `-L`/`-L all=`/`-L crate=`, non-sysroot bare `--extern`, `-Z` flags, `proc-macro`, `staticlib`, `build_script_*`, root `.rs` outside `CARGO_MANIFEST_DIR`, source bundle exceeding `max_source_bytes`, missing transitive DAG closure, `exclude_crates`, host-ABI/glibc constraints with no matching-host workers, and non-Apple `-C split-debuginfo=packed|unpacked`), PLUS sharding-specific exclusions (`-C codegen-units=1`, `-C linker-plugin-lto`, explicit non-`off` `-C lto`, `--emit=asm|llvm-ir|llvm-bc|obj`).
     - Linker-only flags stripped from remote `MODE=shard` invocations (which never invoke a linker) while preserved verbatim on Local Shard 0: `-l` (static/dylib/framework), external `-L native=`, `-L framework=`, `-C linker=`, `-C link-arg=`, `-C link-args=`. *(Codegen-affecting flags such as `-C link-dead-code` are strictly preserved identically across Shard 0 and Shards `1..K-1` so monomorphization and CGU partitions never diverge.)*
@@ -199,7 +199,7 @@ All wire changes are strictly additive proto3 fields and RPCs, keeping backward 
 | Decision | Chosen Approach | Rejected Alternatives & Why |
 |---|---|---|
 | **Sharding mechanism** | Embedded `-Z codegen-backend` wrapper hooking `collect_and_partition_mono_items` + `join_codegen` + `link` (replicated frontend, sharded LLVM backend) | **1. `--emit=llvm-bc` + external `opt`/`llc`:** `rustc` optimizes before emitting `.bc`; `rustup`'s `llvm-tools` lacks `opt`/`llc`; distro LLVM versions cannot parse Rust's patched bitcode.<br>**2. Single-frontend pre-opt `.bc` fan-out via `WriteBackendMethods`:** Requires shipping serialized LLVM bitcode + reconstructing `ModuleLlvm`/`TargetMachine`/`CodegenContext` across private `rustc_codegen_llvm` FFI boundaries that break far more frequently across nightlies. |
-| **Plugin distribution** | Embed ~150-line plugin source inside the single stable-built `many-rusts` binary; compile once per `(commit_hash, host_triple, source_hash)` into role-partitioned `<data_dir>/{worker,client}/codegen-plugins/` when nightly + `rustc-dev` is present | **Building `many-rusts` itself on nightly / shipping separate prebuilt `.so` per nightly:** Breaks stable-Rust builds of `many-rusts` and creates an unsustainable nightly ABI release matrix. |
+| **Plugin distribution** | Embed ~150-line plugin source inside the single stable-built `shardc` binary; compile once per `(commit_hash, host_triple, source_hash)` into role-partitioned `<data_dir>/{worker,client}/codegen-plugins/` when nightly + `rustc-dev` is present | **Building `shardc` itself on nightly / shipping separate prebuilt `.so` per nightly:** Breaks stable-Rust builds of `shardc` and creates an unsustainable nightly ABI release matrix. |
 | **ThinLocal LTO at `opt-level >= 1`** | Inject `-C lto=off` on sharded opt builds (when user did not pass explicit `-C lto`); skip sharding if explicit `-C lto=thin\|fat\|yes` or `linker-plugin-lto` is set | **Running `ThinLocal` independently per shard:** Empirically proven to fail linking (`undefined hidden symbol`) because each shard dead-strips `pub(crate)` items called from other shards.<br>**Disabling sharding for all `--release` builds:** Would leave the biggest real-world bottleneck (`opt-level=3` LLVM codegen) unaccelerated. |
 | **Action Cache isolation** | Two-key lookup (`K_normal` unchanged v2, secondary `K_sharded_lto_off`) + write-what-you-ran | **Hashing `allow_cgu_sharding` unconditionally into v2 `ActionKey`:** Fractures the entire `--release` cache for unsharded small crates (< 2s) and invalidates existing stable cache keys. |
 | **`.rmeta` pipelining on sharded `rlib`s** | Set `disable_pipelining = true` on sharded jobs; emit `.rmeta` + `.rlib` atomically from Shard 0 | **Pipelining Shard 0's `.rmeta` immediately:** Empirically proven that `-Z codegen-backend` changes SVH vs stock `rustc`; if a shard fails or a local hedge wins after `.rmeta` was flushed, downstream crates fail with `E0460`. |
@@ -211,7 +211,7 @@ All wire changes are strictly additive proto3 fields and RPCs, keeping backward 
 
 ## 5. Resolved Design Decisions
 
-1. **Default behavior on nightly (`client.cgu_sharding`):** **Enabled by default** (`client.cgu_sharding = true`) on nightly toolchains whenever `rustc-dev` is present, with opt-out via `MANY_RUSTS_CGU_SHARDING=0` or `cgu_sharding = false` in `config.toml`. Stable Rust toolchains always skip CGU sharding transparently.
+1. **Default behavior on nightly (`client.cgu_sharding`):** **Enabled by default** (`client.cgu_sharding = true`) on nightly toolchains whenever `rustc-dev` is present, with opt-out via `SHARDC_CGU_SHARDING=0` or `cgu_sharding = false` in `config.toml`. Stable Rust toolchains always skip CGU sharding transparently.
 2. **Milestone pacing:** Implement all three milestones sequentially (**5a-1 → 5a-2 → 5b**), checking in with the user after each milestone before starting the next.
 
 ---
@@ -221,7 +221,7 @@ All wire changes are strictly additive proto3 fields and RPCs, keeping backward 
 ### Milestone 5a-1 — Embedded Nightly Codegen Plugin & Capability Discovery
 - **Delivers:**
   - Embedded `rustc_private` `CodegenBackend` plugin (`provide`, `join_codegen`, `link`) supporting `shard` and `assemble` roles, LPT CGU partitioning, `kept.is_empty()` handling, dedicated shard output directory + structured manifest, local UDS IPC barrier (`READY` / `ABORT`), exact `all_cgu_names` set verification, and explicit plugin-failure sentinel reporting.
-  - Role-partitioned per-commit plugin builder/cache (`<data_dir>/worker/codegen-plugins/`), background nightly plugin compilation with `UpdateToolchains`, non-fatal `rustc-dev` auto-install (for both new and pre-existing nightlies when `--auto-install-toolchains` + `enable_cgu_sharding` are enabled), graceful `cgu_sharding_supported = false` fallback, `ToolchainInfo.cgu_sharding_supported` advertisement, and `many-rusts status` display.
+  - Role-partitioned per-commit plugin builder/cache (`<data_dir>/worker/codegen-plugins/`), background nightly plugin compilation with `UpdateToolchains`, non-fatal `rustc-dev` auto-install (for both new and pre-existing nightlies when `--auto-install-toolchains` + `enable_cgu_sharding` are enabled), graceful `cgu_sharding_supported = false` fallback, `ToolchainInfo.cgu_sharding_supported` advertisement, and `shardc status` display.
   - Local correctness & integration test suite proving sharded compilation + linking for `opt-level=0`, `opt-level=3` + `-C lto=off`, cross-CGU `pub(crate)` calls, different plugin paths across shards, empty CGU shards, `ABORT` sentinel handling, and stock `rustc` downstream linking.
 - **Depends on:** Current `main` (`947d786`, post-Milestone 4b).
 - **Leaves out:** Coordinator multi-worker sharded orchestration and network shard object transfer (Milestone 5a-2); client-assembler sharding for `bin`/`dylib`/`cdylib` (Milestone 5b).
@@ -241,6 +241,6 @@ All wire changes are strictly additive proto3 fields and RPCs, keeping backward 
   - Client-side plugin builder/cache (`<data_dir>/client/codegen-plugins/`), crate-kind-bucketed `crate_time_key` with local duration recording, `ShardableLocalLink` classification with linker-flag stripping on remote link-free shards, and `ExecutionService::ExecuteShards` streaming RPC (`MissingBlobs`, `ShardsAccepted { shard_total }`, `ShardObjects`, `ShardCompileError`).
   - Client daemon spawns Local Shard `0/K` (`MODE=assemble`) upon `ShardsAccepted`, verifies every remote shard's emitted `# env-dep:` entries against `client_env` before signalling `READY`, applies uncached remote `--remap-path-prefix` for `file!()`/debuginfo path parity, links natively via local `ld`/`ld64`, and cleanly aborts + falls back to unsharded local `rustc` on any shard/env-dep failure (while returning real Local Shard 0 compile errors directly).
   - Works on both homogeneous Linux clusters and cross-host pure-Rust binaries (e.g., macOS Apple Silicon linking Mach-O `.rcgu.o` shards compiled on Linux workers).
-  - E2E tests and live nightly benchmark on heavy binary targets (including `many-rusts` itself).
+  - E2E tests and live nightly benchmark on heavy binary targets (including `shardc` itself).
 - **Depends on:** Milestone 5a-2.
 - **Leaves out:** Cross-CGU ThinLTO/FatLTO sharding, incremental build sharding, Tier-1 local client disk cache.

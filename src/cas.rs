@@ -1654,7 +1654,7 @@ mod tests {
         let store = CasStore::open(dir.path().to_path_buf(), CasKeyMode::DigestOnly, 1024 * 1024)
             .unwrap();
 
-        let data = b"hello many-rusts cas";
+        let data = b"hello shardc cas";
         let expected = blake3::hash(data).to_hex().to_string();
         let digest = store
             .put_bytes(Some(&expected), false, data, Duration::from_secs(10))

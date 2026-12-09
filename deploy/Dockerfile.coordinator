@@ -7,13 +7,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /usr/src/many-rusts
+WORKDIR /usr/src/shardc
 
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY proto ./proto
 COPY src ./src
 
-RUN cargo build --release --locked --bin many-rusts
+RUN cargo build --release --locked --bin shardc
 
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 
@@ -23,17 +23,17 @@ RUN apt-get update \
 
 RUN groupadd --gid 1000 coordinator \
     && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/coordinator --shell /usr/sbin/nologin coordinator \
-    && install -d -m 0700 -o 1000 -g 1000 /var/lib/many-rusts
+    && install -d -m 0700 -o 1000 -g 1000 /var/lib/shardc
 
-COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/many-rusts/target/release/many-rusts /usr/local/bin/many-rusts
+COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/shardc/target/release/shardc /usr/local/bin/shardc
 
-ENV MANY_RUSTS_DATA_DIR=/var/lib/many-rusts
+ENV SHARDC_DATA_DIR=/var/lib/shardc
 
 USER 1000:1000
-WORKDIR /var/lib/many-rusts
-VOLUME ["/var/lib/many-rusts"]
+WORKDIR /var/lib/shardc
+VOLUME ["/var/lib/shardc"]
 
 EXPOSE 9876 9090
 
-ENTRYPOINT ["/usr/local/bin/many-rusts", "coordinator"]
-CMD ["--listen", "0.0.0.0:9876", "--data-dir", "/var/lib/many-rusts", "--multi-tenant"]
+ENTRYPOINT ["/usr/local/bin/shardc", "coordinator"]
+CMD ["--listen", "0.0.0.0:9876", "--data-dir", "/var/lib/shardc", "--multi-tenant"]

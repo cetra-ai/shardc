@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone M8f eliminates two post-M8 WAN and integration-test regressions without changing the gRPC protobuf wire protocol: (1) allowlisting `CARGO_BIN_EXE_*` and `CARGO_TARGET_TMPDIR` verbatim in `src/client/env.rs` so `cargo test --no-run` integration tests using `env!("CARGO_BIN_EXE_...")` compile remotely in parallel instead of falling back locally and hydrating BwoB stubs; (2) adding a 3-tier `UploadScheduler` (`Foreground > Prewarm > BackgroundCacheWrite`) plus smallest-first blob ordering inside `upload_missing_blobs_from_paths`, and converting `many-rusts-cc` / `PutCObject` uploads to `std::fs::copy`-snapshotted async fire-and-forget writes (default enabled via `client.async_c_cache_puts`) with bounded concurrency, idle-timeout & lease-renewal safety, and `Shutdown` draining so cold C-heavy builds no longer stall on WAN C-cache uploads.
+Milestone M8f eliminates two post-M8 WAN and integration-test regressions without changing the gRPC protobuf wire protocol: (1) allowlisting `CARGO_BIN_EXE_*` and `CARGO_TARGET_TMPDIR` verbatim in `src/client/env.rs` so `cargo test --no-run` integration tests using `env!("CARGO_BIN_EXE_...")` compile remotely in parallel instead of falling back locally and hydrating BwoB stubs; (2) adding a 3-tier `UploadScheduler` (`Foreground > Prewarm > BackgroundCacheWrite`) plus smallest-first blob ordering inside `upload_missing_blobs_from_paths`, and converting `shardc-cc` / `PutCObject` uploads to `std::fs::copy`-snapshotted async fire-and-forget writes (default enabled via `client.async_c_cache_puts`) with bounded concurrency, idle-timeout & lease-renewal safety, and `Shutdown` draining so cold C-heavy builds no longer stall on WAN C-cache uploads.
 
 ## Prerequisites
 
@@ -34,7 +34,7 @@ Milestone M8f eliminates two post-M8 WAN and integration-test regressions withou
 **What works when done:**
 - `cargo test --no-run` integration tests containing `env!("CARGO_BIN_EXE_<bin>")` and `env!("CARGO_TARGET_TMPDIR")` compile remotely across workers with zero local fallback and execute the built local binary cleanly.
 - Foreground Rust crate uploads (`Tier 0`) preempt both `PrewarmSysroot` (`Tier 1`) and background `PutCObject` (`Tier 2`) uploads, `Prewarm` preempts `BackgroundCacheWrite`, and within any upload wave small blobs/batches upload ahead of large (`> 8 MiB`) streaming blobs.
-- `many-rusts-cc` / `many-rusts-cxx` cache writes snapshot the `.o` file via `std::fs::copy` (kernel `copy_file_range` / CoW reflink where supported — completely isolated from both in-place `O_TRUNC` overwrites and unlinks) into `staging_dir` and return immediately while the daemon uploads in the background under Tier 2 priority (`client.async_c_cache_puts = true` by default).
+- `shardc-cc` / `shardc-cxx` cache writes snapshot the `.o` file via `std::fs::copy` (kernel `copy_file_range` / CoW reflink where supported — completely isolated from both in-place `O_TRUNC` overwrites and unlinks) into `staging_dir` and return immediately while the daemon uploads in the background under Tier 2 priority (`client.async_c_cache_puts = true` by default).
 - `DaemonRequest::Shutdown` and daemon exit drain queued background C-cache puts (up to 5 seconds) before releasing session leases; daemon idle shutdown waits and session leases continue renewing while background puts are in flight.
 
 **Out of scope:**
@@ -101,7 +101,7 @@ Phases **8f.1** and **8f.2** have completely disjoint **Edit** lists and MAY run
 3. Add unit tests in `src/client/env.rs` under `#[cfg(test)] mod tests`.
 
 **Tests:**
-- `allowlists_cargo_bin_exe_and_target_tmpdir_verbatim`: pass `CARGO_BIN_EXE_many-rusts`, `CARGO_BIN_EXE_app_bin`, and `CARGO_TARGET_TMPDIR` with paths nested *under* `manifest_dir` (e.g., `manifest_dir.join("target/debug/app_bin")`, `manifest_dir.join("target/tmp/app-123")`) alongside `CARGO_MANIFEST_DIR` and `OUT_DIR` into `collect_normalized_env`; assert `CARGO_BIN_EXE_*` and `CARGO_TARGET_TMPDIR` are preserved verbatim (not rewritten to `/__many_rusts__/src/...` or `/__many_rusts__/out/...`), while `CARGO_MANIFEST_DIR` and `OUT_DIR` remain normalized to `/__many_rusts__/src` and `/__many_rusts__/out`.
+- `allowlists_cargo_bin_exe_and_target_tmpdir_verbatim`: pass `CARGO_BIN_EXE_shardc`, `CARGO_BIN_EXE_app_bin`, and `CARGO_TARGET_TMPDIR` with paths nested *under* `manifest_dir` (e.g., `manifest_dir.join("target/debug/app_bin")`, `manifest_dir.join("target/tmp/app-123")`) alongside `CARGO_MANIFEST_DIR` and `OUT_DIR` into `collect_normalized_env`; assert `CARGO_BIN_EXE_*` and `CARGO_TARGET_TMPDIR` are preserved verbatim (not rewritten to `/__shardc__/src/...` or `/__shardc__/out/...`), while `CARGO_MANIFEST_DIR` and `OUT_DIR` remain normalized to `/__shardc__/src` and `/__shardc__/out`.
 - `distinct_cargo_bin_exe_paths_produce_distinct_normalized_env`: assert two invocations differing only in `CARGO_BIN_EXE_app_bin` produce different normalized `EnvVar` lists (ensuring sound Action Cache key separation).
 
 **Done when:**
@@ -132,9 +132,9 @@ Phases **8f.1** and **8f.2** have completely disjoint **Edit** lists and MAY run
      Default: `true`.
    - In `Config::load_with_env`:
      ```rust
-     if let Some(val) = env("MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS") {
+     if let Some(val) = env("SHARDC_CLIENT_ASYNC_C_CACHE_PUTS") {
          config.client.async_c_cache_puts =
-             parse_env_bool("MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS", &val)?;
+             parse_env_bool("SHARDC_CLIENT_ASYNC_C_CACHE_PUTS", &val)?;
      }
      ```
 
@@ -387,7 +387,7 @@ Phases **8f.1** and **8f.2** have completely disjoint **Edit** lists and MAY run
      ```
 
 **Steps:**
-1. Update `src/config.rs` with `ClientConfig.async_c_cache_puts` (default `true`) and `MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS` env parsing, plus unit test in `src/config.rs`.
+1. Update `src/config.rs` with `ClientConfig.async_c_cache_puts` (default `true`) and `SHARDC_CLIENT_ASYNC_C_CACHE_PUTS` env parsing, plus unit test in `src/config.rs`.
 2. In `src/client/daemon.rs`:
    - Add `OwnedSemaphorePermit` import and implement `UploadPriority`, `UploadScheduler`, `ActiveTierGuard`, `UploadPermit`, `UnlinkOnDrop`, `snapshot_c_object_for_background`, `BgCPutInFlightGuard`, and `DaemonState::drain_background_c_puts`.
    - Replace `state.upload_sem` with `state.upload_scheduler` (and add `bg_c_put_queue_sem`, `bg_c_puts_in_flight`, `bg_c_puts_notify`) in `DaemonState`, `run_daemon_with_shutdown`, and the 4 test initializers (lines ~9203, 9301, 9473, 10319).
@@ -447,7 +447,7 @@ Phases **8f.1** and **8f.2** have completely disjoint **Edit** lists and MAY run
 3. In `src/client/cc_wrap.rs`:
    - Change `dc.put_c_object(...)` (line 1151) to `dc.put_c_object_with_mode(..., config.client.async_c_cache_puts)`.
 4. In `tests/m8c1_cc_action_cache_e2e.rs`:
-   - Add `"MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS"` to `SANITIZED_ENV_VARS` (lines 95–108).
+   - Add `"SHARDC_CLIENT_ASYNC_C_CACHE_PUTS"` to `SANITIZED_ENV_VARS` (lines 95–108).
    - Move `env1.shutdown_daemon().await;` / `env.shutdown_daemon().await;` to drain background C-cache puts deterministically **immediately before** inspecting `proxy.recorded_get_c_objects().await` / `proxy.recorded_put_c_objects().await` in all 5 tests (removing the duplicate shutdown at the end of each test where `env1`/`env` was already shut down):
      1. `m8c1_e2e_cc_warm_ac_hit_across_clean_target_dirs_and_isolated_from_rust_ac` (before line 1025)
      2. `m8c1_e2e_large_c_object_over_256kib_streams_via_cas` (before line 1156, before `puts1 = proxy.recorded_put_c_objects().await`)
@@ -456,7 +456,7 @@ Phases **8f.1** and **8f.2** have completely disjoint **Edit** lists and MAY run
      5. `m8c1_e2e_legacy_coordinator_unimplemented_falls_back_locally` (before line 1577)
 
 **Tests:**
-- `config::tests::async_c_cache_puts_defaults_true_and_env_overrides`: verify default `true`, TOML `async_c_cache_puts = false`, env `MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS=0` → `false`, env `"1"`/`"true"` overriding TOML `false`, and invalid env value errors.
+- `config::tests::async_c_cache_puts_defaults_true_and_env_overrides`: verify default `true`, TOML `async_c_cache_puts = false`, env `SHARDC_CLIENT_ASYNC_C_CACHE_PUTS=0` → `false`, env `"1"`/`"true"` overriding TOML `false`, and invalid env value errors.
 - `client::daemon::tests::upload_scheduler_enforces_three_tier_priority`:
   1. Hold a `Foreground` permit on `UploadScheduler::new(4, 2)`; spawn a `Prewarm` waiter and a `BackgroundCacheWrite` waiter, and poll `tokio::task::yield_now().await` (bounded by a short timeout) until `scheduler.prewarm_active.load(Ordering::Acquire) == 1 && scheduler.bg_c_put_sem.available_permits() == 1` (deterministically proving both entered their wait loops); assert neither acquires while `Foreground` is held.
   2. Drop the `Foreground` permit; assert `Prewarm` acquires while `BackgroundCacheWrite` **still** waits while `Prewarm` is held (proving `prewarm_active` prevented Tier 2 from jumping ahead).
@@ -484,20 +484,20 @@ Phases **8f.1** and **8f.2** have completely disjoint **Edit** lists and MAY run
 - `tests/m8f_upload_priority_and_bin_exe_e2e.rs` (new)
 
 **Steps:**
-1. Create `tests/m8f_upload_priority_and_bin_exe_e2e.rs` gated with `#![cfg(unix)]`. Place all Test 1-only helpers, constants, `TestCoordinator` methods/fields (`coord_url`, `status()`, `wait_for_worker_sysroot_lld_ready`), and imports (`RealWorkerHandle`, `ClientTestEnv`, `MANY_RUSTS_BIN`, `SANITIZED_ENV_VARS`, `run_worker_with_shutdown_with_driver_exe`, `TraceRecord`, etc.) inside a `#[cfg(all(target_os = "linux", target_env = "gnu"))] mod bin_exe_e2e { ... }` submodule (or gate Test 1-only fields/methods with `#[cfg(all(target_os = "linux", target_env = "gnu"))]`) so `cargo clippy --all-targets -- -D warnings` passes cleanly on macOS as well as Linux `x86_64` / `aarch64`.
+1. Create `tests/m8f_upload_priority_and_bin_exe_e2e.rs` gated with `#![cfg(unix)]`. Place all Test 1-only helpers, constants, `TestCoordinator` methods/fields (`coord_url`, `status()`, `wait_for_worker_sysroot_lld_ready`), and imports (`RealWorkerHandle`, `ClientTestEnv`, `SHARDC_BIN`, `SANITIZED_ENV_VARS`, `run_worker_with_shutdown_with_driver_exe`, `TraceRecord`, etc.) inside a `#[cfg(all(target_os = "linux", target_env = "gnu"))] mod bin_exe_e2e { ... }` submodule (or gate Test 1-only fields/methods with `#[cfg(all(target_os = "linux", target_env = "gnu"))]`) so `cargo clippy --all-targets -- -D warnings` passes cleanly on macOS as well as Linux `x86_64` / `aarch64`.
 2. Inside `mod bin_exe_e2e`, implement **Test 1 — `m8f_e2e_cargo_test_no_run_bin_exe_compiles_remotely`**:
    - Create a temporary Cargo package `bin_exe_demo` with:
      - `src/main.rs`: prints `"bin-exe-hello:42"`
      - `tests/cli_integration.rs`: reads `env!("CARGO_BIN_EXE_bin_exe_demo")` and `env!("CARGO_TARGET_TMPDIR")`, asserts `CARGO_TARGET_TMPDIR` is non-empty, spawns `Command::new(env!("CARGO_BIN_EXE_bin_exe_demo"))`, asserts stdout is `"bin-exe-hello:42\n"`.
-   - Start Coordinator + Worker (with `run_worker_with_shutdown_with_driver_exe` so BwoB `ClientVirtualSysroot` linking is supported), await `coord.wait_for_worker_sysroot_lld_ready(&worker_id).await` before running Cargo, and use a `ClientTestEnv` with `MANY_RUSTS_COLOCATED_WORKER=1` (matching `m8b` so Coordinator does not advise `TryLocal`) whose `SANITIZED_ENV_VARS` also clears `MANY_RUSTS_TRACE_FILE`, `MANY_RUSTS_CLIENT_CACHE_C_COMPILES`, and `MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS`.
-   - Run `many-rusts --config <cfg> --bwob cargo test --no-run` with `MANY_RUSTS_TRACE_FILE=<trace_path>` and `MANY_RUSTS_CLIENT_CACHE_C_COMPILES=0`.
-   - Deserialize `<trace_path>` JSONL lines into `many_rusts::client::trace::TraceRecord`:
+   - Start Coordinator + Worker (with `run_worker_with_shutdown_with_driver_exe` so BwoB `ClientVirtualSysroot` linking is supported), await `coord.wait_for_worker_sysroot_lld_ready(&worker_id).await` before running Cargo, and use a `ClientTestEnv` with `SHARDC_COLOCATED_WORKER=1` (matching `m8b` so Coordinator does not advise `TryLocal`) whose `SANITIZED_ENV_VARS` also clears `SHARDC_TRACE_FILE`, `SHARDC_CLIENT_CACHE_C_COMPILES`, and `SHARDC_CLIENT_ASYNC_C_CACHE_PUTS`.
+   - Run `shardc --config <cfg> --bwob cargo test --no-run` with `SHARDC_TRACE_FILE=<trace_path>` and `SHARDC_CLIENT_CACHE_C_COMPILES=0`.
+   - Deserialize `<trace_path>` JSONL lines into `shardc::client::trace::TraceRecord`:
      - Assert there is a record with `crate_name.as_deref() == Some("cli_integration")` and `crate_type.as_deref() == Some("test")` whose `outcome` matches `"remote_miss" | "remote_hit" | "sharded"`, `exit_code == 0`, and `fallback_reason.is_none()`.
      - Assert all records for `bin_exe_demo` (including at least one with `crate_type.as_deref() == Some("bin")`) also have remote outcomes, `exit_code == 0`, and `fallback_reason.is_none()`.
-   - Run `many-rusts --config <cfg> --bwob cargo test --test cli_integration` and assert exit 0 (proving the remotely compiled test harness executes the local `bin_exe_demo` binary cleanly).
+   - Run `shardc --config <cfg> --bwob cargo test --test cli_integration` and assert exit 0 (proving the remotely compiled test harness executes the local `bin_exe_demo` binary cleanly).
 3. Implement **Test 2 — `m8f_e2e_async_put_c_object_non_blocking_snapshot_and_drain`**:
    - Start `TestCoordinator` behind a lightweight proxy (wrapping `ExecutionService` and `CasService`) that sleeps `400ms` before forwarding `PutCObjectResult`.
-   - Start the daemon in-process by cloning `cfg` and keeping `_shutdown_tx` alive (`let (_shutdown_tx, shutdown_rx) = oneshot::channel(); let daemon_cfg = cfg.clone(); let daemon_sock = sock_path.clone(); let daemon_task = tokio::spawn(async move { many_rusts::client::daemon::run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await });`), polling `UnixStream::connect(&sock_path)` until ready, and connecting via `DaemonClient::for_socket(&sock_path)`. (Never drop `_shutdown_tx` early — dropping it closes `shutdown_rx` and causes the daemon to exit immediately! Never call `DaemonClient::connect_or_spawn` inside an integration test harness!)
+   - Start the daemon in-process by cloning `cfg` and keeping `_shutdown_tx` alive (`let (_shutdown_tx, shutdown_rx) = oneshot::channel(); let daemon_cfg = cfg.clone(); let daemon_sock = sock_path.clone(); let daemon_task = tokio::spawn(async move { shardc::client::daemon::run_daemon_with_shutdown(&daemon_cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await });`), polling `UnixStream::connect(&sock_path)` until ready, and connecting via `DaemonClient::for_socket(&sock_path)`. (Never drop `_shutdown_tx` early — dropping it closes `shutdown_rx` and causes the daemon to exit immediately! Never call `DaemonClient::connect_or_spawn` inside an integration test harness!)
    - Write **two** object files with valid 64-char lowercase hex cache keys (`blake3::hash(b"m8f-large-key").to_hex().to_string()` and `blake3::hash(b"m8f-small-key").to_hex().to_string()`) and safe filenames (`"large.o"`, `"small.o"`):
      1. `large_obj` (`300 KiB`, exceeding `MAX_INLINE_OUTPUT_FILE_BYTES = 256 KiB` so it exercises `FindMissingBlobs` + `UploadBlob` + `PutCObjectResult`), recording its original blake3 digest and byte length.
      2. `small_obj` (`1 KiB`, exercising the inline `PutCObjectResult` path), recording its original blake3 digest and byte length.
@@ -506,7 +506,7 @@ Phases **8f.1** and **8f.2** have completely disjoint **Edit** lists and MAY run
      - Immediately overwrite `obj_path` in-place with garbage bytes (`std::fs::write(&obj_path, b"mutated-after-ack")`) and then `std::fs::remove_file(&obj_path)` right after `put_c_object_with_mode` returns.
    - Call `dc.shutdown().await` and `let _ = daemon_task.await;`, then assert:
      - `coord.state.action_cache.c_entry_count().unwrap() == 2` (proving `Shutdown` drained both in-flight background puts before returning `ShutdownAck`).
-     - Querying `GetCObjectResult` for both keys returns `hit == true` with the exact **original** blake3 digests and byte lengths: decode `small_obj`'s `inline_object` by value via `let (decoded_digest, decoded_bytes) = many_rusts::cas::decode_inline_blob(inline_obj, MAX_INLINE_OUTPUT_FILE_BYTES).unwrap();` (handling zstd compression on `>= 1024 B` inline blobs) and assert `decoded_digest == small_digest` and `decoded_bytes == small_bytes`, and verify `large_obj` in `coord.state.cas` (`coord.state.cas.read_bytes(&CasBlobKey::new(&large_digest, false))`) matches the exact original `300 KiB` bytes.
+     - Querying `GetCObjectResult` for both keys returns `hit == true` with the exact **original** blake3 digests and byte lengths: decode `small_obj`'s `inline_object` by value via `let (decoded_digest, decoded_bytes) = shardc::cas::decode_inline_blob(inline_obj, MAX_INLINE_OUTPUT_FILE_BYTES).unwrap();` (handling zstd compression on `>= 1024 B` inline blobs) and assert `decoded_digest == small_digest` and `decoded_bytes == small_bytes`, and verify `large_obj` in `coord.state.cas` (`coord.state.cas.read_bytes(&CasBlobKey::new(&large_digest, false))`) matches the exact original `300 KiB` bytes.
      - No leftover files starting with `".mr-stage-"` remain in `cfg.client_staging_dir()`.
 
 **Tests:**

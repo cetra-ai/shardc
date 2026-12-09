@@ -293,7 +293,7 @@ Wave 3:   6d-2b.3 (tests/m6d2_external_libs_e2e.rs)
 **Edit:**
 - `tests/m6d2_external_libs_e2e.rs` (new)
 
-**Contracts & Tests (gated `#![cfg(all(target_os = "linux", target_env = "gnu"))]`, using real `MANY_RUSTS_BIN` `run_worker_with_shutdown_with_driver_exe`, `--release`, `CARGO_INCREMENTAL` removed, `Register`-only `glibc = 2.99` spoof, recursive `WalkDir` artifact lookup, and including `"MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES"` + `"LD_LIBRARY_PATH"` in `SANITIZED_ENV_VARS`):**
+**Contracts & Tests (gated `#![cfg(all(target_os = "linux", target_env = "gnu"))]`, using real `SHARDC_BIN` `run_worker_with_shutdown_with_driver_exe`, `--release`, `CARGO_INCREMENTAL` removed, `Register`-only `glibc = 2.99` spoof, recursive `WalkDir` artifact lookup, and including `"SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES"` + `"LD_LIBRARY_PATH"` in `SANITIZED_ENV_VARS`):**
 
 1. **`e2e_m6d2_external_dylib_versioned_copy_reloc_sonameless_script_and_in_target_precedence`:**
    - Real compiled C fixtures outside `target/`:
@@ -301,7 +301,7 @@ Wave 3:   6d-2b.3 (tests/m6d2_external_libs_e2e.rs)
      - soname-less `libnosoname.so` (built without `-Wl,-soname`, exporting `nosoname_val()`).
    - Workspace (`sys_dep` -> `mid_lib` -> `app_bin` + `#[test]`):
      - `sys_dep/build.rs` compiles BOTH `libintarget.so` (returning `100`) AND `libintarget.a` (returning `999`) into `OUT_DIR`, emitting `cargo:rustc-link-search=native=<OUT_DIR>`, `cargo:rustc-link-search=native=<ext_dir>`, `cargo:rustc-link-lib=dylib=extver`, `cargo:rustc-link-lib=dylib=nosoname`, `cargo:rustc-link-lib=dylib=intarget`!
-   - Builds `many-rusts cargo build --release` AND `many-rusts cargo test --release --no-run` under default-on BwoB against a `glibc = 2.99` worker! (Plus, if host `BaseSysrootBundle` has `has_non_pie_crt == true`, also runs a second build with `RUSTFLAGS="-C relocation-model=static"` to force a literal non-PIE `R_X86_64_COPY` / `R_AARCH64_COPY` relocation on `extver_magic`!)
+   - Builds `shardc cargo build --release` AND `shardc cargo test --release --no-run` under default-on BwoB against a `glibc = 2.99` worker! (Plus, if host `BaseSysrootBundle` has `has_non_pie_crt == true`, also runs a second build with `RUSTFLAGS="-C relocation-model=static"` to force a literal non-PIE `R_X86_64_COPY` / `R_AARCH64_COPY` relocation on `extver_magic`!)
    - Asserts:
      - `sys_dep`, `mid_lib`, `app_bin`, and `app_bin --test` ALL succeed remotely (`app_bin` & `--test` with `LinkMode::ClientVirtualSysroot` + `"sysroot"` `TreeBundle`, `exit_code == 0` completions, zero intermediate `.rlib` downloads!).
      - Executing `app_bin` AND the test binary with `LD_LIBRARY_PATH=<ext_dir>:<sys_dep_out_dir>` exits `0` and prints the exact dynamic `intarget` value (`100` — proving `.so`-before-`.a` precedence in `native/<idx>/`, NOT `999`!), versioned `extver_add`, `extver_magic`, and `nosoname_val`!
@@ -325,12 +325,12 @@ Wave 3:   6d-2b.3 (tests/m6d2_external_libs_e2e.rs)
 4. **`e2e_m6d2_static_cap_exceeded_falls_back_cleanly_to_local_link`:**
    - External `libbigstat.a` (~128 KiB archive) in `<ext_dir>`.
    - Workspace (`dep_lib` -> `app_bin`): `dep_lib/build.rs` emits `cargo:rustc-link-search=native=<ext_dir>` and **`cargo:rustc-link-lib=static:-bundle=bigstat`** (unbundled, so `dep_lib` itself compiles remotely as an `rlib` and propagates `bigstat` to `app_bin`!).
-   - Runs `many-rusts cargo build --release` with `MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES=4096`.
+   - Runs `shardc cargo build --release` with `SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES=4096`.
    - Asserts `app_bin` does NOT execute remotely via `ClientVirtualSysroot` or `WorkerNativeLibc` (falls back cleanly to local hydration + linking after `StaticCapExceeded`), while `dep_lib` compiled remotely, and `app_bin` executes cleanly!
 
 5. **`e2e_m6d2_proc_macro_external_dylib_rejected_and_falls_back_locally`:**
    - Workspace with `dyn_dep` (`rlib` with `build.rs` emitting `cargo:rustc-link-search=native=<ext_dir>` + `cargo:rustc-link-lib=dylib=extver`), `dyn_macro` (`proc-macro` depending on `dyn_dep` and actually calling `dyn_dep::extver_add(...)` inside the macro expansion so `--as-needed` does not strip `DT_NEEDED: libextver.so.1` — exercising `wrap.rs`'s transitive `DagStore` `proc_macro_has_external_dylib` check!), and `app_bin` (using `dyn_macro!()`).
-   - Set **`LD_LIBRARY_PATH=<ext_dir>` on the `many-rusts cargo build --release` command** (safe because `collect_normalized_env` never forwards `LD_LIBRARY_PATH` to remote workers, so workers still lack `libextver.so.1` while local `rustc` can `dlopen(libdyn_macro.so)` during local fallback!).
+   - Set **`LD_LIBRARY_PATH=<ext_dir>` on the `shardc cargo build --release` command** (safe because `collect_normalized_env` never forwards `LD_LIBRARY_PATH` to remote workers, so workers still lack `libextver.so.1` while local `rustc` can `dlopen(libdyn_macro.so)` during local fallback!).
    - Asserts `dyn_macro` NEVER sends any `ExecuteRequest` (rejected locally before RPC so no un-`dlopen`able `.so` is ever built on workers!), while `app_bin` still builds (falling back locally when worker `dlopen` lacks `libextver.so.1`) and executes cleanly (without needing `LD_LIBRARY_PATH` at runtime)!
 
 **Steps:**

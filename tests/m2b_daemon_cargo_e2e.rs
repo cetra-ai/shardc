@@ -7,19 +7,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::client::cargo_cmd::compute_cargo_build_jobs;
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::client::cargo_cmd::compute_cargo_build_jobs;
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     AssignJob, CancelJob, ClusterStatus, GetClusterStatusRequest, JobExecutionError,
     MAX_GRPC_MESSAGE_BYTES, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
     coordinator_to_worker, worker_to_coordinator,
 };
-use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::toolchain::{detect_glibc_version, discover_toolchains};
+use shardc::worker::run_worker_with_shutdown;
+use shardc::worker::toolchain::{detect_glibc_version, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, UnixStream};
 use tokio::process::Command;
@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -40,20 +40,20 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -129,15 +129,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -493,7 +493,7 @@ fn extract_fifo_from_makeflags(makeflags: &str) -> Option<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_many_rusts_cargo_builds_workspace_and_propagates_config() {
+async fn e2e_shardc_cargo_builds_workspace_and_propagates_config() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url);
     coord.wait_for_worker_count(1).await;
@@ -503,23 +503,23 @@ async fn e2e_many_rusts_cargo_builds_workspace_and_propagates_config() {
     create_standard_workspace(ws.path());
 
     // Write config in workspace root and pass a relative path to test normalization & propagation.
-    let rel_config = "many-rusts-e2e.toml";
+    let rel_config = "shardc-e2e.toml";
     write_file(
         &ws.path().join(rel_config),
         &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
     );
 
     let out1 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", rel_config, "cargo", "build", "--release"],
         )
-        .env_remove("MANY_RUSTS_COORDINATOR")
+        .env_remove("SHARDC_COORDINATOR")
         .env_remove("RUSTC_WRAPPER")
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out1, "many-rusts --config <rel> cargo build --release");
+    assert_output_ok(&out1, "shardc --config <rel> cargo build --release");
 
     assert!(
         UnixStream::connect(&env.daemon_socket).await.is_ok(),
@@ -539,17 +539,17 @@ async fn e2e_many_rusts_cargo_builds_workspace_and_propagates_config() {
     assert_eq!(run_binary_stdout(&app_bin).await, "ws:42");
 
     let clean_out = env
-        .many_rusts_command(ws.path(), &["--config", rel_config, "cargo", "clean"])
-        .env_remove("MANY_RUSTS_COORDINATOR")
+        .shardc_command(ws.path(), &["--config", rel_config, "cargo", "clean"])
+        .env_remove("SHARDC_COORDINATOR")
         .env_remove("RUSTC_WRAPPER")
         .output()
         .await
         .unwrap();
-    assert_output_ok(&clean_out, "many-rusts cargo clean");
+    assert_output_ok(&clean_out, "shardc cargo clean");
     assert!(!app_bin.exists());
 
     let out2 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -560,12 +560,12 @@ async fn e2e_many_rusts_cargo_builds_workspace_and_propagates_config() {
                 "--release",
             ],
         )
-        .env_remove("MANY_RUSTS_COORDINATOR")
+        .env_remove("SHARDC_COORDINATOR")
         .env_remove("RUSTC_WRAPPER")
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out2, "many-rusts --no-cache cargo build --release");
+    assert_output_ok(&out2, "shardc --no-cache cargo build --release");
     assert_eq!(run_binary_stdout(&app_bin).await, "ws:42");
 
     let st2 = coord.status().await;
@@ -580,7 +580,7 @@ async fn e2e_many_rusts_cargo_builds_workspace_and_propagates_config() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_many_rusts_cargo_amplifies_build_jobs_from_cluster() {
+async fn e2e_shardc_cargo_amplifies_build_jobs_from_cluster() {
     let mut coord = TestCoordinator::start().await;
     let unexpected_assign = Arc::new(AtomicBool::new(false));
     let unexpected_assign_flag = Arc::clone(&unexpected_assign);
@@ -653,16 +653,16 @@ async fn e2e_many_rusts_cargo_amplifies_build_jobs_from_cluster() {
 
     let cfg_arg = cfg_path.to_string_lossy().to_string();
     let out = env
-        .many_rusts_command(ws.path(), &["--config", &cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", &cfg_arg, "cargo", "build", "--release"])
         .env_remove("CARGO_BUILD_JOBS")
-        .env_remove("MANY_RUSTS_COLOCATED_WORKER")
-        .env_remove("MANY_RUSTS_MAX_CARGO_JOBS")
-        .env_remove("MANY_RUSTS_MAX_LOCAL_JOBS")
+        .env_remove("SHARDC_COLOCATED_WORKER")
+        .env_remove("SHARDC_MAX_CARGO_JOBS")
+        .env_remove("SHARDC_MAX_LOCAL_JOBS")
         .env_remove("RUSTC")
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out, "many-rusts cargo build --release on binary-only crate");
+    assert_output_ok(&out, "shardc cargo build --release on binary-only crate");
 
     assert!(
         !unexpected_assign.load(Ordering::SeqCst),
@@ -681,7 +681,7 @@ async fn e2e_many_rusts_cargo_amplifies_build_jobs_from_cluster() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_many_rusts_cargo_disable_passthrough() {
+async fn e2e_shardc_cargo_disable_passthrough() {
     let mut coord = TestCoordinator::start().await;
     let worker = RealWorkerHandle::spawn(&coord.coord_url);
     coord.wait_for_worker_count(1).await;
@@ -691,13 +691,13 @@ async fn e2e_many_rusts_cargo_disable_passthrough() {
     create_standard_workspace(ws.path());
 
     let out = env
-        .many_rusts_command(ws.path(), &["cargo", "build", "--release"])
-        .env("MANY_RUSTS_DISABLE", "1")
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
+        .shardc_command(ws.path(), &["cargo", "build", "--release"])
+        .env("SHARDC_DISABLE", "1")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
         .output()
         .await
         .unwrap();
-    assert_output_ok(&out, "MANY_RUSTS_DISABLE=1 many-rusts cargo build --release");
+    assert_output_ok(&out, "SHARDC_DISABLE=1 shardc cargo build --release");
 
     let app_bin = ws.path().join("target/release/app");
     assert_eq!(run_binary_stdout(&app_bin).await, "ws:42");
@@ -705,17 +705,17 @@ async fn e2e_many_rusts_cargo_disable_passthrough() {
     let st = coord.status().await;
     assert_eq!(
         st.action_cache_entries, 0,
-        "expected 0 action_cache_entries when MANY_RUSTS_DISABLE=1, got {}",
+        "expected 0 action_cache_entries when SHARDC_DISABLE=1, got {}",
         st.action_cache_entries
     );
     assert_eq!(
         st.cas_blob_count, 0,
-        "expected 0 cas_blob_count when MANY_RUSTS_DISABLE=1, got {}",
+        "expected 0 cas_blob_count when SHARDC_DISABLE=1, got {}",
         st.cas_blob_count
     );
     assert!(
         !env.daemon_socket.exists(),
-        "expected no daemon socket at {} when MANY_RUSTS_DISABLE=1",
+        "expected no daemon socket at {} when SHARDC_DISABLE=1",
         env.daemon_socket.display()
     );
 
@@ -747,7 +747,7 @@ async fn e2e_ctrl_c_shim_kill_cancels_remote_worker_job() {
     write_file(&src_dir.path().join("lib.rs"), "pub fn slow() -> i32 { 7 }\n");
 
     let mut shim_child = env
-        .many_rusts_command(
+        .shardc_command(
             src_dir.path(),
             &[
                 "wrap",
@@ -761,8 +761,8 @@ async fn e2e_ctrl_c_shim_kill_cancels_remote_worker_job() {
                 "lib.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -822,8 +822,8 @@ async fn e2e_local_jobserver_recovers_after_signal_kill() {
     let marker1_str = marker1.to_string_lossy().to_string();
 
     let mut slow_shim = env
-        .many_rusts_command(work_dir.path(), &["wrap", &slow_str, &marker1_str])
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .shardc_command(work_dir.path(), &["wrap", &slow_str, &marker1_str])
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -879,12 +879,12 @@ async fn e2e_local_jobserver_recovers_after_signal_kill() {
     let fast_marker_b_str = fast_marker_b.to_string_lossy().to_string();
 
     let fut_a = env
-        .many_rusts_command(work_dir.path(), &["wrap", &fast_str, &fast_marker_a_str])
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .shardc_command(work_dir.path(), &["wrap", &fast_str, &fast_marker_a_str])
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
         .output();
     let fut_b = env
-        .many_rusts_command(work_dir.path(), &["wrap", &fast_str, &fast_marker_b_str])
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .shardc_command(work_dir.path(), &["wrap", &fast_str, &fast_marker_b_str])
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
         .output();
 
     let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {

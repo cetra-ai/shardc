@@ -515,7 +515,7 @@ pub fn atomic_write_file(
 
     let tmp_dir = parent_dir.unwrap_or_else(|| Path::new("."));
     let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = tmp_dir.join(format!(".many-rusts-tmp-{}-{seq}", std::process::id()));
+    let tmp_path = tmp_dir.join(format!(".shardc-tmp-{}-{seq}", std::process::id()));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -644,7 +644,7 @@ pub async fn run_login(
     let config_path = cli_config_path
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("MANY_RUSTS_CONFIG")
+            std::env::var("SHARDC_CONFIG")
                 .ok()
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
@@ -693,7 +693,7 @@ pub async fn run_login(
         .filter(|s| !s.is_empty())
     {
         u.to_string()
-    } else if let Some(u) = std::env::var("MANY_RUSTS_COORDINATOR")
+    } else if let Some(u) = std::env::var("SHARDC_COORDINATOR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -961,7 +961,7 @@ pub async fn run_init(
         .stdin(Stdio::null())
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .output()
         .await
         .with_context(|| format!("failed to run `cargo metadata` in {}", dir.display()))?;
@@ -1091,7 +1091,7 @@ pub async fn run_init(
                         .map(str::to_string);
                     if let Some(ws_wrapper) =
                         build.get("rustc-workspace-wrapper").and_then(|v| v.as_str())
-                        && ws_wrapper != "many-rusts"
+                        && ws_wrapper != "shardc"
                     {
                         warnings.push(format!(
                             "[build].rustc-workspace-wrapper is set to {ws_wrapper:?} in {}",
@@ -1153,7 +1153,7 @@ pub async fn run_init(
         };
 
         if let Some(ref other) = existing_rustc_wrapper
-            && other != "many-rusts"
+            && other != "shardc"
             && !opts.force
         {
             anyhow::bail!(
@@ -1174,7 +1174,7 @@ pub async fn run_init(
         let updates = [
             (
                 "rustc-wrapper",
-                TomlPatchValue::String("many-rusts".to_string()),
+                TomlPatchValue::String("shardc".to_string()),
             ),
             ("incremental", TomlPatchValue::Bool(false)),
         ];
@@ -1185,7 +1185,7 @@ pub async fn run_init(
         (inspect_path, false)
     };
 
-    let recommended_command = "many-rusts cargo build".to_string();
+    let recommended_command = "shardc cargo build".to_string();
 
     if opts.json {
         let out = InitResultJson {
@@ -1329,7 +1329,7 @@ pub async fn run_doctor(
     let mut checks: Vec<DoctorCheck> = Vec::with_capacity(7);
 
     // 1. config
-    let env_config_path = std::env::var("MANY_RUSTS_CONFIG")
+    let env_config_path = std::env::var("SHARDC_CONFIG")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
@@ -1378,7 +1378,7 @@ pub async fn run_doctor(
                 checks.push(DoctorCheck {
                     name: "config".to_string(),
                     status: CheckStatus::Warn,
-                    detail: "no config.toml found (using defaults; run `many-rusts login` to configure)".to_string(),
+                    detail: "no config.toml found (using defaults; run `shardc login` to configure)".to_string(),
                 });
             }
             Some(cfg)
@@ -1392,7 +1392,7 @@ pub async fn run_doctor(
             checks.push(DoctorCheck {
                 name: "token_file".to_string(),
                 status: CheckStatus::Pass,
-                detail: "using token from MANY_RUSTS_AUTH_TOKEN env".to_string(),
+                detail: "using token from SHARDC_AUTH_TOKEN env".to_string(),
             });
         } else if let Some(ref path) = cfg.client.auth_token_file {
             match (std::fs::metadata(path), load_auth_token_file(path)) {
@@ -1813,7 +1813,7 @@ mod tests {
     fn patch_toml_section_keys_preserves_comments_and_other_sections_idempotently() {
         let initial = "\
 # Top-level comment
-data_dir = \"/var/lib/many-rusts\"
+data_dir = \"/var/lib/shardc\"
 
 [client]
 # Keep this client comment
@@ -1831,7 +1831,7 @@ max_concurrent_jobs = 8
             ),
             (
                 "auth_token_file",
-                TomlPatchValue::String("/home/user/.config/many-rusts/token".to_string()),
+                TomlPatchValue::String("/home/user/.config/shardc/token".to_string()),
             ),
             ("no_cache", TomlPatchValue::Bool(true)),
             ("tls_ca_cert", TomlPatchValue::Remove),
@@ -1844,7 +1844,7 @@ max_concurrent_jobs = 8
         assert!(once.contains("[worker]\ncoordinator_url = \"http://worker.example.com:9876\""));
         assert!(once.contains("coordinator_url = \"https://new.example.com:9876\""));
         assert!(
-            once.contains("auth_token_file = \"/home/user/.config/many-rusts/token\"")
+            once.contains("auth_token_file = \"/home/user/.config/shardc/token\"")
         );
 
         let parsed: Config = toml::from_str(&once).unwrap();
@@ -2060,7 +2060,7 @@ k = 1";
                 let _ = std::fs::remove_file(&self.0);
             }
         }
-        let bare_name = format!(".many-rusts-atomic-bare-{}.tmp", std::process::id());
+        let bare_name = format!(".shardc-atomic-bare-{}.tmp", std::process::id());
         let bare_path = PathBuf::from(&bare_name);
         let _cleanup = RemoveOnDrop(bare_path.clone());
         atomic_write_file(&bare_path, b"bare-contents", Some(0o600)).unwrap();

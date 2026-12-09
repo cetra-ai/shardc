@@ -1,20 +1,20 @@
-# many-rusts
+# shardc
 
 An open-source, self-hostable distributed compilation system for Cargo/Rust projects.
 
-Run `many-rusts cargo build` (or set `RUSTC_WRAPPER=many-rusts`) on your Linux workstation, and eligible `rustc` invocations are transparently distributed across a pool of Linux worker machines over a LAN or Tailscale network — backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
+Run `shardc cargo build` (or set `RUSTC_WRAPPER=shardc`) on your Linux workstation, and eligible `rustc` invocations are transparently distributed across a pool of Linux worker machines over a LAN or Tailscale network — backed by a BLAKE3 Content-Addressed Storage (CAS) layer and SQLite Action Cache.
 
 ---
 
 ## Architecture
 
-A single `many-rusts` binary implements all three roles (**Client**, **Coordinator**, and **Worker**). All network connections are **outbound toward the Coordinator's single plaintext HTTP/2 gRPC port** — workers and clients require zero inbound firewall ports.
+A single `shardc` binary implements all three roles (**Client**, **Coordinator**, and **Worker**). All network connections are **outbound toward the Coordinator's single plaintext HTTP/2 gRPC port** — workers and clients require zero inbound firewall ports.
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
 │ Developer Machine (Linux) — Client Role                  │
 │                                                          │
-│  many-rusts cargo <args...>  (or RUSTC_WRAPPER=...)      │
+│  shardc cargo <args...>  (or RUSTC_WRAPPER=...)      │
 │        │                                                 │
 │        ▼                                                 │
 │  Wrapper Shim (per rustc call; local fallback runs here) │
@@ -53,7 +53,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design specification and proto
 ## Prerequisites
 
 - Linux (x86_64 or aarch64) with `rustup` and Rust toolchains installed
-- Build dependencies (for building `many-rusts` from source): Rust toolchain (`cargo`) and `protoc` (Protocol Buffers compiler)
+- Build dependencies (for building `shardc` from source): Rust toolchain (`cargo`) and `protoc` (Protocol Buffers compiler)
 
 ---
 
@@ -63,17 +63,17 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design specification and proto
 
 ```bash
 cargo build --release
-# Binary is at ./target/release/many-rusts
+# Binary is at ./target/release/shardc
 ```
 
-Install onto your `$PATH` (for example `/usr/local/bin/many-rusts` or `~/.cargo/bin/many-rusts`) on the Coordinator, Worker machines, and Developer machine.
+Install onto your `$PATH` (for example `/usr/local/bin/shardc` or `~/.cargo/bin/shardc`) on the Coordinator, Worker machines, and Developer machine.
 
 ### 2. Start the Coordinator
 
 On an always-on Linux machine on your LAN/Tailscale network:
 
 ```bash
-many-rusts coordinator --listen 0.0.0.0:9876
+shardc coordinator --listen 0.0.0.0:9876
 ```
 
 ### 3. Connect Linux Workers
@@ -81,7 +81,7 @@ many-rusts coordinator --listen 0.0.0.0:9876
 On each worker machine (replacing `192.168.1.10` with your Coordinator's LAN/Tailscale IP):
 
 ```bash
-many-rusts worker \
+shardc worker \
   --coordinator http://192.168.1.10:9876 \
   --worker-id "$(hostname)"
 ```
@@ -95,23 +95,23 @@ Optional flags:
 ### 4. Check cluster status
 
 ```bash
-many-rusts status --coordinator http://192.168.1.10:9876
+shardc status --coordinator http://192.168.1.10:9876
 ```
 
 ### 5. Build a Rust project using the cluster
 
-Using `many-rusts cargo` (automatically configures `RUSTC_WRAPPER` and scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`):
+Using `shardc cargo` (automatically configures `RUSTC_WRAPPER` and scales `CARGO_BUILD_JOBS` to `cluster_cores + local_cores`):
 
 ```bash
-export MANY_RUSTS_COORDINATOR=http://192.168.1.10:9876
-many-rusts cargo build --release
+export SHARDC_COORDINATOR=http://192.168.1.10:9876
+shardc cargo build --release
 ```
 
 Or directly via `RUSTC_WRAPPER`:
 
 ```bash
-export MANY_RUSTS_COORDINATOR=http://192.168.1.10:9876
-RUSTC_WRAPPER=many-rusts cargo build --release -j 32
+export SHARDC_COORDINATOR=http://192.168.1.10:9876
+RUSTC_WRAPPER=shardc cargo build --release -j 32
 ```
 
 ---
@@ -123,30 +123,30 @@ Global flags (must appear before the subcommand):
 - `--no-cache`: bypass Action Cache reads and writes
 
 Subcommands:
-- `many-rusts coordinator [--listen <ADDR>] [--data-dir <DIR>]`
+- `shardc coordinator [--listen <ADDR>] [--data-dir <DIR>]`
   - Default listen address: `0.0.0.0:9876`
-- `many-rusts worker [--coordinator <URL>] [--data-dir <DIR>] [--work-dir <DIR>] [--max-jobs <N>] [--worker-id <ID>] [--allow-root] [--auto-install-toolchains]`
+- `shardc worker [--coordinator <URL>] [--data-dir <DIR>] [--work-dir <DIR>] [--max-jobs <N>] [--worker-id <ID>] [--allow-root] [--auto-install-toolchains]`
   - Note: `--work-dir` and `worker/cas/` must reside on the same executable filesystem (for hardlinks unless `--allow-root` is used).
-- `many-rusts cargo <CARGO_ARGS...>`
+- `shardc cargo <CARGO_ARGS...>`
   - Runs `cargo` with `RUSTC_WRAPPER` and bounded cluster-sized `CARGO_BUILD_JOBS`.
-- `many-rusts wrap <RUSTC> <ARGS...>`
+- `shardc wrap <RUSTC> <ARGS...>`
   - Explicit wrapper mode (also auto-detected when invoked by Cargo as `RUSTC_WRAPPER`).
-- `many-rusts status [--coordinator <URL>]`
+- `shardc status [--coordinator <URL>]`
   - Prints online workers, speed scores, glibc versions, auto-install state, heartbeat ages, installed toolchains, CAS usage, and Action Cache hit rate.
-- `many-rusts daemon [--socket <PATH>] [--idle-timeout <SECS>]`
+- `shardc daemon [--socket <PATH>] [--idle-timeout <SECS>]`
   - Starts the local client daemon explicitly (normally auto-spawned on demand with a 600s idle timeout).
 
 ---
 
 ## Configuration
 
-`many-rusts` reads `$XDG_CONFIG_HOME/many-rusts/config.toml` (default `~/.config/many-rusts/config.toml`). Precedence order: **CLI flags > environment variables > config file > built-in defaults**.
+`shardc` reads `$XDG_CONFIG_HOME/shardc/config.toml` (default `~/.config/shardc/config.toml`). Precedence order: **CLI flags > environment variables > config file > built-in defaults**.
 
-Example `~/.config/many-rusts/config.toml`:
+Example `~/.config/shardc/config.toml`:
 
 ```toml
 # Optional unified base directory (partitioned into coordinator/, worker/, client/)
-# data_dir = "/var/cache/many-rusts"
+# data_dir = "/var/cache/shardc"
 
 [client]
 coordinator_url = "http://192.168.1.10:9876"
@@ -175,7 +175,7 @@ queue_wait_ms = 2000
 [worker]
 coordinator_url = "http://192.168.1.10:9876"
 # worker_id = "build-box-01"
-# work_dir = "/nvme/many-rusts-work"
+# work_dir = "/nvme/shardc-work"
 cas_max_bytes = 21474836480 # 20 GiB
 # max_concurrent_jobs defaults to worker CPU core count
 # max_concurrent_jobs = 16
@@ -188,22 +188,22 @@ auto_install_toolchains = false
 
 | Variable | Effect |
 |---|---|
-| `MANY_RUSTS_CONFIG` | Path to TOML config file |
-| `MANY_RUSTS_COORDINATOR` | Coordinator gRPC URL (client & worker) |
-| `MANY_RUSTS_DATA_DIR` | Unified base data directory (`coordinator/`, `worker/`, `client/`) |
-| `MANY_RUSTS_WORK_DIR` | Override worker sandbox directory |
-| `MANY_RUSTS_DISABLE` | `1`/`true` passes `cargo`/`rustc` straight through locally |
-| `MANY_RUSTS_NO_CACHE` | `1`/`true` bypasses Action Cache reads and writes |
-| `MANY_RUSTS_COLOCATED_WORKER` | `1`/`true` avoids double-subscribing local CPUs when a worker runs locally |
-| `MANY_RUSTS_DAEMON_SOCKET` | Override local client daemon Unix socket path |
-| `MANY_RUSTS_MAX_LOCAL_JOBS` | Override local fallback CPU budget |
-| `MANY_RUSTS_MAX_CARGO_JOBS` | Cap auto-computed `CARGO_BUILD_JOBS` |
-| `MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES` | Override Coordinator CAS byte limit |
-| `MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS` | Override scheduler queue wait timeout (ms) |
-| `MANY_RUSTS_WORKER_CAS_MAX_BYTES` | Override Worker CAS byte limit |
-| `MANY_RUSTS_WORKER_MAX_JOBS` | Override Worker `max_concurrent_jobs` |
-| `MANY_RUSTS_WORKER_ID` | Override Worker ID |
-| `MANY_RUSTS_WORKER_AUTO_INSTALL` | `1`/`true` enables background `rustup` auto-install |
+| `SHARDC_CONFIG` | Path to TOML config file |
+| `SHARDC_COORDINATOR` | Coordinator gRPC URL (client & worker) |
+| `SHARDC_DATA_DIR` | Unified base data directory (`coordinator/`, `worker/`, `client/`) |
+| `SHARDC_WORK_DIR` | Override worker sandbox directory |
+| `SHARDC_DISABLE` | `1`/`true` passes `cargo`/`rustc` straight through locally |
+| `SHARDC_NO_CACHE` | `1`/`true` bypasses Action Cache reads and writes |
+| `SHARDC_COLOCATED_WORKER` | `1`/`true` avoids double-subscribing local CPUs when a worker runs locally |
+| `SHARDC_DAEMON_SOCKET` | Override local client daemon Unix socket path |
+| `SHARDC_MAX_LOCAL_JOBS` | Override local fallback CPU budget |
+| `SHARDC_MAX_CARGO_JOBS` | Cap auto-computed `CARGO_BUILD_JOBS` |
+| `SHARDC_COORDINATOR_CAS_MAX_BYTES` | Override Coordinator CAS byte limit |
+| `SHARDC_COORDINATOR_QUEUE_WAIT_MS` | Override scheduler queue wait timeout (ms) |
+| `SHARDC_WORKER_CAS_MAX_BYTES` | Override Worker CAS byte limit |
+| `SHARDC_WORKER_MAX_JOBS` | Override Worker `max_concurrent_jobs` |
+| `SHARDC_WORKER_ID` | Override Worker ID |
+| `SHARDC_WORKER_AUTO_INSTALL` | `1`/`true` enables background `rustup` auto-install |
 
 ---
 

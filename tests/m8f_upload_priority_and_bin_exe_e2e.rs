@@ -6,15 +6,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::cas::{CasBlobKey, decode_inline_blob};
-use many_rusts::client::daemon::{DaemonClient, run_daemon_with_shutdown};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
-use many_rusts::proto::{
+use shardc::cas::{CasBlobKey, decode_inline_blob};
+use shardc::client::daemon::{DaemonClient, run_daemon_with_shutdown};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
     ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
@@ -517,11 +517,11 @@ mod bin_exe_e2e {
     use std::process::Output;
     use std::time::{Duration, Instant};
 
-    use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-    use many_rusts::client::trace::TraceRecord;
-    use many_rusts::config::Config;
-    use many_rusts::proto::{ClusterStatus, GetClusterStatusRequest, WorkerSummary};
-    use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
+    use shardc::client::daemon::{DaemonClient, DaemonRequest};
+    use shardc::client::trace::TraceRecord;
+    use shardc::config::Config;
+    use shardc::proto::{ClusterStatus, GetClusterStatusRequest, WorkerSummary};
+    use shardc::worker::run_worker_with_shutdown_with_driver_exe;
     use tempfile::TempDir;
     use tokio::process::Command;
     use tokio::sync::oneshot;
@@ -530,7 +530,7 @@ mod bin_exe_e2e {
 
     use super::TestCoordinator;
 
-    const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+    const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
     const SANITIZED_ENV_VARS: &[&str] = &[
         "RUSTFLAGS",
@@ -543,40 +543,40 @@ mod bin_exe_e2e {
         "CARGO_BUILD_TARGET",
         "CARGO_BUILD_JOBS",
         "RUSTUP_TOOLCHAIN",
-        "MANY_RUSTS_DISABLE",
-        "MANY_RUSTS_NO_CACHE",
-        "MANY_RUSTS_CONFIG",
-        "MANY_RUSTS_WRAPPER_MODE",
-        "MANY_RUSTS_COLOCATED_WORKER",
-        "MANY_RUSTS_MAX_LOCAL_JOBS",
-        "MANY_RUSTS_MAX_CARGO_JOBS",
-        "MANY_RUSTS_HEDGE_DELAY_MS",
-        "MANY_RUSTS_CGU_SHARDING",
-        "MANY_RUSTS_WORKER_CGU_SHARDING",
-        "MANY_RUSTS_COORDINATOR",
-        "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-        "MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS",
-        "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-        "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-        "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES",
-        "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES",
-        "MANY_RUSTS_CLIENT_CACHE_C_COMPILES",
-        "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS",
-        "MANY_RUSTS_TRACE_FILE",
-        "MANY_RUSTS_WORKER_MAX_JOBS",
-        "MANY_RUSTS_WORKER_AUTO_INSTALL",
-        "MANY_RUSTS_WORKER_ID",
-        "MANY_RUSTS_WORK_DIR",
-        "MANY_RUSTS_DATA_DIR",
-        "MANY_RUSTS_DAEMON_SOCKET",
-        "MANY_RUSTS_BWOB",
-        "MANY_RUSTS_BWOB_LOCAL_OVERFLOW",
-        "MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-        "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES",
-        "MANY_RUSTS_DIRECT_FETCH",
+        "SHARDC_DISABLE",
+        "SHARDC_NO_CACHE",
+        "SHARDC_CONFIG",
+        "SHARDC_WRAPPER_MODE",
+        "SHARDC_COLOCATED_WORKER",
+        "SHARDC_MAX_LOCAL_JOBS",
+        "SHARDC_MAX_CARGO_JOBS",
+        "SHARDC_HEDGE_DELAY_MS",
+        "SHARDC_CGU_SHARDING",
+        "SHARDC_WORKER_CGU_SHARDING",
+        "SHARDC_COORDINATOR",
+        "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+        "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+        "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+        "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+        "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
+        "SHARDC_CLIENT_CACHE_LINKED_BINARIES",
+        "SHARDC_CLIENT_CACHE_C_COMPILES",
+        "SHARDC_CLIENT_ASYNC_C_CACHE_PUTS",
+        "SHARDC_TRACE_FILE",
+        "SHARDC_WORKER_MAX_JOBS",
+        "SHARDC_WORKER_AUTO_INSTALL",
+        "SHARDC_WORKER_ID",
+        "SHARDC_WORK_DIR",
+        "SHARDC_DATA_DIR",
+        "SHARDC_DAEMON_SOCKET",
+        "SHARDC_BWOB",
+        "SHARDC_BWOB_LOCAL_OVERFLOW",
+        "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+        "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+        "SHARDC_DIRECT_FETCH",
         "LD_LIBRARY_PATH",
         "RUSTDOC",
-        "MANY_RUSTS_REAL_RUSTDOC",
+        "SHARDC_REAL_RUSTDOC",
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
         "RUSTC",
@@ -695,7 +695,7 @@ mod bin_exe_e2e {
                 run_worker_with_shutdown_with_driver_exe(
                     &worker_cfg,
                     shutdown_rx,
-                    Some(PathBuf::from(MANY_RUSTS_BIN)),
+                    Some(PathBuf::from(SHARDC_BIN)),
                 )
                 .await
             });
@@ -788,16 +788,16 @@ mod bin_exe_e2e {
             }
         }
 
-        fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-            let mut cmd = Command::new(MANY_RUSTS_BIN);
+        fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+            let mut cmd = Command::new(SHARDC_BIN);
             cmd.current_dir(cwd).args(args);
             for key in SANITIZED_ENV_VARS {
                 cmd.env_remove(key);
             }
-            cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
-                .env("MANY_RUSTS_BWOB", "1")
-                .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-                .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+            cmd.env("SHARDC_COLOCATED_WORKER", "1")
+                .env("SHARDC_BWOB", "1")
+                .env("SHARDC_DATA_DIR", &self.client_data_dir)
+                .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
                 .env("XDG_CONFIG_HOME", &self.xdg_config_home)
                 .env("CARGO_HOME", &self.cargo_home);
             if let Some(ref hint) = self.toolchain_hint {
@@ -901,7 +901,7 @@ fn invokes_bin_exe_and_checks_target_tmpdir() {
 "#,
         );
 
-        let cfg_path = ws.path().join("many-rusts.toml");
+        let cfg_path = ws.path().join("shardc.toml");
         write_file(
             &cfg_path,
             &format!("[client]\ncoordinator_url = \"{}\"\n", coord.coord_url),
@@ -909,13 +909,13 @@ fn invokes_bin_exe_and_checks_target_tmpdir() {
         let cfg_arg = cfg_path.to_str().unwrap();
         let trace_path = ws.path().join("traces/bin_exe.jsonl");
 
-        let mut cmd_no_run = env.many_rusts_command(
+        let mut cmd_no_run = env.shardc_command(
             ws.path(),
             &["--config", cfg_arg, "--bwob", "cargo", "test", "--no-run"],
         );
         cmd_no_run
-            .env("MANY_RUSTS_TRACE_FILE", &trace_path)
-            .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+            .env("SHARDC_TRACE_FILE", &trace_path)
+            .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
         let out_no_run = cmd_no_run.output().await.unwrap();
         assert_output_ok(&out_no_run, "m8f cargo test --no-run");
 
@@ -962,7 +962,7 @@ fn invokes_bin_exe_and_checks_target_tmpdir() {
         }
 
         let out_test = env
-            .many_rusts_command(
+            .shardc_command(
                 ws.path(),
                 &[
                     "--config",

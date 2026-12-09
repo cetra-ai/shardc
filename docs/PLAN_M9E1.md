@@ -1,8 +1,8 @@
-# Plan M9e-1 — Developer Onboarding CLI (`many-rusts login`, `init`, `doctor`)
+# Plan M9e-1 — Developer Onboarding CLI (`shardc login`, `init`, `doctor`)
 
 ## Summary
 
-Milestone M9e-1 delivers the frictionless commercial onboarding CLI: `many-rusts login` (validates credentials against `IdentityService::WhoAmI` BEFORE touching disk, writes the token to a separate `0600` file via atomic rename, comment-preservingly patches `[client]` in `config.toml`, and cleanly shuts down any running stale local daemon via RPC), `many-rusts init` (inspects the Cargo workspace, workspace-scoped local toolchain, `auto_env_discovery`, and `.cargo/config.toml` / `.cargo/config`, recommends `many-rusts cargo build`, and optionally writes `[build] rustc-wrapper = "many-rusts"` idempotently without clobbering existing config), and `many-rusts doctor` (runs 7 structured diagnostics covering config, token permissions, local toolchain, Coordinator TLS/auth/`WhoAmI` RTT, matching cluster workers, read-only CAS access, and read-only local daemon socket hygiene, with `--json` output) — using zero new crate dependencies.
+Milestone M9e-1 delivers the frictionless commercial onboarding CLI: `shardc login` (validates credentials against `IdentityService::WhoAmI` BEFORE touching disk, writes the token to a separate `0600` file via atomic rename, comment-preservingly patches `[client]` in `config.toml`, and cleanly shuts down any running stale local daemon via RPC), `shardc init` (inspects the Cargo workspace, workspace-scoped local toolchain, `auto_env_discovery`, and `.cargo/config.toml` / `.cargo/config`, recommends `shardc cargo build`, and optionally writes `[build] rustc-wrapper = "shardc"` idempotently without clobbering existing config), and `shardc doctor` (runs 7 structured diagnostics covering config, token permissions, local toolchain, Coordinator TLS/auth/`WhoAmI` RTT, matching cluster workers, read-only CAS access, and read-only local daemon socket hygiene, with `--json` output) — using zero new crate dependencies.
 
 ## Prerequisites
 
@@ -27,19 +27,19 @@ Milestone M9e-1 delivers the frictionless commercial onboarding CLI: `many-rusts
 ## What it is, and what it is not
 
 **What works when done:**
-- `many-rusts login --coordinator https://...` prompts for the token with terminal echo disabled (or reads `--token-stdin` / `--token-file` in scripts — never accepting raw secrets on CLI argv), verifies TLS + bearer auth via `IdentityService::WhoAmI` BEFORE creating any directories or modifying any files, validates the patched `config.toml` in memory before writing disk, atomically writes the token to a `0600` file, updates `[client]` in `config.toml` while preserving comments/other sections, cleanly stops any stale local daemon via `DaemonRequest::Shutdown` (waiting until its socket stops accepting connections), and never prints the raw token.
-- `many-rusts init [--dir <path>] [--write-cargo-config] [--force] [--json]` inspects the Cargo workspace, probes `rustc` inside the workspace directory (honoring `rust-toolchain.toml`), reports `auto_env_discovery` status, inspects `.cargo/config.toml` / legacy `.cargo/config` (`rustc-wrapper`, `rustc-workspace-wrapper`, `[env]`, `rustflags`, custom `linker`), prints ready-to-run build instructions, and when `--write-cargo-config` is passed idempotently configures `[build]` without clobbering existing comments, `[env]`, `[target.*]`, or a conflicting `rustc-wrapper` (unless `--force`).
-- `many-rusts doctor [--json]` diagnoses broken config, world-readable token files, local toolchain/linker readiness, Coordinator TLS/auth/`WhoAmI` + RTT, matching remote worker availability/cores, read-only CAS access, and read-only local daemon socket state in one pass without creating directories or mutating state (exit `0` healthy, `1` if any check fails).
+- `shardc login --coordinator https://...` prompts for the token with terminal echo disabled (or reads `--token-stdin` / `--token-file` in scripts — never accepting raw secrets on CLI argv), verifies TLS + bearer auth via `IdentityService::WhoAmI` BEFORE creating any directories or modifying any files, validates the patched `config.toml` in memory before writing disk, atomically writes the token to a `0600` file, updates `[client]` in `config.toml` while preserving comments/other sections, cleanly stops any stale local daemon via `DaemonRequest::Shutdown` (waiting until its socket stops accepting connections), and never prints the raw token.
+- `shardc init [--dir <path>] [--write-cargo-config] [--force] [--json]` inspects the Cargo workspace, probes `rustc` inside the workspace directory (honoring `rust-toolchain.toml`), reports `auto_env_discovery` status, inspects `.cargo/config.toml` / legacy `.cargo/config` (`rustc-wrapper`, `rustc-workspace-wrapper`, `[env]`, `rustflags`, custom `linker`), prints ready-to-run build instructions, and when `--write-cargo-config` is passed idempotently configures `[build]` without clobbering existing comments, `[env]`, `[target.*]`, or a conflicting `rustc-wrapper` (unless `--force`).
+- `shardc doctor [--json]` diagnoses broken config, world-readable token files, local toolchain/linker readiness, Coordinator TLS/auth/`WhoAmI` + RTT, matching remote worker availability/cores, read-only CAS access, and read-only local daemon socket state in one pass without creating directories or mutating state (exit `0` healthy, `1` if any check fails).
 
 **Out of scope:**
-- `many-rusts usage` (delivered in M9d).
+- `shardc usage` (delivered in M9d).
 - GitHub Actions composite action, release tarballs, `scripts/install.sh`, and Dockerfiles (M9e-2).
 
 ## Decisions this plan relies on
 
 | ID | Summary |
 |---|---|
-| **D16** | `many-rusts login` stores token strictly in a separate `0600` file (never inline in `config.toml`, never passed as CLI arg, never printed), validates `WhoAmI` before writing, writes atomically, and stops any running daemon whose transport/auth changed. |
+| **D16** | `shardc login` stores token strictly in a separate `0600` file (never inline in `config.toml`, never passed as CLI arg, never printed), validates `WhoAmI` before writing, writes atomically, and stops any running daemon whose transport/auth changed. |
 
 ## Versions
 
@@ -75,7 +75,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
 1. **`src/config.rs` (all methods inside `impl Config { ... }`):**
    ```rust
    impl Config {
-       /// Returns `$XDG_CONFIG_HOME/many-rusts` (when non-empty), else `dirs::config_dir()/many-rusts`.
+       /// Returns `$XDG_CONFIG_HOME/shardc` (when non-empty), else `dirs::config_dir()/shardc`.
        pub fn resolved_config_dir_with_env(
            env: &dyn Fn(&str) -> Option<String>,
        ) -> Option<PathBuf>;
@@ -86,7 +86,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
        /// Computes the daemon socket path WITHOUT creating any parent directories.
        /// Returns `(socket_path, needs_private_dir_check)` where `needs_private_dir_check`
        /// is `false` when `client.daemon_socket` was explicitly configured, and `true`
-       /// when using the default runtime directory (`$XDG_RUNTIME_DIR/many-rusts` or `/tmp/many-rusts-<uid>`).
+       /// when using the default runtime directory (`$XDG_RUNTIME_DIR/shardc` or `/tmp/shardc-<uid>`).
        pub fn daemon_socket_path_readonly(&self) -> anyhow::Result<(PathBuf, bool)>;
        pub fn daemon_socket_path_readonly_with_env(
            &self,
@@ -227,7 +227,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
      - If `let Some(parent) = parent_dir`:
        - If `!parent.exists()`: create parent directories (`create_dir_all`); on Unix when `mode == Some(0o600)`, apply `set_permissions(parent, Permissions::from_mode(0o700))` on the newly created leaf parent directory!
      - Temp file directory: `parent_dir.unwrap_or_else(|| Path::new("."))`.
-     - Create unique temp file `<tmp_dir>/.many-rusts-tmp-<pid>-<counter>` using `OpenOptions::new().write(true).create_new(true)` (and `.mode(m)` on Unix when `mode` is `Some(m)`), write `contents`, call `file.sync_all()`, call `file.set_permissions(Permissions::from_mode(m))` (`fchmod` on the open fd) on Unix when `mode` is `Some(m)`, `drop(file)` to close the fd, then atomically `std::fs::rename(&tmp_path, path)` (removing `tmp_path` on any error before rename).
+     - Create unique temp file `<tmp_dir>/.shardc-tmp-<pid>-<counter>` using `OpenOptions::new().write(true).create_new(true)` (and `.mode(m)` on Unix when `mode` is `Some(m)`), write `contents`, call `file.sync_all()`, call `file.set_permissions(Permissions::from_mode(m))` (`fchmod` on the open fd) on Unix when `mode` is `Some(m)`, `drop(file)` to close the fd, then atomically `std::fs::rename(&tmp_path, path)` (removing `tmp_path` on any error before rename).
 
    - **Masked Unix TTY token reader:**
      - `fn read_token_from_tty() -> anyhow::Result<String>`:
@@ -260,7 +260,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
      Exact order of operations (zero filesystem writes or dir creation until Step 8!):
      1. Reject mutual-exclusion violation immediately: if `opts.token_stdin && opts.token_file_in.is_some()`, bail (`"--token-stdin and --token-file cannot be used together"`).
      2. Resolve `cwd = std::env::current_dir()?`.
-        Resolve `config_path`: `cli_config_path.map(PathBuf::from)`, else `std::env::var("MANY_RUSTS_CONFIG").ok().filter(|s| !s.is_empty()).map(PathBuf::from)`, else `Config::default_config_path().context("could not determine default config path")?`.
+        Resolve `config_path`: `cli_config_path.map(PathBuf::from)`, else `std::env::var("SHARDC_CONFIG").ok().filter(|s| !s.is_empty()).map(PathBuf::from)`, else `Config::default_config_path().context("could not determine default config path")?`.
         Resolve `token_out_path`: `opts.token_file_out` else `Config::default_token_path().context("could not determine default token path")?`. Absolutize `token_out_path` against `cwd` if relative (`if token_out_path.is_relative() { cwd.join(&token_out_path) } else { token_out_path }`).
      3. Read existing `config_path` raw text in memory (uncontaminated by env var overlays!):
         - If `config_path` exists: read string and parse `file_cfg = Some(toml::from_str::<Config>(&existing_raw)?)` (return error immediately if unreadable or invalid TOML — preventing partial writes where token succeeds and config fails!).
@@ -269,7 +269,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
         - Do **NOT** create any directories or call `resolved_daemon_socket()` here!
      4. Resolve `coordinator_url` with exact precedence:
         1. `opts.coordinator_url` (trimmed, non-empty)
-        2. `std::env::var("MANY_RUSTS_COORDINATOR").ok().filter(|s| !s.is_empty())`
+        2. `std::env::var("SHARDC_COORDINATOR").ok().filter(|s| !s.is_empty())`
         3. `file_cfg.as_ref().map(|c| c.client.coordinator_url.clone()).filter(|u| *u != ClientConfig::default().coordinator_url)`
         4. If `!opts.token_stdin && std::io::stdin().is_terminal()`: prompt `"Coordinator URL (e.g. https://build.example.com:9876): "` on stderr (flush + `spawn_blocking` `read_line`, bailing on EOF or empty trimmed input); else bail (`"missing coordinator URL; pass --coordinator <url>"`).
         - Validate `coordinator_url.starts_with("https://") || coordinator_url.starts_with("http://")`.
@@ -334,7 +334,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
      ```
      Exact steps:
      1. Resolve working dir (`opts.dir` or `std::env::current_dir()?`).
-     2. Run `tokio::process::Command::new("cargo").args(["metadata", "--no-deps", "--format-version", "1"]).current_dir(&dir).stdin(Stdio::null()).env("RUSTC_WRAPPER", "").env("RUSTC_WORKSPACE_WRAPPER", "").env_remove("MANY_RUSTS_AUTH_TOKEN")` (explicitly setting empty `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` so Cargo cannot fall back to a broken/uninstalled wrapper in `.cargo/config.toml` or `~/.cargo/config.toml`!). Parse JSON output: extract `workspace_root: PathBuf`, `workspace_members: HashSet<String>`, and collect `member_crates: Vec<String>` by filtering `packages` where `workspace_members.contains(pkg["id"])` and taking `pkg["name"]` (sorted). Return clear error if not inside a Cargo project.
+     2. Run `tokio::process::Command::new("cargo").args(["metadata", "--no-deps", "--format-version", "1"]).current_dir(&dir).stdin(Stdio::null()).env("RUSTC_WRAPPER", "").env("RUSTC_WORKSPACE_WRAPPER", "").env_remove("SHARDC_AUTH_TOKEN")` (explicitly setting empty `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` so Cargo cannot fall back to a broken/uninstalled wrapper in `.cargo/config.toml` or `~/.cargo/config.toml`!). Parse JSON output: extract `workspace_root: PathBuf`, `workspace_members: HashSet<String>`, and collect `member_crates: Vec<String>` by filtering `packages` where `workspace_members.contains(pkg["id"])` and taking `pkg["name"]` (sorted). Return clear error if not inside a Cargo project.
      3. Probe local `rustc` in `workspace_root` via `spawn_blocking`: `rustc_bin = std::env::var_os("RUSTC").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("rustc"))`, call `crate::worker::toolchain::probe_rustc_binary_in_dir(&rustc_bin, Some(&workspace_root))` and `crate::worker::toolchain::detect_glibc_version()`.
      4. Load user config best-effort (`Config::load(cli_config_path).ok()`): extract `auto_env_discovery = cfg.as_ref().map(|c| c.client.auto_env_discovery).unwrap_or(true)`. If `!auto_env_discovery`, push warning `"client.auto_env_discovery is disabled; crates using env!/option_env! may require explicit client.forward_env entries"`.
      5. Inspect `<workspace_root>/.cargo/config.toml` and legacy `<workspace_root>/.cargo/config`:
@@ -347,7 +347,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
           - On parse failure: if `opts.write_cargo_config` return error; in read-only mode push warning `"failed to parse {}: {err}"` and continue.
           - On parse success: inspect:
             - `[build].rustc-wrapper` (record existing value)
-            - `[build].rustc-workspace-wrapper` (warn if set to something other than `"many-rusts"`)
+            - `[build].rustc-workspace-wrapper` (warn if set to something other than `"shardc"`)
             - `[env]` table (note detected env keys count in warnings/info if present)
             - `rustflags` (handling BOTH TOML string and array-of-strings!) under `[build]` and every `[target.<k>]` table — warn if any flag mentions `linker=` or `-fuse-ld` (custom local linkers affect remote linking compatibility)
             - `[target.<k>].linker` — warn if custom linker is configured.
@@ -357,9 +357,9 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
             - If `!opts.force`: return clear error `"legacy .cargo/config exists; pass --force to patch .cargo/config in place (or rename it to .cargo/config.toml first)"`.
             - If `opts.force`: `target_path = legacy_config_path` (patches `.cargo/config` in place rather than silently shadowing it!).
           - Otherwise: `target_path = config_toml_path`.
-        - If existing `[build].rustc-wrapper` is `Some(other)` where `other != "many-rusts"` and `!opts.force`: return clear error `"existing [build].rustc-wrapper = {:?} found in {}; pass --force to overwrite"`.
-        - Read `existing_raw` (`""` if `target_path` does not exist), patch `[build]` with `[("rustc-wrapper", TomlPatchValue::String("many-rusts".to_string())), ("incremental", TomlPatchValue::Bool(false))]` via `patch_toml_section_keys`, write via `atomic_write_file(&target_path, patched.as_bytes(), None)?`, and set `cargo_config_path = Some(target_path)` and `cargo_config_written = true` in `InitResultJson`.
-     7. Print JSON (`InitResultJson`) or concise human summary (workspace root, member count, rustc/host/glibc, `auto_env_discovery`, recommended `many-rusts cargo build` command, any warnings, whether cargo config was written).
+        - If existing `[build].rustc-wrapper` is `Some(other)` where `other != "shardc"` and `!opts.force`: return clear error `"existing [build].rustc-wrapper = {:?} found in {}; pass --force to overwrite"`.
+        - Read `existing_raw` (`""` if `target_path` does not exist), patch `[build]` with `[("rustc-wrapper", TomlPatchValue::String("shardc".to_string())), ("incremental", TomlPatchValue::Bool(false))]` via `patch_toml_section_keys`, write via `atomic_write_file(&target_path, patched.as_bytes(), None)?`, and set `cargo_config_path = Some(target_path)` and `cargo_config_written = true` in `InitResultJson`.
+     7. Print JSON (`InitResultJson`) or concise human summary (workspace root, member count, rustc/host/glibc, `auto_env_discovery`, recommended `shardc cargo build` command, any warnings, whether cargo config was written).
 
    - **`run_doctor` (all 7 checks specified in full):**
      ```rust
@@ -379,7 +379,7 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
      ```
      Runs all 7 checks in exact order without aborting early, NEVER creating directories or writing files:
      1. **`config`:**
-        - Determine whether an explicit config file was specified (`cli_config_path.is_some()` or non-empty `MANY_RUSTS_CONFIG`), or whether the default config path exists on disk (`Config::default_config_path().is_some_and(|p| p.exists())`).
+        - Determine whether an explicit config file was specified (`cli_config_path.is_some()` or non-empty `SHARDC_CONFIG`), or whether the default config path exists on disk (`Config::default_config_path().is_some_and(|p| p.exists())`).
         - Call `Config::load(cli_config_path)`:
           - On `Err(e)`: record `Fail` (`"failed to load config: {e:#}"`), set `loaded_cfg = None`.
           - On `Ok(mut cfg)`:
@@ -388,12 +388,12 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
               - If `let Some(ca) = opts.tls_ca_cert_override`: `cfg.client.tls_ca_cert = Some(ca);`
               - If `let Some(tf) = opts.auth_token_file_override`: `cfg.client.auth_token_file = Some(tf); cfg.client.auth_token_env = None;` *(matching `src/main.rs:97-103`!)*
             - If explicit config OR default config file exists: record `Pass` (detail includes path & `coordinator_url`).
-            - Else (no `config.toml` found, using defaults): record `Warn` (`"no config.toml found (using defaults; run `many-rusts login` to configure)"`).
+            - Else (no `config.toml` found, using defaults): record `Warn` (`"no config.toml found (using defaults; run `shardc login` to configure)"`).
             - Set `loaded_cfg = Some(cfg)`.
      2. **`token_file`:**
         - If `loaded_cfg.is_none()`: record `Skip` (`"skipped because config failed to load"`).
         - Else inspect `cfg.client`:
-          - If `cfg.client.auth_token_env.is_some()`: record `Pass` (`"using token from MANY_RUSTS_AUTH_TOKEN env"`).
+          - If `cfg.client.auth_token_env.is_some()`: record `Pass` (`"using token from SHARDC_AUTH_TOKEN env"`).
           - Else if `let Some(ref path) = cfg.client.auth_token_file`:
             - Inspect `std::fs::metadata(path)` and validate via `crate::transport::load_auth_token_file(path)`:
               - On `Err(e)`: record `Fail` (`"token file {} invalid/unreadable: {e:#}"`).
@@ -555,28 +555,28 @@ Phase 9e1.3 (tests/m9e1_onboarding_cli_e2e.rs)
 
 ## Phase 9e1.3 — End-to-End Onboarding CLI Tests (`login`, `init`, `doctor`)
 
-**Goal:** Prove end-to-end with the real `many-rusts` binary against a live HTTPS multi-tenant Coordinator + worker that `login`, `init`, and `doctor` work cleanly across happy paths and failure cases.
+**Goal:** Prove end-to-end with the real `shardc` binary against a live HTTPS multi-tenant Coordinator + worker that `login`, `init`, and `doctor` work cleanly across happy paths and failure cases.
 
 **Edit:**
 - `tests/m9e1_onboarding_cli_e2e.rs` (new)
 
 **Steps:**
-1. Create `tests/m9e1_onboarding_cli_e2e.rs` gated with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` running `env!("CARGO_BIN_EXE_many-rusts")`.
-2. Add a helper that sanitizes inherited environment variables (`MANY_RUSTS_*`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_*`, mirroring `SANITIZED_ENV_VARS` in `tests/m9a1_multitenant_auth_e2e.rs:44-116`) AND sets an isolated `XDG_RUNTIME_DIR` inside each test's `TempDir` on every child `many-rusts` command so host env and `/tmp/many-rusts-<uid>` never leak into tests.
+1. Create `tests/m9e1_onboarding_cli_e2e.rs` gated with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` running `env!("CARGO_BIN_EXE_shardc")`.
+2. Add a helper that sanitizes inherited environment variables (`SHARDC_*`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_*`, mirroring `SANITIZED_ENV_VARS` in `tests/m9a1_multitenant_auth_e2e.rs:44-116`) AND sets an isolated `XDG_RUNTIME_DIR` inside each test's `TempDir` on every child `shardc` command so host env and `/tmp/shardc-<uid>` never leak into tests.
 3. Implement **3 concrete E2E tests:**
    - **`m9e1_e2e_login_validates_writes_0600_token_patches_config_and_stops_stale_daemon`:**
      - Start HTTPS multi-tenant Coordinator (`require_sandboxed_workers: Some(false)`).
-     - Pre-populate an isolated `XDG_CONFIG_HOME/many-rusts/config.toml` with comments and an unrelated `[client]` setting (`bwob = true`).
-     - Run `many-rusts login --coordinator <url> --tls-ca-cert <ca> --token-stdin` with an **invalid** token → assert non-zero exit AND original `config.toml` untouched, no token file written, AND `!runtime_dir.join("many-rusts").exists()`!
-     - Spawn a live local daemon on an explicit `--socket` configured in `config.toml`, then run `many-rusts login --coordinator <url> --tls-ca-cert <ca> --token-stdin --json` with a valid Tenant token → assert exit `0`, JSON parses cleanly (`tenant_id == Some("acme")`, `daemons_stopped == 1`), stdout+stderr NEVER contain the raw token string, token file has Unix mode `0o600`, `config.toml` preserves comments & `bwob = true` while updating `coordinator_url` + `auth_token_file` + `tls_ca_cert`, and connecting to the daemon socket immediately returns an error (daemon finished stopping)!
+     - Pre-populate an isolated `XDG_CONFIG_HOME/shardc/config.toml` with comments and an unrelated `[client]` setting (`bwob = true`).
+     - Run `shardc login --coordinator <url> --tls-ca-cert <ca> --token-stdin` with an **invalid** token → assert non-zero exit AND original `config.toml` untouched, no token file written, AND `!runtime_dir.join("shardc").exists()`!
+     - Spawn a live local daemon on an explicit `--socket` configured in `config.toml`, then run `shardc login --coordinator <url> --tls-ca-cert <ca> --token-stdin --json` with a valid Tenant token → assert exit `0`, JSON parses cleanly (`tenant_id == Some("acme")`, `daemons_stopped == 1`), stdout+stderr NEVER contain the raw token string, token file has Unix mode `0o600`, `config.toml` preserves comments & `bwob = true` while updating `coordinator_url` + `auth_token_file` + `tls_ca_cert`, and connecting to the daemon socket immediately returns an error (daemon finished stopping)!
    - **`m9e1_e2e_init_detects_workspace_and_patches_cargo_config_idempotently`:**
-     - Create a temp Cargo workspace; run `many-rusts init --dir <ws> --json` (read-only) → assert exit `0`, detects `workspace_root`, `member_crates`, `rustc_release`, `auto_env_discovery == true`, and does not create `.cargo/config.toml`.
-     - Run `many-rusts init --dir <ws> --write-cargo-config` on a workspace with an existing `.cargo/config.toml` containing comments and `[env] FOO = "bar"` → assert comments & `[env]` preserved, `[build] rustc-wrapper = "many-rusts"` & `incremental = false` added, and re-running is idempotent!
+     - Create a temp Cargo workspace; run `shardc init --dir <ws> --json` (read-only) → assert exit `0`, detects `workspace_root`, `member_crates`, `rustc_release`, `auto_env_discovery == true`, and does not create `.cargo/config.toml`.
+     - Run `shardc init --dir <ws> --write-cargo-config` on a workspace with an existing `.cargo/config.toml` containing comments and `[env] FOO = "bar"` → assert comments & `[env]` preserved, `[build] rustc-wrapper = "shardc"` & `incremental = false` added, and re-running is idempotent!
      - Set `[build] rustc-wrapper = "sccache"` → assert `--write-cargo-config` fails without `--force` and succeeds with `--force`!
    - **`m9e1_e2e_doctor_json_reports_all_checks_healthy_and_diagnoses_failures`:**
-     - Using the logged-in config against a live HTTPS multi-tenant Coordinator (`require_sandboxed_workers: Some(false)`) + unsandboxed test worker, run `many-rusts doctor --json` → assert exit `0`, `ok == true`, and all 7 checks (`config`, `token_file`, `local_toolchain`, `coordinator_auth`, `cluster_workers`, `cas_access`, `local_daemon`) report `"pass"`!
-     - Revoke the token and re-run `many-rusts doctor --json` → assert exit `1`, `ok == false`, and `coordinator_auth` reports `"fail"`!
-     - Corrupt `config.toml` and re-run `many-rusts doctor --json` → assert exit `1`, `ok == false`, `config` reports `"fail"`, and `local_toolchain` still ran (`"pass"`)!
+     - Using the logged-in config against a live HTTPS multi-tenant Coordinator (`require_sandboxed_workers: Some(false)`) + unsandboxed test worker, run `shardc doctor --json` → assert exit `0`, `ok == true`, and all 7 checks (`config`, `token_file`, `local_toolchain`, `coordinator_auth`, `cluster_workers`, `cas_access`, `local_daemon`) report `"pass"`!
+     - Revoke the token and re-run `shardc doctor --json` → assert exit `1`, `ok == false`, and `coordinator_auth` reports `"fail"`!
+     - Corrupt `config.toml` and re-run `shardc doctor --json` → assert exit `1`, `ok == false`, `config` reports `"fail"`, and `local_toolchain` still ran (`"pass"`)!
 
 **Tests:**
 - All 3 tests in `tests/m9e1_onboarding_cli_e2e.rs`.

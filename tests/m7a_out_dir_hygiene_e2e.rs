@@ -8,14 +8,14 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
-use many_rusts::proto::{
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ClusterStatus, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent,
     ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
@@ -25,7 +25,7 @@ use many_rusts::proto::{
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, UploadBlobResponse, execute_event,
 };
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -37,7 +37,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -50,28 +50,28 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_OUT_DIR_HYGIENE",
-    "MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS",
-    "MANY_RUSTS_MAX_SOURCE_BYTES",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_OUT_DIR_HYGIENE",
+    "SHARDC_DETERMINISTIC_BUILD_SCRIPTS",
+    "SHARDC_MAX_SOURCE_BYTES",
     "ZERO_AR_DATE",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -148,15 +148,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -469,12 +469,12 @@ impl CasService for ProxyCasService {
     }
 
     type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
-        Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+        Result<shardc::proto::UploadBlobLiveAck, tonic::Status>,
     >;
 
     async fn upload_blob_live(
         &self,
-        _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+        _request: tonic::Request<tonic::Streaming<shardc::proto::BlobChunk>>,
     ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
         Err(tonic::Status::unimplemented(
             "UploadBlobLive not implemented",
@@ -771,7 +771,7 @@ fn collect_extracted_tree_dirs(trees_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn write_client_config(dir: &Path, coord_url: &str) -> PathBuf {
-    let cfg_path = dir.join("many-rusts.toml");
+    let cfg_path = dir.join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -867,8 +867,8 @@ async fn m7a_c_sys_out_dir_hygiene_compiles_remotely_under_tight_budget() {
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let build_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
-        .env("MANY_RUSTS_MAX_SOURCE_BYTES", "524288")
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build"])
+        .env("SHARDC_MAX_SOURCE_BYTES", "524288")
         .output()
         .await
         .unwrap();
@@ -932,8 +932,8 @@ async fn m7a_c_sys_out_dir_hygiene_compiles_remotely_under_tight_budget() {
     );
 
     let test_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "test"])
-        .env("MANY_RUSTS_MAX_SOURCE_BYTES", "524288")
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "test"])
+        .env("SHARDC_MAX_SOURCE_BYTES", "524288")
         .output()
         .await
         .unwrap();
@@ -990,7 +990,7 @@ mod tests {
 
     let cfg_path = write_client_config(ws.path(), &client_proxy.proxy_url);
     let test_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_path.to_str().unwrap(), "cargo", "test"],
         )
@@ -1091,11 +1091,11 @@ mod tests {
 
     let cfg_path = write_client_config(ws.path(), &client_proxy.proxy_url);
     let test_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_path.to_str().unwrap(), "cargo", "test"],
         )
-        .env("MANY_RUSTS_MAX_SOURCE_BYTES", "524288")
+        .env("SHARDC_MAX_SOURCE_BYTES", "524288")
         .output()
         .await
         .unwrap();
@@ -1168,18 +1168,18 @@ async fn m7a_out_dir_hygiene_opt_out_disables_filtering() {
 
     let cfg_path = write_client_config(ws.path(), &client_proxy.proxy_url);
     let build_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_path.to_str().unwrap(), "cargo", "build"],
         )
-        .env("MANY_RUSTS_MAX_SOURCE_BYTES", "524288")
-        .env("MANY_RUSTS_OUT_DIR_HYGIENE", "0")
+        .env("SHARDC_MAX_SOURCE_BYTES", "524288")
+        .env("SHARDC_OUT_DIR_HYGIENE", "0")
         .output()
         .await
         .unwrap();
     assert_output_ok(
         &build_out,
-        "m7a_sys cargo build with MANY_RUSTS_OUT_DIR_HYGIENE=0 local fallback",
+        "m7a_sys cargo build with SHARDC_OUT_DIR_HYGIENE=0 local fallback",
     );
 
     let executes = client_proxy.recorded_executes().await;
@@ -1244,12 +1244,12 @@ fn main() {
         },
         ZeroArDateCase {
             label: "opt_out_deterministic",
-            extra_env: &[("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS", "0")],
+            extra_env: &[("SHARDC_DETERMINISTIC_BUILD_SCRIPTS", "0")],
             expected: "UNSET",
         },
         ZeroArDateCase {
             label: "disabled",
-            extra_env: &[("MANY_RUSTS_DISABLE", "1")],
+            extra_env: &[("SHARDC_DISABLE", "1")],
             expected: "UNSET",
         },
     ];
@@ -1258,9 +1258,9 @@ fn main() {
         let target_dir = ws.path().join(format!("target_{}", case.label));
         let out_file = ws.path().join(format!("zero_ar_date_{}.txt", case.label));
 
-        let mut cmd = env.many_rusts_command(ws.path(), &["cargo", "check"]);
-        cmd.env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-            .env("MANY_RUSTS_COLOCATED_WORKER", "0")
+        let mut cmd = env.shardc_command(ws.path(), &["cargo", "check"]);
+        cmd.env("SHARDC_COORDINATOR", &coord.coord_url)
+            .env("SHARDC_COLOCATED_WORKER", "0")
             .env("CARGO_TARGET_DIR", &target_dir)
             .env("M7A_ZERO_AR_DATE_OUT", &out_file);
         for (k, v) in case.extra_env {

@@ -233,7 +233,7 @@ pub fn hash_confined_file_streaming(
 }
 
 /// Resolves an arbitrary path `candidate` (either host path under `host_root` or canonical
-/// `/__many_rusts__/<subdir>/...`) into a safe relative path beneath `host_root`, returning `None`
+/// `/__shardc__/<subdir>/...`) into a safe relative path beneath `host_root`, returning `None`
 /// if it escapes or contains non-Normal components.
 pub fn resolve_rel_under_root(
     host_root: &Path,
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(
             resolve_rel_under_root(
                 root,
-                "/__many_rusts__/emit",
+                "/__shardc__/emit",
                 &root.join("sub/libfoo.rmeta"),
             ),
             Some(PathBuf::from("sub/libfoo.rmeta"))
@@ -354,21 +354,21 @@ mod tests {
         assert_eq!(
             resolve_rel_under_root(
                 root,
-                "/__many_rusts__/emit",
-                Path::new("/__many_rusts__/emit/libfoo.rmeta"),
+                "/__shardc__/emit",
+                Path::new("/__shardc__/emit/libfoo.rmeta"),
             ),
             Some(PathBuf::from("libfoo.rmeta"))
         );
         assert_eq!(
             resolve_rel_under_root(
                 root,
-                "/__many_rusts__/emit",
-                Path::new("/__many_rusts__/emit/../src/lib.rs"),
+                "/__shardc__/emit",
+                Path::new("/__shardc__/emit/../src/lib.rs"),
             ),
             None
         );
         assert_eq!(
-            resolve_rel_under_root(root, "/__many_rusts__/emit", Path::new("/etc/passwd")),
+            resolve_rel_under_root(root, "/__shardc__/emit", Path::new("/etc/passwd")),
             None
         );
     }

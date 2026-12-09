@@ -13,7 +13,7 @@ Milestone 8d shrinks cold critical-path compilation tails on multi-worker cluste
 ## Read First
 
 - `docs/DESIGN_M8_WAN_AND_CACHING.md` (§1, §2, §3.4, §4 D7, §6 item 4)
-- `proto/many_rusts.proto` (lines 11–22, 212–240, 518–525)
+- `proto/shardc.proto` (lines 11–22, 212–240, 518–525)
 - `src/config.rs` (lines 21–130, 177–428)
 - `src/action_key.rs` (lines 138–205, 407–685)
 - `src/client/collect.rs` (lines 40–60, 774–905, 1040–1220, 1365–1385, 1545–1655)
@@ -74,7 +74,7 @@ Phase 8d.1 (Proto + Config + Mechanical ToolchainInfo / ExecuteRequest / AssignJ
 **Goal:** Add `ToolchainInfo.parallel_frontend_supported`, `ExecuteRequest.{source_bytes, is_workspace_crate, parallel_frontend_threads}`, and `AssignJob.parallel_frontend_threads` to proto, add validated config fields, and update all exhaustive struct literals so the entire workspace compiles green.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/action_key.rs` (`L690` test literal)
 - `src/client/cargo_cmd.rs` (3 `ToolchainInfo` literals: `L586, 697, 725`)
@@ -99,7 +99,7 @@ Phase 8d.1 (Proto + Config + Mechanical ToolchainInfo / ExecuteRequest / AssignJ
 
 **Contracts (in full):**
 
-1. `proto/many_rusts.proto`:
+1. `proto/shardc.proto`:
    - In `message ToolchainInfo` (after `repeated string llvm_targets = 10;`):
      ```protobuf
      bool parallel_frontend_supported = 11;
@@ -136,15 +136,15 @@ Phase 8d.1 (Proto + Config + Mechanical ToolchainInfo / ExecuteRequest / AssignJ
      ```
    - Inline inside `Config::load_with_env` (where all env overrides at `L213–378` and `anyhow::ensure!` validations at `L388–425` live):
      - Add 4 `parse_env_int` blocks:
-       - `MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES` (`u64`, after `L292`)
-       - `MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES` (`u64`, after `L292`)
-       - `MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS` (`u32`, after `L292`)
-       - `MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS` (`u32`, after `L372`)
+       - `SHARDC_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES` (`u64`, after `L292`)
+       - `SHARDC_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES` (`u64`, after `L292`)
+       - `SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS` (`u32`, after `L292`)
+       - `SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS` (`u32`, after `L372`)
      - Helper: `fn is_valid_parallel_frontend_threads(v: u32) -> bool { v == 0 || (2..=MAX_PARALLEL_FRONTEND_THREADS).contains(&v) }`.
      - Add 2 inline `anyhow::ensure!` checks around `L418` validating `config.client.parallel_frontend_threads` and `config.coordinator.parallel_frontend_threads` (rejecting e.g. `1` or `9` with descriptive errors).
 
 **Steps:**
-1. Update `proto/many_rusts.proto` with the exact field numbers above (`11`, `26`, `27`, `28`, `7`).
+1. Update `proto/shardc.proto` with the exact field numbers above (`11`, `26`, `27`, `28`, `7`).
 2. Update `src/config.rs` with the constants, fields, defaults, inline env overrides, and inline `anyhow::ensure!` validation inside `Config::load_with_env`.
 3. Add `parallel_frontend_supported: false` to all 56 explicit `ToolchainInfo` literals across `src/` and `tests/`.
 4. Add `source_bytes: 0, is_workspace_crate: false, parallel_frontend_threads: 0` to all 20 explicit `ExecuteRequest` literals without `..Default::default()`, and `parallel_frontend_threads: 0` to all 4 `AssignJob` literals in `src/coordinator/service.rs`.
@@ -445,7 +445,7 @@ Phase 8d.1 (Proto + Config + Mechanical ToolchainInfo / ExecuteRequest / AssignJ
 
 ## Phase 8d.4 — End-to-End Verification (`tests/m8d_cold_sharding_and_parallel_frontend_e2e.rs`)
 
-**Goal:** Add an end-to-end test suite verifying cold-start M7e bitcode sharding on a brand-new `MANY_RUSTS_DATA_DIR`, non-keyed Action Cache sharing, and nightly `-Z threads` slot-budgeting + pre-pipelining ICE retry.
+**Goal:** Add an end-to-end test suite verifying cold-start M7e bitcode sharding on a brand-new `SHARDC_DATA_DIR`, non-keyed Action Cache sharing, and nightly `-Z threads` slot-budgeting + pre-pipelining ICE retry.
 
 **Edit:**
 - `tests/m8d_cold_sharding_and_parallel_frontend_e2e.rs` (new)
@@ -453,12 +453,12 @@ Phase 8d.1 (Proto + Config + Mechanical ToolchainInfo / ExecuteRequest / AssignJ
 **Tests (all in `tests/m8d_cold_sharding_and_parallel_frontend_e2e.rs`):**
 1. `m8d_cold_start_workspace_crate_triggers_bitcode_sharding_on_run1_and_small_crate_stays_unsharded`:
    - Guarded by the same Linux bitcode-capable LLVM toolchain check as `tests/m7e1_bitcode_sharding_e2e.rs` (skipping cleanly on hosts without bitcode LLVM support).
-   - Start coordinator + 2 bitcode-capable workers (`max_concurrent_jobs >= 2` so concurrent Cargo jobs never populate `wait_queue` and suppress `try_assign_bitcode_shard0`!) with default `cgu_shard_min_duration_ms = 2000` and a brand-new empty `MANY_RUSTS_DATA_DIR` (empty `crate_times.json`).
+   - Start coordinator + 2 bitcode-capable workers (`max_concurrent_jobs >= 2` so concurrent Cargo jobs never populate `wait_queue` and suppress `try_assign_bitcode_shard0`!) with default `cgu_shard_min_duration_ms = 2000` and a brand-new empty `SHARDC_DATA_DIR` (empty `crate_times.json`).
    - Build a fixture workspace containing:
      - Crate A (`lib`, `>= 64 KiB` of `.rs` source split across multiple submodules/functions so LLVM emits `>= 2` CGUs, release `-C opt-level=2`)
      - Crate B (`lib`, `< 4 KiB` of `.rs` source, release `-C opt-level=2`)
      - A small `bin` depending on Crate A and Crate B
-   - Using `MANY_RUSTS_TRACE_FILE`, parse each JSON line as `TraceRecord` and assert Crate A has `record.cgu_sharded == true` (and `record.outcome == "sharded"`) on cold run #1 while Crate B has `record.cgu_sharded == false` (`record.outcome == "remote_miss"`), and the resulting binary executes cleanly.
+   - Using `SHARDC_TRACE_FILE`, parse each JSON line as `TraceRecord` and assert Crate A has `record.cgu_sharded == true` (and `record.outcome == "sharded"`) on cold run #1 while Crate B has `record.cgu_sharded == false` (`record.outcome == "remote_miss"`), and the resulting binary executes cleanly.
 2. `m8d_parallel_frontend_non_keyed_ac_sharing_and_ice_retry`:
    - Using an in-process coordinator + fake nightly worker(s) advertising `parallel_frontend_supported: true` with `max_concurrent_jobs = 4` and heavy requests satisfying `should_try_bitcode_sharding` (`is_workspace_crate = true`, `source_bytes = 128 * 1024`):
      - Verify a job with `parallel_frontend_threads = 4` receives `AssignJob.parallel_frontend_threads == 4` (clamped to free slots) and populates the Action Cache under the exact same `action_key` as a `parallel_frontend_threads == 0` lookup (cache hit!).

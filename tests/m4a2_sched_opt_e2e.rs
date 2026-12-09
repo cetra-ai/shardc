@@ -6,24 +6,24 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use many_rusts::cas::encode_inline_blob;
-use many_rusts::client::cache::{
+use shardc::cas::encode_inline_blob;
+use shardc::client::cache::{
     CRATE_TIME_MIN_SAMPLE_MS, CRATE_TIME_STORE_VERSION, CrateTimeEntry, PersistedCrateTimesV2,
 };
-use many_rusts::client::classify::{CrateTimeKind, crate_time_key};
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::client::classify::{CrateTimeKind, crate_time_key};
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, AssignJob, CancelJob, ClusterStatus, ExecuteEvent, ExecuteRequest,
     GetClusterStatusRequest, InputFile, InputKind, JobCompleted, MAX_GRPC_MESSAGE_BYTES,
     OutputFile, PROTOCOL_VERSION, ToolchainInfo, WorkerRegister, WorkerToCoordinator,
     coordinator_to_worker, execute_event, worker_to_coordinator,
 };
-use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::toolchain::{detect_glibc_version, discover_toolchains};
+use shardc::worker::run_worker_with_shutdown;
+use shardc::worker::toolchain::{detect_glibc_version, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, UnixStream};
 use tokio::process::{Child, Command};
@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -44,24 +44,24 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -137,15 +137,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -178,7 +178,7 @@ async fn spawn_daemon_and_wait(
 ) -> ChildGuard {
     let max_jobs_str = max_local_jobs.to_string();
     let mut guard = ChildGuard(Some(
-        env.many_rusts_command(
+        env.shardc_command(
             cwd,
             &[
                 "daemon",
@@ -188,7 +188,7 @@ async fn spawn_daemon_and_wait(
                 "60",
             ],
         )
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", max_jobs_str)
+        .env("SHARDC_MAX_LOCAL_JOBS", max_jobs_str)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -560,7 +560,7 @@ fn make_rs_request(
             crate_name.to_string(),
             "--crate-type".to_string(),
             "rlib".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: vec![InputFile {
@@ -582,7 +582,7 @@ fn make_rs_request(
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
-        link_mode: many_rusts::proto::LinkMode::None as i32,
+        link_mode: shardc::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
         source_bytes: 0,
@@ -668,7 +668,7 @@ async fn e2e_m4a2_hot_cache_serves_warm_inline_outputs_without_recompress() {
     write_file(&proj.path().join("lib.rs"), &src);
 
     let out1 = env
-        .many_rusts_command(
+        .shardc_command(
             proj.path(),
             &[
                 "wrap",
@@ -685,9 +685,9 @@ async fn e2e_m4a2_hot_cache_serves_warm_inline_outputs_without_recompress() {
                 "lib.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
         .output()
         .await
         .unwrap();
@@ -709,7 +709,7 @@ async fn e2e_m4a2_hot_cache_serves_warm_inline_outputs_without_recompress() {
     let hits_before_warm = stats_after_cold.hits;
 
     let out2 = env
-        .many_rusts_command(
+        .shardc_command(
             proj.path(),
             &[
                 "wrap",
@@ -726,9 +726,9 @@ async fn e2e_m4a2_hot_cache_serves_warm_inline_outputs_without_recompress() {
                 "lib.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
         .output()
         .await
         .unwrap();
@@ -829,7 +829,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
     );
     fs::write(&crate_times_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
 
-    // Start daemon #2 on daemon2.sock pointing at the same MANY_RUSTS_DATA_DIR.
+    // Start daemon #2 on daemon2.sock pointing at the same SHARDC_DATA_DIR.
     env.daemon_socket = daemon2_sock;
     let mut daemon2_guard = spawn_daemon_and_wait(&env, proj.path(), 2).await;
 
@@ -986,7 +986,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
     });
 
     let short_out = env
-        .many_rusts_command(
+        .shardc_command(
             proj.path(),
             &[
                 "wrap",
@@ -1003,10 +1003,10 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                 "short.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "0")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
         .output()
         .await
         .unwrap();
@@ -1014,7 +1014,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
     assert!(short_out_dir.join("libshort_crate.rlib").is_file());
 
     let heavy_out = env
-        .many_rusts_command(
+        .shardc_command(
             proj.path(),
             &[
                 "wrap",
@@ -1031,10 +1031,10 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                 "heavy.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "0")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
         .output()
         .await
         .unwrap();
@@ -1132,7 +1132,7 @@ async fn e2e_m4a2_adaptive_hedge_delay_rescues_fast_crate_before_base_delay() {
 
     let started = Instant::now();
     let wrap_fut = env
-        .many_rusts_command(
+        .shardc_command(
             proj.path(),
             &[
                 "wrap",
@@ -1149,10 +1149,10 @@ async fn e2e_m4a2_adaptive_hedge_delay_rescues_fast_crate_before_base_delay() {
                 "lib.rs",
             ],
         )
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "15000")
-        .env("MANY_RUSTS_MAX_LOCAL_JOBS", "2")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "0")
+        .env("SHARDC_HEDGE_DELAY_MS", "15000")
+        .env("SHARDC_MAX_LOCAL_JOBS", "2")
         .output();
 
     let output = tokio::time::timeout(Duration::from_secs(10), wrap_fut)

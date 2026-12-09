@@ -195,7 +195,7 @@ mod imp {
             OsString::from("--cap-drop"),
             OsString::from("ALL"),
             OsString::from("--hostname"),
-            OsString::from("many-rusts"),
+            OsString::from("shardc"),
             OsString::from("--die-with-parent"),
             OsString::from("--new-session"),
             OsString::from("--clearenv"),
@@ -370,7 +370,7 @@ mod imp {
                 );
 
                 let work_dir = tempfile::Builder::new()
-                    .prefix("many-rusts-bc-")
+                    .prefix("shardc-bc-")
                     .tempdir()
                     .context("failed creating ephemeral bwrap bitcode tempdir")?;
                 let guard = WritableTempDirGuard(Some(work_dir));
@@ -398,7 +398,7 @@ mod imp {
             OsString::from("--cap-drop"),
             OsString::from("ALL"),
             OsString::from("--hostname"),
-            OsString::from("many-rusts"),
+            OsString::from("shardc"),
             OsString::from("--die-with-parent"),
             OsString::from("--new-session"),
             OsString::from("--clearenv"),
@@ -432,7 +432,7 @@ mod imp {
             maybe_mount_ro_dir(&mut args, &mut mounted_ro, orig_llvm_dir)?;
         }
 
-        let helper_in_sandbox = format!("{CANONICAL_PREFIX}/bin/many-rusts");
+        let helper_in_sandbox = format!("{CANONICAL_PREFIX}/bin/shardc");
         let in_mount = format!("{CANONICAL_PREFIX}/in");
         let out_mount = format!("{CANONICAL_PREFIX}/out");
 
@@ -591,7 +591,7 @@ mod imp {
             OsString::from("--cap-drop"),
             OsString::from("ALL"),
             OsString::from("--hostname"),
-            OsString::from("many-rusts"),
+            OsString::from("shardc"),
             OsString::from("--die-with-parent"),
             OsString::from("--new-session"),
             OsString::from("--clearenv"),
@@ -616,7 +616,7 @@ mod imp {
             OsString::from("/dev"),
         ]);
 
-        // Emit `--dir /__many_rusts__` before any mounts underneath it.
+        // Emit `--dir /__shardc__` before any mounts underneath it.
         args.push(OsString::from("--dir"));
         args.push(OsString::from(CANONICAL_PREFIX));
 
@@ -652,7 +652,7 @@ mod imp {
             args.push(OsString::from("--ro-bind"));
             args.push(canon_exe.into_os_string());
             args.push(OsString::from(format!(
-                "{CANONICAL_PREFIX}/bin/many-rusts-lld-driver"
+                "{CANONICAL_PREFIX}/bin/shardc-lld-driver"
             )));
         }
 
@@ -766,14 +766,14 @@ pub fn probe_bwrap_sandbox(bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf>
     imp::probe_bwrap_sandbox(bwrap_path)
 }
 
-/// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__many_rusts__`.
+/// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__shardc__`.
 pub fn build_bwrap_rustc_command(
     spec: &BwrapMountSpec<'_>,
 ) -> anyhow::Result<tokio::process::Command> {
     imp::build_bwrap_rustc_command(spec)
 }
 
-/// Runs `many-rusts __internal-bitcode-compile` inside a fresh `bwrap --unshare-all` sandbox
+/// Runs `shardc __internal-bitcode-compile` inside a fresh `bwrap --unshare-all` sandbox
 /// with RO `libLLVM`/`input.bc`/`spec.json`, concurrent capped stderr draining, process-group
 /// timeout/drop cleanup, and `safe_fs` read-back + ELF validation.
 pub async fn run_bwrap_bitcode_compile(
@@ -948,7 +948,7 @@ mod tests {
             .or_else(|| uploader.blobs.lock().unwrap().get(&d_out.digest).cloned())
             .expect(".d bytes");
         let d_text = String::from_utf8(d_bytes).unwrap();
-        assert!(d_text.contains("/__many_rusts__/src/lib.rs"));
+        assert!(d_text.contains("/__shardc__/src/lib.rs"));
         assert!(!d_text.contains(&ok_job_dir_str));
 
         // (c) include_bytes!("/etc/hostname") fails inside bwrap (not mounted)
@@ -1054,18 +1054,18 @@ mod tests {
                 r#"#!/bin/sh
 set -u
 # 1. RO src/ must reject mutation
-if (printf 'tampered' >> /__many_rusts__/src/lib.rs) 2>/dev/null; then
+if (printf 'tampered' >> /__shardc__/src/lib.rs) 2>/dev/null; then
   echo "ERROR: src was writable" >&2
   exit 11
 fi
-if chmod 644 /__many_rusts__/src/lib.rs 2>/dev/null; then
+if chmod 644 /__shardc__/src/lib.rs 2>/dev/null; then
   echo "ERROR: chmod on RO src succeeded" >&2
   exit 12
 fi
 # 2. Network must be isolated (--unshare-all)
 "{}" || exit 13
 # 3. Create symlink in emit/ to test host output-collection rejection
-ln -s /etc/passwd /__many_rusts__/emit/leak.rlib
+ln -s /etc/passwd /__shardc__/emit/leak.rlib
 exit 0
 "#,
                 net_probe_bin.display()
@@ -1173,7 +1173,7 @@ exit 0
         let bc_bytes = b"BC\xc0\xde_test_payload";
         let fsize = crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES;
 
-        // (a) Valid ELF output + RO /__many_rusts__/in/{input.bc,spec.json}
+        // (a) Valid ELF output + RO /__shardc__/in/{input.bc,spec.json}
         let ok_helper = write_helper(
             "helper_ok.sh",
             r#"#!/bin/sh
@@ -1183,17 +1183,17 @@ if [ "${1:-}" != "__internal-bitcode-compile" ]; then
   echo "unexpected subcommand: ${1:-}" >&2
   exit 2
 fi
-test -f /__many_rusts__/in/input.bc || exit 3
-test -f /__many_rusts__/in/spec.json || exit 4
-if (printf 'mutated' >> /__many_rusts__/in/input.bc) 2>/dev/null; then
+test -f /__shardc__/in/input.bc || exit 3
+test -f /__shardc__/in/spec.json || exit 4
+if (printf 'mutated' >> /__shardc__/in/input.bc) 2>/dev/null; then
   echo "input.bc was writable!" >&2
   exit 5
 fi
-if (printf 'mutated' > /__many_rusts__/in/extra) 2>/dev/null; then
-  echo "/__many_rusts__/in was writable!" >&2
+if (printf 'mutated' > /__shardc__/in/extra) 2>/dev/null; then
+  echo "/__shardc__/in was writable!" >&2
   exit 6
 fi
-printf '\177ELFvalid_object_payload' > /__many_rusts__/out/output.o
+printf '\177ELFvalid_object_payload' > /__shardc__/out/output.o
 exit 0
 "#,
         );
@@ -1213,7 +1213,7 @@ exit 0
         // (b) Symlink output.o -> /etc/passwd rejected by safe_fs
         let symlink_helper = write_helper(
             "helper_symlink.sh",
-            "#!/bin/sh\nPATH=/usr/bin:/bin\nln -s /etc/passwd /__many_rusts__/out/output.o\nexit 0\n",
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nln -s /etc/passwd /__shardc__/out/output.o\nexit 0\n",
         );
         let symlink_err = run_bwrap_bitcode_compile(
             &bwrap_bin,
@@ -1234,7 +1234,7 @@ exit 0
         // (c) Non-ELF output.o rejected by is_elf_bytes
         let non_elf_helper = write_helper(
             "helper_non_elf.sh",
-            "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf 'NOT_AN_ELF' > /__many_rusts__/out/output.o\nexit 0\n",
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf 'NOT_AN_ELF' > /__shardc__/out/output.o\nexit 0\n",
         );
         let non_elf_err = run_bwrap_bitcode_compile(
             &bwrap_bin,

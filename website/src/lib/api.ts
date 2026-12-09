@@ -585,7 +585,7 @@ export const DEMO_TOKENS: ApiTokenRecord[] = [
     created_at: "2026-11-12",
     last_used: "22m ago",
     revoked: false,
-    masked_prefix: "mr_live_8f3a••••9c12",
+    masked_prefix: "sc_live_8f3a••••9c12",
   },
   {
     token_id: "tok_01JEV3C1GITHUB",
@@ -595,7 +595,7 @@ export const DEMO_TOKENS: ApiTokenRecord[] = [
     created_at: "2026-11-18",
     last_used: "4m ago",
     revoked: false,
-    masked_prefix: "mr_live_4b19••••e07d",
+    masked_prefix: "sc_live_4b19••••e07d",
   },
   {
     token_id: "tok_01JDT9X4REVOKE",
@@ -605,7 +605,7 @@ export const DEMO_TOKENS: ApiTokenRecord[] = [
     created_at: "2026-09-04",
     last_used: "41d ago",
     revoked: true,
-    masked_prefix: "mr_live_1d02••••7a44",
+    masked_prefix: "sc_live_1d02••••7a44",
   },
 ];
 
@@ -623,8 +623,8 @@ function generateDemoSecret(): { secret: string; masked: string } {
   for (let i = 0; i < bytes.length; i++) {
     suffix += alphabet[bytes[i] % alphabet.length];
   }
-  const secret = `mr_live_${suffix}`;
-  const masked = `mr_live_${suffix.slice(0, 4)}••••${suffix.slice(-4)}`;
+  const secret = `sc_live_${suffix}`;
+  const masked = `sc_live_${suffix.slice(0, 4)}••••${suffix.slice(-4)}`;
   return { secret, masked };
 }
 

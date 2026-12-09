@@ -69,7 +69,7 @@ Tested on `precision-5770-vm` and `macbook-m4-vm`:
 
 ### 1.3 Candidate A' (Refined): Direct `libLLVM.so` Standard LLVM C API Prototype
 
-We built a standalone ~210-line Rust executable (`bc2obj.rs`) with **zero external crates and zero `rustc_private`** on `macbook-m4-vm` (`aarch64`), linked against `$SYSROOT/lib/libLLVM.so.*` (and viable via runtime `dlopen` in the `many-rusts` worker or a dedicated lightweight worker helper binary to isolate process-global `LLVMParseCommandLineOptions`).
+We built a standalone ~210-line Rust executable (`bc2obj.rs`) with **zero external crates and zero `rustc_private`** on `macbook-m4-vm` (`aarch64`), linked against `$SYSROOT/lib/libLLVM.so.*` (and viable via runtime `dlopen` in the `shardc` worker or a dedicated lightweight worker helper binary to isolate process-global `LLVMParseCommandLineOptions`).
 
 Pipeline executed on `macbook-m4-vm` (`aarch64`) for `x86_64-unknown-linux-gnu` bitcode:
 1. Initialize target (`LLVMInitializeX86Target{Info,,MC}` + `AsmPrinter` + `AsmParser`, and `AArch64` etc.).
@@ -181,7 +181,7 @@ Measured across all 16 CGUs of `heavy` (45,648 LOC) on `precision-5770-vm`:
 
 ## Question 4: Coexistence with M5a-2 Source-Replicated Sharding & Fallback Contract
 
-### 4.1 Capability Negotiation (`proto/many_rusts.proto`)
+### 4.1 Capability Negotiation (`proto/shardc.proto`)
 
 `ToolchainInfo` already carries `commit_hash = 2`, `llvm_version = 5`, `cgu_sharding_supported = 7`, and `supports_sysroot_lld_linking = 8`. Add additive proto3 fields (backward compatible — legacy workers default to `false`/empty):
 
@@ -226,4 +226,4 @@ Coordinator sharding policy for eligible jobs (`opt-level != 0`, `cgu >= 2`, `es
 
 ## Cleanup Verification
 
-All temporary files under `/tmp/mr-m7e0-spike` on both `precision-5770-vm` and `macbook-m4-vm` were deleted after measurements completed, zero processes were left running, `precision-5770-vm:~/mr-m6b1`, `big-server-vm`, and `/home/sebastien/travaux/many-rusts` were untouched, and zero local `cargo`/`rustc` commands were run on `ragnarok`.
+All temporary files under `/tmp/mr-m7e0-spike` on both `precision-5770-vm` and `macbook-m4-vm` were deleted after measurements completed, zero processes were left running, `precision-5770-vm:~/mr-m6b1`, `big-server-vm`, and `/home/sebastien/travaux/shardc` were untouched, and zero local `cargo`/`rustc` commands were run on `ragnarok`.

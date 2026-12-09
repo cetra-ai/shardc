@@ -8,28 +8,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::cas::{
+use shardc::cas::{
     CasBlobKey, CasKeyMode, CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks,
 };
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     BatchDownloadBlobsRequest, ClusterStatus, FindMissingBlobsRequest, GetClusterStatusRequest,
     InputKind, JobCompleted, JobExecutionError, JobLinkFallback, LinkMode, MAX_GRPC_MESSAGE_BYTES,
     ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator, batch_download_blob_event,
     coordinator_to_worker, worker_to_coordinator,
 };
-use many_rusts::worker::executor::{
+use shardc::worker::executor::{
     ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor, OutputUploader,
 };
-use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::sandbox::SandboxManager;
-use many_rusts::worker::toolchain::{DiscoveredToolchain, detect_glibc_version, discover_toolchains};
-use many_rusts::worker::tree_cache::WorkerTreeCache;
+use shardc::worker::run_worker_with_shutdown;
+use shardc::worker::sandbox::SandboxManager;
+use shardc::worker::toolchain::{DiscoveredToolchain, detect_glibc_version, discover_toolchains};
+use shardc::worker::tree_cache::WorkerTreeCache;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -39,7 +39,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -51,24 +51,24 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -144,15 +144,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -830,7 +830,7 @@ pub fn summary() -> String {
         "fn main() {\n    println!(\"{}\", mid_lib::mid_summary());\n}\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -841,7 +841,7 @@ pub fn summary() -> String {
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let out1 = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
@@ -914,14 +914,14 @@ pub fn summary() -> String {
 
     // Clean and rebuild: second build hits Action Cache cleanly.
     let clean_out = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "clean"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "clean"])
         .output()
         .await
         .unwrap();
     assert_output_ok(&clean_out, "cargo clean before cached rebuild");
 
     let out2 = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
@@ -939,14 +939,14 @@ pub fn summary() -> String {
 
     // Third --no-cache rebuild reuses warm WorkerTreeCache entries cleanly.
     let clean_out2 = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "clean"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "clean"])
         .output()
         .await
         .unwrap();
     assert_output_ok(&clean_out2, "cargo clean before --no-cache rebuild");
 
     let out3 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "--no-cache", "cargo", "build", "--release"],
         )
@@ -1147,7 +1147,7 @@ async fn e2e_mixed_version_legacy_worker_falls_back_to_per_file() {
         "fn main() {\n    println!(\"legacy:{}\", core_lib::compute());\n}\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -1157,7 +1157,7 @@ async fn e2e_mixed_version_legacy_worker_falls_back_to_per_file() {
     );
 
     let out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_path.to_str().unwrap(), "cargo", "build", "--release"],
         )
@@ -1260,7 +1260,7 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
         "fn main() { println!(\"b:{}\", crate_b::val_b()); }\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -1272,7 +1272,7 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
 
     // 1. Warm the daemon's 5s ClusterHostSnapshot with bundle_worker online (Build 1 uses TreeBundle).
     let out1 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["--config", cfg_arg, "cargo", "build", "--release", "-p", "app_a"],
         )
@@ -1313,14 +1313,14 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
         "expected stale ClusterHostSnapshot to still report a tree-bundle worker"
     );
 
-    // 3. Build 2 passes `-j 1` so `many-rusts cargo` sets `should_amplify_jobs = false`
+    // 3. Build 2 passes `-j 1` so `shardc cargo` sets `should_amplify_jobs = false`
     //    and skips refreshing `get_cluster_status`. Build 2 therefore attempts TreeBundle
     //    against Coordinator -> UnavailableReason("no eligible...") -> client invalidates
     //    snapshot and retries per-file remotely on legacy_worker.
-    let crate_b_dir = many_rusts::client::classify::lexical_normalize(&ws.path().join("crate_b"));
-    let crate_b_packed = many_rusts::tree_bundle::pack_directory(
+    let crate_b_dir = shardc::client::classify::lexical_normalize(&ws.path().join("crate_b"));
+    let crate_b_packed = shardc::tree_bundle::pack_directory(
         &crate_b_dir,
-        &many_rusts::tree_bundle::TreePackExclusions {
+        &shardc::tree_bundle::TreePackExclusions {
             skip_standard_dirs: true,
             skip_cargo_markers: true,
             excluded_abs_dirs: Vec::new(),
@@ -1333,7 +1333,7 @@ async fn e2e_legacy_worker_disconnect_mid_ttl_triggers_per_file_retry() {
     .expect("crate_b should pack into a TreeBundle");
 
     let out2 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1467,7 +1467,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
         );
     }
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -1504,7 +1504,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
     };
 
     let out_a1 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1526,7 +1526,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     let out_b = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1548,7 +1548,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     let out_d = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1600,7 +1600,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
 
     // Clean only crate_a release artifacts so target_a keeps the exact same libpause_macro.so on Phase 2 rebuild.
     let clean_a = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1633,7 +1633,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
     let pause_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pause_addr = pause_listener.local_addr().unwrap().to_string();
 
-    let mut cmd_a = env.many_rusts_command(
+    let mut cmd_a = env.shardc_command(
         ws.path(),
         &[
             "--config",
@@ -1670,7 +1670,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
     // Build crate_c (64 KiB) while crate_a holds pin on tree_a:
     // total > tight_cas_max_bytes -> oldest unpinned 0o555 tree (tree_b) is evicted cleanly; tree_d & pinned tree_a stay.
     let out_c = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1707,7 +1707,7 @@ pub fn maybe_pause(_input: TokenStream) -> TokenStream {
     // Build crate_e (128 KiB) while crate_a STILL holds pin on tree_a:
     // tree_d (0o555) is evicted cleanly, and pinned tree_a survives even though total > tight_cas_max_bytes.
     let out_e = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",

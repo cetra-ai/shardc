@@ -182,7 +182,7 @@ pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(stderr).to_lowercase();
     lower.contains("couldn't load codegen backend")
         || lower.contains("error loading codegen backend")
-        || (lower.contains("many_rusts_codegen")
+        || (lower.contains("shardc_codegen")
             && (lower.contains("cannot open shared object file")
                 || lower.contains("dlopen")
                 || lower.contains("image not found")
@@ -676,11 +676,11 @@ fn resolve_emit_or_tmp_root_and_rel<'a>(
     raw_path: &Path,
 ) -> Option<(&'a Path, PathBuf)> {
     if let Some(rel) =
-        safe_fs::resolve_rel_under_root(emit_dir, "/__many_rusts__/emit", raw_path)
+        safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", raw_path)
     {
         return Some((emit_dir, rel));
     }
-    if let Some(rel) = safe_fs::resolve_rel_under_root(tmp_dir, "/__many_rusts__/tmp", raw_path) {
+    if let Some(rel) = safe_fs::resolve_rel_under_root(tmp_dir, "/__shardc__/tmp", raw_path) {
         return Some((tmp_dir, rel));
     }
     None
@@ -693,7 +693,7 @@ enum ConfinedBitcodeRead {
 }
 
 fn read_confined_bitcode_file(emit_dir: &Path, bc_path: &Path) -> ConfinedBitcodeRead {
-    let Some(rel_path) = safe_fs::resolve_rel_under_root(emit_dir, "/__many_rusts__/emit", bc_path)
+    let Some(rel_path) = safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", bc_path)
     else {
         return ConfinedBitcodeRead::SecurityOrFatal(anyhow::anyhow!(
             "bitcode path {} escapes emit_dir {}",
@@ -1669,7 +1669,7 @@ impl Executor for LocalProcessExecutor {
                         }
                     };
                     SysrootLldEnv {
-                        driver_arg: format!("{CANONICAL_PREFIX}/bin/many-rusts-lld-driver"),
+                        driver_arg: format!("{CANONICAL_PREFIX}/bin/shardc-lld-driver"),
                         lld_bin: lld_cfg.lld_bin.clone(),
                         env_sysroot_dir: format!("{CANONICAL_PREFIX}/sysroot"),
                         rustc_sysroot: rustc_sysroot.to_path_buf(),
@@ -2089,7 +2089,7 @@ impl Executor for LocalProcessExecutor {
                     }
                     let Some(rel_buf) = safe_fs::resolve_rel_under_root(
                         &emit_dir,
-                        "/__many_rusts__/emit",
+                        "/__shardc__/emit",
                         Path::new(artifact_str),
                     ) else {
                         continue;
@@ -3594,7 +3594,7 @@ mod tests {
             .expect("inlined or uploaded .d bytes");
         let d_text = String::from_utf8(d_bytes).unwrap();
         assert!(
-            d_text.contains("/__many_rusts__/src/lib.rs"),
+            d_text.contains("/__shardc__/src/lib.rs"),
             ".d must contain canonical path, got:\n{d_text}"
         );
         assert!(
@@ -3674,7 +3674,7 @@ mod tests {
         assert!(err_uploader.blobs.lock().unwrap().is_empty());
         let stderr_str = String::from_utf8_lossy(&err_res.stderr);
         assert!(
-            stderr_str.contains("/__many_rusts__/src/lib.rs"),
+            stderr_str.contains("/__shardc__/src/lib.rs"),
             "stderr must contain canonical path, got:\n{stderr_str}"
         );
         assert!(
@@ -3823,7 +3823,7 @@ mod tests {
 
     #[test]
     fn executor_normalize_worker_stderr_handles_json_and_plain() {
-        let sandbox_root = "/var/tmp/many-rusts/work/job-42";
+        let sandbox_root = "/var/tmp/shardc/work/job-42";
         let json_diag = serde_json::json!({
             "$message_type": "diagnostic",
             "message": format!("error in {sandbox_root}/src/lib.rs"),
@@ -3859,24 +3859,24 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(lines[0].trim_end()).unwrap();
         assert_eq!(
             parsed["spans"][0]["file_name"].as_str(),
-            Some("/__many_rusts__/src/lib.rs")
+            Some("/__shardc__/src/lib.rs")
         );
         assert_eq!(
             parsed["children"][0]["message"].as_str(),
-            Some("see /__many_rusts__/out/gen.rs")
+            Some("see /__shardc__/out/gen.rs")
         );
         assert_eq!(
             parsed["children"][0]["spans"][0]["file_name"].as_str(),
-            Some("/__many_rusts__/deps/0/libfoo.rlib")
+            Some("/__shardc__/deps/0/libfoo.rlib")
         );
         assert!(
             parsed["rendered"]
                 .as_str()
                 .unwrap()
-                .contains("/__many_rusts__/src/lib.rs:3:1")
+                .contains("/__shardc__/src/lib.rs:3:1")
         );
-        assert_eq!(lines[1], "plain note: /__many_rusts__/emit/libdemo.rlib\n");
-        assert_eq!(lines[2], "tail /__many_rusts__/src/main.rs");
+        assert_eq!(lines[1], "plain note: /__shardc__/emit/libdemo.rlib\n");
+        assert_eq!(lines[2], "tail /__shardc__/src/main.rs");
     }
 
     type UploadedBatch = Vec<(String, Vec<u8>)>;
@@ -3966,7 +3966,7 @@ mod tests {
         assert_eq!(batches[0].len(), 1, "expected deduplicated large blobs (a/b share digest)");
 
         let expected_dup_digest = blake3::hash(&vec![0u8; 300 * 1024]).to_hex().to_string();
-        let expected_d_digest = blake3::hash(b"dep: /__many_rusts__/src/lib.rs\n")
+        let expected_d_digest = blake3::hash(b"dep: /__shardc__/src/lib.rs\n")
             .to_hex()
             .to_string();
         assert_eq!(batches[0][0].0, expected_dup_digest);
@@ -3975,7 +3975,7 @@ mod tests {
         let (_, decoded_d) =
             decode_inline_blob(inline_outputs[0].clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES)
                 .expect("valid inline .d blob");
-        assert_eq!(decoded_d, b"dep: /__many_rusts__/src/lib.rs\n");
+        assert_eq!(decoded_d, b"dep: /__shardc__/src/lib.rs\n");
     }
 
     #[tokio::test]
@@ -4361,25 +4361,25 @@ mod tests {
     #[test]
     fn executor_is_plugin_loader_error_detects_loader_and_ignores_compile_errors() {
         assert!(is_plugin_loader_error(
-            b"error: couldn't load codegen backend /tmp/libmany_rusts_codegen.so: file not found"
+            b"error: couldn't load codegen backend /tmp/libshardc_codegen.so: file not found"
         ));
         assert!(is_plugin_loader_error(
-            b"error loading codegen backend `/tmp/libmany_rusts_codegen.dylib`"
+            b"error loading codegen backend `/tmp/libshardc_codegen.dylib`"
         ));
         assert!(is_plugin_loader_error(
-            b"dlopen(/tmp/libmany_rusts_codegen.dylib, 0x0005): image not found"
+            b"dlopen(/tmp/libshardc_codegen.dylib, 0x0005): image not found"
         ));
         assert!(is_plugin_loader_error(
-            b"libmany_rusts_codegen.so: cannot open shared object file: No such file or directory"
+            b"libshardc_codegen.so: cannot open shared object file: No such file or directory"
         ));
         assert!(is_plugin_loader_error(
-            b"undefined symbol: _ZN... in libmany_rusts_codegen.so"
+            b"undefined symbol: _ZN... in libshardc_codegen.so"
         ));
         assert!(!is_plugin_loader_error(
             b"error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:1:1\n"
         ));
         assert!(!is_plugin_loader_error(
-            b"note: crate `many_rusts_codegen` failed type check"
+            b"note: crate `shardc_codegen` failed type check"
         ));
     }
 
@@ -4394,14 +4394,14 @@ mod tests {
         )
         .unwrap();
 
-        let plugin_path = dir.path().join("libmany_rusts_codegen.so");
+        let plugin_path = dir.path().join("libshardc_codegen.so");
         std::fs::write(&plugin_path, b"stub").unwrap();
 
         // 1. Sentinel takes precedence over non-zero exit code -> ExecutionError("CGU plugin error: ...")
         let sentinel_script = dir.path().join("sentinel.sh");
         std::fs::write(
             &sentinel_script,
-            "#!/bin/sh\nprintf 'ipc barrier aborted\\n' > \"$MANY_RUSTS_CGU_SENTINEL\"\nexit 1\n",
+            "#!/bin/sh\nprintf 'ipc barrier aborted\\n' > \"$SHARDC_CGU_SENTINEL\"\nexit 1\n",
         )
         .unwrap();
         std::fs::set_permissions(&sentinel_script, std::fs::Permissions::from_mode(0o755))
@@ -4556,12 +4556,12 @@ mod tests {
             concat!(
                 "#!/bin/sh\nset -e\n",
                 "printf 'args:%s\\n' \"$*\"\n",
-                "printf 'same-obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_a.o\"\n",
-                "printf 'same-obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_b.o\"\n",
-                "dd if=/dev/zero bs=1024 count=300 of=\"$MANY_RUSTS_CGU_SHARD_DIR/cgu_a.dwo\" 2>/dev/null\n",
+                "printf 'same-obj-bytes' > \"$SHARDC_CGU_SHARD_DIR/cgu_a.o\"\n",
+                "printf 'same-obj-bytes' > \"$SHARDC_CGU_SHARD_DIR/cgu_b.o\"\n",
+                "dd if=/dev/zero bs=1024 count=300 of=\"$SHARDC_CGU_SHARD_DIR/cgu_a.dwo\" 2>/dev/null\n",
                 "printf 'VERSION\\t1\\nSHARD\\t1\\t2\\nALL_CGU\\tcgu_0\\nALL_CGU\\tcgu_a\\nALL_CGU\\tcgu_b\\n",
                 "MODULE\\tcgu_a\\tcgu_a.o\\t\\tcgu_a.dwo\\n",
-                "MODULE\\tcgu_b\\tcgu_b.o\\t\\t\\n' > \"$MANY_RUSTS_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
+                "MODULE\\tcgu_b\\tcgu_b.o\\t\\t\\n' > \"$SHARDC_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
             ),
         )
         .unwrap();
@@ -4694,7 +4694,7 @@ mod tests {
         )
         .unwrap();
 
-        let plugin_path = dir.path().join("libmany_rusts_codegen.so");
+        let plugin_path = dir.path().join("libshardc_codegen.so");
         std::fs::write(&plugin_path, b"stub").unwrap();
 
         let args_record = dir.path().join("recorded_args.txt");
@@ -4706,9 +4706,9 @@ mod tests {
                     "#!/bin/sh\nset -e\n",
                     ": > \"{args_record}\"\n",
                     "for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{args_record}\"; done\n",
-                    "printf 'obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_1.o\"\n",
+                    "printf 'obj-bytes' > \"$SHARDC_CGU_SHARD_DIR/cgu_1.o\"\n",
                     "printf 'VERSION\\t1\\nSHARD\\t1\\t2\\nALL_CGU\\tcgu_0\\nALL_CGU\\tcgu_1\\n",
-                    "MODULE\\tcgu_1\\tcgu_1.o\\t\\t\\n' > \"$MANY_RUSTS_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
+                    "MODULE\\tcgu_1\\tcgu_1.o\\t\\t\\n' > \"$SHARDC_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
                     "printf '# env-dep:OUT_DIR='\"$PWD\"'/../out/build\\n# env-dep:ONLY_LOCAL\\n' > \"$PWD/../emit/app.d\"\n",
                 ),
                 args_record = args_record.display()
@@ -4810,9 +4810,9 @@ mod tests {
             &fake_rustc_no_d,
             concat!(
                 "#!/bin/sh\nset -e\n",
-                "printf 'obj-bytes' > \"$MANY_RUSTS_CGU_SHARD_DIR/cgu_1.o\"\n",
+                "printf 'obj-bytes' > \"$SHARDC_CGU_SHARD_DIR/cgu_1.o\"\n",
                 "printf 'VERSION\\t1\\nSHARD\\t1\\t2\\nALL_CGU\\tcgu_0\\nALL_CGU\\tcgu_1\\n",
-                "MODULE\\tcgu_1\\tcgu_1.o\\t\\t\\n' > \"$MANY_RUSTS_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
+                "MODULE\\tcgu_1\\tcgu_1.o\\t\\t\\n' > \"$SHARDC_CGU_SHARD_DIR/shard_manifest.tsv\"\n",
             ),
         )
         .unwrap();
@@ -5181,14 +5181,14 @@ mod tests {
             format!(
                 r#"#!/bin/sh
 set -eu
-[ -n "${{MANY_RUSTS_LLD_BIN:-}}" ]
-[ -n "${{MANY_RUSTS_SYSROOT_DIR:-}}" ]
-[ -n "${{MANY_RUSTS_RUSTC_SYSROOT:-}}" ]
-[ -n "${{MANY_RUSTS_LLD_FALLBACK_FILE:-}}" ]
-case "$MANY_RUSTS_SYSROOT_DIR" in
+[ -n "${{SHARDC_LLD_BIN:-}}" ]
+[ -n "${{SHARDC_SYSROOT_DIR:-}}" ]
+[ -n "${{SHARDC_RUSTC_SYSROOT:-}}" ]
+[ -n "${{SHARDC_LLD_FALLBACK_FILE:-}}" ]
+case "$SHARDC_SYSROOT_DIR" in
   /evil/*) exit 99 ;;
 esac
-tmp_args="$MANY_RUSTS_SYSROOT_DIR/../driver_args.txt"
+tmp_args="$SHARDC_SYSROOT_DIR/../driver_args.txt"
 : > "$tmp_args"
 is_pie=0
 for a in "$@"; do
@@ -5212,22 +5212,22 @@ for a in "$@"; do
     *) printf '%s\n' "$a" >> "$tmp_args" ;;
   esac
 done
-set -- {flavor_flag} "--sysroot=$MANY_RUSTS_SYSROOT_DIR"
+set -- {flavor_flag} "--sysroot=$SHARDC_SYSROOT_DIR"
 if [ "$is_pie" = "1" ]; then
-  set -- "$@" -pie "--dynamic-linker={pt_interp}" "$MANY_RUSTS_SYSROOT_DIR/crt/Scrt1.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crti.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtbeginS.o"
+  set -- "$@" -pie "--dynamic-linker={pt_interp}" "$SHARDC_SYSROOT_DIR/crt/Scrt1.o" "$SHARDC_SYSROOT_DIR/crt/crti.o" "$SHARDC_SYSROOT_DIR/crt/crtbeginS.o"
 else
-  set -- "$@" "--dynamic-linker={pt_interp}" "$MANY_RUSTS_SYSROOT_DIR/crt/crt1.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crti.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtbegin.o"
+  set -- "$@" "--dynamic-linker={pt_interp}" "$SHARDC_SYSROOT_DIR/crt/crt1.o" "$SHARDC_SYSROOT_DIR/crt/crti.o" "$SHARDC_SYSROOT_DIR/crt/crtbegin.o"
 fi
 while IFS= read -r line; do
   set -- "$@" "$line"
 done < "$tmp_args"
-set -- "$@" -L "$MANY_RUSTS_SYSROOT_DIR/lib"
+set -- "$@" -L "$SHARDC_SYSROOT_DIR/lib"
 if [ "$is_pie" = "1" ]; then
-  set -- "$@" "$MANY_RUSTS_SYSROOT_DIR/crt/crtendS.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtn.o"
+  set -- "$@" "$SHARDC_SYSROOT_DIR/crt/crtendS.o" "$SHARDC_SYSROOT_DIR/crt/crtn.o"
 else
-  set -- "$@" "$MANY_RUSTS_SYSROOT_DIR/crt/crtend.o" "$MANY_RUSTS_SYSROOT_DIR/crt/crtn.o"
+  set -- "$@" "$SHARDC_SYSROOT_DIR/crt/crtend.o" "$SHARDC_SYSROOT_DIR/crt/crtn.o"
 fi
-exec "$MANY_RUSTS_LLD_BIN" "$@"
+exec "$SHARDC_LLD_BIN" "$@"
 "#,
                 pt_interp = bundle.metadata.pt_interp,
             ),
@@ -5351,7 +5351,7 @@ exec "$MANY_RUSTS_LLD_BIN" "$@"
         let sentinel_driver = dir.path().join("sentinel-driver.sh");
         std::fs::write(
             &sentinel_driver,
-            "#!/bin/sh\nprintf 'unsupported flag -static\\n' > \"$MANY_RUSTS_LLD_FALLBACK_FILE\"\nexit 2\n",
+            "#!/bin/sh\nprintf 'unsupported flag -static\\n' > \"$SHARDC_LLD_FALLBACK_FILE\"\nexit 2\n",
         )
         .unwrap();
         std::fs::set_permissions(&sentinel_driver, std::fs::Permissions::from_mode(0o755))
@@ -5723,7 +5723,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         let sentinel_rustc = tc_bin.join("sentinel-rustc.sh");
         std::fs::write(
             &sentinel_rustc,
-            "#!/bin/sh\nprintf 'unsupported flag -static\\n' > \"$MANY_RUSTS_LLD_FALLBACK_FILE\"\nprintf 'error: linking with `cc` failed\\nrust-lld: error: unable to find library -lfoo\\n' >&2\nexit 1\n",
+            "#!/bin/sh\nprintf 'unsupported flag -static\\n' > \"$SHARDC_LLD_FALLBACK_FILE\"\nprintf 'error: linking with `cc` failed\\nrust-lld: error: unable to find library -lfoo\\n' >&2\nexit 1\n",
         )
         .unwrap();
         std::fs::set_permissions(&sentinel_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -6051,7 +6051,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
         assert_eq!(res.exit_code, 0);
         assert_eq!(res.outputs.len(), 2);
 
-        let expected_d_digest = blake3::hash(b"dep: /__many_rusts__/src/lib.rs\n")
+        let expected_d_digest = blake3::hash(b"dep: /__shardc__/src/lib.rs\n")
             .to_hex()
             .to_string();
         assert_eq!(inline_outputs.len(), 1);
@@ -6460,25 +6460,25 @@ rust-lld: error: unable to find library -l\"quoted\n\
         // preserving real diagnostics, non-llvm-bc artifacts, trailing newlines, and non-UTF-8 bytes.
         let mut raw_stderr = Vec::new();
         raw_stderr.extend_from_slice(
-            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rmeta","emit":"metadata"}
-{"$message_type":"artifact","artifact":"/__many_rusts__/emit/foo.cgu.0.rcgu.bc","emit":"llvm-bc"}
+            br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rmeta","emit":"metadata"}
+{"$message_type":"artifact","artifact":"/__shardc__/emit/foo.cgu.0.rcgu.bc","emit":"llvm-bc"}
 {"$message_type":"diagnostic","message":"unused variable","level":"warning"}
 "#,
         );
         raw_stderr.extend_from_slice(b"non-utf8-\xff-line\n");
         raw_stderr.extend_from_slice(
-            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rlib","emit":"link"}"#,
+            br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rlib","emit":"link"}"#,
         );
         let filtered = filter_synthetic_llvm_bc_stderr(&raw_stderr);
         let mut expected = Vec::new();
         expected.extend_from_slice(
-            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rmeta","emit":"metadata"}
+            br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rmeta","emit":"metadata"}
 {"$message_type":"diagnostic","message":"unused variable","level":"warning"}
 "#,
         );
         expected.extend_from_slice(b"non-utf8-\xff-line\n");
         expected.extend_from_slice(
-            br#"{"$message_type":"artifact","artifact":"/__many_rusts__/emit/libfoo.rlib","emit":"link"}"#,
+            br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rlib","emit":"link"}"#,
         );
         assert_eq!(filtered, expected);
 
@@ -6541,9 +6541,9 @@ rust-lld: error: unable to find library -l\"quoted\n\
             &fake_rustc,
             concat!(
                 "#!/bin/sh\n",
-                "printf 'swap IPC failed\\n' > \"$MANY_RUSTS_LLD_BITCODE_ERROR_FILE\"\n",
-                "printf 'fallback sentinel should be ignored\\n' > \"$MANY_RUSTS_LLD_FALLBACK_FILE\"\n",
-                "printf 'error: linking with `many-rusts-lld-driver` failed: exit status: 3\\n' >&2\n",
+                "printf 'swap IPC failed\\n' > \"$SHARDC_LLD_BITCODE_ERROR_FILE\"\n",
+                "printf 'fallback sentinel should be ignored\\n' > \"$SHARDC_LLD_FALLBACK_FILE\"\n",
+                "printf 'error: linking with `shardc-lld-driver` failed: exit status: 3\\n' >&2\n",
                 "exit 1\n",
             ),
         )
@@ -6593,7 +6593,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     worker_glibc: None,
                     sysroot_lld: Some(SysrootLldConfig {
                         lld_bin: dir.path().join("rust-lld"),
-                        driver_bin: dir.path().join("many-rusts-lld-driver"),
+                        driver_bin: dir.path().join("shardc-lld-driver"),
                     }),
                     bitcode_shard: Some(BitcodeShardExecutionConfig {
                         parent_job_id: "job_bc_lld_err_sentinel".to_string(),
@@ -6735,7 +6735,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             concat!(
                 "#!/bin/sh\n",
                 "for a in \"$@\"; do printf 'ARG:%s\\n' \"$a\" >&2; done\n",
-                "if [ -n \"${MANY_RUSTS_CGU_MODE:-}\" ]; then exit 1; fi\n",
+                "if [ -n \"${SHARDC_CGU_MODE:-}\" ]; then exit 1; fi\n",
                 "exit 0\n",
             ),
         )
@@ -6912,7 +6912,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     jobserver_fifo: None,
                     pipelined_tx: None,
                     shard_execution: Some(ShardExecutionConfig {
-                        plugin_path: dir.path().join("libmany_rusts_codegen.so"),
+                        plugin_path: dir.path().join("libshardc_codegen.so"),
                         shard_index: 0,
                         shard_total: 2,
                         inject_lto_off: true,
@@ -7036,10 +7036,10 @@ rust-lld: error: unable to find library -l\"quoted\n\
         .expect("matched CGU should succeed without reading .o from disk");
         assert_eq!(
             matched_rep.get(&matched_key).map(String::as_str),
-            Some("/__many_rusts__/bc_objs/matched_cgu_compiled.o")
+            Some("/__shardc__/bc_objs/matched_cgu_compiled.o")
         );
 
-        // 4. Unmatched shim in tmp_dir compiles to /__many_rusts__/bc_objs/shim-0.o on Linux.
+        // 4. Unmatched shim in tmp_dir compiles to /__shardc__/bc_objs/shim-0.o on Linux.
         #[cfg(target_os = "linux")]
         {
             let tc = crate::worker::toolchain::discover_toolchains()
@@ -7109,11 +7109,11 @@ rust-lld: error: unable to find library -l\"quoted\n\
             .expect("swap replacements with matched CGU + unmatched shim must succeed");
             assert_eq!(
                 reps.get(&matched_key).map(String::as_str),
-                Some("/__many_rusts__/bc_objs/matched_cgu_compiled.o")
+                Some("/__shardc__/bc_objs/matched_cgu_compiled.o")
             );
             assert_eq!(
                 reps.get(&shim_key).map(String::as_str),
-                Some("/__many_rusts__/bc_objs/shim-0.o")
+                Some("/__shardc__/bc_objs/shim-0.o")
             );
             let shim_obj_bytes = std::fs::read(bc_obj_dir.join("shim-0.o")).unwrap();
             assert!(crate::elf::is_elf_bytes(&shim_obj_bytes));

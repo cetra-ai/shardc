@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone M9d implements Option A (Elastic Burst + Weighted Fair-Share) scheduling, TOCTOU-free soft per-tenant private CAS LRU eviction, per-tenant `crates.io` fetch rate limiting, durable hourly SQLite usage rollups (`usage.db`, including `remote_cpu_ms`), `UsageService::GetUsage` + `many-rusts usage`, real per-tenant hit/miss counts in `GetClusterStatus`, and an optional Admin-authenticated Prometheus `/metrics` HTTP endpoint — with zero new crate dependencies and 100% backwards compatibility for legacy LAN clusters.
+Milestone M9d implements Option A (Elastic Burst + Weighted Fair-Share) scheduling, TOCTOU-free soft per-tenant private CAS LRU eviction, per-tenant `crates.io` fetch rate limiting, durable hourly SQLite usage rollups (`usage.db`, including `remote_cpu_ms`), `UsageService::GetUsage` + `shardc usage`, real per-tenant hit/miss counts in `GetClusterStatus`, and an optional Admin-authenticated Prometheus `/metrics` HTTP endpoint — with zero new crate dependencies and 100% backwards compatibility for legacy LAN clusters.
 
 ## Prerequisites
 
@@ -12,7 +12,7 @@ Milestone M9d implements Option A (Elastic Burst + Weighted Fair-Share) scheduli
 ## Read first
 
 - `docs/DESIGN_M9_CLOUD_SERVICE.md` §3.5, §4 (D14, D15), §5 (#3), §6 (M9d)
-- `proto/many_rusts.proto` (`IdentityService`, `AdminService`, lines 642–720)
+- `proto/shardc.proto` (`IdentityService`, `AdminService`, lines 642–720)
 - `src/config.rs` (`CoordinatorConfig`, `coordinator_cas_visibility_path`, validation lines 650–705)
 - `src/cas.rs` (`CasEntry`, `CasWriter::commit`, `put_bytes`, `remove_entry_for_eviction`, lines 55–70, 215–265, 830–925)
 - `src/action_cache.rs` (`put_raw`, `idx_action_cache_ns_lru`, lines 40–50, 100–310)
@@ -32,13 +32,13 @@ Milestone M9d implements Option A (Elastic Burst + Weighted Fair-Share) scheduli
 - Per-tenant active job caps (including `parallel_frontend_threads` reservation and sharding/bitcode paths) and wait-queue depth caps (`max_queued_jobs_per_tenant`) prevent any single tenant from starving the cluster.
 - TOCTOU-free soft per-tenant private CAS LRU eviction keeps each tenant's private CAS under `max_private_cas_bytes` (`Starter = 20 GiB`, `Pro = 100 GiB`) by evicting oldest unpinned private visibility rows (scanning past pinned pages cleanly and unlinking physical blobs strictly under `cas.inner` when `pin_count == 0 && !vis.is_referenced(digest)`), without ever failing builds or evicting `"public"` blobs or concurrent uploads!
 - Per-tenant `crates.io` fetch caps (`crates_io_max_concurrent_per_tenant`, `crates_io_max_fetches_per_min_per_tenant`) prevent noisy-neighbor hint floods from exhausting the shared outbound fetch pool, falling back gracefully to client upload.
-- Durable SQLite hourly usage rollups (`usage.db`, `0o600`) track `jobs_executed`, `jobs_failed`, `remote_cpu_ms`, `remote_wall_ms`, `private_ac_hits`, `public_ac_hits`, `ac_misses`, `c_ac_hits`, `cas_upload_bytes`, `cas_download_bytes`, and `peak_private_cas_bytes`, queryable via `UsageService::GetUsage` and `many-rusts usage [--tenant-id <id>] [--days <n>] [--json]`.
+- Durable SQLite hourly usage rollups (`usage.db`, `0o600`) track `jobs_executed`, `jobs_failed`, `remote_cpu_ms`, `remote_wall_ms`, `private_ac_hits`, `public_ac_hits`, `ac_misses`, `c_ac_hits`, `cas_upload_bytes`, `cas_download_bytes`, and `peak_private_cas_bytes`, queryable via `UsageService::GetUsage` and `shardc usage [--tenant-id <id>] [--days <n>] [--json]`.
 - `GetClusterStatus` surfaces real per-tenant `action_cache_hits` (`private + public`) and `action_cache_misses`.
 - Optional `--metrics-listen <addr>` (fail-fast bind, concurrency-capped, read/write timeouts) serves standard Prometheus `/metrics` gated on `Admin` bearer token in multi-tenant mode and legacy bearer token in single-token mode (zero new crate dependencies).
 
 **Out of scope:**
 - Hard monthly billing cutoffs or Stripe integration (website uses flat-rate fair-use; `remote_cpu_ms` is metered internally via `UsageService` for future billing/fair-use monitoring).
-- `many-rusts login` / `init` / `doctor` onboarding CLI (M9e-1).
+- `shardc login` / `init` / `doctor` onboarding CLI (M9e-1).
 
 ## Decisions this plan relies on
 
@@ -74,17 +74,17 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
 
 *(Runs in parallel with Phase 9d.2.)*
 
-**Goal:** Add `UsageService::GetUsage` to `proto/many_rusts.proto`, add M9d config fields & TOML/env validation to `src/config.rs`, and implement durable hourly SQLite + in-memory `UsageStore` (`src/coordinator/usage.rs`).
+**Goal:** Add `UsageService::GetUsage` to `proto/shardc.proto`, add M9d config fields & TOML/env validation to `src/config.rs`, and implement durable hourly SQLite + in-memory `UsageStore` (`src/coordinator/usage.rs`).
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/coordinator/usage.rs` (new)
 - `src/coordinator/mod.rs`
 
 **Contracts:**
 
-1. **`proto/many_rusts.proto`:**
+1. **`proto/shardc.proto`:**
    - Add dedicated `service UsageService` right after `AdminService` (zero churn to existing `ExecutionService` / `CasService` mocks!):
      ```protobuf
      message GetUsageRequest {
@@ -147,12 +147,12 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
      pub metrics_listen_addr: Option<String>,
      ```
    - Env overrides in `Config::load_with_env`:
-     - `MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT` (`usize`)
-     - `MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS` (`u64`)
-     - `MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT` (`u64`)
-     - `MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT` (`usize`)
-     - `MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT` (`u32`)
-     - `MANY_RUSTS_COORDINATOR_METRICS_LISTEN` (`filter(|s| !s.is_empty())`)
+     - `SHARDC_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT` (`usize`)
+     - `SHARDC_COORDINATOR_MAX_ESTIMATED_DURATION_MS` (`u64`)
+     - `SHARDC_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT` (`u64`)
+     - `SHARDC_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT` (`usize`)
+     - `SHARDC_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT` (`u32`)
+     - `SHARDC_COORDINATOR_METRICS_LISTEN` (`filter(|s| !s.is_empty())`)
    - Unconditional normalization & validation at the bottom of `Config::load_with_env` (covering BOTH TOML and env!):
      - Normalize `metrics_listen_addr`: trim and map empty string to `None`; if `Some(ref addr)`, validate `addr.parse::<std::net::SocketAddr>()` (matching `worker.cas_listen` at `config.rs:693–697`)!
      - `anyhow::ensure!(config.coordinator.max_queued_jobs_per_tenant >= 1, ...)`
@@ -243,7 +243,7 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
    - `Drop` impl calls `let _ = self.flush();`.
 
 **Steps:**
-1. Update `proto/many_rusts.proto` with `UsageService` and messages.
+1. Update `proto/shardc.proto` with `UsageService` and messages.
 2. Update `src/config.rs` with M9d fields, defaults, env overrides, TOML/env validations, and `coordinator_usage_db_path()`.
 3. Implement `src/coordinator/usage.rs`, export in `src/coordinator/mod.rs`, and add unit tests.
 
@@ -497,7 +497,7 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
        - Require `Bearer <token>` matching `crate::direct_fetch::constant_time_eq_32(&Sha256::digest(token.as_bytes()).into(), &expected_sha256)` (`401 Unauthorized` otherwise).
      - Else (unauthenticated LAN mode): allow.
    - Routing (after auth passes): `GET /metrics` → `200 OK` (`Content-Type: text/plain; version=0.0.4; charset=utf-8`), non-`GET` → `405 Method Not Allowed`, other paths → `404 Not Found`.
-   - Format: emit `# TYPE <metric> gauge|counter` header lines for every exported metric (`many_rusts_workers_connected`, `many_rusts_cluster_cores`, `many_rusts_active_jobs`, `many_rusts_wait_queue_depth`, `many_rusts_cas_bytes`, `many_rusts_cas_blobs`, and per-tenant labeled metrics with Prometheus-escaped `tenant="..."` for `many_rusts_tenant_active_jobs`, `many_rusts_tenant_queued_jobs`, `many_rusts_tenant_private_cas_bytes`, `many_rusts_tenant_session_pinned_bytes`, `many_rusts_tenant_jobs_total`, `many_rusts_tenant_remote_cpu_ms_total`, `many_rusts_tenant_ac_hits_total{tenant="...",tier="private|public"}`, `many_rusts_tenant_ac_misses_total`).
+   - Format: emit `# TYPE <metric> gauge|counter` header lines for every exported metric (`shardc_workers_connected`, `shardc_cluster_cores`, `shardc_active_jobs`, `shardc_wait_queue_depth`, `shardc_cas_bytes`, `shardc_cas_blobs`, and per-tenant labeled metrics with Prometheus-escaped `tenant="..."` for `shardc_tenant_active_jobs`, `shardc_tenant_queued_jobs`, `shardc_tenant_private_cas_bytes`, `shardc_tenant_session_pinned_bytes`, `shardc_tenant_jobs_total`, `shardc_tenant_remote_cpu_ms_total`, `shardc_tenant_ac_hits_total{tenant="...",tier="private|public"}`, `shardc_tenant_ac_misses_total`).
 
 **Steps:**
 1. Update `src/coordinator/state.rs` with weighted fair-share queue, concurrency & queue caps across all 5 dispatch paths, `UsageStore` wiring, paginated TOCTOU-free soft-LRU enforcement, `CoordinatorMetricsSnapshot`, `cluster_status_for_principal` hit/miss wiring, and unit tests.
@@ -516,9 +516,9 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
 
 ---
 
-## Phase 9d.4 — Wire `UsageService`, Metering, Soft-LRU, `crates.io` Limits, `/metrics` & `many-rusts usage` CLI
+## Phase 9d.4 — Wire `UsageService`, Metering, Soft-LRU, `crates.io` Limits, `/metrics` & `shardc usage` CLI
 
-**Goal:** Mount `UsageService` and fail-fast `/metrics` listener in `serve_coordinator_on_listener`, wire usage metering (`remote_cpu_ms`, wall time, AC tiers, CAS transfer bytes), awaited TOCTOU-free soft-LRU quota enforcement, queue-full handling, and per-tenant `crates.io` fetch caps into `service.rs`, and add `many-rusts usage` + `--metrics-listen` CLI support.
+**Goal:** Mount `UsageService` and fail-fast `/metrics` listener in `serve_coordinator_on_listener`, wire usage metering (`remote_cpu_ms`, wall time, AC tiers, CAS transfer bytes), awaited TOCTOU-free soft-LRU quota enforcement, queue-full handling, and per-tenant `crates.io` fetch caps into `service.rs`, and add `shardc usage` + `--metrics-listen` CLI support.
 
 **Edit:**
 - `src/coordinator/service.rs`
@@ -601,7 +601,7 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
 **Steps:**
 1. Wire `UsageServiceImpl`, fail-fast `/metrics` listener, reaper flush/sweep, pin-across-record, awaited soft-LRU, metering, `crates.io` tenant caps, and queue-full handling in `src/coordinator/service.rs`.
 2. Update `tests/m9a1_multitenant_auth_e2e.rs` lines `968–969`.
-3. Add `many-rusts usage` and `--metrics-listen` in `src/cli.rs`, `src/main.rs`, and `src/coordinator/admin_cli.rs`.
+3. Add `shardc usage` and `--metrics-listen` in `src/cli.rs`, `src/main.rs`, and `src/coordinator/admin_cli.rs`.
 4. Add unit tests in `src/coordinator/service.rs` and `src/cli.rs`.
 
 **Tests:**
@@ -620,7 +620,7 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
 
 ## Phase 9d.5 — End-to-End Fair-Share, Quota, Soft-LRU, Metering & Prometheus `/metrics` Tests
 
-**Goal:** Prove end-to-end over HTTPS multi-tenant gRPC that Option A weighted fair-share scheduling, burst/queue caps, soft private CAS LRU eviction, `crates.io` fetch rate limiting, durable `UsageService::GetUsage` + `many-rusts usage --json`, and Admin-gated `/metrics` all work cleanly.
+**Goal:** Prove end-to-end over HTTPS multi-tenant gRPC that Option A weighted fair-share scheduling, burst/queue caps, soft private CAS LRU eviction, `crates.io` fetch rate limiting, durable `UsageService::GetUsage` + `shardc usage --json`, and Admin-gated `/metrics` all work cleanly.
 
 **Edit:**
 - `tests/m9d_fair_share_quotas_and_metering_e2e.rs` (new)
@@ -638,9 +638,9 @@ Phases **9d.1** and **9d.2** have completely disjoint **Edit** lists and run in 
      - Coordinator with `crates_io_max_fetches_per_min_per_tenant = 2` pointing to a local mock HTTP server; Tenant A sends 4 hints -> at most 2 outbound HTTP fetches occur for Tenant A (others omitted cleanly without error), while Tenant B still gets its own 2-fetch budget!
    - **`m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics`:**
      - Run a real remote cold build + warm AC hit + `PutCObjectResult`/`GetCObjectResult` + explicit `DownloadBlob` (guaranteeing non-inline CAS download traffic!) for Tenant A (`acme`) on an HTTPS multi-tenant Coordinator with `metrics_listen_addr` enabled.
-     - Assert `UsageService::GetUsage` (both via gRPC AND via `many-rusts usage --json` CLI parsing `UsageResponseJson`!) reports `jobs_executed > 0`, `remote_cpu_ms > 0`, `remote_wall_ms > 0`, `private_ac_hits > 0`, `ac_misses > 0`, `c_ac_hits > 0`, `cas_upload_bytes > 0`, `cas_download_bytes > 0`, and rejects Tenant A querying Tenant B (`Code::PermissionDenied`) while Admin can query Tenant A!
+     - Assert `UsageService::GetUsage` (both via gRPC AND via `shardc usage --json` CLI parsing `UsageResponseJson`!) reports `jobs_executed > 0`, `remote_cpu_ms > 0`, `remote_wall_ms > 0`, `private_ac_hits > 0`, `ac_misses > 0`, `c_ac_hits > 0`, `cas_upload_bytes > 0`, `cas_download_bytes > 0`, and rejects Tenant A querying Tenant B (`Code::PermissionDenied`) while Admin can query Tenant A!
      - Reopen Coordinator on the same `data_dir` and assert `usage.db` totals persisted across restart!
-     - Fetch HTTP `GET /metrics`: assert unauthenticated → `401`, Tenant token → `403`, Admin token → `200 OK` containing `many_rusts_tenant_remote_cpu_ms_total{tenant="acme"}` and `many_rusts_workers_connected`!
+     - Fetch HTTP `GET /metrics`: assert unauthenticated → `401`, Tenant token → `403`, Admin token → `200 OK` containing `shardc_tenant_remote_cpu_ms_total{tenant="acme"}` and `shardc_workers_connected`!
 
 **Tests:**
 - All 4 tests in `tests/m9d_fair_share_quotas_and_metering_e2e.rs`.

@@ -4,12 +4,12 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::client::wrap::run_wrap_captured;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::client::wrap::run_wrap_captured;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -423,8 +423,8 @@ async fn e2e_compile_error_normalized_and_not_cached() {
         "stderr must contain client's real path {broken_str}, got:\n{stderr_str}"
     );
     assert!(
-        !stderr_str.contains("/__many_rusts__"),
-        "stderr must not leak /__many_rusts__, got:\n{stderr_str}"
+        !stderr_str.contains("/__shardc__"),
+        "stderr must not leak /__shardc__, got:\n{stderr_str}"
     );
     assert!(
         !stderr_str.contains(worker_dir_str.as_ref()),

@@ -5,7 +5,7 @@ const faqs = [
   {
     question: "Will my secrets or shell environment leak to remote workers?",
     answer:
-      "No. Only explicitly discovered Cargo/crate environment variables (from .cargo/config.toml [env], source env!()/option_env!(), and # env-dep: verification markers) are ever forwarded. A strict secret denylist blocks AWS_*, *_TOKEN, *_PASSWORD, DATABASE_URL, and similar credentials from leaving your machine, and MANY_RUSTS_AUTH_TOKEN is explicitly scrubbed before any build.rs or compiler process runs.",
+      "No. Only explicitly discovered Cargo/crate environment variables (from .cargo/config.toml [env], source env!()/option_env!(), and # env-dep: verification markers) are ever forwarded. A strict secret denylist blocks AWS_*, *_TOKEN, *_PASSWORD, DATABASE_URL, and similar credentials from leaving your machine, and SHARDC_AUTH_TOKEN is explicitly scrubbed before any build.rs or compiler process runs.",
   },
   {
     question: "Does it break rust-analyzer, Clippy, or Cargo incremental builds?",

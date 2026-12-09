@@ -7,18 +7,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::action_key::compute_action_key;
-use many_rusts::cas::{CasBlobKey, decompress_chunk, encode_blob_chunks};
-use many_rusts::client::daemon::{DaemonClient, RemoteDaemonOutcome, run_daemon_with_shutdown};
-use many_rusts::config::Config;
-use many_rusts::coordinator::state::LiveReadStep;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::worker_service_server::{WorkerService, WorkerServiceServer};
-use many_rusts::proto::{
+use shardc::action_key::compute_action_key;
+use shardc::cas::{CasBlobKey, decompress_chunk, encode_blob_chunks};
+use shardc::client::daemon::{DaemonClient, RemoteDaemonOutcome, run_daemon_with_shutdown};
+use shardc::config::Config;
+use shardc::coordinator::state::LiveReadStep;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::worker_service_server::{WorkerService, WorkerServiceServer};
+use shardc::proto::{
     ActionResult, BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
     BlobChunk, CANONICAL_PREFIX, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, FindMissingBlobsRequest,
@@ -29,7 +29,7 @@ use many_rusts::proto::{
     UploadBlobLiveStage, UploadBlobResponse, WorkerRegister, WorkerToCoordinator,
     coordinator_to_worker, execute_event, worker_to_coordinator,
 };
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::worker::run_worker_with_shutdown;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};

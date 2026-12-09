@@ -21,7 +21,7 @@ pub fn is_hard_denied_env(key: &str) -> bool {
             | "MAKEFLAGS"
             | "MFLAGS"
             | "LD_LIBRARY_PATH"
-            | "MANY_RUSTS_AUTH_TOKEN"
+            | "SHARDC_AUTH_TOKEN"
     )
 }
 
@@ -152,7 +152,7 @@ pub fn is_host_noise_env(key: &str) -> bool {
         "KITTY_",
         "ANTIGRAVITY_",
         "TERM_",
-        "MANY_RUSTS_",
+        "SHARDC_",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p))
 }
@@ -1188,11 +1188,11 @@ mod tests {
         assert_eq!(map.get("RUSTC_BOOTSTRAP").map(String::as_str), Some("1"));
         assert_eq!(
             map.get("CARGO_MANIFEST_DIR").map(String::as_str),
-            Some("/__many_rusts__/src")
+            Some("/__shardc__/src")
         );
         assert_eq!(
             map.get("CARGO_MANIFEST_PATH").map(String::as_str),
-            Some("/__many_rusts__/src/Cargo.toml")
+            Some("/__shardc__/src/Cargo.toml")
         );
     }
 
@@ -1235,11 +1235,11 @@ mod tests {
         let env = collect_normalized_env(&client_env, Some(manifest_dir), Some(&out_dir), &[]);
         let map: HashMap<String, String> = env.into_iter().map(|e| (e.key, e.value)).collect();
 
-        assert_eq!(map.get("OUT_DIR").map(String::as_str), Some("/__many_rusts__/out"));
-        // Nested OUT_DIR must normalize to /__many_rusts__/out/..., NOT /__many_rusts__/src/target/...
+        assert_eq!(map.get("OUT_DIR").map(String::as_str), Some("/__shardc__/out"));
+        // Nested OUT_DIR must normalize to /__shardc__/out/..., NOT /__shardc__/src/target/...
         assert_eq!(
             map.get("GENERATED_FILE").map(String::as_str),
-            Some("/__many_rusts__/out/gen.rs")
+            Some("/__shardc__/out/gen.rs")
         );
         assert_eq!(
             map.get("CUSTOM_FLAG").map(String::as_str),
@@ -1282,7 +1282,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let manifest_dir = dir.path();
         let out_dir = manifest_dir.join("target/debug/build/pkg/out");
-        let bin_many_rusts = manifest_dir.join("target/debug/many-rusts");
+        let bin_shardc = manifest_dir.join("target/debug/shardc");
         let bin_app = manifest_dir.join("target/debug/app_bin");
         let target_tmpdir = manifest_dir.join("target/tmp/app-123");
 
@@ -1293,8 +1293,8 @@ mod tests {
         );
         client_env.insert("OUT_DIR".into(), out_dir.to_string_lossy().into_owned());
         client_env.insert(
-            "CARGO_BIN_EXE_many-rusts".into(),
-            bin_many_rusts.to_string_lossy().into_owned(),
+            "CARGO_BIN_EXE_shardc".into(),
+            bin_shardc.to_string_lossy().into_owned(),
         );
         client_env.insert(
             "CARGO_BIN_EXE_app_bin".into(),
@@ -1310,15 +1310,15 @@ mod tests {
 
         assert_eq!(
             map.get("CARGO_MANIFEST_DIR").map(String::as_str),
-            Some("/__many_rusts__/src")
+            Some("/__shardc__/src")
         );
         assert_eq!(
             map.get("OUT_DIR").map(String::as_str),
-            Some("/__many_rusts__/out")
+            Some("/__shardc__/out")
         );
         assert_eq!(
-            map.get("CARGO_BIN_EXE_many-rusts").map(String::as_str),
-            Some(bin_many_rusts.to_string_lossy().as_ref())
+            map.get("CARGO_BIN_EXE_shardc").map(String::as_str),
+            Some(bin_shardc.to_string_lossy().as_ref())
         );
         assert_eq!(
             map.get("CARGO_BIN_EXE_app_bin").map(String::as_str),
@@ -1361,19 +1361,19 @@ mod tests {
     }
 
     #[test]
-    fn hard_denies_many_rusts_auth_token() {
+    fn hard_denies_shardc_auth_token() {
         let dir = TempDir::new().unwrap();
         let manifest_dir = dir.path();
 
         let mut client_env = HashMap::new();
         client_env.insert("CARGO_PKG_NAME".into(), "my_crate".into());
-        client_env.insert("MANY_RUSTS_AUTH_TOKEN".into(), "super-secret-cluster-token".into());
+        client_env.insert("SHARDC_AUTH_TOKEN".into(), "super-secret-cluster-token".into());
 
-        let forward = vec!["MANY_RUSTS_AUTH_TOKEN".to_string()];
+        let forward = vec!["SHARDC_AUTH_TOKEN".to_string()];
         let env = collect_normalized_env(&client_env, Some(manifest_dir), None, &forward);
         let map: HashMap<String, String> = env.into_iter().map(|e| (e.key, e.value)).collect();
 
-        assert!(!map.contains_key("MANY_RUSTS_AUTH_TOKEN"));
+        assert!(!map.contains_key("SHARDC_AUTH_TOKEN"));
         assert_eq!(map.get("CARGO_PKG_NAME").map(String::as_str), Some("my_crate"));
     }
 
@@ -1573,7 +1573,7 @@ M8G_CFG_API_KEY = "cfg-secret"
         );
         assert_eq!(
             map.get("M8G_REL_ASSET").map(String::as_str),
-            Some("/__many_rusts__/src/assets/data.bin")
+            Some("/__shardc__/src/assets/data.bin")
         );
         assert!(!map.contains_key("M8G_CFG_API_KEY"));
         assert!(!map.contains_key("M8G_GLOBAL_DECOY"));
@@ -1643,7 +1643,7 @@ fn main() {
 fn main() {
     let _ = env!("MY_TAG");
     let _ = env!("CARGO_BIN_EXE_app");
-    let _ = option_env!("MANY_RUSTS_AUTH_TOKEN");
+    let _ = option_env!("SHARDC_AUTH_TOKEN");
     let _ = option_env!("OPTED_IN_TOKEN");
     let _ = option_env!("BLOCKED_API_KEY");
 }
@@ -1657,7 +1657,7 @@ fn main() {
         client_env.insert("FROM_CFG".into(), "yes".into());
         client_env.insert("SQLX_OFFLINE".into(), "true".into());
         client_env.insert("LEARNED_KEY".into(), "learned".into());
-        client_env.insert("MANY_RUSTS_AUTH_TOKEN".into(), "cluster-secret".into());
+        client_env.insert("SHARDC_AUTH_TOKEN".into(), "cluster-secret".into());
         client_env.insert("OPTED_IN_TOKEN".into(), "ok".into());
         client_env.insert("BLOCKED_API_KEY".into(), "nope".into());
 
@@ -1693,11 +1693,11 @@ fn main() {
         assert!(!disabled_map.contains_key("FROM_CFG"));
         assert!(!disabled_map.contains_key("SQLX_OFFLINE"));
         assert!(!disabled_map.contains_key("LEARNED_KEY"));
-        assert!(!disabled_map.contains_key("MANY_RUSTS_AUTH_TOKEN"));
+        assert!(!disabled_map.contains_key("SHARDC_AUTH_TOKEN"));
         assert!(!disabled_map.contains_key("BLOCKED_API_KEY"));
         assert!(disabled.blocked_secret_keys.is_empty());
 
-        // With auto_discovery enabled, MANY_RUSTS_AUTH_TOKEN and explicitly forwarded
+        // With auto_discovery enabled, SHARDC_AUTH_TOKEN and explicitly forwarded
         // OPTED_IN_TOKEN still must never appear in blocked_secret_keys.
         let enabled = collect_normalized_env_with_options(
             &client_env,

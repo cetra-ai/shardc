@@ -6,7 +6,7 @@ Milestone 7e-1a builds the verified, compiled foundation for cross-architecture 
 
 ## Prerequisites
 
-- Base commit: `main` at `3c675b0` (includes M7a, M7b, `MANY_RUSTS_TRACE_FILE`, M7c-1a, and M7c-1b).
+- Base commit: `main` at `3c675b0` (includes M7a, M7b, `SHARDC_TRACE_FILE`, M7c-1a, and M7c-1b).
 - Completed M7e-0 Feasibility Spike report ([docs/SPIKE_M7E0.md](SPIKE_M7E0.md)): verified all 26 LLVM C API symbols in `$SYSROOT/lib/libLLVM.so.*` on both stable `1.99.1` and nightly `1.102.0-nightly`, verified `embed-bitcode<thinlto>` + `.llvm.lto` → `.llvmbc` passes downstream `-C lto=no/thin/fat`, and verified GNU `ar` (`ar rcsD`) on all three VMs (`precision-5770-vm`, `big-server-vm`, `macbook-m4-vm`).
 - Remote build/test hosts: `big-server-vm` (`x86_64`, use `RUSTC_WRAPPER="" ~/.cargo/bin/cargo` to bypass kache shim) and `macbook-m4-vm` (`aarch64` cross-arch verification). Never run `cargo` locally on `ragnarok`.
 - No new external crate dependencies are required (`libc`, `zstd`, `blake3`, `tempfile`, `tokio`, `prost`, `tonic` are already in `Cargo.toml`).
@@ -15,7 +15,7 @@ Milestone 7e-1a builds the verified, compiled foundation for cross-architecture 
 
 - [docs/DESIGN_COLD_BUILDS.md](DESIGN_COLD_BUILDS.md) — §3.4 (M7e), §4 (D5, D6), §6 (Milestone 7e-1a)
 - [docs/SPIKE_M7E0.md](SPIKE_M7E0.md) — empirical LLVM C API, `embed-bitcode<thinlto>`, cadence, and transport findings
-- [proto/many_rusts.proto](../proto/many_rusts.proto) — `ToolchainInfo` (`:11–20`), `GetActionResultRequest` (`:180–187`), `ShardSpec`/`WorkerToCoordinator`/`CoordinatorToWorker`/`AssignJob` (`:355–460`)
+- [proto/shardc.proto](../proto/shardc.proto) — `ToolchainInfo` (`:11–20`), `GetActionResultRequest` (`:180–187`), `ShardSpec`/`WorkerToCoordinator`/`CoordinatorToWorker`/`AssignJob` (`:355–460`)
 - [src/config.rs](../src/config.rs) — `CoordinatorConfig` (`:75–117`), `Config::load_with_env` (`:158–375`)
 - [src/action_key.rs](../src/action_key.rs) — `CguShardingAnalysis`, `analyze_cgu_sharding`, `compute_sharded_action_key` (`:169–362`)
 - [src/worker/toolchain.rs](../src/worker/toolchain.rs) — `DiscoveredToolchain` (`:10–16`), `probe_rustc_binary` (`:96–154`), `merge_into_existing` (`:158–175`)
@@ -28,7 +28,7 @@ Milestone 7e-1a builds the verified, compiled foundation for cross-architecture 
 **What works when done:**
 - Self-contained `src/worker/bitcode.rs` engine compiles raw LLVM bitcode to ELF `.o` (including cross-arch `aarch64` host → `x86_64` ELF `.o` with ThinLTO `.llvmbc` on `macbook-m4-vm`), repacks `.rlib`s deterministically via `ar rcsD` passing downstream `-C lto=no`, `-C lto=thin`, and `-C lto=fat`, and watches `.rcgu.bc` files via synchronous-init Linux `inotify` (with clean non-Linux compilation stubs).
 - Workers probe `$SYSROOT/lib/libLLVM.so.*` at toolchain discovery time and advertise `bitcode_sharding_supported = true` + `llvm_targets` (respecting `enable_cgu_sharding = false`).
-- Additive proto3 contracts (`ToolchainInfo`, `GetActionResultRequest.bitcode_action_key`, `BitcodeShardSpec`, `BitcodeCguEmit`, `BitcodeCguTask`, `BitcodeCguDone`, `BitcodeCguResult`), `CoordinatorConfig.enable_bitcode_sharding` (`MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING`), `analyze_bitcode_sharding` + `compute_bitcode_sharded_action_key`, and client `should_allow_cgu_sharding` + `, bc-shard` status badge are compiled and tested across the entire workspace.
+- Additive proto3 contracts (`ToolchainInfo`, `GetActionResultRequest.bitcode_action_key`, `BitcodeShardSpec`, `BitcodeCguEmit`, `BitcodeCguTask`, `BitcodeCguDone`, `BitcodeCguResult`), `CoordinatorConfig.enable_bitcode_sharding` (`SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING`), `analyze_bitcode_sharding` + `compute_bitcode_sharded_action_key`, and client `should_allow_cgu_sharding` + `, bc-shard` status badge are compiled and tested across the entire workspace.
 
 **What is out of scope:**
 - Coordinator dynamic CGU broker, worker Shard 0 / remote `BitcodeCguTask` execution, and end-to-end bitcode sharding tests → **M7e-1b** (drafted immediately after M7e-1a compiles and merges).
@@ -53,7 +53,7 @@ No new external crate dependencies are added in Milestone 7e-1a.
   Phase 7e1a.1 (src/worker/bitcode.rs, src/worker/mod.rs)
          │
          ▼
-  Phase 7e1a.2 (proto/many_rusts.proto, src/config.rs, src/worker/bitcode.rs,
+  Phase 7e1a.2 (proto/shardc.proto, src/config.rs, src/worker/bitcode.rs,
                 src/action_key.rs, src/worker/toolchain.rs, src/worker/runner.rs,
                 src/coordinator/{state,service}.rs, src/client/{cargo_cmd,daemon,wrap}.rs,
                 9 E2E test files)
@@ -318,7 +318,7 @@ Inside `load_or_get_runtime(llvm_lib_path: &Path) -> anyhow::Result<Arc<LlvmRunt
 Add additive proto3 fields/messages for cross-arch bitcode sharding, `CoordinatorConfig.enable_bitcode_sharding`, `BitcodeCodeGenSpec` proto conversions, `libLLVM.so` toolchain discovery, `analyze_bitcode_sharding` + `compute_bitcode_sharded_action_key` (keeping M5a-2 analysis untouched), and lift the client's nightly-only `allow_cgu_sharding` gate so stable toolchains participate cleanly while updating all 9 E2E test files cleanly.
 
 ### Edit
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/worker/bitcode.rs` (only `to_proto` / `try_from_proto` helpers)
 - `src/action_key.rs`
@@ -341,7 +341,7 @@ Add additive proto3 fields/messages for cross-arch bitcode sharding, `Coordinato
 
 ### Contracts
 
-In `proto/many_rusts.proto` (keep `PROTOCOL_VERSION = 1`; strictly additive proto3):
+In `proto/shardc.proto` (keep `PROTOCOL_VERSION = 1`; strictly additive proto3):
 1. `ToolchainInfo` (`:11–20`):
    ```protobuf
    bool bitcode_sharding_supported = 9;
@@ -416,7 +416,7 @@ In `proto/many_rusts.proto` (keep `PROTOCOL_VERSION = 1`; strictly additive prot
 
 In `src/config.rs`:
 - Add `pub enable_bitcode_sharding: bool` (default `true`) to `CoordinatorConfig` (`:75–117`).
-- In `Config::load_with_env`: parse `MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING` via `parse_env_bool` (matching the existing `MANY_RUSTS_COORDINATOR_*` prefix at `src/config.rs:216–268`).
+- In `Config::load_with_env`: parse `SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING` via `parse_env_bool` (matching the existing `SHARDC_COORDINATOR_*` prefix at `src/config.rs:216–268`).
 
 In `src/worker/bitcode.rs`:
 - Add `impl BitcodeCodeGenSpec`:
@@ -427,7 +427,7 @@ In `src/action_key.rs`:
 - Keep `analyze_cgu_sharding` and `compute_sharded_action_key` 100% untouched.
 - Add:
   ```rust
-  pub const BITCODE_SHARDED_DOMAIN: &str = "many-rusts-action-key-v2-bitcode-sharded";
+  pub const BITCODE_SHARDED_DOMAIN: &str = "shardc-action-key-v2-bitcode-sharded";
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct BitcodeShardingAnalysis {
@@ -480,17 +480,17 @@ In `src/coordinator/state.rs` & `src/coordinator/service.rs`:
 In `src/client/cargo_cmd.rs`, `src/client/daemon.rs`, `src/client/wrap.rs`, and all **9** E2E test files (`m2b`, `m3`, `m4a`, `m4a2`, `m4b`, `m5a2`, `m5b`, `m6a1`, `m7b`):
 - Update `ToolchainInfo`, `GetActionResultRequest`, and exhaustive `coordinator_to_worker::Msg` match arms (populating `bitcode_action_key: crate::action_key::compute_bitcode_sharded_action_key(&req)` at `src/client/daemon.rs:3658` and `src/client/wrap.rs:5374`; `None` in existing unit/E2E tests).
 - In `tests/m5a2_remote_rlib_sharding_e2e.rs` (`:859, :1065, :1180, :1330, :1487`): set `cfg.coordinator.enable_bitcode_sharding = false;` so existing M5a-2 tests continue exercising M5a-2 plugin sharding once M7e-1b activates bitcode sharding.
-- In `src/client/wrap.rs:368–376`: drop the unused `rustc_release: &str` parameter from `should_allow_cgu_sharding(client_cgu_sharding: bool, is_metadata_only: bool) -> bool` (returning `client_cgu_sharding && !is_metadata_only`), update its caller at `:1643`, rename & update existing test `wrap_allow_cgu_sharding_gates_on_config_nightly_and_compiled` (`:7473–7505`) to `wrap_allow_cgu_sharding_gates_on_config_and_compiled`, and display `, bc-shard` badge in `many-rusts status` (`:2590–2606`) when `tc.bitcode_sharding_supported` is true.
+- In `src/client/wrap.rs:368–376`: drop the unused `rustc_release: &str` parameter from `should_allow_cgu_sharding(client_cgu_sharding: bool, is_metadata_only: bool) -> bool` (returning `client_cgu_sharding && !is_metadata_only`), update its caller at `:1643`, rename & update existing test `wrap_allow_cgu_sharding_gates_on_config_nightly_and_compiled` (`:7473–7505`) to `wrap_allow_cgu_sharding_gates_on_config_and_compiled`, and display `, bc-shard` badge in `shardc status` (`:2590–2606`) when `tc.bitcode_sharding_supported` is true.
 
 ### Steps
-1. Extend `proto/many_rusts.proto` and add `CoordinatorConfig.enable_bitcode_sharding` (+ unit test assertion for default `true`, TOML override, and `MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING` env override) in `src/config.rs`.
+1. Extend `proto/shardc.proto` and add `CoordinatorConfig.enable_bitcode_sharding` (+ unit test assertion for default `true`, TOML override, and `SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING` env override) in `src/config.rs`.
 2. Add `BitcodeCodeGenSpec::{to_proto, try_from_proto}` (+ validation unit test) in `src/worker/bitcode.rs` and `BitcodeShardingAnalysis` / `analyze_bitcode_sharding` / `compute_bitcode_sharded_action_key` + unit tests in `src/action_key.rs`.
 3. Wire `probe_llvm_lib_for_toolchain` into `src/worker/toolchain.rs` (plus `#[cfg(target_os = "linux")]` probe & merge tests) and `runner.rs` (`aggregate_toolchain_infos` + `!enable_cgu_sharding` clearing + aggregation unit test).
 4. Update all `ToolchainInfo`, `DiscoveredToolchain`, `GetActionResultRequest`, `AssignJob`, and `coordinator_to_worker::Msg` sites across `src/` and all 9 E2E test files, set `enable_bitcode_sharding = false` in `tests/m5a2_remote_rlib_sharding_e2e.rs`, and update `should_allow_cgu_sharding` + `, bc-shard` status badge (+ badge unit test) in `src/client/wrap.rs`.
 
 ### Tests
 - In `src/config.rs`:
-  - Verify `coordinator.enable_bitcode_sharding` defaults to `true`, honors `[coordinator] enable_bitcode_sharding = false` in TOML, and honors `MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING=0`.
+  - Verify `coordinator.enable_bitcode_sharding` defaults to `true`, honors `[coordinator] enable_bitcode_sharding = false` in TOML, and honors `SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING=0`.
 - In `src/worker/bitcode.rs`:
   - `bitcode_codegen_spec_proto_roundtrip_and_validation`: verifies `to_proto` / `try_from_proto` round-trip and rejects invalid `opt_level` (`"0"`, `"4"`), `reloc_model > 6`, and `code_model == 1` or `> 6`.
 - In `src/action_key.rs`:

@@ -2,12 +2,12 @@
 
 ## Summary
 
-Add **Speculative Local Hedging** to the `many-rusts` client (`EpochJobserver`, `DaemonState`/`DaemonClient`, and wrapper shim `wrap.rs`), with zero Coordinator, Worker, or protobuf wire changes. When a remote compilation is still in flight after `client.speculative_hedge_delay_ms` (default `1000` ms, `0` disables hedging, disabled when `colocated_worker = true`) and local CPU cores are genuinely idle (0 normal local permit waiters, unclaimed free jobserver tokens available), the wrapper shim speculatively races a local `rustc` writing into an isolated staging directory inside `--out-dir` against the remote RPC. Whichever finishes first wins and cleanly cancels/reaps the loser, guaranteeing distributed builds are never slower than local execution even with slow WAN/DERP workers.
+Add **Speculative Local Hedging** to the `shardc` client (`EpochJobserver`, `DaemonState`/`DaemonClient`, and wrapper shim `wrap.rs`), with zero Coordinator, Worker, or protobuf wire changes. When a remote compilation is still in flight after `client.speculative_hedge_delay_ms` (default `1000` ms, `0` disables hedging, disabled when `colocated_worker = true`) and local CPU cores are genuinely idle (0 normal local permit waiters, unclaimed free jobserver tokens available), the wrapper shim speculatively races a local `rustc` writing into an isolated staging directory inside `--out-dir` against the remote RPC. Whichever finishes first wins and cleanly cancels/reaps the loser, guaranteeing distributed builds are never slower than local execution even with slow WAN/DERP workers.
 
 ## Prerequisites
 
 - Stage 1 (`milestone/m3`, `c3cc34b`) merged into `main`.
-- Fresh worktree `/home/sebastien/travaux/many-rusts/.claude/worktrees/hedging` on branch `feat/speculative-hedging`.
+- Fresh worktree `/home/sebastien/travaux/shardc/.claude/worktrees/hedging` on branch `feat/speculative-hedging`.
 - Baseline green: `RUSTFLAGS="-D warnings" cargo test` (122/122 passed), `cargo clippy --all-targets -- -D warnings` (0 warnings).
 
 ## Read First
@@ -24,7 +24,7 @@ Add **Speculative Local Hedging** to the `many-rusts` client (`EpochJobserver`, 
 - **What works when done:**
   - `EpochJobserver::try_acquire(reserve_slots)` atomically checks `free_slots > reserve_slots` and non-blockingly acquires a jobserver token under the jobserver state lock without queuing ahead of normal waiters.
   - Local daemon exposes `DaemonRequest::AcquireSpeculativePermit` with strict priority for normal `AcquireLocalPermit` requests (`normal_permit_waiters == 0` AND atomic `try_acquire(pending_local_claims)`), waking waiting speculative requests immediately via `Notify` whenever local permits are released, normal waiters drain, or `LocalSlotClaim` drops.
-  - Wrapper shim races `ExecuteRemote` against a speculative local `rustc` (after `speculative_hedge_delay_ms`) writing to an isolated temp dir `.many-rusts-hedge-XXXXXX` inside `mapping.emit_root` (same filesystem for O(1) atomic rename).
+  - Wrapper shim races `ExecuteRemote` against a speculative local `rustc` (after `speculative_hedge_delay_ms`) writing to an isolated temp dir `.shardc-hedge-XXXXXX` inside `mapping.emit_root` (same filesystem for O(1) atomic rename).
   - Speculative local `rustc` sets `.process_group(0)` AND `PR_SET_PDEATHSIG(SIGKILL)` (with `getppid() != parent_pid` fork-race check on a persistent Tokio thread) so terminal `Ctrl-C` / shim `SIGKILL` never orphans a speculative compiler.
   - If remote wins with a usable result, the wrapper cancels `run_speculative_local` via an explicit `oneshot` cancel channel and awaits its clean teardown (`SIGKILL` process group, `child.wait().await` reaping before dropping `staging_dir` so no `ENOTEMPTY` dir leaks or zombies remain, and `permit.release(true).await`), then materializes remote outputs as normal.
   - If speculative local wins, `run_speculative_local` returns `SpeculativeCompileResult` and ONLY **after** `tokio::select!` picks the local winner and drops the `Box::pin`-ed `remote_fut` (closing UDS → Coordinator sends `CancelJob` → Worker kills straggler `rustc`) does the wrapper promote outputs from `staging_dir` into `mapping.emit_root` (guaranteeing single-writer `mapping.emit_root`), rewriting both Makefile-escaped and unescaped `<staging_dir>` prefixes in `.d` files and plain/JSON `stderr`, atomically renaming/persisting artifacts, and best-effort recording DAG entries for `.rmeta`/`.rlib` outputs before returning.
@@ -72,7 +72,7 @@ Phase 2 (Wrapper Speculative Race, Staging Rewrite/Materialization & E2E Tests)
 
 #### 1. `src/config.rs`
 - Add `pub speculative_hedge_delay_ms: u64` to `ClientConfig` (default: `1000`; `0` disables speculative hedging).
-- Support `MANY_RUSTS_HEDGE_DELAY_MS` in `Config::load_with_env` via `parse_env_int`.
+- Support `SHARDC_HEDGE_DELAY_MS` in `Config::load_with_env` via `parse_env_int`.
 
 #### 2. `src/jobserver.rs`
 ```rust
@@ -136,7 +136,7 @@ Behavior:
 
 ### Steps
 
-1. Update `src/config.rs` with `ClientConfig.speculative_hedge_delay_ms` (default `1000`) and `MANY_RUSTS_HEDGE_DELAY_MS` env override, plus assertions in `config_defaults_and_role_partitioning` and `config_precedence_env_over_toml`.
+1. Update `src/config.rs` with `ClientConfig.speculative_hedge_delay_ms` (default `1000`) and `SHARDC_HEDGE_DELAY_MS` env override, plus assertions in `config_defaults_and_role_partitioning` and `config_precedence_env_over_toml`.
 2. Add `EpochJobserver::try_acquire(&self, reserve_slots: usize)` to `src/jobserver.rs` and unit test `jobserver_try_acquire_nonblocking_and_respects_draining`.
 3. Update `src/client/daemon.rs` with `DaemonRequest::AcquireSpeculativePermit`, `normal_permit_waiters`, `speculative_notify`, `NormalWaiterGuard`, `SpeculativeNotifyOnDrop`, `LocalSlotClaim` (`AcqRel` + notify), `DaemonClient::acquire_speculative_permit`, updated test literal, and unit test `daemon_speculative_permit_yields_to_normal_waiters_and_wakes_on_release`.
 
@@ -161,9 +161,9 @@ Behavior:
 **Edit:**
 - `src/client/rewrite.rs`
 - `src/client/wrap.rs`
-- `tests/m2a_cargo_e2e.rs` (sanitize `MANY_RUSTS_HEDGE_DELAY_MS` in test harness)
-- `tests/m2b_daemon_cargo_e2e.rs` (sanitize `MANY_RUSTS_HEDGE_DELAY_MS` + set `MANY_RUSTS_HEDGE_DELAY_MS=0` in `e2e_ctrl_c_shim_kill_cancels_remote_worker_job`)
-- `tests/m3_cluster_e2e.rs` (sanitize `MANY_RUSTS_HEDGE_DELAY_MS` + rename `_cancel_rx` -> `cancel_rx` + add 2 deterministic hedging E2E tests)
+- `tests/m2a_cargo_e2e.rs` (sanitize `SHARDC_HEDGE_DELAY_MS` in test harness)
+- `tests/m2b_daemon_cargo_e2e.rs` (sanitize `SHARDC_HEDGE_DELAY_MS` + set `SHARDC_HEDGE_DELAY_MS=0` in `e2e_ctrl_c_shim_kill_cancels_remote_worker_job`)
+- `tests/m3_cluster_e2e.rs` (sanitize `SHARDC_HEDGE_DELAY_MS` + rename `_cancel_rx` -> `cancel_rx` + add 2 deterministic hedging E2E tests)
 
 ### Contracts
 
@@ -218,7 +218,7 @@ Refactor existing `rewrite_stderr` to delegate directly to `rewrite_stderr_with_
   1. Wait `hedge_delay` selecting on `&mut cancel_fut` (if cancelled during delay, return `Err(anyhow!("hedge cancelled before delay"))` immediately).
   2. Call `dc.acquire_speculative_permit()` selecting on `&mut cancel_fut` (if cancelled while waiting, drop permit future cleanly and return `Err`).
   3. Set `hedge_started.store(true, Ordering::Release)`.
-  4. Ensure `mapping.emit_root` exists (`fs::create_dir_all`) and create `staging_dir = tempfile::Builder::new().prefix(".many-rusts-hedge-").tempdir_in(&mapping.emit_root)`. On error, call `permit.release(false).await` and return `Err`.
+  4. Ensure `mapping.emit_root` exists (`fs::create_dir_all`) and create `staging_dir = tempfile::Builder::new().prefix(".shardc-hedge-").tempdir_in(&mapping.emit_root)`. On error, call `permit.release(false).await` and return `Err`.
   5. Build `staged_args = rewrite_args_for_staging_out_dir(args, cwd, staging_dir.path())`. On `None`, call `permit.release(false).await` and return `Err`.
   6. Resolve `program` identically to `run_local_with_dag`. Build `tokio::process::Command::new(&program)` directly on the persistent Tokio runtime thread:
      - `.args(&staged_args).current_dir(cwd).process_group(0)`
@@ -263,10 +263,10 @@ Refactor existing `rewrite_stderr` to delegate directly to `rewrite_stderr_with_
 
 1. Update `src/client/rewrite.rs`: add `rewrite_stderr_with_rules` and `rewrite_dep_info_paths` (escaping BOTH `from` and `to` on non-comment `.d` lines), refactor `rewrite_stderr`, and add unit test `rewrite_dep_info_paths_and_stderr_rules_handle_spaces_and_json`.
 2. Update `src/client/wrap.rs`: implement `rewrite_args_for_staging_out_dir`, `SpeculativeProcessGuard`, `SpeculativeCompileResult`, `promote_speculative_result`, `run_speculative_local`, and the `Box::pin` `tokio::select!` race in `run_wrap_inner`, plus unit test `wrap_rewrite_args_for_staging_out_dir_handles_variants_and_rsp`.
-3. Update `tests/m2a_cargo_e2e.rs` and `tests/m2b_daemon_cargo_e2e.rs` (`SANITIZED_ENV_VARS` includes `MANY_RUSTS_HEDGE_DELAY_MS`; set `MANY_RUSTS_HEDGE_DELAY_MS=0` in `e2e_ctrl_c_shim_kill_cancels_remote_worker_job`).
-4. Update `tests/m3_cluster_e2e.rs`: add `MANY_RUSTS_HEDGE_DELAY_MS` to `SANITIZED_ENV_VARS`, expose `cancel_rx` on `MockWorkerHandle`, and add 2 deterministic E2E tests:
-   - `e2e_speculative_hedge_beats_stalled_worker_and_cancels_remote`: Connects a mock worker advertising `discover_toolchains()` with `speed_score = 0.0` (uncalibrated, so `PreferLocal` does not fire and the job actually dispatches remotely!) that accepts `AssignJob` and stalls forever. Runs `many-rusts wrap rustc --emit=dep-info,link ...` with `MANY_RUSTS_HEDGE_DELAY_MS=200` (and isolated `TempDir` + daemon). Asserts build completes in < 5s with `exit_code == 0`, valid `.rlib` + `.d` on disk (zero `.many-rusts-hedge-` path leaks in `.d`, zero lingering `.many-rusts-hedge-*` dirs), and mock worker receives `CancelJob` for the stalled `job_id`.
-   - `e2e_speculative_hedge_killed_cleanly_when_remote_wins`: Uses a fake `rustc` script named `rustc` (handling `-V`, `-vV`, `--print sysroot` by delegating to real `rustc`, and blocking on compile until killed) + mock worker advertising `discover_toolchains()` with `speed_score = 0.0`. Runs `many-rusts wrap <fake_rustc> ...` with `MANY_RUSTS_HEDGE_DELAY_MS=50` and `MANY_RUSTS_MAX_LOCAL_JOBS=2`. Waits until a `.many-rusts-hedge-*` directory appears in `out_dir` (proving the speculative local hedge actually started!), then completes the remote job on the mock worker with a real pre-compiled `.rlib` blob in CAS. Asserts build succeeds (`exit_code == 0`), `action_cache_entries >= 1` (proving remote won!), zero `.many-rusts-hedge-*` directories remain in `out_dir`, and acquiring `2` local permits afterward succeeds cleanly (proving full jobserver recovery).
+3. Update `tests/m2a_cargo_e2e.rs` and `tests/m2b_daemon_cargo_e2e.rs` (`SANITIZED_ENV_VARS` includes `SHARDC_HEDGE_DELAY_MS`; set `SHARDC_HEDGE_DELAY_MS=0` in `e2e_ctrl_c_shim_kill_cancels_remote_worker_job`).
+4. Update `tests/m3_cluster_e2e.rs`: add `SHARDC_HEDGE_DELAY_MS` to `SANITIZED_ENV_VARS`, expose `cancel_rx` on `MockWorkerHandle`, and add 2 deterministic E2E tests:
+   - `e2e_speculative_hedge_beats_stalled_worker_and_cancels_remote`: Connects a mock worker advertising `discover_toolchains()` with `speed_score = 0.0` (uncalibrated, so `PreferLocal` does not fire and the job actually dispatches remotely!) that accepts `AssignJob` and stalls forever. Runs `shardc wrap rustc --emit=dep-info,link ...` with `SHARDC_HEDGE_DELAY_MS=200` (and isolated `TempDir` + daemon). Asserts build completes in < 5s with `exit_code == 0`, valid `.rlib` + `.d` on disk (zero `.shardc-hedge-` path leaks in `.d`, zero lingering `.shardc-hedge-*` dirs), and mock worker receives `CancelJob` for the stalled `job_id`.
+   - `e2e_speculative_hedge_killed_cleanly_when_remote_wins`: Uses a fake `rustc` script named `rustc` (handling `-V`, `-vV`, `--print sysroot` by delegating to real `rustc`, and blocking on compile until killed) + mock worker advertising `discover_toolchains()` with `speed_score = 0.0`. Runs `shardc wrap <fake_rustc> ...` with `SHARDC_HEDGE_DELAY_MS=50` and `SHARDC_MAX_LOCAL_JOBS=2`. Waits until a `.shardc-hedge-*` directory appears in `out_dir` (proving the speculative local hedge actually started!), then completes the remote job on the mock worker with a real pre-compiled `.rlib` blob in CAS. Asserts build succeeds (`exit_code == 0`), `action_cache_entries >= 1` (proving remote won!), zero `.shardc-hedge-*` directories remain in `out_dir`, and acquiring `2` local permits afterward succeeds cleanly (proving full jobserver recovery).
 
 ### Tests
 - `rewrite_dep_info_paths_and_stderr_rules_handle_spaces_and_json` (`src/client/rewrite.rs`)

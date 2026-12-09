@@ -284,7 +284,7 @@ impl Config {
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
             toml::from_str(&contents)
                 .with_context(|| format!("failed to parse config file {}", path.display()))?
-        } else if let Some(env_path) = env("MANY_RUSTS_CONFIG").filter(|s| !s.is_empty()) {
+        } else if let Some(env_path) = env("SHARDC_CONFIG").filter(|s| !s.is_empty()) {
             let path = Path::new(&env_path);
             let contents = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config file {}", path.display()))?;
@@ -308,347 +308,347 @@ impl Config {
             Config::default()
         };
 
-        if let Some(coord) = env("MANY_RUSTS_COORDINATOR").filter(|s| !s.is_empty()) {
+        if let Some(coord) = env("SHARDC_COORDINATOR").filter(|s| !s.is_empty()) {
             config.client.coordinator_url = coord.clone();
             config.worker.coordinator_url = coord;
         }
-        if let Some(data_dir) = env("MANY_RUSTS_DATA_DIR").filter(|s| !s.is_empty()) {
+        if let Some(data_dir) = env("SHARDC_DATA_DIR").filter(|s| !s.is_empty()) {
             config.data_dir = Some(PathBuf::from(data_dir));
         }
-        if let Some(work_dir) = env("MANY_RUSTS_WORK_DIR").filter(|s| !s.is_empty()) {
+        if let Some(work_dir) = env("SHARDC_WORK_DIR").filter(|s| !s.is_empty()) {
             config.worker.work_dir = Some(PathBuf::from(work_dir));
         }
-        if let Some(val) = env("MANY_RUSTS_DISABLE") {
-            config.client.disable = parse_env_bool("MANY_RUSTS_DISABLE", &val)?;
+        if let Some(val) = env("SHARDC_DISABLE") {
+            config.client.disable = parse_env_bool("SHARDC_DISABLE", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_NO_CACHE") {
-            config.client.no_cache = parse_env_bool("MANY_RUSTS_NO_CACHE", &val)?;
+        if let Some(val) = env("SHARDC_NO_CACHE") {
+            config.client.no_cache = parse_env_bool("SHARDC_NO_CACHE", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COLOCATED_WORKER") {
-            config.client.colocated_worker = parse_env_bool("MANY_RUSTS_COLOCATED_WORKER", &val)?;
+        if let Some(val) = env("SHARDC_COLOCATED_WORKER") {
+            config.client.colocated_worker = parse_env_bool("SHARDC_COLOCATED_WORKER", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_CAS_MAX_BYTES") {
             config.coordinator.cas_max_bytes =
-                parse_env_int("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES", &val)?;
+                parse_env_int("SHARDC_COORDINATOR_CAS_MAX_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_HOT_CACHE_MAX_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_HOT_CACHE_MAX_BYTES") {
             config.coordinator.hot_cache_max_bytes =
-                parse_env_int("MANY_RUSTS_COORDINATOR_HOT_CACHE_MAX_BYTES", &val)?;
+                parse_env_int("SHARDC_COORDINATOR_HOT_CACHE_MAX_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS") {
+        if let Some(val) = env("SHARDC_COORDINATOR_QUEUE_WAIT_MS") {
             config.coordinator.queue_wait_ms =
-                parse_env_int("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS", &val)?;
+                parse_env_int("SHARDC_COORDINATOR_QUEUE_WAIT_MS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS") {
+        if let Some(val) = env("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS") {
             config.coordinator.bwob_queue_wait_ms =
-                parse_env_int("MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS", &val)?;
+                parse_env_int("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS") {
+        if let Some(val) = env("SHARDC_COORDINATOR_SESSION_LEASE_TTL_SECS") {
             config.coordinator.session_lease_ttl_secs =
-                parse_env_int("MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS", &val)?;
+                parse_env_int("SHARDC_COORDINATOR_SESSION_LEASE_TTL_SECS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION") {
+        if let Some(val) = env("SHARDC_COORDINATOR_SESSION_LEASE_MAX_FRACTION") {
             config.coordinator.session_lease_max_fraction = parse_env_f64(
-                "MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION",
+                "SHARDC_COORDINATOR_SESSION_LEASE_MAX_FRACTION",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS") {
+        if let Some(val) = env("SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS") {
             config.coordinator.cgu_shard_min_duration_ms = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+                "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS") {
-            let max_shards: u32 = parse_env_int("MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS", &val)?;
+        if let Some(val) = env("SHARDC_COORDINATOR_CGU_MAX_SHARDS") {
+            let max_shards: u32 = parse_env_int("SHARDC_COORDINATOR_CGU_MAX_SHARDS", &val)?;
             anyhow::ensure!(
                 (2..=8).contains(&max_shards),
-                "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS must be in 2..=8, got {max_shards}"
+                "SHARDC_COORDINATOR_CGU_MAX_SHARDS must be in 2..=8, got {max_shards}"
             );
             config.coordinator.cgu_max_shards = max_shards;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH") {
+        if let Some(val) = env("SHARDC_COORDINATOR_CRATES_IO_FETCH") {
             config.coordinator.crates_io_fetch =
-                parse_env_bool("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH", &val)?;
+                parse_env_bool("SHARDC_COORDINATOR_CRATES_IO_FETCH", &val)?;
         }
-        if let Some(base_url) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_BASE_URL")
+        if let Some(base_url) = env("SHARDC_COORDINATOR_CRATES_IO_BASE_URL")
             .filter(|s| !s.is_empty())
         {
             config.coordinator.crates_io_base_url = base_url;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_SOURCE_BYTES") {
             config.coordinator.max_source_bytes =
-                parse_env_int("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES", &val)?;
+                parse_env_int("SHARDC_COORDINATOR_MAX_SOURCE_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING") {
+        if let Some(val) = env("SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING") {
             config.coordinator.enable_bitcode_sharding =
-                parse_env_bool("MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING", &val)?;
+                parse_env_bool("SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES") {
             config.coordinator.max_cached_binary_bytes =
-                parse_env_int("MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES", &val)?;
+                parse_env_int("SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES") {
             config.coordinator.cold_shard_min_workspace_source_bytes = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES",
+                "SHARDC_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES") {
             config.coordinator.cold_shard_min_registry_source_bytes = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES",
+                "SHARDC_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS") {
+        if let Some(val) = env("SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS") {
             config.coordinator.parallel_frontend_threads = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS",
+                "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES") {
             config.coordinator.max_cached_c_object_bytes = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES",
+                "SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES") {
             config.coordinator.allow_client_c_cache_writes = parse_env_bool(
-                "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES",
+                "SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_CAS_MAX_BYTES") {
-            config.worker.cas_max_bytes = parse_env_int("MANY_RUSTS_WORKER_CAS_MAX_BYTES", &val)?;
+        if let Some(val) = env("SHARDC_WORKER_CAS_MAX_BYTES") {
+            config.worker.cas_max_bytes = parse_env_int("SHARDC_WORKER_CAS_MAX_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_MAX_JOBS") {
+        if let Some(val) = env("SHARDC_WORKER_MAX_JOBS") {
             config.worker.max_concurrent_jobs =
-                parse_env_int("MANY_RUSTS_WORKER_MAX_JOBS", &val)?;
+                parse_env_int("SHARDC_WORKER_MAX_JOBS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_AUTO_INSTALL") {
+        if let Some(val) = env("SHARDC_WORKER_AUTO_INSTALL") {
             config.worker.auto_install_toolchains =
-                parse_env_bool("MANY_RUSTS_WORKER_AUTO_INSTALL", &val)?;
+                parse_env_bool("SHARDC_WORKER_AUTO_INSTALL", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CGU_SHARDING") {
-            config.client.cgu_sharding = parse_env_bool("MANY_RUSTS_CGU_SHARDING", &val)?;
+        if let Some(val) = env("SHARDC_CGU_SHARDING") {
+            config.client.cgu_sharding = parse_env_bool("SHARDC_CGU_SHARDING", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_BWOB") {
-            config.client.bwob = Some(parse_env_bool("MANY_RUSTS_BWOB", &val)?);
+        if let Some(val) = env("SHARDC_BWOB") {
+            config.client.bwob = Some(parse_env_bool("SHARDC_BWOB", &val)?);
         }
-        if let Some(val) = env("MANY_RUSTS_BWOB_LOCAL_OVERFLOW") {
+        if let Some(val) = env("SHARDC_BWOB_LOCAL_OVERFLOW") {
             config.client.bwob_local_overflow =
-                parse_env_bool("MANY_RUSTS_BWOB_LOCAL_OVERFLOW", &val)?;
+                parse_env_bool("SHARDC_BWOB_LOCAL_OVERFLOW", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES") {
+        if let Some(val) = env("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.bwob_max_local_hydrate_bytes =
-                parse_env_int("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES", &val)?;
+                parse_env_int("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES") {
+        if let Some(val) = env("SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES") {
             config.client.bwob_max_external_static_bytes =
-                parse_env_int("MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES", &val)?;
+                parse_env_int("SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_CGU_SHARDING") {
+        if let Some(val) = env("SHARDC_WORKER_CGU_SHARDING") {
             config.worker.enable_cgu_sharding =
-                parse_env_bool("MANY_RUSTS_WORKER_CGU_SHARDING", &val)?;
+                parse_env_bool("SHARDC_WORKER_CGU_SHARDING", &val)?;
         }
-        if let Some(worker_id) = env("MANY_RUSTS_WORKER_ID").filter(|s| !s.is_empty()) {
+        if let Some(worker_id) = env("SHARDC_WORKER_ID").filter(|s| !s.is_empty()) {
             config.worker.worker_id = Some(worker_id);
         }
-        if let Some(val) = env("MANY_RUSTS_MAX_LOCAL_JOBS") {
-            config.client.max_local_jobs = Some(parse_env_int("MANY_RUSTS_MAX_LOCAL_JOBS", &val)?);
+        if let Some(val) = env("SHARDC_MAX_LOCAL_JOBS") {
+            config.client.max_local_jobs = Some(parse_env_int("SHARDC_MAX_LOCAL_JOBS", &val)?);
         }
-        if let Some(val) = env("MANY_RUSTS_MAX_CARGO_JOBS") {
-            config.client.max_cargo_jobs = parse_env_int("MANY_RUSTS_MAX_CARGO_JOBS", &val)?;
+        if let Some(val) = env("SHARDC_MAX_CARGO_JOBS") {
+            config.client.max_cargo_jobs = parse_env_int("SHARDC_MAX_CARGO_JOBS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_HEDGE_DELAY_MS") {
+        if let Some(val) = env("SHARDC_HEDGE_DELAY_MS") {
             config.client.speculative_hedge_delay_ms =
-                parse_env_int("MANY_RUSTS_HEDGE_DELAY_MS", &val)?;
+                parse_env_int("SHARDC_HEDGE_DELAY_MS", &val)?;
         }
-        if let Some(sock) = env("MANY_RUSTS_DAEMON_SOCKET").filter(|s| !s.is_empty()) {
+        if let Some(sock) = env("SHARDC_DAEMON_SOCKET").filter(|s| !s.is_empty()) {
             config.client.daemon_socket = Some(PathBuf::from(sock));
         }
-        if let Some(val) = env("MANY_RUSTS_MAX_SOURCE_BYTES") {
+        if let Some(val) = env("SHARDC_MAX_SOURCE_BYTES") {
             config.client.max_source_bytes =
-                parse_env_int("MANY_RUSTS_MAX_SOURCE_BYTES", &val)?;
+                parse_env_int("SHARDC_MAX_SOURCE_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_OUT_DIR_HYGIENE") {
+        if let Some(val) = env("SHARDC_OUT_DIR_HYGIENE") {
             config.client.out_dir_hygiene =
-                parse_env_bool("MANY_RUSTS_OUT_DIR_HYGIENE", &val)?;
+                parse_env_bool("SHARDC_OUT_DIR_HYGIENE", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS") {
+        if let Some(val) = env("SHARDC_DETERMINISTIC_BUILD_SCRIPTS") {
             config.client.deterministic_build_scripts =
-                parse_env_bool("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS", &val)?;
+                parse_env_bool("SHARDC_DETERMINISTIC_BUILD_SCRIPTS", &val)?;
         }
-        if let Some(tf) = env("MANY_RUSTS_TRACE_FILE").filter(|s| !s.is_empty()) {
+        if let Some(tf) = env("SHARDC_TRACE_FILE").filter(|s| !s.is_empty()) {
             config.client.trace_file = Some(PathBuf::from(tf));
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE") {
+        if let Some(val) = env("SHARDC_CLIENT_CAS_POOL_SIZE") {
             config.client.cas_pool_size =
-                parse_env_int("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", &val)?;
+                parse_env_int("SHARDC_CLIENT_CAS_POOL_SIZE", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_DIRECT_FETCH") {
+        if let Some(val) = env("SHARDC_CLIENT_DIRECT_FETCH") {
             config.client.direct_fetch =
-                parse_env_bool("MANY_RUSTS_CLIENT_DIRECT_FETCH", &val)?;
+                parse_env_bool("SHARDC_CLIENT_DIRECT_FETCH", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS") {
+        if let Some(val) = env("SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS") {
             config.client.direct_fetch_connect_timeout_ms =
-                parse_env_int("MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS", &val)?;
+                parse_env_int("SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES") {
+        if let Some(val) = env("SHARDC_CLIENT_CACHE_LINKED_BINARIES") {
             config.client.cache_linked_binaries =
-                parse_env_bool("MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES", &val)?;
+                parse_env_bool("SHARDC_CLIENT_CACHE_LINKED_BINARIES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS") {
+        if let Some(val) = env("SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS") {
             config.client.parallel_frontend_threads =
-                parse_env_int("MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS", &val)?;
+                parse_env_int("SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS") {
+        if let Some(val) = env("SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS") {
             config.client.wan_rtt_threshold_ms =
-                parse_env_int("MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS", &val)?;
+                parse_env_int("SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL") {
+        if let Some(val) = env("SHARDC_CLIENT_WAN_ZSTD_LEVEL") {
             config.client.wan_zstd_level =
-                parse_env_int("MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL", &val)?;
+                parse_env_int("SHARDC_CLIENT_WAN_ZSTD_LEVEL", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES") {
+        if let Some(val) = env("SHARDC_CLIENT_CACHE_C_COMPILES") {
             config.client.cache_c_compiles =
-                parse_env_bool("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", &val)?;
+                parse_env_bool("SHARDC_CLIENT_CACHE_C_COMPILES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS") {
+        if let Some(val) = env("SHARDC_CLIENT_ASYNC_C_CACHE_PUTS") {
             config.client.async_c_cache_puts =
-                parse_env_bool("MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS", &val)?;
+                parse_env_bool("SHARDC_CLIENT_ASYNC_C_CACHE_PUTS", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY") {
+        if let Some(val) = env("SHARDC_CLIENT_AUTO_ENV_DISCOVERY") {
             config.client.auto_env_discovery =
-                parse_env_bool("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY", &val)?;
+                parse_env_bool("SHARDC_CLIENT_AUTO_ENV_DISCOVERY", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_CAS_LISTEN") {
+        if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_CAS_ADVERTISE") {
+        if let Some(val) = env("SHARDC_WORKER_CAS_ADVERTISE") {
             config.worker.cas_advertise = Some(val);
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_TLS_CERT").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_COORDINATOR_TLS_CERT").filter(|s| !s.is_empty()) {
             config.coordinator.tls_cert = Some(PathBuf::from(val));
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_TLS_KEY").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_COORDINATOR_TLS_KEY").filter(|s| !s.is_empty()) {
             config.coordinator.tls_key = Some(PathBuf::from(val));
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_COORDINATOR_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
             config.coordinator.auth_token_file = Some(PathBuf::from(val));
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MULTI_TENANT") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MULTI_TENANT") {
             config.coordinator.multi_tenant =
-                parse_env_bool("MANY_RUSTS_COORDINATOR_MULTI_TENANT", &val)?;
+                parse_env_bool("SHARDC_COORDINATOR_MULTI_TENANT", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_AUTH_DB")
+        if let Some(val) = env("SHARDC_COORDINATOR_AUTH_DB")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
         {
             config.coordinator.auth_db_path = Some(val);
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT") {
+        if let Some(val) = env("SHARDC_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT") {
             config.coordinator.allow_direct_fetch_in_multi_tenant = parse_env_bool(
-                "MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
+                "SHARDC_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES") {
+        if let Some(val) = env("SHARDC_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES") {
             config.coordinator.cas_public_reserved_bytes = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES",
+                "SHARDC_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_SESSIONS_PER_TENANT") {
             config.coordinator.max_sessions_per_tenant = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT",
+                "SHARDC_COORDINATOR_MAX_SESSIONS_PER_TENANT",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT") {
             config.coordinator.max_queued_jobs_per_tenant = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
+                "SHARDC_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_ESTIMATED_DURATION_MS") {
             config.coordinator.max_estimated_duration_ms = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
+                "SHARDC_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT") {
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT") {
             config.coordinator.max_private_ac_entries_per_tenant = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
+                "SHARDC_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT") {
+        if let Some(val) = env("SHARDC_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT") {
             config.coordinator.crates_io_max_concurrent_per_tenant = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
+                "SHARDC_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT") {
+        if let Some(val) = env("SHARDC_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT") {
             config.coordinator.crates_io_max_fetches_per_min_per_tenant = parse_env_int(
-                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
+                "SHARDC_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
                 &val,
             )?;
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_METRICS_LISTEN").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_COORDINATOR_METRICS_LISTEN").filter(|s| !s.is_empty()) {
             config.coordinator.metrics_listen_addr = Some(val);
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_TENANT_POOL") {
+        if let Some(val) = env("SHARDC_WORKER_TENANT_POOL") {
             config.worker.tenant_pool = val.trim().to_string();
         }
-        if let Some(val) = env("MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS") {
+        if let Some(val) = env("SHARDC_COORDINATOR_REQUIRE_SANDBOXED_WORKERS") {
             config.coordinator.require_sandboxed_workers = Some(parse_env_bool(
-                "MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS",
+                "SHARDC_COORDINATOR_REQUIRE_SANDBOXED_WORKERS",
                 &val,
             )?);
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_SANDBOX_MODE") {
+        if let Some(val) = env("SHARDC_WORKER_SANDBOX_MODE") {
             config.worker.sandbox_mode = val;
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_BWRAP_PATH")
+        if let Some(val) = env("SHARDC_WORKER_BWRAP_PATH")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
         {
             config.worker.bwrap_path = Some(val);
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES") {
+        if let Some(val) = env("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES") {
             config.worker.max_job_fsize_bytes =
-                parse_env_int("MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
+                parse_env_int("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
         }
-        if let Some(val) = env("MANY_RUSTS_TLS_CA_CERT").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
             config.worker.tls_ca_cert = Some(path);
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_TLS_CA_CERT").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_CLIENT_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             config.client.tls_ca_cert = Some(PathBuf::from(val));
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_TLS_CA_CERT").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_WORKER_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             config.worker.tls_ca_cert = Some(PathBuf::from(val));
         }
-        if let Some(val) = env("MANY_RUSTS_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.auth_token_file = Some(path.clone());
             config.worker.auth_token_file = Some(path);
         }
-        if let Some(val) = env("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_CLIENT_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
             config.client.auth_token_file = Some(PathBuf::from(val));
         }
-        if let Some(val) = env("MANY_RUSTS_WORKER_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_WORKER_AUTH_TOKEN_FILE").filter(|s| !s.is_empty()) {
             config.worker.auth_token_file = Some(PathBuf::from(val));
         }
-        if let Some(val) = env("MANY_RUSTS_AUTH_TOKEN").filter(|s| !s.is_empty()) {
+        if let Some(val) = env("SHARDC_AUTH_TOKEN").filter(|s| !s.is_empty()) {
             let secret = crate::transport::AuthTokenSecret::new(val)?;
             config.client.auth_token_env = Some(secret.clone());
             config.worker.auth_token_env = Some(secret);
         }
-        if let Some(val) = env("MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN") {
-            let allow = parse_env_bool("MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN", &val)?;
+        if let Some(val) = env("SHARDC_ALLOW_INSECURE_HTTP_TOKEN") {
+            let allow = parse_env_bool("SHARDC_ALLOW_INSECURE_HTTP_TOKEN", &val)?;
             config.client.allow_insecure_http_token = allow;
             config.worker.allow_insecure_http_token = allow;
         }
@@ -787,7 +787,7 @@ impl Config {
                 .map(PathBuf::from)
                 .or_else(dirs::cache_dir)
                 .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("many-rusts")
+                .join("shardc")
         })
     }
 
@@ -865,7 +865,7 @@ impl Config {
     }
 
     /// Resolves whether BwoB is enabled: `client.bwob` when explicitly set (TOML/env/CLI),
-    /// otherwise `true` for `many-rusts cargo` and `false` for direct raw `RUSTC_WRAPPER`.
+    /// otherwise `true` for `shardc cargo` and `false` for direct raw `RUSTC_WRAPPER`.
     pub fn resolved_bwob(&self, is_cargo_subcommand: bool) -> bool {
         self.client.bwob.unwrap_or(is_cargo_subcommand)
     }
@@ -882,7 +882,7 @@ impl Config {
         self.resolved_data_dir().join("worker").join("worker_id")
     }
 
-    /// Returns `$XDG_CONFIG_HOME/many-rusts` (when non-empty), else `dirs::config_dir()/many-rusts`.
+    /// Returns `$XDG_CONFIG_HOME/shardc` (when non-empty), else `dirs::config_dir()/shardc`.
     pub fn resolved_config_dir_with_env(
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Option<PathBuf> {
@@ -890,7 +890,7 @@ impl Config {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(dirs::config_dir)
-            .map(|d| d.join("many-rusts"))
+            .map(|d| d.join("shardc"))
     }
 
     pub fn default_config_path() -> Option<PathBuf> {
@@ -905,7 +905,7 @@ impl Config {
     /// Computes the daemon socket path WITHOUT creating any parent directories.
     /// Returns `(socket_path, needs_private_dir_check)` where `needs_private_dir_check`
     /// is `false` when `client.daemon_socket` was explicitly configured, and `true`
-    /// when using the default runtime directory (`$XDG_RUNTIME_DIR/many-rusts` or `/tmp/many-rusts-<uid>`).
+    /// when using the default runtime directory (`$XDG_RUNTIME_DIR/shardc` or `/tmp/shardc-<uid>`).
     pub fn daemon_socket_path_readonly(&self) -> anyhow::Result<(PathBuf, bool)> {
         let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         self.daemon_socket_path_readonly_with_env(xdg_runtime_dir.as_deref(), Path::new("/tmp"))
@@ -934,9 +934,9 @@ impl Config {
             && !dir.as_os_str().is_empty()
             && dir.is_dir()
         {
-            dir.join("many-rusts")
+            dir.join("shardc")
         } else {
-            tmp_base.join(format!("many-rusts-{uid}"))
+            tmp_base.join(format!("shardc-{uid}"))
         };
 
         Ok((dir.join(&sock_name), true))
@@ -1142,30 +1142,30 @@ mod tests {
         assert!(cfg.worker.worker_id.is_none());
         assert!(!cfg.worker.auto_install_toolchains);
 
-        cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        cfg.data_dir = Some(PathBuf::from("/var/lib/shardc"));
         assert_eq!(
             cfg.coordinator_cas_dir(),
-            PathBuf::from("/var/lib/many-rusts/coordinator/cas")
+            PathBuf::from("/var/lib/shardc/coordinator/cas")
         );
         assert_eq!(
             cfg.coordinator_action_cache_path(),
-            PathBuf::from("/var/lib/many-rusts/coordinator/action-cache.db")
+            PathBuf::from("/var/lib/shardc/coordinator/action-cache.db")
         );
         assert_eq!(
             cfg.worker_cas_dir(),
-            PathBuf::from("/var/lib/many-rusts/worker/cas")
+            PathBuf::from("/var/lib/shardc/worker/cas")
         );
         assert_eq!(
             cfg.worker_work_dir(),
-            PathBuf::from("/var/lib/many-rusts/worker/work")
+            PathBuf::from("/var/lib/shardc/worker/work")
         );
         assert_eq!(
             cfg.client_dag_dir(),
-            PathBuf::from("/var/lib/many-rusts/client/dag")
+            PathBuf::from("/var/lib/shardc/client/dag")
         );
         assert_eq!(
             cfg.client_crate_times_path(),
-            PathBuf::from("/var/lib/many-rusts/client/crate_times.json")
+            PathBuf::from("/var/lib/shardc/client/crate_times.json")
         );
 
         cfg.worker.work_dir = Some(PathBuf::from("/nvme/work"));
@@ -1200,21 +1200,21 @@ queue_wait_ms = 5000
         .unwrap();
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_COORDINATOR", "http://env-coord:9999");
-        vars.insert("MANY_RUSTS_NO_CACHE", "YES");
-        vars.insert("MANY_RUSTS_DISABLE", "0");
-        vars.insert("MANY_RUSTS_COLOCATED_WORKER", "True");
-        vars.insert("MANY_RUSTS_COORDINATOR_CAS_MAX_BYTES", "123456");
-        vars.insert("MANY_RUSTS_COORDINATOR_HOT_CACHE_MAX_BYTES", "65536");
-        vars.insert("MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS", "3500");
-        vars.insert("MANY_RUSTS_WORKER_CAS_MAX_BYTES", "654321");
-        vars.insert("MANY_RUSTS_WORKER_MAX_JOBS", "12");
-        vars.insert("MANY_RUSTS_WORKER_AUTO_INSTALL", "true");
-        vars.insert("MANY_RUSTS_WORKER_ID", "env-worker-01");
-        vars.insert("MANY_RUSTS_MAX_LOCAL_JOBS", "8");
-        vars.insert("MANY_RUSTS_MAX_CARGO_JOBS", "32");
-        vars.insert("MANY_RUSTS_HEDGE_DELAY_MS", "500");
-        vars.insert("MANY_RUSTS_WORK_DIR", "/env/work");
+        vars.insert("SHARDC_COORDINATOR", "http://env-coord:9999");
+        vars.insert("SHARDC_NO_CACHE", "YES");
+        vars.insert("SHARDC_DISABLE", "0");
+        vars.insert("SHARDC_COLOCATED_WORKER", "True");
+        vars.insert("SHARDC_COORDINATOR_CAS_MAX_BYTES", "123456");
+        vars.insert("SHARDC_COORDINATOR_HOT_CACHE_MAX_BYTES", "65536");
+        vars.insert("SHARDC_COORDINATOR_QUEUE_WAIT_MS", "3500");
+        vars.insert("SHARDC_WORKER_CAS_MAX_BYTES", "654321");
+        vars.insert("SHARDC_WORKER_MAX_JOBS", "12");
+        vars.insert("SHARDC_WORKER_AUTO_INSTALL", "true");
+        vars.insert("SHARDC_WORKER_ID", "env-worker-01");
+        vars.insert("SHARDC_MAX_LOCAL_JOBS", "8");
+        vars.insert("SHARDC_MAX_CARGO_JOBS", "32");
+        vars.insert("SHARDC_HEDGE_DELAY_MS", "500");
+        vars.insert("SHARDC_WORK_DIR", "/env/work");
 
         let cfg = Config::load_with_env(Some(tmp.path()), &|k| {
             vars.get(k).map(|v| (*v).to_string())
@@ -1240,7 +1240,7 @@ queue_wait_ms = 5000
         assert_eq!(cfg.worker_work_dir(), PathBuf::from("/env/work"));
 
         let mut bad_bool = HashMap::new();
-        bad_bool.insert("MANY_RUSTS_DISABLE", "maybe");
+        bad_bool.insert("SHARDC_DISABLE", "maybe");
         assert!(
             Config::load_with_env(Some(tmp.path()), &|k| {
                 bad_bool.get(k).map(|v| (*v).to_string())
@@ -1249,7 +1249,7 @@ queue_wait_ms = 5000
         );
 
         let mut bad_int = HashMap::new();
-        bad_int.insert("MANY_RUSTS_MAX_CARGO_JOBS", "not-an-int");
+        bad_int.insert("SHARDC_MAX_CARGO_JOBS", "not-an-int");
         assert!(
             Config::load_with_env(Some(tmp.path()), &|k| {
                 bad_int.get(k).map(|v| (*v).to_string())
@@ -1267,7 +1267,7 @@ queue_wait_ms = 5000
         let missing_str = missing.to_string_lossy().to_string();
         assert!(
             Config::load_with_env(None, &|k| {
-                if k == "MANY_RUSTS_CONFIG" {
+                if k == "SHARDC_CONFIG" {
                     Some(missing_str.clone())
                 } else {
                     None
@@ -1289,7 +1289,7 @@ queue_wait_ms = 5000
         let sock = cfg
             .resolved_daemon_socket_with_env(None, tmp1.path())
             .unwrap();
-        let expected_dir = tmp1.path().join(format!("many-rusts-{uid}"));
+        let expected_dir = tmp1.path().join(format!("shardc-{uid}"));
         assert_eq!(sock, expected_dir.join("daemon.sock"));
         let meta = std::fs::symlink_metadata(&expected_dir).unwrap();
         assert!(meta.file_type().is_dir());
@@ -1297,7 +1297,7 @@ queue_wait_ms = 5000
 
         // 2. Rejects tampered 0o755 directory.
         let tmp2 = tempfile::tempdir().unwrap();
-        let bad_dir = tmp2.path().join(format!("many-rusts-{uid}"));
+        let bad_dir = tmp2.path().join(format!("shardc-{uid}"));
         std::fs::create_dir(&bad_dir).unwrap();
         std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let err = cfg
@@ -1315,7 +1315,7 @@ queue_wait_ms = 5000
             .mode(0o700)
             .create(&target_dir)
             .unwrap();
-        let link_dir = tmp3.path().join(format!("many-rusts-{uid}"));
+        let link_dir = tmp3.path().join(format!("shardc-{uid}"));
         std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
         let err = cfg
             .resolved_daemon_socket_with_env(None, tmp3.path())
@@ -1326,18 +1326,18 @@ queue_wait_ms = 5000
         );
 
         // 4. XDG_RUNTIME_DIR takes precedence over tmp_base when present and is a directory,
-        //    and also verifies 0o700 real-directory invariants on `<XDG_RUNTIME_DIR>/many-rusts`.
+        //    and also verifies 0o700 real-directory invariants on `<XDG_RUNTIME_DIR>/shardc`.
         let xdg_dir = tempfile::tempdir().unwrap();
         let xdg_sock = cfg
             .resolved_daemon_socket_with_env(Some(xdg_dir.path()), tmp3.path())
             .unwrap();
-        let xdg_sub = xdg_dir.path().join("many-rusts");
+        let xdg_sub = xdg_dir.path().join("shardc");
         assert_eq!(xdg_sock, xdg_sub.join("daemon.sock"));
         let xdg_meta = std::fs::symlink_metadata(&xdg_sub).unwrap();
         assert!(xdg_meta.file_type().is_dir());
         assert_eq!(xdg_meta.mode() & 0o777, 0o700);
 
-        // Tampered permissions (0o755) on `<XDG_RUNTIME_DIR>/many-rusts` must be rejected.
+        // Tampered permissions (0o755) on `<XDG_RUNTIME_DIR>/shardc` must be rejected.
         std::fs::set_permissions(&xdg_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let xdg_perm_err = cfg
             .resolved_daemon_socket_with_env(Some(xdg_dir.path()), tmp1.path())
@@ -1348,14 +1348,14 @@ queue_wait_ms = 5000
             "unexpected error: {xdg_perm_err:#}"
         );
 
-        // Symlinked `<XDG_RUNTIME_DIR>/many-rusts` must be rejected.
+        // Symlinked `<XDG_RUNTIME_DIR>/shardc` must be rejected.
         let xdg_symlink_base = tempfile::tempdir().unwrap();
         let xdg_target = xdg_symlink_base.path().join("real-xdg-target");
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&xdg_target)
             .unwrap();
-        std::os::unix::fs::symlink(&xdg_target, xdg_symlink_base.path().join("many-rusts"))
+        std::os::unix::fs::symlink(&xdg_target, xdg_symlink_base.path().join("shardc"))
             .unwrap();
         let xdg_sym_err = cfg
             .resolved_daemon_socket_with_env(Some(xdg_symlink_base.path()), tmp1.path())
@@ -1365,12 +1365,12 @@ queue_wait_ms = 5000
             "unexpected error: {xdg_sym_err:#}"
         );
 
-        // 5. Explicit MANY_RUSTS_DAEMON_SOCKET override takes highest precedence and creates parent.
+        // 5. Explicit SHARDC_DAEMON_SOCKET override takes highest precedence and creates parent.
         let override_base = tempfile::tempdir().unwrap();
         let explicit_sock = override_base.path().join("nested").join("custom.sock");
         let explicit_str = explicit_sock.to_string_lossy().to_string();
         let override_cfg = Config::load_with_env(None, &|k| {
-            if k == "MANY_RUSTS_DAEMON_SOCKET" {
+            if k == "SHARDC_DAEMON_SOCKET" {
                 Some(explicit_str.clone())
             } else {
                 None
@@ -1392,7 +1392,7 @@ queue_wait_ms = 5000
     fn config_honors_xdg_config_and_cache_home_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let xdg_config_home = dir.path().join("xdg-config");
-        let cfg_dir = xdg_config_home.join("many-rusts");
+        let cfg_dir = xdg_config_home.join("shardc");
         std::fs::create_dir_all(&cfg_dir).unwrap();
         std::fs::write(
             cfg_dir.join("config.toml"),
@@ -1408,7 +1408,7 @@ max_cargo_jobs = 24
         let xdg_config_str = xdg_config_home.to_string_lossy().to_string();
         let xdg_cache_str = xdg_cache_home.to_string_lossy().to_string();
 
-        // Reads <XDG_CONFIG_HOME>/many-rusts/config.toml when neither CLI path nor MANY_RUSTS_CONFIG is set.
+        // Reads <XDG_CONFIG_HOME>/shardc/config.toml when neither CLI path nor SHARDC_CONFIG is set.
         let cfg = Config::load_with_env(None, &|k| match k {
             "XDG_CONFIG_HOME" => Some(xdg_config_str.clone()),
             "XDG_CACHE_HOME" => Some(xdg_cache_str.clone()),
@@ -1419,13 +1419,13 @@ max_cargo_jobs = 24
         assert_eq!(cfg.client.max_cargo_jobs, 24);
         assert!(cfg.data_dir.is_none());
 
-        // resolved_data_dir_with_env returns <XDG_CACHE_HOME>/many-rusts when data_dir is None.
+        // resolved_data_dir_with_env returns <XDG_CACHE_HOME>/shardc when data_dir is None.
         assert_eq!(
             cfg.resolved_data_dir_with_env(&|k| match k {
                 "XDG_CACHE_HOME" => Some(xdg_cache_str.clone()),
                 _ => None,
             }),
-            xdg_cache_home.join("many-rusts")
+            xdg_cache_home.join("shardc")
         );
 
         // Explicit data_dir takes precedence over XDG_CACHE_HOME.
@@ -1446,19 +1446,19 @@ max_cargo_jobs = 24
         assert!(cfg.client.cgu_sharding);
         assert!(cfg.worker.enable_cgu_sharding);
 
-        cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        cfg.data_dir = Some(PathBuf::from("/var/lib/shardc"));
         assert_eq!(
             cfg.worker_codegen_plugins_dir(),
-            PathBuf::from("/var/lib/many-rusts/worker/codegen-plugins")
+            PathBuf::from("/var/lib/shardc/worker/codegen-plugins")
         );
         assert_eq!(
             cfg.client_codegen_plugins_dir(),
-            PathBuf::from("/var/lib/many-rusts/client/codegen-plugins")
+            PathBuf::from("/var/lib/shardc/client/codegen-plugins")
         );
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_CGU_SHARDING", "0");
-        vars.insert("MANY_RUSTS_WORKER_CGU_SHARDING", "0");
+        vars.insert("SHARDC_CGU_SHARDING", "0");
+        vars.insert("SHARDC_WORKER_CGU_SHARDING", "0");
 
         let overridden = Config::load_with_env(None, &|k| {
             vars.get(k).map(|v| (*v).to_string())
@@ -1468,7 +1468,7 @@ max_cargo_jobs = 24
         assert!(!overridden.worker.enable_cgu_sharding);
 
         let mut bad_client = HashMap::new();
-        bad_client.insert("MANY_RUSTS_CGU_SHARDING", "maybe");
+        bad_client.insert("SHARDC_CGU_SHARDING", "maybe");
         assert!(
             Config::load_with_env(None, &|k| {
                 bad_client.get(k).map(|v| (*v).to_string())
@@ -1487,8 +1487,8 @@ max_cargo_jobs = 24
         for max_shards in 2..=8 {
             let max_str = max_shards.to_string();
             let loaded = Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS" => Some("0".to_string()),
-                "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS" => Some(max_str.clone()),
+                "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS" => Some("0".to_string()),
+                "SHARDC_COORDINATOR_CGU_MAX_SHARDS" => Some(max_str.clone()),
                 _ => None,
             })
             .unwrap();
@@ -1500,11 +1500,11 @@ max_cargo_jobs = 24
         for bad in ["1", "9"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS" => Some(bad.to_string()),
+                    "SHARDC_COORDINATOR_CGU_MAX_SHARDS" => Some(bad.to_string()),
                     _ => None,
                 })
                 .is_err(),
-                "expected error for MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS={bad}"
+                "expected error for SHARDC_COORDINATOR_CGU_MAX_SHARDS={bad}"
             );
         }
 
@@ -1537,12 +1537,12 @@ max_cargo_jobs = 24
     #[test]
     fn config_worker_id_file_path_under_worker_role_dir() {
         let cfg = Config {
-            data_dir: Some(PathBuf::from("/var/lib/many-rusts")),
+            data_dir: Some(PathBuf::from("/var/lib/shardc")),
             ..Config::default()
         };
         assert_eq!(
             cfg.worker_id_file_path(),
-            PathBuf::from("/var/lib/many-rusts/worker/worker_id")
+            PathBuf::from("/var/lib/shardc/worker/worker_id")
         );
     }
 
@@ -1577,12 +1577,12 @@ max_source_bytes = 1048576
         assert_eq!(toml_cfg.coordinator.max_source_bytes, 1_048_576);
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH", "true");
+        vars.insert("SHARDC_COORDINATOR_CRATES_IO_FETCH", "true");
         vars.insert(
-            "MANY_RUSTS_COORDINATOR_CRATES_IO_BASE_URL",
+            "SHARDC_COORDINATOR_CRATES_IO_BASE_URL",
             "http://127.0.0.1:8080/crates",
         );
-        vars.insert("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES", "2097152");
+        vars.insert("SHARDC_COORDINATOR_MAX_SOURCE_BYTES", "2097152");
 
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
             vars.get(k).map(|v| (*v).to_string())
@@ -1597,7 +1597,7 @@ max_source_bytes = 1048576
 
         // Empty base URL env override leaves TOML/default value intact.
         let mut empty_url = HashMap::new();
-        empty_url.insert("MANY_RUSTS_COORDINATOR_CRATES_IO_BASE_URL", "");
+        empty_url.insert("SHARDC_COORDINATOR_CRATES_IO_BASE_URL", "");
         let empty_url_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
             empty_url.get(k).map(|v| (*v).to_string())
         })
@@ -1608,13 +1608,13 @@ max_source_bytes = 1048576
         );
 
         let mut bad_bool = HashMap::new();
-        bad_bool.insert("MANY_RUSTS_COORDINATOR_CRATES_IO_FETCH", "maybe");
+        bad_bool.insert("SHARDC_COORDINATOR_CRATES_IO_FETCH", "maybe");
         assert!(
             Config::load_with_env(None, &|k| bad_bool.get(k).map(|v| (*v).to_string())).is_err()
         );
 
         let mut bad_int = HashMap::new();
-        bad_int.insert("MANY_RUSTS_COORDINATOR_MAX_SOURCE_BYTES", "not-an-int");
+        bad_int.insert("SHARDC_COORDINATOR_MAX_SOURCE_BYTES", "not-an-int");
         assert!(
             Config::load_with_env(None, &|k| bad_int.get(k).map(|v| (*v).to_string())).is_err()
         );
@@ -1627,14 +1627,14 @@ max_source_bytes = 1048576
         assert!(cfg.resolved_bwob(true));
         assert!(!cfg.resolved_bwob(false));
 
-        cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        cfg.data_dir = Some(PathBuf::from("/var/lib/shardc"));
         assert_eq!(
             cfg.client_bin_dir(),
-            PathBuf::from("/var/lib/many-rusts/client/bin")
+            PathBuf::from("/var/lib/shardc/client/bin")
         );
         assert_eq!(
             cfg.worker_bin_dir(),
-            PathBuf::from("/var/lib/many-rusts/worker/bin")
+            PathBuf::from("/var/lib/shardc/worker/bin")
         );
 
         let mut tmp_false = tempfile::NamedTempFile::new().unwrap();
@@ -1651,9 +1651,9 @@ max_source_bytes = 1048576
         assert!(toml_true.resolved_bwob(true));
         assert!(toml_true.resolved_bwob(false));
 
-        // MANY_RUSTS_BWOB=0 overrides TOML bwob = true.
+        // SHARDC_BWOB=0 overrides TOML bwob = true.
         let env_zero = Config::load_with_env(Some(tmp_true.path()), &|k| match k {
-            "MANY_RUSTS_BWOB" => Some("0".to_string()),
+            "SHARDC_BWOB" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
@@ -1661,9 +1661,9 @@ max_source_bytes = 1048576
         assert!(!env_zero.resolved_bwob(true));
         assert!(!env_zero.resolved_bwob(false));
 
-        // MANY_RUSTS_BWOB=1 overrides TOML bwob = false.
+        // SHARDC_BWOB=1 overrides TOML bwob = false.
         let env_one = Config::load_with_env(Some(tmp_false.path()), &|k| match k {
-            "MANY_RUSTS_BWOB" => Some("1".to_string()),
+            "SHARDC_BWOB" => Some("1".to_string()),
             _ => None,
         })
         .unwrap();
@@ -1673,7 +1673,7 @@ max_source_bytes = 1048576
 
         // Invalid boolean rejected.
         let err = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_BWOB" => Some("maybe".to_string()),
+            "SHARDC_BWOB" => Some("maybe".to_string()),
             _ => None,
         });
         assert!(err.is_err());
@@ -1711,11 +1711,11 @@ session_lease_max_fraction = 0.25
         assert_eq!(toml_cfg.coordinator.session_lease_max_fraction, 0.25);
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_BWOB_LOCAL_OVERFLOW", "1");
-        vars.insert("MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES", "8388608");
-        vars.insert("MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS", "450000");
-        vars.insert("MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS", "900");
-        vars.insert("MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION", "0.75");
+        vars.insert("SHARDC_BWOB_LOCAL_OVERFLOW", "1");
+        vars.insert("SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES", "8388608");
+        vars.insert("SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS", "450000");
+        vars.insert("SHARDC_COORDINATOR_SESSION_LEASE_TTL_SECS", "900");
+        vars.insert("SHARDC_COORDINATOR_SESSION_LEASE_MAX_FRACTION", "0.75");
 
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
             vars.get(k).map(|v| (*v).to_string())
@@ -1730,7 +1730,7 @@ session_lease_max_fraction = 0.25
         // Validation: session_lease_ttl_secs = 0 rejected (env and TOML).
         assert!(
             Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_COORDINATOR_SESSION_LEASE_TTL_SECS" => Some("0".to_string()),
+                "SHARDC_COORDINATOR_SESSION_LEASE_TTL_SECS" => Some("0".to_string()),
                 _ => None,
             })
             .is_err()
@@ -1743,7 +1743,7 @@ session_lease_max_fraction = 0.25
         for bad in ["1.5", "-0.1", "NaN", "inf", "not-a-float"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION" => Some(bad.to_string()),
+                    "SHARDC_COORDINATOR_SESSION_LEASE_MAX_FRACTION" => Some(bad.to_string()),
                     _ => None,
                 })
                 .is_err(),
@@ -1754,7 +1754,7 @@ session_lease_max_fraction = 0.25
         for ok in ["0.0", "1.0"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_COORDINATOR_SESSION_LEASE_MAX_FRACTION" => Some(ok.to_string()),
+                    "SHARDC_COORDINATOR_SESSION_LEASE_MAX_FRACTION" => Some(ok.to_string()),
                     _ => None,
                 })
                 .is_ok(),
@@ -1782,7 +1782,7 @@ session_lease_max_fraction = 0.25
         assert_eq!(toml_cfg.client.bwob_max_external_static_bytes, 12_582_912);
 
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some("33554432".to_string()),
+            "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some("33554432".to_string()),
             _ => None,
         })
         .unwrap();
@@ -1791,11 +1791,11 @@ session_lease_max_fraction = 0.25
         for bad in ["not-an-int", "-1", ""] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some(bad.to_string()),
+                    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES" => Some(bad.to_string()),
                     _ => None,
                 })
                 .is_err(),
-                "expected error for MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES={bad:?}"
+                "expected error for SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES={bad:?}"
             );
         }
     }
@@ -1821,8 +1821,8 @@ deterministic_build_scripts = false
         assert!(!toml_cfg.client.deterministic_build_scripts);
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_OUT_DIR_HYGIENE", "1");
-        vars.insert("MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS", "true");
+        vars.insert("SHARDC_OUT_DIR_HYGIENE", "1");
+        vars.insert("SHARDC_DETERMINISTIC_BUILD_SCRIPTS", "true");
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| {
             vars.get(k).map(|v| (*v).to_string())
         })
@@ -1832,8 +1832,8 @@ deterministic_build_scripts = false
 
         // Empty string parses as false via parse_env_bool.
         let empty_cfg = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_OUT_DIR_HYGIENE" => Some(String::new()),
-            "MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS" => Some(String::new()),
+            "SHARDC_OUT_DIR_HYGIENE" => Some(String::new()),
+            "SHARDC_DETERMINISTIC_BUILD_SCRIPTS" => Some(String::new()),
             _ => None,
         })
         .unwrap();
@@ -1842,8 +1842,8 @@ deterministic_build_scripts = false
 
         // Invalid bool values return Err.
         for key in [
-            "MANY_RUSTS_OUT_DIR_HYGIENE",
-            "MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS",
+            "SHARDC_OUT_DIR_HYGIENE",
+            "SHARDC_DETERMINISTIC_BUILD_SCRIPTS",
         ] {
             for bad in ["maybe", "2"] {
                 assert!(
@@ -1868,7 +1868,7 @@ deterministic_build_scripts = false
 
         // Env overrides default (64 MiB).
         let env_over_default = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("134217728".to_string()),
+            "SHARDC_MAX_SOURCE_BYTES" => Some("134217728".to_string()),
             _ => None,
         })
         .unwrap();
@@ -1881,7 +1881,7 @@ deterministic_build_scripts = false
         assert_eq!(toml_cfg.client.max_source_bytes, 1_048_576);
 
         let env_over_toml = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("2097152".to_string()),
+            "SHARDC_MAX_SOURCE_BYTES" => Some("2097152".to_string()),
             _ => None,
         })
         .unwrap();
@@ -1889,7 +1889,7 @@ deterministic_build_scripts = false
 
         // 0 is allowed if explicitly configured.
         let zero_cfg = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("0".to_string()),
+            "SHARDC_MAX_SOURCE_BYTES" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
@@ -1906,7 +1906,7 @@ deterministic_build_scripts = false
         assert_eq!(toml_at_limit.client.max_source_bytes, 268_435_456);
 
         let env_at_limit = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("268435456".to_string()),
+            "SHARDC_MAX_SOURCE_BYTES" => Some("268435456".to_string()),
             _ => None,
         })
         .unwrap();
@@ -1924,7 +1924,7 @@ deterministic_build_scripts = false
         );
 
         let env_over_err = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_MAX_SOURCE_BYTES" => Some("268435457".to_string()),
+            "SHARDC_MAX_SOURCE_BYTES" => Some("268435457".to_string()),
             _ => None,
         })
         .unwrap_err();
@@ -1939,11 +1939,11 @@ deterministic_build_scripts = false
         for bad in ["abc", "-1", ""] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_MAX_SOURCE_BYTES" => Some(bad.to_string()),
+                    "SHARDC_MAX_SOURCE_BYTES" => Some(bad.to_string()),
                     _ => None,
                 })
                 .is_err(),
-                "expected error for MANY_RUSTS_MAX_SOURCE_BYTES={bad:?}"
+                "expected error for SHARDC_MAX_SOURCE_BYTES={bad:?}"
             );
         }
     }
@@ -1968,17 +1968,17 @@ deterministic_build_scripts = false
         let empty_toml_cfg = Config::load_with_env(Some(tmp_empty.path()), &|_| None).unwrap();
         assert_eq!(empty_toml_cfg.client.trace_file, None);
 
-        // MANY_RUSTS_TRACE_FILE overrides TOML.
+        // SHARDC_TRACE_FILE overrides TOML.
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_TRACE_FILE" => Some("/tmp/t.jsonl".to_string()),
+            "SHARDC_TRACE_FILE" => Some("/tmp/t.jsonl".to_string()),
             _ => None,
         })
         .unwrap();
         assert_eq!(env_cfg.client.trace_file, Some(PathBuf::from("/tmp/t.jsonl")));
 
-        // Empty string MANY_RUSTS_TRACE_FILE="" is ignored (preserves TOML value).
+        // Empty string SHARDC_TRACE_FILE="" is ignored (preserves TOML value).
         let empty_env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_TRACE_FILE" => Some(String::new()),
+            "SHARDC_TRACE_FILE" => Some(String::new()),
             _ => None,
         })
         .unwrap();
@@ -2000,7 +2000,7 @@ deterministic_build_scripts = false
         assert_eq!(toml_cfg.client.cas_pool_size, 8);
 
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some("12".to_string()),
+            "SHARDC_CLIENT_CAS_POOL_SIZE" => Some("12".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2008,7 +2008,7 @@ deterministic_build_scripts = false
 
         for boundary in ["1", "16"] {
             let cfg = Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some(boundary.to_string()),
+                "SHARDC_CLIENT_CAS_POOL_SIZE" => Some(boundary.to_string()),
                 _ => None,
             })
             .unwrap();
@@ -2024,22 +2024,22 @@ deterministic_build_scripts = false
             );
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some(bad.to_string()),
+                    "SHARDC_CLIENT_CAS_POOL_SIZE" => Some(bad.to_string()),
                     _ => None,
                 })
                 .is_err(),
-                "expected env rejection for MANY_RUSTS_CLIENT_CAS_POOL_SIZE={bad}"
+                "expected env rejection for SHARDC_CLIENT_CAS_POOL_SIZE={bad}"
             );
         }
 
         for bad_str in ["abc", "-1", ""] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_CLIENT_CAS_POOL_SIZE" => Some(bad_str.to_string()),
+                    "SHARDC_CLIENT_CAS_POOL_SIZE" => Some(bad_str.to_string()),
                     _ => None,
                 })
                 .is_err(),
-                "expected parse error for MANY_RUSTS_CLIENT_CAS_POOL_SIZE={bad_str:?}"
+                "expected parse error for SHARDC_CLIENT_CAS_POOL_SIZE={bad_str:?}"
             );
         }
     }
@@ -2068,14 +2068,14 @@ deterministic_build_scripts = false
         let mut tmp_true = tempfile::NamedTempFile::new().unwrap();
         writeln!(tmp_true, "[coordinator]\nenable_bitcode_sharding = true\n").unwrap();
         let env_zero = Config::load_with_env(Some(tmp_true.path()), &|k| match k {
-            "MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
         assert!(!env_zero.coordinator.enable_bitcode_sharding);
 
         let env_one = Config::load_with_env(Some(tmp_false.path()), &|k| match k {
-            "MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("1".to_string()),
+            "SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("1".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2083,7 +2083,7 @@ deterministic_build_scripts = false
 
         assert!(
             Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("maybe".to_string()),
+                "SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING" => Some("maybe".to_string()),
                 _ => None,
             })
             .is_err()
@@ -2121,10 +2121,10 @@ cas_listen = "0.0.0.0:9900"
 
         // Env overrides TOML.
         let env_cfg = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_CLIENT_DIRECT_FETCH" => Some("true".to_string()),
-            "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some("150".to_string()),
-            "MANY_RUSTS_WORKER_CAS_LISTEN" => Some("127.0.0.1:9910".to_string()),
-            "MANY_RUSTS_WORKER_CAS_ADVERTISE" => Some("http://10.0.0.5:9910/".to_string()),
+            "SHARDC_CLIENT_DIRECT_FETCH" => Some("true".to_string()),
+            "SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some("150".to_string()),
+            "SHARDC_WORKER_CAS_LISTEN" => Some("127.0.0.1:9910".to_string()),
+            "SHARDC_WORKER_CAS_ADVERTISE" => Some("http://10.0.0.5:9910/".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2142,7 +2142,7 @@ cas_listen = "0.0.0.0:9900"
         // Timeout bounds (10..=5000).
         for ok in ["10", "5000"] {
             let cfg = Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some(ok.to_string()),
+                "SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some(ok.to_string()),
                 _ => None,
             })
             .unwrap();
@@ -2154,7 +2154,7 @@ cas_listen = "0.0.0.0:9900"
         for bad in ["9", "5001", "not-an-int"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some(bad.to_string()),
+                    "SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS" => Some(bad.to_string()),
                     _ => None,
                 })
                 .is_err()
@@ -2165,7 +2165,7 @@ cas_listen = "0.0.0.0:9900"
         for bad_listen in ["", "not-a-socket", "127.0.0.1"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_WORKER_CAS_LISTEN" => Some(bad_listen.to_string()),
+                    "SHARDC_WORKER_CAS_LISTEN" => Some(bad_listen.to_string()),
                     _ => None,
                 })
                 .is_err()
@@ -2179,7 +2179,7 @@ cas_listen = "0.0.0.0:9900"
         ] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_WORKER_CAS_ADVERTISE" => Some(bad_adv.to_string()),
+                    "SHARDC_WORKER_CAS_ADVERTISE" => Some(bad_adv.to_string()),
                     _ => None,
                 })
                 .is_err()
@@ -2219,8 +2219,8 @@ max_cached_binary_bytes = 67108864
 
         // Env overrides (0 and large u64 for max_cached_binary_bytes; 0/false/1/true for cache_linked_binaries)
         let env_zero = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("0".to_string()),
-            "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
+            "SHARDC_CLIENT_CACHE_LINKED_BINARIES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2228,8 +2228,8 @@ max_cached_binary_bytes = 67108864
         assert_eq!(env_zero.coordinator.max_cached_binary_bytes, 0);
 
         let env_false = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("false".to_string()),
-            "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("536870912".to_string()),
+            "SHARDC_CLIENT_CACHE_LINKED_BINARIES" => Some("false".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("536870912".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2237,8 +2237,8 @@ max_cached_binary_bytes = 67108864
         assert_eq!(env_false.coordinator.max_cached_binary_bytes, 536_870_912);
 
         let env_override_toml = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("true".to_string()),
-            "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
+            "SHARDC_CLIENT_CACHE_LINKED_BINARIES" => Some("true".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2247,14 +2247,14 @@ max_cached_binary_bytes = 67108864
 
         assert!(
             Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES" => Some("invalid".to_string()),
+                "SHARDC_CLIENT_CACHE_LINKED_BINARIES" => Some("invalid".to_string()),
                 _ => None,
             })
             .is_err()
         );
         assert!(
             Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("-1".to_string()),
+                "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES" => Some("-1".to_string()),
                 _ => None,
             })
             .is_err()
@@ -2265,8 +2265,8 @@ max_cached_binary_bytes = 67108864
     fn m8d_config_env_overrides_and_validation() {
         for valid in ["0", "2", "8"] {
             let cfg = Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
-                "MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
+                "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
+                "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
                 _ => None,
             })
             .unwrap();
@@ -2278,7 +2278,7 @@ max_cached_binary_bytes = 67108864
         for invalid in ["1", "9", "abc", "-1"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
+                    "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
                     _ => None,
                 })
                 .is_err(),
@@ -2286,7 +2286,7 @@ max_cached_binary_bytes = 67108864
             );
             assert!(
                 Config::load_with_env(None, &|k| match k {
-                    "MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
+                    "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
                     _ => None,
                 })
                 .is_err(),
@@ -2311,10 +2311,10 @@ max_cached_binary_bytes = 67108864
 
         // Cold-shard byte thresholds parse from env (including 0 to disable).
         let env_cfg = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES" => {
+            "SHARDC_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES" => {
                 Some("32768".to_string())
             }
-            "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2328,8 +2328,8 @@ max_cached_binary_bytes = 67108864
     #[test]
     fn client_wan_zstd_env_overrides_and_validation() {
         let cfg = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS" => Some("0".to_string()),
-            "MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL" => Some("6".to_string()),
+            "SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS" => Some("0".to_string()),
+            "SHARDC_CLIENT_WAN_ZSTD_LEVEL" => Some("6".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2337,14 +2337,14 @@ max_cached_binary_bytes = 67108864
         assert_eq!(cfg.client.wan_zstd_level, 6);
 
         let disabled = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL" => Some("0".to_string()),
+            "SHARDC_CLIENT_WAN_ZSTD_LEVEL" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
         assert_eq!(disabled.client.wan_zstd_level, 0);
 
         let err = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL" => Some("10".to_string()),
+            "SHARDC_CLIENT_WAN_ZSTD_LEVEL" => Some("10".to_string()),
             _ => None,
         })
         .unwrap_err();
@@ -2382,9 +2382,9 @@ allow_client_c_cache_writes = false
         assert!(!toml_cfg.coordinator.allow_client_c_cache_writes);
 
         let env_zero = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_CLIENT_CACHE_C_COMPILES" => Some("true".to_string()),
-            "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("0".to_string()),
-            "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES" => Some("1".to_string()),
+            "SHARDC_CLIENT_CACHE_C_COMPILES" => Some("true".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES" => Some("1".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2393,9 +2393,9 @@ allow_client_c_cache_writes = false
         assert!(env_zero.coordinator.allow_client_c_cache_writes);
 
         let env_false = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_CLIENT_CACHE_C_COMPILES" => Some("0".to_string()),
-            "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("16777216".to_string()),
-            "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES" => Some("false".to_string()),
+            "SHARDC_CLIENT_CACHE_C_COMPILES" => Some("0".to_string()),
+            "SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("16777216".to_string()),
+            "SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES" => Some("false".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2403,7 +2403,7 @@ allow_client_c_cache_writes = false
         assert_eq!(env_false.coordinator.max_cached_c_object_bytes, 16_777_216);
         assert!(!env_false.coordinator.allow_client_c_cache_writes);
 
-        for invalid_bool in ["MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "MANY_RUSTS_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES"] {
+        for invalid_bool in ["SHARDC_CLIENT_CACHE_C_COMPILES", "SHARDC_COORDINATOR_ALLOW_CLIENT_C_CACHE_WRITES"] {
             assert!(
                 Config::load_with_env(None, &|k| if k == invalid_bool {
                     Some("invalid".to_string())
@@ -2415,7 +2415,7 @@ allow_client_c_cache_writes = false
         }
         assert!(
             Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("-1".to_string()),
+                "SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES" => Some("-1".to_string()),
                 _ => None,
             })
             .is_err()
@@ -2440,21 +2440,21 @@ async_c_cache_puts = false
         assert!(!toml_cfg.client.async_c_cache_puts);
 
         let env_zero = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("0".to_string()),
+            "SHARDC_CLIENT_ASYNC_C_CACHE_PUTS" => Some("0".to_string()),
             _ => None,
         })
         .unwrap();
         assert!(!env_zero.client.async_c_cache_puts);
 
         let env_one = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("1".to_string()),
+            "SHARDC_CLIENT_ASYNC_C_CACHE_PUTS" => Some("1".to_string()),
             _ => None,
         })
         .unwrap();
         assert!(env_one.client.async_c_cache_puts);
 
         let env_true = Config::load_with_env(Some(tmp.path()), &|k| match k {
-            "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("true".to_string()),
+            "SHARDC_CLIENT_ASYNC_C_CACHE_PUTS" => Some("true".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2462,7 +2462,7 @@ async_c_cache_puts = false
 
         assert!(
             Config::load_with_env(None, &|k| match k {
-                "MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS" => Some("not-a-bool".to_string()),
+                "SHARDC_CLIENT_ASYNC_C_CACHE_PUTS" => Some("not-a-bool".to_string()),
                 _ => None,
             })
             .is_err()
@@ -2487,7 +2487,7 @@ async_c_cache_puts = false
         // Half-configured tls_cert without tls_key is allowed by Config::load_with_env
         // (so CLI --tls-key can complement it); CoordinatorServerTransport checks the pair.
         let half_cfg = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_COORDINATOR_TLS_CERT" => Some("/etc/mr/cert.pem".to_string()),
+            "SHARDC_COORDINATOR_TLS_CERT" => Some("/etc/mr/cert.pem".to_string()),
             _ => None,
         })
         .unwrap();
@@ -2497,18 +2497,18 @@ async_c_cache_puts = false
         );
         assert!(half_cfg.coordinator.tls_key.is_none());
 
-        // Empty path env vars and empty MANY_RUSTS_AUTH_TOKEN are ignored.
+        // Empty path env vars and empty SHARDC_AUTH_TOKEN are ignored.
         let empty_cfg = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_COORDINATOR_TLS_CERT"
-            | "MANY_RUSTS_COORDINATOR_TLS_KEY"
-            | "MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE"
-            | "MANY_RUSTS_TLS_CA_CERT"
-            | "MANY_RUSTS_CLIENT_TLS_CA_CERT"
-            | "MANY_RUSTS_WORKER_TLS_CA_CERT"
-            | "MANY_RUSTS_AUTH_TOKEN_FILE"
-            | "MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE"
-            | "MANY_RUSTS_WORKER_AUTH_TOKEN_FILE"
-            | "MANY_RUSTS_AUTH_TOKEN" => Some(String::new()),
+            "SHARDC_COORDINATOR_TLS_CERT"
+            | "SHARDC_COORDINATOR_TLS_KEY"
+            | "SHARDC_COORDINATOR_AUTH_TOKEN_FILE"
+            | "SHARDC_TLS_CA_CERT"
+            | "SHARDC_CLIENT_TLS_CA_CERT"
+            | "SHARDC_WORKER_TLS_CA_CERT"
+            | "SHARDC_AUTH_TOKEN_FILE"
+            | "SHARDC_CLIENT_AUTH_TOKEN_FILE"
+            | "SHARDC_WORKER_AUTH_TOKEN_FILE"
+            | "SHARDC_AUTH_TOKEN" => Some(String::new()),
             _ => None,
         })
         .unwrap();
@@ -2524,15 +2524,15 @@ async_c_cache_puts = false
 
         // Shared vars apply to both client & worker, and role-specific vars override shared.
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_COORDINATOR_TLS_CERT", "/coord/cert.pem");
-        vars.insert("MANY_RUSTS_COORDINATOR_TLS_KEY", "/coord/key.pem");
-        vars.insert("MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE", "/coord/token");
-        vars.insert("MANY_RUSTS_TLS_CA_CERT", "/shared/ca.pem");
-        vars.insert("MANY_RUSTS_CLIENT_TLS_CA_CERT", "/client/ca.pem");
-        vars.insert("MANY_RUSTS_AUTH_TOKEN_FILE", "/shared/token");
-        vars.insert("MANY_RUSTS_WORKER_AUTH_TOKEN_FILE", "/worker/token");
-        vars.insert("MANY_RUSTS_AUTH_TOKEN", "ephemeral-secret-xyz");
-        vars.insert("MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN", "true");
+        vars.insert("SHARDC_COORDINATOR_TLS_CERT", "/coord/cert.pem");
+        vars.insert("SHARDC_COORDINATOR_TLS_KEY", "/coord/key.pem");
+        vars.insert("SHARDC_COORDINATOR_AUTH_TOKEN_FILE", "/coord/token");
+        vars.insert("SHARDC_TLS_CA_CERT", "/shared/ca.pem");
+        vars.insert("SHARDC_CLIENT_TLS_CA_CERT", "/client/ca.pem");
+        vars.insert("SHARDC_AUTH_TOKEN_FILE", "/shared/token");
+        vars.insert("SHARDC_WORKER_AUTH_TOKEN_FILE", "/worker/token");
+        vars.insert("SHARDC_AUTH_TOKEN", "ephemeral-secret-xyz");
+        vars.insert("SHARDC_ALLOW_INSECURE_HTTP_TOKEN", "true");
 
         let cfg = Config::load_with_env(None, &|k| vars.get(k).map(|v| (*v).to_string())).unwrap();
         assert_eq!(
@@ -2667,24 +2667,24 @@ async_c_cache_puts = false
         assert!(!toml_false.client.auto_env_discovery);
 
         let env_one = Config::load_with_env(Some(&cfg_path), &|k| {
-            (k == "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY").then(|| "1".to_string())
+            (k == "SHARDC_CLIENT_AUTO_ENV_DISCOVERY").then(|| "1".to_string())
         })
         .unwrap();
         assert!(env_one.client.auto_env_discovery);
 
         let env_zero = Config::load_with_env(None, &|k| {
-            (k == "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY").then(|| "0".to_string())
+            (k == "SHARDC_CLIENT_AUTO_ENV_DISCOVERY").then(|| "0".to_string())
         })
         .unwrap();
         assert!(!env_zero.client.auto_env_discovery);
 
         let err = Config::load_with_env(None, &|k| {
-            (k == "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY").then(|| "maybe".to_string())
+            (k == "SHARDC_CLIENT_AUTO_ENV_DISCOVERY").then(|| "maybe".to_string())
         })
         .unwrap_err();
         assert!(
             err.to_string()
-                .contains("MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY"),
+                .contains("SHARDC_CLIENT_AUTO_ENV_DISCOVERY"),
             "unexpected error: {err:#}"
         );
     }
@@ -2709,13 +2709,13 @@ async_c_cache_puts = false
         );
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_COORDINATOR_MULTI_TENANT", "true");
-        vars.insert("MANY_RUSTS_COORDINATOR_AUTH_DB", "/var/lib/mr/auth.db");
+        vars.insert("SHARDC_COORDINATOR_MULTI_TENANT", "true");
+        vars.insert("SHARDC_COORDINATOR_AUTH_DB", "/var/lib/mr/auth.db");
         vars.insert(
-            "MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
+            "SHARDC_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
             "1",
         );
-        vars.insert("MANY_RUSTS_WORKER_TENANT_POOL", "  gpu-pool_01  ");
+        vars.insert("SHARDC_WORKER_TENANT_POOL", "  gpu-pool_01  ");
 
         let env_cfg = Config::load_with_env(None, &|k| {
             vars.get(k).map(|v| (*v).to_string())
@@ -2747,8 +2747,8 @@ async_c_cache_puts = false
 
         // Combining multi_tenant = true with auth_token_file is rejected.
         let conflict_err = Config::load_with_env(None, &|k| match k {
-            "MANY_RUSTS_COORDINATOR_MULTI_TENANT" => Some("true".to_string()),
-            "MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE" => Some("/tmp/legacy.token".to_string()),
+            "SHARDC_COORDINATOR_MULTI_TENANT" => Some("true".to_string()),
+            "SHARDC_COORDINATOR_AUTH_TOKEN_FILE" => Some("/tmp/legacy.token".to_string()),
             _ => None,
         })
         .unwrap_err();
@@ -2769,7 +2769,7 @@ async_c_cache_puts = false
         assert!(validate_pool_name("bad/pool").is_err());
 
         let bad_pool_err = Config::load_with_env(None, &|k| {
-            (k == "MANY_RUSTS_WORKER_TENANT_POOL").then(|| "bad pool!".to_string())
+            (k == "SHARDC_WORKER_TENANT_POOL").then(|| "bad pool!".to_string())
         })
         .unwrap_err();
         assert!(
@@ -2820,10 +2820,10 @@ async_c_cache_puts = false
         assert!(toml_cfg.worker.bwrap_path.is_none());
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS", "true");
-        vars.insert("MANY_RUSTS_WORKER_SANDBOX_MODE", "");
-        vars.insert("MANY_RUSTS_WORKER_BWRAP_PATH", "/usr/local/bin/bwrap");
-        vars.insert("MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES", "1048576");
+        vars.insert("SHARDC_COORDINATOR_REQUIRE_SANDBOXED_WORKERS", "true");
+        vars.insert("SHARDC_WORKER_SANDBOX_MODE", "");
+        vars.insert("SHARDC_WORKER_BWRAP_PATH", "/usr/local/bin/bwrap");
+        vars.insert("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES", "1048576");
         let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
             vars.get(k).map(|v| (*v).to_string())
         })
@@ -2842,7 +2842,7 @@ async_c_cache_puts = false
         assert!(Config::load_with_env(Some(&bad_toml_path), &|_| None).is_err());
         assert!(
             Config::load_with_env(None, &|k| {
-                (k == "MANY_RUSTS_WORKER_SANDBOX_MODE").then(|| "invalid".to_string())
+                (k == "SHARDC_WORKER_SANDBOX_MODE").then(|| "invalid".to_string())
             })
             .is_err()
         );
@@ -2859,10 +2859,10 @@ async_c_cache_puts = false
             default_cfg.coordinator.max_sessions_per_tenant,
             DEFAULT_MAX_SESSIONS_PER_TENANT
         );
-        default_cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        default_cfg.data_dir = Some(PathBuf::from("/var/lib/shardc"));
         assert_eq!(
             default_cfg.coordinator_cas_visibility_path(),
-            PathBuf::from("/var/lib/many-rusts/coordinator/cas-visibility.db")
+            PathBuf::from("/var/lib/shardc/coordinator/cas-visibility.db")
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -2878,10 +2878,10 @@ async_c_cache_puts = false
 
         let mut vars = HashMap::new();
         vars.insert(
-            "MANY_RUSTS_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES",
+            "SHARDC_COORDINATOR_CAS_PUBLIC_RESERVED_BYTES",
             "4096",
         );
-        vars.insert("MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT", "8");
+        vars.insert("SHARDC_COORDINATOR_MAX_SESSIONS_PER_TENANT", "8");
         let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
             vars.get(k).map(|v| (*v).to_string())
         })
@@ -2890,7 +2890,7 @@ async_c_cache_puts = false
         assert_eq!(env_cfg.coordinator.max_sessions_per_tenant, 8);
 
         let zero_env_err = Config::load_with_env(None, &|k| {
-            (k == "MANY_RUSTS_COORDINATOR_MAX_SESSIONS_PER_TENANT").then(|| "0".to_string())
+            (k == "SHARDC_COORDINATOR_MAX_SESSIONS_PER_TENANT").then(|| "0".to_string())
         })
         .unwrap_err();
         assert!(
@@ -2921,10 +2921,10 @@ async_c_cache_puts = false
         });
         assert_eq!(
             non_empty,
-            Some(PathBuf::from("/custom/xdg-cfg/many-rusts"))
+            Some(PathBuf::from("/custom/xdg-cfg/shardc"))
         );
 
-        let expected_fallback = dirs::config_dir().map(|d| d.join("many-rusts"));
+        let expected_fallback = dirs::config_dir().map(|d| d.join("shardc"));
         let empty = Config::resolved_config_dir_with_env(&|k| {
             (k == "XDG_CONFIG_HOME").then(String::new)
         });
@@ -2950,15 +2950,15 @@ async_c_cache_puts = false
             .daemon_socket_path_readonly_with_env(Some(&xdg), &tmp_base)
             .unwrap();
         assert!(needs_check);
-        assert_eq!(xdg_sock, xdg.join("many-rusts/daemon.sock"));
-        assert!(!xdg.join("many-rusts").exists());
-        assert!(!Config::inspect_private_dir_0700(&xdg.join("many-rusts")).unwrap());
+        assert_eq!(xdg_sock, xdg.join("shardc/daemon.sock"));
+        assert!(!xdg.join("shardc").exists());
+        assert!(!Config::inspect_private_dir_0700(&xdg.join("shardc")).unwrap());
 
         let (tmp_sock, needs_check) = cfg
             .daemon_socket_path_readonly_with_env(None, &tmp_base)
             .unwrap();
         assert!(needs_check);
-        let expected_tmp_dir = tmp_base.join(format!("many-rusts-{uid}"));
+        let expected_tmp_dir = tmp_base.join(format!("shardc-{uid}"));
         assert_eq!(tmp_sock, expected_tmp_dir.join("daemon.sock"));
         assert!(!expected_tmp_dir.exists());
         assert!(!Config::inspect_private_dir_0700(&expected_tmp_dir).unwrap());
@@ -3010,10 +3010,10 @@ async_c_cache_puts = false
         );
         assert!(default_cfg.coordinator.metrics_listen_addr.is_none());
 
-        default_cfg.data_dir = Some(PathBuf::from("/var/lib/many-rusts"));
+        default_cfg.data_dir = Some(PathBuf::from("/var/lib/shardc"));
         assert_eq!(
             default_cfg.coordinator_usage_db_path(),
-            PathBuf::from("/var/lib/many-rusts/coordinator/usage.db")
+            PathBuf::from("/var/lib/shardc/coordinator/usage.db")
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -3044,21 +3044,21 @@ async_c_cache_puts = false
         );
 
         let mut vars = HashMap::new();
-        vars.insert("MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT", "256");
-        vars.insert("MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS", "90000");
+        vars.insert("SHARDC_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT", "256");
+        vars.insert("SHARDC_COORDINATOR_MAX_ESTIMATED_DURATION_MS", "90000");
         vars.insert(
-            "MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
+            "SHARDC_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
             "12345",
         );
         vars.insert(
-            "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
+            "SHARDC_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
             "8",
         );
         vars.insert(
-            "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
+            "SHARDC_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
             "240",
         );
-        vars.insert("MANY_RUSTS_COORDINATOR_METRICS_LISTEN", " 0.0.0.0:9095 ");
+        vars.insert("SHARDC_COORDINATOR_METRICS_LISTEN", " 0.0.0.0:9095 ");
         let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
             vars.get(k).map(|v| (*v).to_string())
         })
@@ -3084,7 +3084,7 @@ async_c_cache_puts = false
         let empty_metrics = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
         assert!(empty_metrics.coordinator.metrics_listen_addr.is_none());
         let ws_env_metrics = Config::load_with_env(None, &|k| {
-            (k == "MANY_RUSTS_COORDINATOR_METRICS_LISTEN").then(|| "  ".to_string())
+            (k == "SHARDC_COORDINATOR_METRICS_LISTEN").then(|| "  ".to_string())
         })
         .unwrap();
         assert!(ws_env_metrics.coordinator.metrics_listen_addr.is_none());
@@ -3094,7 +3094,7 @@ async_c_cache_puts = false
         assert!(Config::load_with_env(Some(&cfg_path), &|_| None).is_err());
         assert!(
             Config::load_with_env(None, &|k| {
-                (k == "MANY_RUSTS_COORDINATOR_METRICS_LISTEN").then(|| "bad:addr".to_string())
+                (k == "SHARDC_COORDINATOR_METRICS_LISTEN").then(|| "bad:addr".to_string())
             })
             .is_err()
         );
@@ -3102,22 +3102,22 @@ async_c_cache_puts = false
         // Bounds checks on both TOML and env.
         for (env_key, bad_val, expected_msg) in [
             (
-                "MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
+                "SHARDC_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
                 "0",
                 "max_queued_jobs_per_tenant must be >= 1",
             ),
             (
-                "MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
+                "SHARDC_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
                 "999",
                 "max_estimated_duration_ms must be >= 1000",
             ),
             (
-                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
+                "SHARDC_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
                 "0",
                 "crates_io_max_concurrent_per_tenant must be >= 1",
             ),
             (
-                "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
+                "SHARDC_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
                 "0",
                 "crates_io_max_fetches_per_min_per_tenant must be >= 1",
             ),

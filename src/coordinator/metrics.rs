@@ -42,38 +42,38 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
     let snap = state.metrics_snapshot();
     let mut out = String::with_capacity(2048);
 
-    let _ = writeln!(out, "# TYPE many_rusts_workers_connected gauge");
+    let _ = writeln!(out, "# TYPE shardc_workers_connected gauge");
     let _ = writeln!(
         out,
-        "many_rusts_workers_connected {}",
+        "shardc_workers_connected {}",
         snap.workers_connected
     );
 
-    let _ = writeln!(out, "# TYPE many_rusts_cluster_cores gauge");
-    let _ = writeln!(out, "many_rusts_cluster_cores {}", snap.cluster_cores);
+    let _ = writeln!(out, "# TYPE shardc_cluster_cores gauge");
+    let _ = writeln!(out, "shardc_cluster_cores {}", snap.cluster_cores);
 
-    let _ = writeln!(out, "# TYPE many_rusts_active_jobs gauge");
-    let _ = writeln!(out, "many_rusts_active_jobs {}", snap.active_jobs);
+    let _ = writeln!(out, "# TYPE shardc_active_jobs gauge");
+    let _ = writeln!(out, "shardc_active_jobs {}", snap.active_jobs);
 
-    let _ = writeln!(out, "# TYPE many_rusts_wait_queue_depth gauge");
-    let _ = writeln!(out, "many_rusts_wait_queue_depth {}", snap.wait_queue_depth);
+    let _ = writeln!(out, "# TYPE shardc_wait_queue_depth gauge");
+    let _ = writeln!(out, "shardc_wait_queue_depth {}", snap.wait_queue_depth);
 
-    let _ = writeln!(out, "# TYPE many_rusts_cas_bytes gauge");
-    let _ = writeln!(out, "many_rusts_cas_bytes {}", snap.cas_bytes);
+    let _ = writeln!(out, "# TYPE shardc_cas_bytes gauge");
+    let _ = writeln!(out, "shardc_cas_bytes {}", snap.cas_bytes);
 
-    let _ = writeln!(out, "# TYPE many_rusts_cas_blobs gauge");
-    let _ = writeln!(out, "many_rusts_cas_blobs {}", snap.cas_blobs);
+    let _ = writeln!(out, "# TYPE shardc_cas_blobs gauge");
+    let _ = writeln!(out, "shardc_cas_blobs {}", snap.cas_blobs);
 
     let active_jobs: BTreeMap<&str, usize> = snap
         .tenant_active_jobs
         .iter()
         .map(|(k, v)| (k.as_str(), *v))
         .collect();
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_active_jobs gauge");
+    let _ = writeln!(out, "# TYPE shardc_tenant_active_jobs gauge");
     for (tenant, count) in active_jobs {
         let _ = writeln!(
             out,
-            "many_rusts_tenant_active_jobs{{tenant=\"{}\"}} {}",
+            "shardc_tenant_active_jobs{{tenant=\"{}\"}} {}",
             escape_prom_label(tenant),
             count
         );
@@ -84,11 +84,11 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         .iter()
         .map(|(k, v)| (k.as_str(), *v))
         .collect();
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_queued_jobs gauge");
+    let _ = writeln!(out, "# TYPE shardc_tenant_queued_jobs gauge");
     for (tenant, count) in queued_jobs {
         let _ = writeln!(
             out,
-            "many_rusts_tenant_queued_jobs{{tenant=\"{}\"}} {}",
+            "shardc_tenant_queued_jobs{{tenant=\"{}\"}} {}",
             escape_prom_label(tenant),
             count
         );
@@ -99,11 +99,11 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         .iter()
         .map(|(k, v)| (k.as_str(), *v))
         .collect();
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_private_cas_bytes gauge");
+    let _ = writeln!(out, "# TYPE shardc_tenant_private_cas_bytes gauge");
     for (tenant, bytes) in private_cas_bytes {
         let _ = writeln!(
             out,
-            "many_rusts_tenant_private_cas_bytes{{tenant=\"{}\"}} {}",
+            "shardc_tenant_private_cas_bytes{{tenant=\"{}\"}} {}",
             escape_prom_label(tenant),
             bytes
         );
@@ -114,11 +114,11 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         .iter()
         .map(|(k, v)| (k.as_str(), *v))
         .collect();
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_session_pinned_bytes gauge");
+    let _ = writeln!(out, "# TYPE shardc_tenant_session_pinned_bytes gauge");
     for (tenant, bytes) in session_pinned_bytes {
         let _ = writeln!(
             out,
-            "many_rusts_tenant_session_pinned_bytes{{tenant=\"{}\"}} {}",
+            "shardc_tenant_session_pinned_bytes{{tenant=\"{}\"}} {}",
             escape_prom_label(tenant),
             bytes
         );
@@ -130,46 +130,46 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         .map(|(k, v)| (k.as_str(), v))
         .collect();
 
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_jobs_total counter");
+    let _ = writeln!(out, "# TYPE shardc_tenant_jobs_total counter");
     for (&tenant, c) in &usage_totals {
         let _ = writeln!(
             out,
-            "many_rusts_tenant_jobs_total{{tenant=\"{}\"}} {}",
+            "shardc_tenant_jobs_total{{tenant=\"{}\"}} {}",
             escape_prom_label(tenant),
             c.jobs_executed
         );
     }
 
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_remote_cpu_ms_total counter");
+    let _ = writeln!(out, "# TYPE shardc_tenant_remote_cpu_ms_total counter");
     for (&tenant, c) in &usage_totals {
         let _ = writeln!(
             out,
-            "many_rusts_tenant_remote_cpu_ms_total{{tenant=\"{}\"}} {}",
+            "shardc_tenant_remote_cpu_ms_total{{tenant=\"{}\"}} {}",
             escape_prom_label(tenant),
             c.remote_cpu_ms
         );
     }
 
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_ac_hits_total counter");
+    let _ = writeln!(out, "# TYPE shardc_tenant_ac_hits_total counter");
     for (&tenant, c) in &usage_totals {
         let escaped = escape_prom_label(tenant);
         let _ = writeln!(
             out,
-            "many_rusts_tenant_ac_hits_total{{tenant=\"{escaped}\",tier=\"private\"}} {}",
+            "shardc_tenant_ac_hits_total{{tenant=\"{escaped}\",tier=\"private\"}} {}",
             c.private_ac_hits
         );
         let _ = writeln!(
             out,
-            "many_rusts_tenant_ac_hits_total{{tenant=\"{escaped}\",tier=\"public\"}} {}",
+            "shardc_tenant_ac_hits_total{{tenant=\"{escaped}\",tier=\"public\"}} {}",
             c.public_ac_hits
         );
     }
 
-    let _ = writeln!(out, "# TYPE many_rusts_tenant_ac_misses_total counter");
+    let _ = writeln!(out, "# TYPE shardc_tenant_ac_misses_total counter");
     for (&tenant, c) in &usage_totals {
         let _ = writeln!(
             out,
-            "many_rusts_tenant_ac_misses_total{{tenant=\"{}\"}} {}",
+            "shardc_tenant_ac_misses_total{{tenant=\"{}\"}} {}",
             escape_prom_label(tenant),
             c.ac_misses
         );
@@ -631,27 +631,27 @@ mod tests {
         assert_eq!(code, 200);
         assert!(head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
         for required in [
-            "# TYPE many_rusts_workers_connected gauge",
-            "# TYPE many_rusts_cluster_cores gauge",
-            "# TYPE many_rusts_active_jobs gauge",
-            "# TYPE many_rusts_wait_queue_depth gauge",
-            "# TYPE many_rusts_cas_bytes gauge",
-            "# TYPE many_rusts_cas_blobs gauge",
-            "# TYPE many_rusts_tenant_active_jobs gauge",
-            "# TYPE many_rusts_tenant_queued_jobs gauge",
-            "# TYPE many_rusts_tenant_private_cas_bytes gauge",
-            "# TYPE many_rusts_tenant_session_pinned_bytes gauge",
-            "# TYPE many_rusts_tenant_jobs_total counter",
-            "# TYPE many_rusts_tenant_remote_cpu_ms_total counter",
-            "# TYPE many_rusts_tenant_ac_hits_total counter",
-            "# TYPE many_rusts_tenant_ac_misses_total counter",
-            "many_rusts_cas_blobs 1",
-            "many_rusts_tenant_private_cas_bytes{tenant=\"acme\"} 10",
-            "many_rusts_tenant_jobs_total{tenant=\"acme\"} 1",
-            "many_rusts_tenant_remote_cpu_ms_total{tenant=\"acme\"} 420",
-            "many_rusts_tenant_ac_hits_total{tenant=\"acme\",tier=\"private\"} 1",
-            "many_rusts_tenant_ac_hits_total{tenant=\"acme\",tier=\"public\"} 1",
-            "many_rusts_tenant_ac_misses_total{tenant=\"acme\"} 1",
+            "# TYPE shardc_workers_connected gauge",
+            "# TYPE shardc_cluster_cores gauge",
+            "# TYPE shardc_active_jobs gauge",
+            "# TYPE shardc_wait_queue_depth gauge",
+            "# TYPE shardc_cas_bytes gauge",
+            "# TYPE shardc_cas_blobs gauge",
+            "# TYPE shardc_tenant_active_jobs gauge",
+            "# TYPE shardc_tenant_queued_jobs gauge",
+            "# TYPE shardc_tenant_private_cas_bytes gauge",
+            "# TYPE shardc_tenant_session_pinned_bytes gauge",
+            "# TYPE shardc_tenant_jobs_total counter",
+            "# TYPE shardc_tenant_remote_cpu_ms_total counter",
+            "# TYPE shardc_tenant_ac_hits_total counter",
+            "# TYPE shardc_tenant_ac_misses_total counter",
+            "shardc_cas_blobs 1",
+            "shardc_tenant_private_cas_bytes{tenant=\"acme\"} 10",
+            "shardc_tenant_jobs_total{tenant=\"acme\"} 1",
+            "shardc_tenant_remote_cpu_ms_total{tenant=\"acme\"} 420",
+            "shardc_tenant_ac_hits_total{tenant=\"acme\",tier=\"private\"} 1",
+            "shardc_tenant_ac_hits_total{tenant=\"acme\",tier=\"public\"} 1",
+            "shardc_tenant_ac_misses_total{tenant=\"acme\"} 1",
         ] {
             assert!(
                 body.contains(required),
@@ -701,7 +701,7 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert!(body.contains("many_rusts_cas_blobs 1"));
+        assert!(body.contains("shardc_cas_blobs 1"));
         leg_task.abort();
     }
 }

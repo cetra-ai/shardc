@@ -1,17 +1,17 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use many_rusts::cli::{Cli, Command, Invocation, parse_invocation};
-use many_rusts::client::cargo_cmd::run_cargo;
-use many_rusts::client::daemon::run_daemon;
-use many_rusts::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
-use many_rusts::client::onboard::{
+use shardc::cli::{Cli, Command, Invocation, parse_invocation};
+use shardc::client::cargo_cmd::run_cargo;
+use shardc::client::daemon::run_daemon;
+use shardc::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
+use shardc::client::onboard::{
     DoctorOptions, InitOptions, LoginOptions, run_doctor, run_init, run_login,
 };
-use many_rusts::client::wrap::{run_status, run_wrap};
-use many_rusts::config::Config;
-use many_rusts::coordinator::run_coordinator;
-use many_rusts::worker::run_worker;
+use shardc::client::wrap::{run_status, run_wrap};
+use shardc::config::Config;
+use shardc::coordinator::run_coordinator;
+use shardc::worker::run_worker;
 use tracing_subscriber::EnvFilter;
 
 fn init_tracing(is_wrapper: bool) {
@@ -26,7 +26,7 @@ fn init_tracing(is_wrapper: bool) {
 
 fn run() -> anyhow::Result<i32> {
     let raw_args: Vec<String> = std::env::args().collect();
-    let wrapper_mode_env = std::env::var("MANY_RUSTS_WRAPPER_MODE").ok().as_deref() == Some("1");
+    let wrapper_mode_env = std::env::var("SHARDC_WRAPPER_MODE").ok().as_deref() == Some("1");
 
     let invocation = match parse_invocation(&raw_args, wrapper_mode_env) {
         Ok(inv) => inv,
@@ -34,14 +34,14 @@ fn run() -> anyhow::Result<i32> {
     };
 
     if let Invocation::LldDriver { args } = invocation {
-        return Ok(many_rusts::worker::lld_driver::run_lld_driver_from_env(&args));
+        return Ok(shardc::worker::lld_driver::run_lld_driver_from_env(&args));
     }
 
     if let Invocation::InternalBitcodeCompile { args } = invocation {
-        return match many_rusts::worker::bitcode::run_internal_bitcode_compile_cli(&args) {
+        return match shardc::worker::bitcode::run_internal_bitcode_compile_cli(&args) {
             Ok(()) => Ok(0),
             Err(err) => {
-                eprintln!("many-rusts __internal-bitcode-compile failed: {err:#}");
+                eprintln!("shardc __internal-bitcode-compile failed: {err:#}");
                 Ok(1)
             }
         };
@@ -83,7 +83,7 @@ fn run() -> anyhow::Result<i32> {
         }
         Invocation::CcWrapper { is_cxx, args } => {
             let config = Config::load(None)?;
-            rt.block_on(many_rusts::client::cc_wrap::run_cc_wrapper(
+            rt.block_on(shardc::client::cc_wrap::run_cc_wrapper(
                 &config, is_cxx, &args, &cwd,
             ))
         }
@@ -286,13 +286,13 @@ fn run() -> anyhow::Result<i32> {
                     if let Some(pool) = tenant_pool {
                         let trimmed = pool.trim().to_string();
                         if !trimmed.is_empty() {
-                            many_rusts::config::validate_pool_name(&trimmed)?;
+                            shardc::config::validate_pool_name(&trimmed)?;
                         }
                         config.worker.tenant_pool = trimmed;
                     }
                     if let Some(mode) = sandbox_mode {
                         config.worker.sandbox_mode =
-                            many_rusts::config::normalize_and_validate_sandbox_mode(&mode)?;
+                            shardc::config::normalize_and_validate_sandbox_mode(&mode)?;
                     }
                     if let Some(path) = bwrap_path {
                         config.worker.bwrap_path = if path.as_os_str().is_empty() {
@@ -301,7 +301,7 @@ fn run() -> anyhow::Result<i32> {
                             Some(path)
                         };
                     }
-                    many_rusts::direct_fetch::validate_worker_direct_cas_config(
+                    shardc::direct_fetch::validate_worker_direct_cas_config(
                         &config.worker.cas_listen,
                         &config.worker.cas_advertise,
                     )?;
@@ -360,7 +360,7 @@ fn run() -> anyhow::Result<i32> {
                         config.client.auth_token_file = Some(tf);
                         config.client.auth_token_env = None;
                     }
-                    rt.block_on(many_rusts::coordinator::admin_cli::run_whoami(&config))?;
+                    rt.block_on(shardc::coordinator::admin_cli::run_whoami(&config))?;
                     Ok(0)
                 }
                 Command::Usage {
@@ -381,13 +381,13 @@ fn run() -> anyhow::Result<i32> {
                         config.client.auth_token_file = Some(tf);
                         config.client.auth_token_env = None;
                     }
-                    rt.block_on(many_rusts::coordinator::admin_cli::run_usage(
+                    rt.block_on(shardc::coordinator::admin_cli::run_usage(
                         &config, tenant_id, days, json,
                     ))?;
                     Ok(0)
                 }
                 Command::Token { action } => {
-                    rt.block_on(many_rusts::coordinator::admin_cli::run_token_command(
+                    rt.block_on(shardc::coordinator::admin_cli::run_token_command(
                         &config, action,
                     ))?;
                     Ok(0)

@@ -1438,7 +1438,7 @@ mod tests {
         assert!(resolved.extra_dep_dirs.is_empty());
         assert_eq!(
             resolved.direct_extern_canonical.get(&c_path).map(String::as_str),
-            Some("/__many_rusts__/deps/1/libc-444.rlib")
+            Some("/__shardc__/deps/1/libc-444.rlib")
         );
         assert_eq!(resolved.direct_dep_entries.len(), 1);
         assert_eq!(resolved.direct_dep_entries[0].digest, c_digest);
@@ -1748,7 +1748,7 @@ mod tests {
                 .direct_extern_canonical
                 .get(&b_rlib_path)
                 .map(String::as_str),
-            Some("/__many_rusts__/deps/1/libb-222.rlib")
+            Some("/__shardc__/deps/1/libb-222.rlib")
         );
         assert_eq!(
             conservative.direct_dep_entries,
@@ -1779,7 +1779,7 @@ mod tests {
                     .direct_extern_canonical
                     .get(&b_rlib_path)
                     .map(String::as_str),
-                Some("/__many_rusts__/deps/1/libb-222.rmeta")
+                Some("/__shardc__/deps/1/libb-222.rmeta")
             );
             assert_eq!(
                 resolved.direct_dep_entries,
@@ -1860,7 +1860,7 @@ mod tests {
                     .direct_extern_canonical
                     .get(&b_rlib_path)
                     .map(String::as_str),
-                Some("/__many_rusts__/deps/1/libb-222.rlib")
+                Some("/__shardc__/deps/1/libb-222.rlib")
             );
             assert_eq!(
                 resolved.direct_dep_entries,
@@ -1898,7 +1898,7 @@ mod tests {
                 .direct_extern_canonical
                 .get(&b_rlib_path)
                 .map(String::as_str),
-            Some("/__many_rusts__/deps/1/libb-222.rlib")
+            Some("/__shardc__/deps/1/libb-222.rlib")
         );
     }
 
@@ -1948,7 +1948,7 @@ mod tests {
                     .direct_extern_canonical
                     .get(&a_rlib_path)
                     .map(String::as_str),
-                Some("/__many_rusts__/deps/0/liba-111.rmeta")
+                Some("/__shardc__/deps/0/liba-111.rmeta")
             );
             assert_eq!(resolved.files.len(), 1);
             assert_eq!(resolved.files[0].canonical_path, "deps/0/liba-111.rmeta");

@@ -6657,7 +6657,7 @@ mod tests {
             normalized_args: vec![
                 "--crate-type".to_string(),
                 "rlib".to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ],
             normalized_env: Vec::new(),
             input_manifest: manifest,
@@ -8177,7 +8177,7 @@ mod tests {
 
         let rmeta_bytes = b"pipelined-rmeta-bytes-".repeat(64);
         let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
-        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__many_rusts__/emit/libpipe.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libpipe.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
 
         w_tx.send(WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
@@ -8333,7 +8333,7 @@ mod tests {
 
         let rmeta_bytes = b"bwob-pipelined-rmeta-bytes-".repeat(64);
         let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
-        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__many_rusts__/emit/libbwob.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libbwob.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
 
         w_tx.send(WorkerToCoordinator {
             msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
@@ -8394,7 +8394,7 @@ mod tests {
 
         let rlib_bytes = b"bwob-final-rlib-bytes".to_vec();
         let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
-        let dep_bytes = b"/__many_rusts__/emit/libbwob.rlib: src/lib.rs\n".to_vec();
+        let dep_bytes = b"/__shardc__/emit/libbwob.rlib: src/lib.rs\n".to_vec();
         let dep_digest = blake3::hash(&dep_bytes).to_hex().to_string();
 
         w_tx.send(WorkerToCoordinator {
@@ -9495,7 +9495,7 @@ mod tests {
         let src_digest = blake3::hash(src_bytes).to_hex().to_string();
         let mut base_req = sample_execute_request(
             vec![InputFile {
-                canonical_path: "/__many_rusts__/src/main.rs".to_string(),
+                canonical_path: "/__shardc__/src/main.rs".to_string(),
                 digest: src_digest.clone(),
                 is_executable: false,
                 kind: InputKind::Regular as i32,
@@ -9596,7 +9596,7 @@ mod tests {
         .await;
 
         let remap_overrides = vec![RemapOverride {
-            from_canonical: "/__many_rusts__/src".to_string(),
+            from_canonical: "/__shardc__/src".to_string(),
             to: "/client/src".to_string(),
         }];
 
@@ -11014,7 +11014,7 @@ mod tests {
         req_max_235.normalized_args = vec![
             "--crate-type".to_string(),
             "bin".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         req_max_235.link_mode = LinkMode::WorkerNativeLibc as i32;
         req_max_235.max_worker_glibc = Some(g235);
@@ -11307,7 +11307,7 @@ mod tests {
         linked_bin_req.normalized_args = vec![
             "--crate-type".to_string(),
             "bin".to_string(),
-            "/__many_rusts__/src/main.rs".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
         ];
         linked_bin_req.link_mode = LinkMode::WorkerNativeLibc as i32;
         linked_bin_req.max_worker_glibc = Some(g239);
@@ -11392,7 +11392,7 @@ mod tests {
         pm_req.normalized_args = vec![
             "--crate-type".to_string(),
             "proc-macro".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         pm_req.link_mode = LinkMode::WorkerNativeLibc as i32;
         pm_req.max_worker_glibc = Some(g239);
@@ -11510,7 +11510,7 @@ mod tests {
         req.normalized_args = vec![
             "--crate-type".to_string(),
             "bin".to_string(),
-            "/__many_rusts__/src/main.rs".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
         ];
         req.link_mode = LinkMode::WorkerNativeLibc as i32;
         req.max_worker_glibc = Some(g235);
@@ -11604,7 +11604,7 @@ mod tests {
         missing_sysroot_req.normalized_args = vec![
             "--crate-type".to_string(),
             "bin".to_string(),
-            "/__many_rusts__/src/main.rs".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
         ];
         missing_sysroot_req.link_mode = LinkMode::ClientVirtualSysroot as i32;
         missing_sysroot_req.client_glibc = Some(g231);
@@ -11827,7 +11827,7 @@ mod tests {
         pm_req.normalized_args = vec![
             "--crate-type".to_string(),
             "proc-macro".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         let mut s_pm1 = exec.execute(pm_req.clone()).await.unwrap().into_inner();
         let aj_pm1 = match tokio::time::timeout(Duration::from_secs(2), w_lld_rx.message())
@@ -12711,7 +12711,7 @@ mod tests {
             "rlib".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         let action_key = compute_action_key(&req);
         let bitcode_key = compute_bitcode_sharded_action_key(&req).expect("bitcode key");
@@ -12855,7 +12855,7 @@ mod tests {
             "rlib".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         let action_key = compute_action_key(&req);
         let bitcode_key = compute_bitcode_sharded_action_key(&req).expect("bitcode key");
@@ -13464,7 +13464,7 @@ mod tests {
             "bin".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/main.rs".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
         ];
         (s0_tc, arm_tc, req)
     }
@@ -13872,7 +13872,7 @@ mod tests {
             req.normalized_args = vec![
                 "--crate-type".to_string(),
                 "bin".to_string(),
-                "/__many_rusts__/src/main.rs".to_string(),
+                "/__shardc__/src/main.rs".to_string(),
             ];
             req.link_mode = LinkMode::ClientVirtualSysroot as i32;
             req
@@ -14240,7 +14240,7 @@ mod tests {
         pm_req.normalized_args = vec![
             "--crate-type".to_string(),
             "proc-macro".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         let pm_key = crate::action_key::compute_action_key(&pm_req);
         let pm_bytes = vec![0x92u8; 200];
@@ -16604,7 +16604,7 @@ mod tests {
             req.normalized_args = vec![
                 "--crate-type".to_string(),
                 "bin".to_string(),
-                "/__many_rusts__/src/main.rs".to_string(),
+                "/__shardc__/src/main.rs".to_string(),
             ];
             req
         };
@@ -17167,7 +17167,7 @@ mod tests {
         bad_arg_req.normalized_args = vec![
             "-C".to_string(),
             "linker=/bin/sh".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         assert_eq!(
             tenant_exec.execute(bad_arg_req).await.unwrap_err().code(),

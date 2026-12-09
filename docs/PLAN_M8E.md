@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone M8e implements `docs/DESIGN_M8_WAN_AND_CACHING.md` §3.5: optional native Rustls TLS (`https://`) and constant-time SHA-256 bearer-token authentication on Coordinator gRPC services (`CasService`, `ExecutionService`, `WorkerService`), allowing laptop clients and remote workers to connect directly to cloud Coordinators over native HTTP/2+TLS without SSH TCP-over-TCP single-socket bufferbloat. All Coordinator gRPC endpoints go through a single shared transport module (`src/transport.rs`) that produces a compile-time-distinct `CoordinatorChannel` type, enforces fail-closed token-over-HTTP rejection, separates cluster bearer tokens strictly from M7c-3 direct LAN HMAC tokens, blocks `http://` `DirectBlobHint` downgrades when the Coordinator uses `https://`, keys daemon channel pools by `(coordinator_url, tls_config_fingerprint)`, and strips `MANY_RUSTS_AUTH_TOKEN` from `cargo` child processes so untrusted `build.rs` scripts and proc-macros cannot read the cluster secret.
+Milestone M8e implements `docs/DESIGN_M8_WAN_AND_CACHING.md` §3.5: optional native Rustls TLS (`https://`) and constant-time SHA-256 bearer-token authentication on Coordinator gRPC services (`CasService`, `ExecutionService`, `WorkerService`), allowing laptop clients and remote workers to connect directly to cloud Coordinators over native HTTP/2+TLS without SSH TCP-over-TCP single-socket bufferbloat. All Coordinator gRPC endpoints go through a single shared transport module (`src/transport.rs`) that produces a compile-time-distinct `CoordinatorChannel` type, enforces fail-closed token-over-HTTP rejection, separates cluster bearer tokens strictly from M7c-3 direct LAN HMAC tokens, blocks `http://` `DirectBlobHint` downgrades when the Coordinator uses `https://`, keys daemon channel pools by `(coordinator_url, tls_config_fingerprint)`, and strips `SHARDC_AUTH_TOKEN` from `cargo` child processes so untrusted `build.rs` scripts and proc-macros cannot read the cluster secret.
 
 ## Prerequisites
 
@@ -40,10 +40,10 @@ Milestone M8e implements `docs/DESIGN_M8_WAN_AND_CACHING.md` §3.5: optional nat
 
 **What works when done:**
 - Coordinator starts with optional `--tls-cert <pem> --tls-key <pem>` and `--auth-token-file <path>` (or config/env equivalents), serving gRPC over Rustls TLS (`https://`) and validating `authorization: Bearer <token>` in constant time across `CasService`, `ExecutionService`, and `WorkerService`.
-- Workers and Clients (`many-rusts cargo`, `wrap`, `status`, `daemon`, `hydrate`, `many-rusts-rustdoc`, `many-rusts-cc`) connect to `https://` Coordinators using WebPKI roots plus optional `--tls-ca-cert <pem>` (for private/ephemeral CAs on cloud VMs) and `--auth-token-file <path>` / `MANY_RUSTS_AUTH_TOKEN`.
+- Workers and Clients (`shardc cargo`, `wrap`, `status`, `daemon`, `hydrate`, `shardc-rustdoc`, `shardc-cc`) connect to `https://` Coordinators using WebPKI roots plus optional `--tls-ca-cert <pem>` (for private/ephemeral CAs on cloud VMs) and `--auth-token-file <path>` / `SHARDC_AUTH_TOKEN`.
 - Plaintext `http://` without a token continues to work with zero configuration changes.
-- Sending a configured bearer token over plaintext `http://` fails closed unless `allow_insecure_http_token = true` (`MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN=1`) is explicitly set.
-- `many-rusts cargo` forwards TLS/auth configuration to the spawned daemon and removes `MANY_RUSTS_AUTH_TOKEN` from `cargo` and helper child processes; `src/client/env.rs` hard-denies `MANY_RUSTS_AUTH_TOKEN` so `forward_env` can never leak it to workers.
+- Sending a configured bearer token over plaintext `http://` fails closed unless `allow_insecure_http_token = true` (`SHARDC_ALLOW_INSECURE_HTTP_TOKEN=1`) is explicitly set.
+- `shardc cargo` forwards TLS/auth configuration to the spawned daemon and removes `SHARDC_AUTH_TOKEN` from `cargo` and helper child processes; `src/client/env.rs` hard-denies `SHARDC_AUTH_TOKEN` so `forward_env` can never leak it to workers.
 - `DirectCasPool` uses bare `Channel` (compile-time separated from `CoordinatorChannel`) and never sends Coordinator bearer tokens; `http://` `DirectBlobHint`s are rejected when the Coordinator URL is `https://`.
 - Daemon channel caches (`channels`, `cas_channels`, `control_channels`) key entries by `(coordinator_url, tls_config_fingerprint)`.
 
@@ -57,7 +57,7 @@ Milestone M8e implements `docs/DESIGN_M8_WAN_AND_CACHING.md` §3.5: optional nat
 
 | ID | Summary |
 |---|---|
-| **D8** | Native gRPC Rustls TLS (`tonic` `tls-ring` + `tls-webpki-roots`, zero new crypto providers) + constant-time SHA-256 bearer-token auth, `MANY_RUSTS_AUTH_TOKEN` stripped from `cargo` child env, strict separation from M7c-3 direct LAN HMAC tokens, fail-closed token-over-HTTP guard, no plaintext `DirectBlobHint` downgrade over `https://`, transport-aware daemon channel pool keys. |
+| **D8** | Native gRPC Rustls TLS (`tonic` `tls-ring` + `tls-webpki-roots`, zero new crypto providers) + constant-time SHA-256 bearer-token auth, `SHARDC_AUTH_TOKEN` stripped from `cargo` child env, strict separation from M7c-3 direct LAN HMAC tokens, fail-closed token-over-HTTP guard, no plaintext `DirectBlobHint` downgrade over `https://`, transport-aware daemon channel pool keys. |
 
 ## Versions
 
@@ -250,7 +250,7 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
        allow_insecure_http_token: bool,
    ) -> String {
        let mut hasher = blake3::Hasher::new();
-       hasher.update(b"many-rusts-transport-v1\0");
+       hasher.update(b"shardc-transport-v1\0");
        match ca_cert_pem {
            Some(pem) => {
                hasher.update(&[1]);
@@ -364,19 +364,19 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
      pub allow_insecure_http_token: bool,
      ```
      (defaults: `None`, `None`, `None`, `false`).
-   - Environment variable bindings in `Config::load_with_env` (filter `.filter(|s| !s.is_empty())` on all 9 path env vars and `MANY_RUSTS_AUTH_TOKEN`, matching existing path env vars):
-     - `MANY_RUSTS_COORDINATOR_TLS_CERT` → `config.coordinator.tls_cert`
-     - `MANY_RUSTS_COORDINATOR_TLS_KEY` → `config.coordinator.tls_key`
-     - `MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE` → `config.coordinator.auth_token_file`
-     - `MANY_RUSTS_TLS_CA_CERT` → both `config.client.tls_ca_cert` and `config.worker.tls_ca_cert`
-     - `MANY_RUSTS_CLIENT_TLS_CA_CERT` → `config.client.tls_ca_cert` (overrides shared)
-     - `MANY_RUSTS_WORKER_TLS_CA_CERT` → `config.worker.tls_ca_cert` (overrides shared)
-     - `MANY_RUSTS_AUTH_TOKEN_FILE` → both `config.client.auth_token_file` and `config.worker.auth_token_file`
-     - `MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE` → `config.client.auth_token_file`
-     - `MANY_RUSTS_WORKER_AUTH_TOKEN_FILE` → `config.worker.auth_token_file`
-     - `MANY_RUSTS_AUTH_TOKEN` (when non-empty) → validated via `AuthTokenSecret::new`, stored in both `config.client.auth_token_env` and `config.worker.auth_token_env`
-     - `MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN` → parsed bool via `parse_env_bool`, stored in both `config.client.allow_insecure_http_token` and `config.worker.allow_insecure_http_token`
-   - Do **not** reject half-configured `tls_cert`/`tls_key` inside `Config::load_with_env` (so CLI `--tls-key` can complement env `MANY_RUSTS_COORDINATOR_TLS_CERT`); `CoordinatorServerTransport::from_coordinator_config` enforces the pair after CLI overrides are applied.
+   - Environment variable bindings in `Config::load_with_env` (filter `.filter(|s| !s.is_empty())` on all 9 path env vars and `SHARDC_AUTH_TOKEN`, matching existing path env vars):
+     - `SHARDC_COORDINATOR_TLS_CERT` → `config.coordinator.tls_cert`
+     - `SHARDC_COORDINATOR_TLS_KEY` → `config.coordinator.tls_key`
+     - `SHARDC_COORDINATOR_AUTH_TOKEN_FILE` → `config.coordinator.auth_token_file`
+     - `SHARDC_TLS_CA_CERT` → both `config.client.tls_ca_cert` and `config.worker.tls_ca_cert`
+     - `SHARDC_CLIENT_TLS_CA_CERT` → `config.client.tls_ca_cert` (overrides shared)
+     - `SHARDC_WORKER_TLS_CA_CERT` → `config.worker.tls_ca_cert` (overrides shared)
+     - `SHARDC_AUTH_TOKEN_FILE` → both `config.client.auth_token_file` and `config.worker.auth_token_file`
+     - `SHARDC_CLIENT_AUTH_TOKEN_FILE` → `config.client.auth_token_file`
+     - `SHARDC_WORKER_AUTH_TOKEN_FILE` → `config.worker.auth_token_file`
+     - `SHARDC_AUTH_TOKEN` (when non-empty) → validated via `AuthTokenSecret::new`, stored in both `config.client.auth_token_env` and `config.worker.auth_token_env`
+     - `SHARDC_ALLOW_INSECURE_HTTP_TOKEN` → parsed bool via `parse_env_bool`, stored in both `config.client.allow_insecure_http_token` and `config.worker.allow_insecure_http_token`
+   - Do **not** reject half-configured `tls_cert`/`tls_key` inside `Config::load_with_env` (so CLI `--tls-key` can complement env `SHARDC_COORDINATOR_TLS_CERT`); `CoordinatorServerTransport::from_coordinator_config` enforces the pair after CLI overrides are applied.
 
 4. **`src/cli.rs` & `src/main.rs` additions:**
    - On `Cli` (`global = false`):
@@ -476,7 +476,7 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
 
 ## Phase 8e.3 — Client Transport Unification, Channel Cache Keys, Direct-Fetch Guard & Child Env Scrubbing
 
-**Goal:** Route all 6 client Coordinator gRPC sites through `CoordinatorClientTransport` / `CoordinatorChannel`, key daemon channel caches by `(coordinator_url, transport_fingerprint)`, keep shared CAS download helpers generic over `CoordinatorChannel` and direct `Channel`, reject `http://` `DirectBlobHint`s over `https://`, forward TLS/auth config cleanly to spawned daemons, and scrub `MANY_RUSTS_AUTH_TOKEN` from `cargo` child processes and remote env forwarding.
+**Goal:** Route all 6 client Coordinator gRPC sites through `CoordinatorClientTransport` / `CoordinatorChannel`, key daemon channel caches by `(coordinator_url, transport_fingerprint)`, keep shared CAS download helpers generic over `CoordinatorChannel` and direct `Channel`, reject `http://` `DirectBlobHint`s over `https://`, forward TLS/auth config cleanly to spawned daemons, and scrub `SHARDC_AUTH_TOKEN` from `cargo` child processes and remote env forwarding.
 
 **Edit:**
 - `src/client/daemon.rs`
@@ -487,7 +487,7 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
 
 **Steps:**
 1. **`src/client/env.rs`:**
-   - Add `"MANY_RUSTS_AUTH_TOKEN"` to `is_hard_denied_env` (lines 8–13) so `client.forward_env` can never forward the cluster secret to workers.
+   - Add `"SHARDC_AUTH_TOKEN"` to `is_hard_denied_env` (lines 8–13) so `client.forward_env` can never forward the cluster secret to workers.
 2. **`src/client/daemon.rs`:**
    - Add `transport: CoordinatorClientTransport` field to `DaemonState`:
      - In `run_daemon_with_shutdown`: construct `let transport = CoordinatorClientTransport::from_client_config(&config.client)?;` at the **very top** of `run_daemon_with_shutdown` (before line 2487 `create_dir_all`, stale-socket removal, and `EpochJobserver::new`) so invalid TLS/auth config fails fast with zero filesystem side effects.
@@ -518,7 +518,7 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
      - Update `build_validated_direct_hints(hints: &[DirectBlobHint], require_https: bool) -> DirectBlobHintMap` (line 6254): when `require_https` is `true`, skip any hint whose `canonical_url` does not satisfy `crate::transport::is_https_url(&canonical_url)` (logging `tracing::debug!` `"ignoring plaintext http:// direct blob hint for https:// coordinator"`).
      - At the single production call site (line 5161): pass `crate::transport::is_https_url(coordinator_url)`.
    - **`DaemonClient::connect_or_spawn` (lines 7641–7699):**
-     - Pass `.arg("--config").arg("/dev/null")` **before** `.arg("daemon")` (so `Config::load` in the spawned daemon NEVER falls back to `$XDG_CONFIG_HOME/many-rusts/config.toml` / `~/.config/many-rusts/config.toml` and leaks a default profile's `auth_token_file` when the caller passed `--config ./other.toml` without auth!). Also clear `MANY_RUSTS_DATA_DIR` and `MANY_RUSTS_MAX_LOCAL_JOBS` when `None`.
+     - Pass `.arg("--config").arg("/dev/null")` **before** `.arg("daemon")` (so `Config::load` in the spawned daemon NEVER falls back to `$XDG_CONFIG_HOME/shardc/config.toml` / `~/.config/shardc/config.toml` and leaks a default profile's `auth_token_file` when the caller passed `--config ./other.toml` without auth!). Also clear `SHARDC_DATA_DIR` and `SHARDC_MAX_LOCAL_JOBS` when `None`.
      - Clear shared parent TLS/auth env vars unconditionally and forward exact `config.client` TLS/auth values so stale parent env vars can never leak into a spawned daemon:
        ```rust
        cmd.arg("--config")
@@ -526,34 +526,34 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
            .arg("daemon")
            ...
        if let Some(ref dd) = data_dir {
-           cmd.env("MANY_RUSTS_DATA_DIR", dd);
+           cmd.env("SHARDC_DATA_DIR", dd);
        } else {
-           cmd.env_remove("MANY_RUSTS_DATA_DIR");
+           cmd.env_remove("SHARDC_DATA_DIR");
        }
        if let Some(mj) = max_local_jobs {
-           cmd.env("MANY_RUSTS_MAX_LOCAL_JOBS", mj.to_string());
+           cmd.env("SHARDC_MAX_LOCAL_JOBS", mj.to_string());
        } else {
-           cmd.env_remove("MANY_RUSTS_MAX_LOCAL_JOBS");
+           cmd.env_remove("SHARDC_MAX_LOCAL_JOBS");
        }
-       cmd.env_remove("MANY_RUSTS_TLS_CA_CERT")
-           .env_remove("MANY_RUSTS_AUTH_TOKEN_FILE");
+       cmd.env_remove("SHARDC_TLS_CA_CERT")
+           .env_remove("SHARDC_AUTH_TOKEN_FILE");
        if let Some(ref ca) = tls_ca_cert {
-           cmd.env("MANY_RUSTS_CLIENT_TLS_CA_CERT", ca);
+           cmd.env("SHARDC_CLIENT_TLS_CA_CERT", ca);
        } else {
-           cmd.env_remove("MANY_RUSTS_CLIENT_TLS_CA_CERT");
+           cmd.env_remove("SHARDC_CLIENT_TLS_CA_CERT");
        }
        if let Some(ref tf) = auth_token_file {
-           cmd.env("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE", tf);
+           cmd.env("SHARDC_CLIENT_AUTH_TOKEN_FILE", tf);
        } else {
-           cmd.env_remove("MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE");
+           cmd.env_remove("SHARDC_CLIENT_AUTH_TOKEN_FILE");
        }
        if let Some(ref tok) = auth_token_env {
-           cmd.env("MANY_RUSTS_AUTH_TOKEN", tok.as_str());
+           cmd.env("SHARDC_AUTH_TOKEN", tok.as_str());
        } else {
-           cmd.env_remove("MANY_RUSTS_AUTH_TOKEN");
+           cmd.env_remove("SHARDC_AUTH_TOKEN");
        }
        cmd.env(
-           "MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN",
+           "SHARDC_ALLOW_INSECURE_HTTP_TOKEN",
            allow_insecure_http_token.to_string(),
        );
        ```
@@ -563,23 +563,23 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
    - Update unit tests in `src/client/daemon.rs` that pass bare `Channel` to Coordinator helpers (`ensure_session_lease`, `CasChannelPool::from_single_channel`, `download_verified_blob`, etc.) to wrap with `crate::transport::wrap_unauthenticated_channel(ch)`.
 3. **`src/client/hydrate.rs`:**
    - At lines 873 and 877, construct `let transport = crate::transport::CoordinatorClientTransport::from_client_config(&config.client)?;` and call `DaemonClient::hydrate_stubs_direct_with_transport(&config.client.coordinator_url, targets, &transport).await?`.
-   - At line ~1196 (local `rustdoc` spawn): add `.env_remove("MANY_RUSTS_AUTH_TOKEN")` as defense-in-depth.
+   - At line ~1196 (local `rustdoc` spawn): add `.env_remove("SHARDC_AUTH_TOKEN")` as defense-in-depth.
 4. **`src/client/wrap.rs`:**
    - Remove `use tonic::transport::{Channel, Endpoint};` (line 15) and import only `use tonic::transport::Endpoint;` inside `#[cfg(test)] mod tests` (`Channel` is unused in `wrap.rs` tests, avoiding unused-import `-D warnings` error).
    - In `run_status` (lines 2660–2685): build `transport = CoordinatorClientTransport::from_client_config(&config.client)?`, connect via `transport.connect_channel(&config.client.coordinator_url, Duration::from_secs(5), Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES))).await?`, and construct `ExecutionServiceClient::new(channel)`.
    - In `try_remote_execute_direct` (lines 5248–5261): build `transport = CoordinatorClientTransport::from_client_config(&config.client)?`, connect via `transport.connect_channel(&config.client.coordinator_url, Duration::from_secs(2), Some((HTTP2_STREAM_WINDOW_BYTES, HTTP2_CONN_WINDOW_BYTES))).await?`, and update the 3 internal helper signatures (`L5670, 5732, 6176`) + unit test (`L6740`) to use `CasServiceClient<CoordinatorChannel>`.
-   - On local `rustc` spawns (`L3213, 3737, 4498`) and driver probe spawns (`L5126, 5140` `v_cmd`/`vv_cmd`): add `.env_remove("MANY_RUSTS_AUTH_TOKEN")` **after** `if !inherit_os_env { cmd.env_clear().envs(client_env); }` as defense-in-depth for raw `RUSTC_WRAPPER=many-rusts` users (so `.envs(client_env)` cannot re-add it).
+   - On local `rustc` spawns (`L3213, 3737, 4498`) and driver probe spawns (`L5126, 5140` `v_cmd`/`vv_cmd`): add `.env_remove("SHARDC_AUTH_TOKEN")` **after** `if !inherit_os_env { cmd.env_clear().envs(client_env); }` as defense-in-depth for raw `RUSTC_WRAPPER=shardc` users (so `.envs(client_env)` cannot re-add it).
 5. **`src/client/cargo_cmd.rs`:**
-   - Explicitly call `.env_remove("MANY_RUSTS_AUTH_TOKEN")` on:
+   - Explicitly call `.env_remove("SHARDC_AUTH_TOKEN")` on:
      1. The main `cargo` `Command` (`run_cargo`, line 501).
      2. The `config.client.disable` early-return `cargo` `Command` (line 489).
      3. `resolve_cargo_bwob_target_dir` (`cargo metadata`, line 238).
      4. `probe_host_triple_via_rustc` (`rustc -vV`, line 358).
-   - When constructing `client_env` at line 592 (which is passed to `dc.probe_driver(..., &client_env)` and forwarded to `$RUSTC` via `.env_clear().envs(client_env)`), filter `.filter(|(k, _)| k != "MANY_RUSTS_AUTH_TOKEN")` so `$RUSTC` probe never sees the token.
-   - Whenever `let Some(ref ca) = config.client.tls_ca_cert` (non-empty), normalize relative paths against `cwd` (`lexical_normalize(&cwd.join(ca))`) and set `cmd.env("MANY_RUSTS_CLIENT_TLS_CA_CERT", resolved)` so non-daemon fallback paths (`hydrate`, `wrap`) inherit the public CA cert path cleanly. Never forward `auth_token_file` or `MANY_RUSTS_AUTH_TOKEN` via env to `cargo` children.
+   - When constructing `client_env` at line 592 (which is passed to `dc.probe_driver(..., &client_env)` and forwarded to `$RUSTC` via `.env_clear().envs(client_env)`), filter `.filter(|(k, _)| k != "SHARDC_AUTH_TOKEN")` so `$RUSTC` probe never sees the token.
+   - Whenever `let Some(ref ca) = config.client.tls_ca_cert` (non-empty), normalize relative paths against `cwd` (`lexical_normalize(&cwd.join(ca))`) and set `cmd.env("SHARDC_CLIENT_TLS_CA_CERT", resolved)` so non-daemon fallback paths (`hydrate`, `wrap`) inherit the public CA cert path cleanly. Never forward `auth_token_file` or `SHARDC_AUTH_TOKEN` via env to `cargo` children.
 
 **Tests:**
-- `client::env::tests::hard_denies_many_rusts_auth_token`: verify even when `"MANY_RUSTS_AUTH_TOKEN"` is listed in `forward_env`, `collect_normalized_env` never includes it.
+- `client::env::tests::hard_denies_shardc_auth_token`: verify even when `"SHARDC_AUTH_TOKEN"` is listed in `forward_env`, `collect_normalized_env` never includes it.
 - `client::daemon::tests::direct_hints_reject_http_when_coordinator_is_https`: verify `build_validated_direct_hints(&hints, true)` drops `http://10.0.0.2:9880` while keeping valid `https://10.0.0.2:9880`, and `build_validated_direct_hints(&hints, false)` keeps `http://10.0.0.2:9880`.
 - `client::daemon::tests::channel_cache_key_includes_transport_fingerprint`: verify `DaemonState::channel_cache_key` varies when `CoordinatorClientTransport` fingerprint changes for the same `coordinator_url`.
 
@@ -597,19 +597,19 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
 
 ## Phase 8e.4 — End-to-End Tests for Native gRPC TLS & Bearer-Token Auth
 
-**Goal:** Add a comprehensive E2E test suite validating real `https://` Rustls TLS + bearer-token compilation, unauthenticated/wrong-token rejection, fail-closed token-over-HTTP enforcement, `MANY_RUSTS_AUTH_TOKEN` scrubbing from `build.rs`, and `http://` `DirectBlobHint` rejection over `https://`.
+**Goal:** Add a comprehensive E2E test suite validating real `https://` Rustls TLS + bearer-token compilation, unauthenticated/wrong-token rejection, fail-closed token-over-HTTP enforcement, `SHARDC_AUTH_TOKEN` scrubbing from `build.rs`, and `http://` `DirectBlobHint` rejection over `https://`.
 
 **Edit:**
 - `tests/m8e_tls_and_auth_e2e.rs` (new)
 
 **Steps:**
-1. Create `tests/m8e_tls_and_auth_e2e.rs` gated with `#![cfg(unix)]`, explicitly marking **Test 1** and **Test 5** with `#[cfg(all(target_os = "linux", target_env = "gnu"))]` (since they exercise Linux-glibc `ClientVirtualSysroot` binary remote linking; Tests 2, 3, and 4 run on all Unix hosts, and any Test 1/5-only helpers must carry matching `#[cfg(all(target_os = "linux", target_env = "gnu"))]` gates for zero-warning macOS clippy). Use `ClientTestEnv` with isolated per-test `daemon_socket`, `Drop` daemon shutdown, `MANY_RUSTS_COLOCATED_WORKER=1`, and `SANITIZED_ENV_VARS` clearing `XDG_CONFIG_HOME`, `MANY_RUSTS_TRACE_FILE`, `MANY_RUSTS_CLIENT_CACHE_C_COMPILES`, and all 11 new M8e env vars (`MANY_RUSTS_COORDINATOR_TLS_CERT`, `MANY_RUSTS_COORDINATOR_TLS_KEY`, `MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE`, `MANY_RUSTS_TLS_CA_CERT`, `MANY_RUSTS_CLIENT_TLS_CA_CERT`, `MANY_RUSTS_WORKER_TLS_CA_CERT`, `MANY_RUSTS_AUTH_TOKEN_FILE`, `MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE`, `MANY_RUSTS_WORKER_AUTH_TOKEN_FILE`, `MANY_RUSTS_AUTH_TOKEN`, `MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN`). Always pass `--config <cfg>` to `many-rusts status` and explicit `CARGO_TARGET_DIR` in Tests 1 and 5 so binary paths (`<target_dir>/debug/<bin>`) are deterministic and ambient `~/.config/many-rusts/config.toml` never interferes.
+1. Create `tests/m8e_tls_and_auth_e2e.rs` gated with `#![cfg(unix)]`, explicitly marking **Test 1** and **Test 5** with `#[cfg(all(target_os = "linux", target_env = "gnu"))]` (since they exercise Linux-glibc `ClientVirtualSysroot` binary remote linking; Tests 2, 3, and 4 run on all Unix hosts, and any Test 1/5-only helpers must carry matching `#[cfg(all(target_os = "linux", target_env = "gnu"))]` gates for zero-warning macOS clippy). Use `ClientTestEnv` with isolated per-test `daemon_socket`, `Drop` daemon shutdown, `SHARDC_COLOCATED_WORKER=1`, and `SANITIZED_ENV_VARS` clearing `XDG_CONFIG_HOME`, `SHARDC_TRACE_FILE`, `SHARDC_CLIENT_CACHE_C_COMPILES`, and all 11 new M8e env vars (`SHARDC_COORDINATOR_TLS_CERT`, `SHARDC_COORDINATOR_TLS_KEY`, `SHARDC_COORDINATOR_AUTH_TOKEN_FILE`, `SHARDC_TLS_CA_CERT`, `SHARDC_CLIENT_TLS_CA_CERT`, `SHARDC_WORKER_TLS_CA_CERT`, `SHARDC_AUTH_TOKEN_FILE`, `SHARDC_CLIENT_AUTH_TOKEN_FILE`, `SHARDC_WORKER_AUTH_TOKEN_FILE`, `SHARDC_AUTH_TOKEN`, `SHARDC_ALLOW_INSECURE_HTTP_TOKEN`). Always pass `--config <cfg>` to `shardc status` and explicit `CARGO_TARGET_DIR` in Tests 1 and 5 so binary paths (`<target_dir>/debug/<bin>`) are deterministic and ambient `~/.config/shardc/config.toml` never interferes.
 2. Implement helper `generate_ephemeral_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf)` returning `(ca_pem, server_pem, server_key)` using `openssl` (generating a real CA + leaf cert with `basicConstraints=CA:FALSE`, because `rustls-webpki 0.103.17` rejects `CA:TRUE` end-entity certs with `CaUsedAsEndEntity`!):
    1. CA cert:
       ```
       openssl req -x509 -newkey rsa:2048 -nodes \
         -keyout <dir>/ca.key -out <dir>/ca.pem -days 1 \
-        -subj /CN=many-rusts-test-ca \
+        -subj /CN=shardc-test-ca \
         -addext "basicConstraints=critical,CA:TRUE" \
         -addext "keyUsage=critical,keyCertSign,cRLSign"
       ```
@@ -633,31 +633,31 @@ After **Phase 8e.1** merges, **Phase 8e.2** and **Phase 8e.3** have completely d
         -out <dir>/server.pem -days 1 -extfile <dir>/server.ext
       ```
    Pass `(server_pem, server_key)` to Coordinator and `ca_pem` as `tls_ca_cert` to Worker and Client.
-3. Implement **5 E2E tests** (parsing `MANY_RUSTS_TRACE_FILE` lines into `many_rusts::client::trace::TraceRecord` and asserting `matches!(rec.outcome.as_str(), "remote_miss" | "remote_hit" | "sharded")` and `rec.fallback_reason.is_none()`):
+3. Implement **5 E2E tests** (parsing `SHARDC_TRACE_FILE` lines into `shardc::client::trace::TraceRecord` and asserting `matches!(rec.outcome.as_str(), "remote_miss" | "remote_hit" | "sharded")` and `rec.fallback_reason.is_none()`):
    - **Test 1 (`#[cfg(all(target_os = "linux", target_env = "gnu"))]`) — `m8e_e2e_https_and_bearer_token_full_build_and_status`**:
      - Generate ephemeral PKI + `0600` token file (`"m8e-secret-token-0123456789"`).
      - Start Coordinator with `tls_cert = server_pem`, `tls_key = server_key`, `auth_token_file` on `127.0.0.1:<port>` (`https://127.0.0.1:<port>`).
-     - Start Worker with `https://127.0.0.1:<port>`, `tls_ca_cert = ca_pem`, `auth_token_file`, `worker.allow_root = true`, calling `run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(MANY_RUSTS_BIN)))` (required for `ClientVirtualSysroot` binary caching!) and awaiting worker readiness.
-     - Run `many-rusts --config <cfg> status` → assert exit 0 and worker appears online.
-     - Run `many-rusts --config <cfg> --bwob cargo build` with explicit `CARGO_TARGET_DIR=target1` on a 2-crate workspace (`lib` + `bin`) with `MANY_RUSTS_TRACE_FILE` → assert exit 0, both crates have `outcome == "remote_miss"`, and running `target1/debug/<bin>` prints expected output.
+     - Start Worker with `https://127.0.0.1:<port>`, `tls_ca_cert = ca_pem`, `auth_token_file`, `worker.allow_root = true`, calling `run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(SHARDC_BIN)))` (required for `ClientVirtualSysroot` binary caching!) and awaiting worker readiness.
+     - Run `shardc --config <cfg> status` → assert exit 0 and worker appears online.
+     - Run `shardc --config <cfg> --bwob cargo build` with explicit `CARGO_TARGET_DIR=target1` on a 2-crate workspace (`lib` + `bin`) with `SHARDC_TRACE_FILE` → assert exit 0, both crates have `outcome == "remote_miss"`, and running `target1/debug/<bin>` prints expected output.
      - Run a 2nd build into a fresh `CARGO_TARGET_DIR=target2` → assert Warm AC hits (`outcome == "remote_hit"`) for both `lib` and `bin` over `https://`.
    - **Test 2 — `m8e_e2e_rejects_missing_or_wrong_bearer_token`**:
      - Against the same TLS + bearer-token Coordinator:
-       1. Client with NO token (`many-rusts --config <no-auth-cfg> status` with `tls_ca_cert` and no auth token, plus direct `GetClusterStatus`/`FindMissingBlobs` RPCs) → rejected with `Code::Unauthenticated`.
-       2. Client with wrong token file (`many-rusts --config <wrong-auth-cfg> status`) → rejected with `Code::Unauthenticated`.
+       1. Client with NO token (`shardc --config <no-auth-cfg> status` with `tls_ca_cert` and no auth token, plus direct `GetClusterStatus`/`FindMissingBlobs` RPCs) → rejected with `Code::Unauthenticated`.
+       2. Client with wrong token file (`shardc --config <wrong-auth-cfg> status`) → rejected with `Code::Unauthenticated`.
        3. Worker with wrong token → fails to register (0 workers online in `CoordinatorState` after brief wait).
    - **Test 3 — `m8e_e2e_fail_closed_token_over_http_without_override`**:
      - Start a plaintext `http://127.0.0.1:<port>` Coordinator with `auth_token_file`.
-     - Run `many-rusts --config <http-cfg> status` with `MANY_RUSTS_AUTH_TOKEN=<secret>` (without override) → assert non-zero exit and stderr mentions `"refusing to send bearer auth token over plaintext http://"`.
-     - Run `many-rusts --config <http-cfg> status` with `MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN=1` → assert exit 0.
-     - Also verify `connect_or_spawn` isolation (non-vacuous!): start an unauthenticated `http://` Coordinator, write a decoy `auth_token_file` in `$XDG_CONFIG_HOME/many-rusts/config.toml`, run `many-rusts --config <no-auth-http-cfg> cargo check` with `XDG_CONFIG_HOME` set so the daemon spawns on `sock`, and then assert `DaemonClient::for_socket(&sock).get_cluster_status(&unauth_http_url, None, Duration::from_secs(5)).await` returns `Ok(Some(_))` (proving the spawned daemon ignored `$XDG_CONFIG_HOME/many-rusts/config.toml` and connected cleanly over `http://` without tripping the token-over-HTTP guard!).
+     - Run `shardc --config <http-cfg> status` with `SHARDC_AUTH_TOKEN=<secret>` (without override) → assert non-zero exit and stderr mentions `"refusing to send bearer auth token over plaintext http://"`.
+     - Run `shardc --config <http-cfg> status` with `SHARDC_ALLOW_INSECURE_HTTP_TOKEN=1` → assert exit 0.
+     - Also verify `connect_or_spawn` isolation (non-vacuous!): start an unauthenticated `http://` Coordinator, write a decoy `auth_token_file` in `$XDG_CONFIG_HOME/shardc/config.toml`, run `shardc --config <no-auth-http-cfg> cargo check` with `XDG_CONFIG_HOME` set so the daemon spawns on `sock`, and then assert `DaemonClient::for_socket(&sock).get_cluster_status(&unauth_http_url, None, Duration::from_secs(5)).await` returns `Ok(Some(_))` (proving the spawned daemon ignored `$XDG_CONFIG_HOME/shardc/config.toml` and connected cleanly over `http://` without tripping the token-over-HTTP guard!).
    - **Test 4 — `m8e_e2e_auth_token_stripped_from_build_rs_child_env`**:
-     - Against the `https://` + bearer-token Coordinator + Worker, run `many-rusts --config <cfg> --bwob cargo build` passing `MANY_RUSTS_AUTH_TOKEN=<secret>` via environment (with NO `auth_token_file` in `config.toml`!) and `MANY_RUSTS_TRACE_FILE=<trace>` on a **`lib` crate** (so Test 4 runs on all Unix hosts) whose `build.rs` asserts `std::env::var_os("MANY_RUSTS_AUTH_TOKEN").is_none()` (panicking if present!).
-     - Assert `cargo build` exits 0 **AND** the non-build-script trace records (`!rec.is_build_script`) show remote execution (`outcome == "remote_miss"`, `fallback_reason.is_none()`) — proving both that the daemon authenticated with the Coordinator using `MANY_RUSTS_AUTH_TOKEN` AND that `cargo`/`build.rs` never saw it.
+     - Against the `https://` + bearer-token Coordinator + Worker, run `shardc --config <cfg> --bwob cargo build` passing `SHARDC_AUTH_TOKEN=<secret>` via environment (with NO `auth_token_file` in `config.toml`!) and `SHARDC_TRACE_FILE=<trace>` on a **`lib` crate** (so Test 4 runs on all Unix hosts) whose `build.rs` asserts `std::env::var_os("SHARDC_AUTH_TOKEN").is_none()` (panicking if present!).
+     - Assert `cargo build` exits 0 **AND** the non-build-script trace records (`!rec.is_build_script`) show remote execution (`outcome == "remote_miss"`, `fallback_reason.is_none()`) — proving both that the daemon authenticated with the Coordinator using `SHARDC_AUTH_TOKEN` AND that `cargo`/`build.rs` never saw it.
    - **Test 5 (`#[cfg(all(target_os = "linux", target_env = "gnu"))]`) — `m8e_e2e_https_coordinator_rejects_http_direct_blob_hint`**:
      - Bind a canary `TcpListener::bind("127.0.0.1:0")` in the test with an accept loop incrementing `canary_hits: Arc<AtomicUsize>`.
-     - Start an `https://` + bearer-token Coordinator and a Worker (`run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(MANY_RUSTS_BIN)))`, `worker.allow_root = true`) with `cas_listen = Some("127.0.0.1:0".into())` and `cas_advertise = Some(format!("http://{canary_addr}"))`.
-     - Run `many-rusts --config <cfg> --bwob cargo build` (cold, with explicit `CARGO_TARGET_DIR=target1` and `MANY_RUSTS_TRACE_FILE`) on a binary crate (whose linked ELF exceeds `MAX_INLINE_OUTPUT_FILE_BYTES = 256 KiB` so the Coordinator emits a non-inlined `DirectBlobHint` pointing at `http://{canary_addr}`).
+     - Start an `https://` + bearer-token Coordinator and a Worker (`run_worker_with_shutdown_with_driver_exe(..., Some(PathBuf::from(SHARDC_BIN)))`, `worker.allow_root = true`) with `cas_listen = Some("127.0.0.1:0".into())` and `cas_advertise = Some(format!("http://{canary_addr}"))`.
+     - Run `shardc --config <cfg> --bwob cargo build` (cold, with explicit `CARGO_TARGET_DIR=target1` and `SHARDC_TRACE_FILE`) on a binary crate (whose linked ELF exceeds `MAX_INLINE_OUTPUT_FILE_BYTES = 256 KiB` so the Coordinator emits a non-inlined `DirectBlobHint` pointing at `http://{canary_addr}`).
      - Assert `cargo build` exits 0, `std::fs::metadata(&built_bin)?.len() > MAX_INLINE_OUTPUT_FILE_BYTES as u64` (guaranteeing non-vacuous direct-hint emission), the binary crate trace shows remote execution (`outcome == "remote_miss"`, `fallback_reason.is_none()`), running the built binary succeeds, and `canary_hits.load(Ordering::SeqCst) == 0` (proving the client rejected the plaintext `http://` `DirectBlobHint` and downloaded via Coordinator `https://` CAS instead).
 
 **Tests:**

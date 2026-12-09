@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-# Installer for prebuilt many-rusts release binaries.
+# Installer for prebuilt shardc release binaries.
 # Environment overrides:
-#   MANY_RUSTS_REPO              GitHub owner/repo (default: shardc/many-rusts)
-#   MANY_RUSTS_VERSION           Release tag vX.Y.Z or "latest" (default: latest)
-#   MANY_RUSTS_DOWNLOAD_BASE_URL Custom base URL (HTTPS, or HTTP for localhost only)
-#   MANY_RUSTS_INSTALL_DIR       Target bin directory (default: $XDG_BIN_HOME or $HOME/.local/bin)
+#   SHARDC_REPO              GitHub owner/repo (default: cetra-ai/shardc)
+#   SHARDC_VERSION           Release tag vX.Y.Z or "latest" (default: latest)
+#   SHARDC_DOWNLOAD_BASE_URL Custom base URL (HTTPS, or HTTP for localhost only)
+#   SHARDC_INSTALL_DIR       Target bin directory (default: $XDG_BIN_HOME or $HOME/.local/bin)
 
 reject_multiline() {
   _rm_name="$1"
@@ -37,24 +37,24 @@ validate_version_tag() {
   fi
 }
 
-REPO="${MANY_RUSTS_REPO:-shardc/many-rusts}"
-VERSION="${MANY_RUSTS_VERSION:-latest}"
-RAW_BASE_URL="${MANY_RUSTS_DOWNLOAD_BASE_URL:-}"
-RAW_INSTALL_DIR="${MANY_RUSTS_INSTALL_DIR:-}"
+REPO="${SHARDC_REPO:-cetra-ai/shardc}"
+VERSION="${SHARDC_VERSION:-latest}"
+RAW_BASE_URL="${SHARDC_DOWNLOAD_BASE_URL:-}"
+RAW_INSTALL_DIR="${SHARDC_INSTALL_DIR:-}"
 
-reject_multiline "MANY_RUSTS_REPO" "$REPO"
-reject_multiline "MANY_RUSTS_VERSION" "$VERSION"
-reject_multiline "MANY_RUSTS_DOWNLOAD_BASE_URL" "$RAW_BASE_URL"
-reject_multiline "MANY_RUSTS_INSTALL_DIR" "$RAW_INSTALL_DIR"
+reject_multiline "SHARDC_REPO" "$REPO"
+reject_multiline "SHARDC_VERSION" "$VERSION"
+reject_multiline "SHARDC_DOWNLOAD_BASE_URL" "$RAW_BASE_URL"
+reject_multiline "SHARDC_INSTALL_DIR" "$RAW_INSTALL_DIR"
 
 case "$REPO" in
   *..*)
-    printf 'error: invalid MANY_RUSTS_REPO (contains ".."): %s\n' "$REPO" >&2
+    printf 'error: invalid SHARDC_REPO (contains ".."): %s\n' "$REPO" >&2
     exit 1
     ;;
 esac
 if ! printf '%s\n' "$REPO" | LC_ALL=C grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
-  printf 'error: invalid MANY_RUSTS_REPO: %s (expected owner/repo)\n' "$REPO" >&2
+  printf 'error: invalid SHARDC_REPO: %s (expected owner/repo)\n' "$REPO" >&2
   exit 1
 fi
 
@@ -75,12 +75,12 @@ if [ -n "$RAW_BASE_URL" ]; then
 
   case "$BASE_URL" in
     *[[:space:]]*)
-      printf 'error: MANY_RUSTS_DOWNLOAD_BASE_URL must not contain whitespace\n' >&2
+      printf 'error: SHARDC_DOWNLOAD_BASE_URL must not contain whitespace\n' >&2
       exit 1
       ;;
     https://*)
       if ! printf '%s\n' "$BASE_URL" | LC_ALL=C grep -Eq '^https://[^[:space:]/]+(/.*)?$'; then
-        printf 'error: invalid HTTPS MANY_RUSTS_DOWNLOAD_BASE_URL: %s\n' "$BASE_URL" >&2
+        printf 'error: invalid HTTPS SHARDC_DOWNLOAD_BASE_URL: %s\n' "$BASE_URL" >&2
         exit 1
       fi
       DOWNLOAD_PROTO="https"
@@ -90,24 +90,24 @@ if [ -n "$RAW_BASE_URL" ]; then
       _authority="${_after_scheme%%/*}"
       case "$_authority" in
         *@*)
-          printf 'error: invalid HTTP MANY_RUSTS_DOWNLOAD_BASE_URL (userinfo not allowed): %s\n' "$BASE_URL" >&2
+          printf 'error: invalid HTTP SHARDC_DOWNLOAD_BASE_URL (userinfo not allowed): %s\n' "$BASE_URL" >&2
           exit 1
           ;;
       esac
       if ! printf '%s\n' "$BASE_URL" | LC_ALL=C grep -Eq '^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(/.*)?$'; then
-        printf 'error: plaintext HTTP MANY_RUSTS_DOWNLOAD_BASE_URL is only allowed for localhost (127.0.0.1, localhost, [::1]): %s\n' "$BASE_URL" >&2
+        printf 'error: plaintext HTTP SHARDC_DOWNLOAD_BASE_URL is only allowed for localhost (127.0.0.1, localhost, [::1]): %s\n' "$BASE_URL" >&2
         exit 1
       fi
       DOWNLOAD_PROTO="http"
       ;;
     *)
-      printf 'error: unsupported MANY_RUSTS_DOWNLOAD_BASE_URL scheme (must be https:// or localhost http://): %s\n' "$RAW_BASE_URL" >&2
+      printf 'error: unsupported SHARDC_DOWNLOAD_BASE_URL scheme (must be https:// or localhost http://): %s\n' "$RAW_BASE_URL" >&2
       exit 1
       ;;
   esac
 
   if [ "$VERSION" = "latest" ]; then
-    printf 'error: MANY_RUSTS_VERSION=vX.Y.Z must be set explicitly when using MANY_RUSTS_DOWNLOAD_BASE_URL\n' >&2
+    printf 'error: SHARDC_VERSION=vX.Y.Z must be set explicitly when using SHARDC_DOWNLOAD_BASE_URL\n' >&2
     exit 1
   fi
 fi
@@ -119,7 +119,7 @@ elif [ -n "${XDG_BIN_HOME:-}" ]; then
 elif [ -n "${HOME:-}" ]; then
   INSTALL_DIR="$HOME/.local/bin"
 else
-  printf 'error: both XDG_BIN_HOME and HOME are unset; please set MANY_RUSTS_INSTALL_DIR\n' >&2
+  printf 'error: both XDG_BIN_HOME and HOME are unset; please set SHARDC_INSTALL_DIR\n' >&2
   exit 1
 fi
 
@@ -159,7 +159,7 @@ case "$OS" in
 esac
 
 if ! command -v curl >/dev/null 2>&1; then
-  printf 'error: curl is required to install many-rusts\n' >&2
+  printf 'error: curl is required to install shardc\n' >&2
   exit 1
 fi
 
@@ -211,7 +211,7 @@ trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
 
 TMP_DIR="$(mktemp -d)"
-ARCHIVE="many-rusts-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE="shardc-${VERSION}-${TARGET}.tar.gz"
 
 printf 'Downloading %s (%s)...\n' "$ARCHIVE" "$VERSION"
 download_file "${BASE_URL}/${ARCHIVE}" "$TMP_DIR/$ARCHIVE"
@@ -240,16 +240,16 @@ if [ -z "$ACTUAL_SHA" ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
 fi
 
 mkdir -p -- "$TMP_DIR/extract"
-tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract" many-rusts
+tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR/extract" shardc
 
-if [ ! -f "$TMP_DIR/extract/many-rusts" ] || [ -L "$TMP_DIR/extract/many-rusts" ]; then
-  printf 'error: extracted archive did not contain a regular many-rusts binary\n' >&2
+if [ ! -f "$TMP_DIR/extract/shardc" ] || [ -L "$TMP_DIR/extract/shardc" ]; then
+  printf 'error: extracted archive did not contain a regular shardc binary\n' >&2
   exit 1
 fi
 
 mkdir -p -- "$INSTALL_DIR"
-TMP_INSTALL_FILE="$(mktemp "$INSTALL_DIR/.many-rusts.tmp.XXXXXX")"
-cp -- "$TMP_DIR/extract/many-rusts" "$TMP_INSTALL_FILE"
+TMP_INSTALL_FILE="$(mktemp "$INSTALL_DIR/.shardc.tmp.XXXXXX")"
+cp -- "$TMP_DIR/extract/shardc" "$TMP_INSTALL_FILE"
 chmod 0755 -- "$TMP_INSTALL_FILE"
 
 if ! INSTALLED_VERSION="$("$TMP_INSTALL_FILE" --version)"; then
@@ -257,13 +257,13 @@ if ! INSTALLED_VERSION="$("$TMP_INSTALL_FILE" --version)"; then
   exit 1
 fi
 
-mv -f -- "$TMP_INSTALL_FILE" "$INSTALL_DIR/many-rusts"
+mv -f -- "$TMP_INSTALL_FILE" "$INSTALL_DIR/shardc"
 TMP_INSTALL_FILE=""
 
-printf 'Installed %s to %s/many-rusts\n' "$INSTALLED_VERSION" "$INSTALL_DIR"
+printf 'Installed %s to %s/shardc\n' "$INSTALLED_VERSION" "$INSTALL_DIR"
 case ":${PATH:-}:" in
   *":$INSTALL_DIR:"*) ;;
   *)
-    printf 'To add many-rusts to your PATH, run:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
+    printf 'To add shardc to your PATH, run:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR"
     ;;
 esac

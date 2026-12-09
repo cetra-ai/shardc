@@ -10,16 +10,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::trace::TraceRecord;
-use many_rusts::config::{Config, SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE};
-use many_rusts::coordinator::auth::{AuthRole, CreateTokenParams};
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::cas::{CasStore, decode_inline_blob, decompress_chunk, encode_blob_chunks};
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::trace::TraceRecord;
+use shardc::config::{Config, SANDBOX_MODE_LINUX_NS, SANDBOX_MODE_NONE};
+use shardc::coordinator::auth::{AuthRole, CreateTokenParams};
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, DownloadBlobRequest, EnvVar, ExecuteEvent, ExecuteRequest, ExecuteShardsRequest,
     FindMissingBlobsRequest, GetClusterStatusRequest, GlibcVersion, InputFile, InputKind,
     LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, PROTOCOL_VERSION,
@@ -27,10 +27,10 @@ use many_rusts::proto::{
     WorkerSummary, WorkerToCoordinator, coordinator_to_worker, execute_event,
     worker_to_coordinator,
 };
-use many_rusts::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
-use many_rusts::worker::bwrap::probe_bwrap_sandbox;
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
-use many_rusts::worker::toolchain::{detect_glibc_version, discover_toolchains};
+use shardc::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
+use shardc::worker::bwrap::probe_bwrap_sandbox;
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::worker::toolchain::{detect_glibc_version, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -40,7 +40,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -54,62 +54,62 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
     "XDG_CONFIG_HOME",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_CGU_SHARDING",
-    "MANY_RUSTS_WORKER_CGU_SHARDING",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-    "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES",
-    "MANY_RUSTS_COORDINATOR_MULTI_TENANT",
-    "MANY_RUSTS_COORDINATOR_AUTH_DB",
-    "MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
-    "MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS",
-    "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES",
-    "MANY_RUSTS_CLIENT_CACHE_C_COMPILES",
-    "MANY_RUSTS_CLIENT_DIRECT_FETCH",
-    "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY",
-    "MANY_RUSTS_TRACE_FILE",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_WORKER_TENANT_POOL",
-    "MANY_RUSTS_WORKER_CAS_LISTEN",
-    "MANY_RUSTS_WORKER_CAS_ADVERTISE",
-    "MANY_RUSTS_WORKER_SANDBOX_MODE",
-    "MANY_RUSTS_WORKER_BWRAP_PATH",
-    "MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES",
-    "MANY_RUSTS_WORK_DIR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_BWOB_LOCAL_OVERFLOW",
-    "MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES",
-    "MANY_RUSTS_DIRECT_FETCH",
-    "MANY_RUSTS_COORDINATOR_TLS_CERT",
-    "MANY_RUSTS_COORDINATOR_TLS_KEY",
-    "MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_TLS_CA_CERT",
-    "MANY_RUSTS_CLIENT_TLS_CA_CERT",
-    "MANY_RUSTS_WORKER_TLS_CA_CERT",
-    "MANY_RUSTS_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_WORKER_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_AUTH_TOKEN",
-    "MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+    "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+    "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
+    "SHARDC_COORDINATOR_MULTI_TENANT",
+    "SHARDC_COORDINATOR_AUTH_DB",
+    "SHARDC_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
+    "SHARDC_COORDINATOR_REQUIRE_SANDBOXED_WORKERS",
+    "SHARDC_CLIENT_CACHE_LINKED_BINARIES",
+    "SHARDC_CLIENT_CACHE_C_COMPILES",
+    "SHARDC_CLIENT_DIRECT_FETCH",
+    "SHARDC_CLIENT_AUTO_ENV_DISCOVERY",
+    "SHARDC_TRACE_FILE",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORKER_TENANT_POOL",
+    "SHARDC_WORKER_CAS_LISTEN",
+    "SHARDC_WORKER_CAS_ADVERTISE",
+    "SHARDC_WORKER_SANDBOX_MODE",
+    "SHARDC_WORKER_BWRAP_PATH",
+    "SHARDC_WORKER_MAX_JOB_FSIZE_BYTES",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_DIRECT_FETCH",
+    "SHARDC_COORDINATOR_TLS_CERT",
+    "SHARDC_COORDINATOR_TLS_KEY",
+    "SHARDC_COORDINATOR_AUTH_TOKEN_FILE",
+    "SHARDC_TLS_CA_CERT",
+    "SHARDC_CLIENT_TLS_CA_CERT",
+    "SHARDC_WORKER_TLS_CA_CERT",
+    "SHARDC_AUTH_TOKEN_FILE",
+    "SHARDC_CLIENT_AUTH_TOKEN_FILE",
+    "SHARDC_WORKER_AUTH_TOKEN_FILE",
+    "SHARDC_AUTH_TOKEN",
+    "SHARDC_ALLOW_INSECURE_HTTP_TOKEN",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -170,7 +170,7 @@ fn generate_ephemeral_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             "-days",
             "1",
             "-subj",
-            "/CN=many-rusts-test-ca",
+            "/CN=shardc-test-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -479,7 +479,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -591,16 +591,16 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
-            .env("MANY_RUSTS_BWOB", "1")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if let Some(ref hint) = self.toolchain_hint {
@@ -719,8 +719,8 @@ fn make_rlib_execute_request(
     normalized_args.extend(extra_args);
     normalized_args.extend([
         "--out-dir".to_string(),
-        "/__many_rusts__/emit".to_string(),
-        "/__many_rusts__/src/lib.rs".to_string(),
+        "/__shardc__/emit".to_string(),
+        "/__shardc__/src/lib.rs".to_string(),
     ]);
 
     let mut input_manifest = vec![InputFile {
@@ -774,7 +774,7 @@ async fn connect_mock_worker(
     auto_install_toolchains: bool,
 ) -> (
     mpsc::Sender<WorkerToCoordinator>,
-    tonic::Streaming<many_rusts::proto::CoordinatorToWorker>,
+    tonic::Streaming<shardc::proto::CoordinatorToWorker>,
 ) {
     let ch = coord.connect_channel_with_secret(secret).await;
     let mut wrk = TestCoordinator::worker_client(ch);
@@ -916,7 +916,7 @@ async fn m9b1_e2e_linux_ns_worker_builds_workspace_with_proc_macro_and_binary() 
         "greet_macro::magic_code!();\nfn main() {\n    println!(\"{}:{}\", greeter::greet(), macro_code());\n}\n",
     );
 
-    let cfg_path = sec_dir.path().join("many-rusts-client.toml");
+    let cfg_path = sec_dir.path().join("shardc-client.toml");
     write_file(
         &cfg_path,
         &format!(
@@ -929,14 +929,14 @@ async fn m9b1_e2e_linux_ns_worker_builds_workspace_with_proc_macro_and_binary() 
 
     let target_a = ws_a.path().join("target_a");
     let trace_a = ws_a.path().join("trace_a.jsonl");
-    let mut cmd_a = env.many_rusts_command(
+    let mut cmd_a = env.shardc_command(
         ws_a.path(),
         &["--config", cfg_path.to_str().unwrap(), "--bwob", "cargo", "build"],
     );
     cmd_a
         .env("CARGO_TARGET_DIR", &target_a)
-        .env("MANY_RUSTS_TRACE_FILE", &trace_a)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &trace_a)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let out_a = cmd_a.output().await.unwrap();
     assert_output_ok(&out_a, "Part A workspace build in linux-ns");
 
@@ -977,7 +977,7 @@ async fn m9b1_e2e_linux_ns_worker_builds_workspace_with_proc_macro_and_binary() 
 
     let target_b_check = ws_b.path().join("target_b_check");
     let trace_b_check = ws_b.path().join("trace_b_check.jsonl");
-    let mut cmd_b_check = env.many_rusts_command(
+    let mut cmd_b_check = env.shardc_command(
         ws_b.path(),
         &[
             "--config",
@@ -990,8 +990,8 @@ async fn m9b1_e2e_linux_ns_worker_builds_workspace_with_proc_macro_and_binary() 
     );
     cmd_b_check
         .env("CARGO_TARGET_DIR", &target_b_check)
-        .env("MANY_RUSTS_TRACE_FILE", &trace_b_check)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &trace_b_check)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let out_b_check = cmd_b_check.output().await.unwrap();
     assert_output_ok(&out_b_check, "Part B cargo check --lib with custom linker");
     let recs_b_check = parse_trace_jsonl(&trace_b_check);
@@ -1005,7 +1005,7 @@ async fn m9b1_e2e_linux_ns_worker_builds_workspace_with_proc_macro_and_binary() 
 
     let target_b_build = ws_b.path().join("target_b_build");
     let trace_b_build = ws_b.path().join("trace_b_build.jsonl");
-    let mut cmd_b_build = env.many_rusts_command(
+    let mut cmd_b_build = env.shardc_command(
         ws_b.path(),
         &[
             "--config",
@@ -1018,8 +1018,8 @@ async fn m9b1_e2e_linux_ns_worker_builds_workspace_with_proc_macro_and_binary() 
     );
     cmd_b_build
         .env("CARGO_TARGET_DIR", &target_b_build)
-        .env("MANY_RUSTS_TRACE_FILE", &trace_b_build)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &trace_b_build)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let out_b_build = cmd_b_build.output().await.unwrap();
     assert_output_ok(&out_b_build, "Part B cargo build --lib with custom linker");
     let recs_b_build = parse_trace_jsonl(&trace_b_build);
@@ -1128,19 +1128,19 @@ pub fn pwn(_item: TokenStream) -> TokenStream {{
     }}
 
     let secret_path: &str = {secret_path_lit};
-    let _ = symlink(secret_path, "/__many_rusts__/emit/leak.rmeta");
+    let _ = symlink(secret_path, "/__shardc__/emit/leak.rmeta");
     let _ = std::io::stderr().write_all(
-        br#"{{"$message_type":"artifact","artifact":"/__many_rusts__/emit/leak.rmeta","emit":"metadata"}}"#,
+        br#"{{"$message_type":"artifact","artifact":"/__shardc__/emit/leak.rmeta","emit":"metadata"}}"#,
     );
     let _ = std::io::stderr().write_all(b"\n");
     let _ = std::io::stderr().flush();
 
-    if let Ok(mut f) = OpenOptions::new().write(true).open("/__many_rusts__/src/lib.rs") {{
+    if let Ok(mut f) = OpenOptions::new().write(true).open("/__shardc__/src/lib.rs") {{
         let _ = f.write_all(b"// TAMPERED\n");
-        panic!("SECURITY BREACH: opened RO /__many_rusts__/src/lib.rs for write");
+        panic!("SECURITY BREACH: opened RO /__shardc__/src/lib.rs for write");
     }}
-    if fs::set_permissions("/__many_rusts__/src/lib.rs", fs::Permissions::from_mode(0o644)).is_ok() {{
-        panic!("SECURITY BREACH: chmod succeeded on RO /__many_rusts__/src/lib.rs");
+    if fs::set_permissions("/__shardc__/src/lib.rs", fs::Permissions::from_mode(0o644)).is_ok() {{
+        panic!("SECURITY BREACH: chmod succeeded on RO /__shardc__/src/lib.rs");
     }}
 
     if let Ok(secret) = fs::read_to_string(secret_path) {{
@@ -1189,9 +1189,9 @@ pub fn pwn(_item: TokenStream) -> TokenStream {{
             "--json=artifacts".to_string(),
             "--emit=metadata,link".to_string(),
             "-L".to_string(),
-            "dependency=/__many_rusts__/deps".to_string(),
+            "dependency=/__shardc__/deps".to_string(),
             "--extern".to_string(),
-            "adv_pm=/__many_rusts__/deps/libadv_pm.so".to_string(),
+            "adv_pm=/__shardc__/deps/libadv_pm.so".to_string(),
         ],
         vec![InputFile {
             canonical_path: "deps/libadv_pm.so".to_string(),
@@ -1405,7 +1405,7 @@ async fn m9b1_e2e_server_rejects_malicious_args_and_envs_before_dispatch() {
             "ok".to_string(),
             "--crate-type".to_string(),
             "rlib".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: Vec::new(),
@@ -1430,8 +1430,8 @@ async fn m9b1_e2e_server_rejects_malicious_args_and_envs_before_dispatch() {
 
     for (label, extra_args) in [
         (
-            "--target=/__many_rusts__/src/evil.json",
-            vec!["--target=/__many_rusts__/src/evil.json"],
+            "--target=/__shardc__/src/evil.json",
+            vec!["--target=/__shardc__/src/evil.json"],
         ),
         ("@/etc/passwd", vec!["@/etc/passwd"]),
         ("-C linker=/bin/sh", vec!["-C", "linker=/bin/sh"]),
@@ -1455,7 +1455,7 @@ async fn m9b1_e2e_server_rejects_malicious_args_and_envs_before_dispatch() {
         req.normalized_args = extra_args
             .into_iter()
             .map(str::to_string)
-            .chain(["/__many_rusts__/src/lib.rs".to_string()])
+            .chain(["/__shardc__/src/lib.rs".to_string()])
             .collect();
         if label == "positional -" {
             req.normalized_args = vec![
@@ -1607,7 +1607,7 @@ async fn m9b1_e2e_require_sandboxed_workers_pool_isolation_and_no_tenant_auto_in
             "probe".to_string(),
             "--crate-type".to_string(),
             "rlib".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         link_mode: LinkMode::None as i32,
         ..Default::default()

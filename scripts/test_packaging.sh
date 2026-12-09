@@ -93,7 +93,7 @@ assert "sha256sum -c SHA256SUMS" in publish_run_text, (
     "publish job must verify SHA256SUMS with 'sha256sum -c SHA256SUMS'"
 )
 
-with open(".github/actions/setup-many-rusts/action.yml", "r", encoding="utf-8") as f:
+with open(".github/actions/setup-shardc/action.yml", "r", encoding="utf-8") as f:
     action = yaml.safe_load(f)
 
 assert isinstance(action, dict), "action.yml must parse to a mapping"
@@ -126,12 +126,12 @@ python3 - <<'PY'
 import re
 import yaml
 
-with open(".github/actions/setup-many-rusts/action.yml", "r", encoding="utf-8") as f:
+with open(".github/actions/setup-shardc/action.yml", "r", encoding="utf-8") as f:
     action_raw = f.read()
 action = yaml.safe_load(action_raw)
 
-assert "MANY_RUSTS_AUTH_TOKEN" not in action_raw, (
-    "action.yml must never reference MANY_RUSTS_AUTH_TOKEN"
+assert "SHARDC_AUTH_TOKEN" not in action_raw, (
+    "action.yml must never reference SHARDC_AUTH_TOKEN"
 )
 assert "::add-mask::" in action_raw, "action.yml must mask token via ::add-mask::"
 assert "--token-stdin" in action_raw, "action.yml must pass token via --token-stdin"
@@ -193,14 +193,14 @@ PKG_DIR="$TMP_DIR/pkg"
 WWW_DIR="$TMP_DIR/www"
 mkdir -p "$PKG_DIR" "$WWW_DIR"
 
-cat > "$PKG_DIR/many-rusts" <<'EOF'
+cat > "$PKG_DIR/shardc" <<'EOF'
 #!/bin/sh
-echo "many-rusts 0.1.0-smoke"
+echo "shardc 0.1.0-smoke"
 EOF
-chmod 0755 "$PKG_DIR/many-rusts"
+chmod 0755 "$PKG_DIR/shardc"
 
-ARCHIVE="many-rusts-v0.1.0-${TARGET}.tar.gz"
-tar -czf "$WWW_DIR/$ARCHIVE" -C "$PKG_DIR" many-rusts
+ARCHIVE="shardc-v0.1.0-${TARGET}.tar.gz"
+tar -czf "$WWW_DIR/$ARCHIVE" -C "$PKG_DIR" shardc
 
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$WWW_DIR" && sha256sum "$ARCHIVE" > SHA256SUMS)
@@ -257,18 +257,18 @@ BASE_URL="http://127.0.0.1:${PORT}"
 
 # 4a. Happy path
 HAPPY_DIR="$TMP_DIR/bin"
-MANY_RUSTS_DOWNLOAD_BASE_URL="$BASE_URL" \
-MANY_RUSTS_VERSION="v0.1.0" \
-MANY_RUSTS_INSTALL_DIR="$HAPPY_DIR" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$HAPPY_DIR" \
   sh scripts/install.sh
 
-if [ ! -x "$HAPPY_DIR/many-rusts" ]; then
-  echo "Expected installed binary to be executable: $HAPPY_DIR/many-rusts" >&2
+if [ ! -x "$HAPPY_DIR/shardc" ]; then
+  echo "Expected installed binary to be executable: $HAPPY_DIR/shardc" >&2
   exit 1
 fi
 
-INSTALLED_OUT="$("$HAPPY_DIR/many-rusts" --version)"
-if [ "$INSTALLED_OUT" != "many-rusts 0.1.0-smoke" ]; then
+INSTALLED_OUT="$("$HAPPY_DIR/shardc" --version)"
+if [ "$INSTALLED_OUT" != "shardc 0.1.0-smoke" ]; then
   echo "Unexpected --version output: $INSTALLED_OUT" >&2
   exit 1
 fi
@@ -287,15 +287,15 @@ with open(path, "w", encoding="utf-8") as f:
 PY
 
 BAD_DIR="$TMP_DIR/bin-bad"
-if MANY_RUSTS_DOWNLOAD_BASE_URL="$BASE_URL" \
-   MANY_RUSTS_VERSION="v0.1.0" \
-   MANY_RUSTS_INSTALL_DIR="$BAD_DIR" \
+if SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+   SHARDC_VERSION="v0.1.0" \
+   SHARDC_INSTALL_DIR="$BAD_DIR" \
    sh scripts/install.sh >/dev/null 2>&1; then
   echo "ERROR: install.sh succeeded despite tampered SHA256SUMS!" >&2
   exit 1
 fi
-if [ -e "$BAD_DIR/many-rusts" ]; then
-  echo "ERROR: $BAD_DIR/many-rusts should not exist after checksum failure!" >&2
+if [ -e "$BAD_DIR/shardc" ]; then
+  echo "ERROR: $BAD_DIR/shardc should not exist after checksum failure!" >&2
   exit 1
 fi
 cp "$TMP_DIR/SHA256SUMS.valid" "$WWW_DIR/SHA256SUMS"
@@ -307,15 +307,15 @@ run_negative_case() {
   _desc="$1"
   _url="$2"
   _ver="$3"
-  if MANY_RUSTS_DOWNLOAD_BASE_URL="$_url" \
-     MANY_RUSTS_VERSION="$_ver" \
-     MANY_RUSTS_INSTALL_DIR="$NEG_DIR" \
+  if SHARDC_DOWNLOAD_BASE_URL="$_url" \
+     SHARDC_VERSION="$_ver" \
+     SHARDC_INSTALL_DIR="$NEG_DIR" \
      sh scripts/install.sh >/dev/null 2>&1; then
     echo "ERROR: Negative security test unexpectedly succeeded: $_desc" >&2
     exit 1
   fi
-  if [ -e "$NEG_DIR/many-rusts" ]; then
-    echo "ERROR: $NEG_DIR/many-rusts created during rejected case: $_desc" >&2
+  if [ -e "$NEG_DIR/shardc" ]; then
+    echo "ERROR: $NEG_DIR/shardc created during rejected case: $_desc" >&2
     exit 1
   fi
   echo "PASS: Rejected $_desc"
@@ -360,8 +360,8 @@ for df in ("deploy/Dockerfile.coordinator", "deploy/Dockerfile.worker"):
     )
 
     env_lines = [l for l in lines if l.startswith("ENV ")]
-    assert any("MANY_RUSTS_DATA_DIR=/var/lib/many-rusts" in l for l in env_lines), (
-        f"{df} must set ENV MANY_RUSTS_DATA_DIR=/var/lib/many-rusts"
+    assert any("SHARDC_DATA_DIR=/var/lib/shardc" in l for l in env_lines), (
+        f"{df} must set ENV SHARDC_DATA_DIR=/var/lib/shardc"
     )
 
 worker_raw, worker_lines = logical_lines("deploy/Dockerfile.worker")
@@ -384,8 +384,8 @@ assert any(re.match(r"^ARG\s+RUST_TOOLCHAIN\b", l) for l in runtime_lines), (
 )
 
 worker_env_lines = [l for l in runtime_lines if l.startswith("ENV ")]
-assert any("MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns" in l for l in worker_env_lines), (
-    "Dockerfile.worker must set ENV MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns"
+assert any("SHARDC_WORKER_SANDBOX_MODE=linux-ns" in l for l in worker_env_lines), (
+    "Dockerfile.worker must set ENV SHARDC_WORKER_SANDBOX_MODE=linux-ns"
 )
 
 cmd_lines = [l for l in runtime_lines if l.startswith("CMD ")]

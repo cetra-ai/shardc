@@ -4,7 +4,7 @@
 
 Milestone 6b-1a implements and verifies the foundational BwoB building blocks required before wiring full client-side stub emission and on-demand hydration in Milestone 6b-1b:
 1. A canonical, fixed-size (108-byte), checksum-verified `MRSTUB01` userspace stub codec (`src/stub.rs`) with atomic stub writing and lock-free atomic hydration preserving original stub `mtime`.
-2. Additive proto3 `omit_output_blobs` flags on `ExecuteRequest` and `GetActionResultRequest` (non-keyed; preserving 100% `ActionKey` sharing between BwoB and non-BwoB clients) and `ClientConfig.bwob: Option<bool>` (`MANY_RUSTS_BWOB`, `resolved_bwob`, `client_bin_dir`).
+2. Additive proto3 `omit_output_blobs` flags on `ExecuteRequest` and `GetActionResultRequest` (non-keyed; preserving 100% `ActionKey` sharing between BwoB and non-BwoB clients) and `ClientConfig.bwob: Option<bool>` (`SHARDC_BWOB`, `resolved_bwob`, `client_bin_dir`).
 3. Coordinator-side `omit_output_blobs` support in `GetActionResult`, `Execute` (cache hit, pipelined metadata, unsharded completion, and sharded assembler completion), suppressing bulk inline bytes for stub-eligible outputs (`.rlib`, `.rmeta`, `.so`, `.dylib`) while continuing to inline small `.d` dep-info files.
 4. Dependency/target-scoped stub-aware file inspection (`FileHashCache::inspect_dep_file`, `DaemonRequest::InspectDepFiles`, leaving raw `hash_file` untouched for `src/`/`out/`/`native/` files) and bidirectional `.rmeta` ↔ `.rlib` pairing in `DagStore` preserving unsubstituted `.rlib` direct edges, upgrading transitive `.rmeta` edges on linking invocations (`prefer_rmeta = false`), and including companion `.rmeta` files for nightly `-Z embed-metadata=no`.
 
@@ -16,7 +16,7 @@ Milestone 6b-1a implements and verifies the foundational BwoB building blocks re
 ## Read first
 
 - `docs/DESIGN_BWOB.md` §3.2.B (`Userspace Stubs, Bidirectional DAG, Hydration & Isolation`), §3.3 (`Wire Protocol Extensions`), §4, §5.1, §6 (`Milestone 6b-1`).
-- `proto/many_rusts.proto` (`GetActionResultRequest`, `ExecuteRequest`).
+- `proto/shardc.proto` (`GetActionResultRequest`, `ExecuteRequest`).
 - `src/config.rs` (`ClientConfig`, `Config::load_with_env`, `Config::client_*_dir`).
 - `src/action_key.rs` (`compute_action_key`).
 - `src/coordinator/service.rs` (`collect_inline_outputs_blocking`, `try_lookup_single_key`, `lookup_action_cache_entry`, `get_action_result`, `handle_w0_terminal_event`, `run_execute_task` lines 2190–2400).
@@ -29,14 +29,14 @@ Milestone 6b-1a implements and verifies the foundational BwoB building blocks re
 
 **What it is:**
 - `src/stub.rs`: `MRSTUB01` codec, integrity checksum, `is_stub_eligible_output`, atomic stub writer, atomic `mtime`-preserving hydrator, and full unit tests.
-- `proto/many_rusts.proto` + `src/config.rs` + `src/action_key.rs`: `omit_output_blobs` wire fields, `ClientConfig.bwob` + `MANY_RUSTS_BWOB` + `resolved_bwob` + `client_bin_dir`, and `ActionKey` invariance test.
+- `proto/shardc.proto` + `src/config.rs` + `src/action_key.rs`: `omit_output_blobs` wire fields, `ClientConfig.bwob` + `SHARDC_BWOB` + `resolved_bwob` + `client_bin_dir`, and `ActionKey` invariance test.
 - `src/coordinator/service.rs`: Coordinator honors `omit_output_blobs = true` across `GetActionResult`, `Execute` cache hits, `Execute` completion (unsharded & sharded), and `PipelinedMetadata` while still inlining `.d` files and pinning/caching all outputs in CAS.
 - `src/client/cache.rs` + `src/client/daemon.rs` + `src/client/dag.rs` + `src/client/wrap.rs` + `src/client/collect.rs`: Stub-aware `DepFileInfo` inspection (strictly scoped to dependency/target artifacts), `InspectDepFiles` UDS RPC, bidirectional `.rmeta` ↔ `.rlib` pairing, unsubstituted `.rlib` direct-edge preservation, linking-mode `.rmeta -> .rlib` upgrade + companion `.rmeta` inclusion (`-Z embed-metadata=no`), and `ResolvedDepFile` stub/size/glibc metadata.
 
 **What it is not (deferred to Milestone 6b-1b):**
 - Client sending `omit_output_blobs = true` or writing `MRSTUB01` stubs for remote outputs.
 - Stub-safe separation of stubbed inputs from uploadable files in `collect.rs`/`daemon.rs`/`wrap.rs` and speculative-hedge suppression.
-- Unconditional pre-local on-demand hydration (`rustc`, `clippy-driver`, Milestone 5b, `many-rusts-rustdoc`), `--bwob`/`--no-bwob` CLI flags, `many-rusts cargo` `<resolved_target_dir>/bwob` isolation, `many-rusts hydrate`, and full BwoB E2E tests.
+- Unconditional pre-local on-demand hydration (`rustc`, `clippy-driver`, Milestone 5b, `shardc-rustdoc`), `--bwob`/`--no-bwob` CLI flags, `shardc cargo` `<resolved_target_dir>/bwob` isolation, `shardc hydrate`, and full BwoB E2E tests.
 
 ## Decisions this plan relies on
 
@@ -45,8 +45,8 @@ Milestone 6b-1a implements and verifies the foundational BwoB building blocks re
 | `DESIGN_BWOB` §3.2.B | `MRSTUB01` fixed-version canonical binary stub carrying real BLAKE3 digest, real `size_bytes`, `is_executable`, `artifact_kind`, optional `linked_glibc`, and integrity checksum; atomic hydration preserves original stub `mtime` via `std::fs::FileTimes`. |
 | `DESIGN_BWOB` §3.2.B | Stub parsing is scoped strictly to dependency/target artifacts (never `src/`, `out/`, or `native/` files) so source fixtures starting with `MRSTUB01` are never misread as CAS stubs. |
 | `DESIGN_BWOB` §3.2.B | Bidirectional `.rmeta` ↔ `.rlib` DAG pairing (`rlib -> RmetaPair` and `rmeta -> RlibPair`), preserving unsubstituted `.rlib` direct edges during `prefer_rmeta = true`, upgrading transitive `.rmeta` edges to `.rlib` under `prefer_rmeta = false`, and including companion `.rmeta` on linking runs for `-Z embed-metadata=no`. |
-| `DESIGN_BWOB` §3.2.B, §5.1 | BwoB defaults to enabled in `many-rusts cargo` and disabled in direct raw `RUSTC_WRAPPER` (`client.bwob: Option<bool> = None`, `resolved_bwob(is_cargo_subcommand)`). |
-| `DESIGN_BWOB` §3.3 | `omit_output_blobs` is additive on `ExecuteRequest` and `GetActionResultRequest` and is never hashed into `ActionKey` (`many-rusts-action-key-v2`). |
+| `DESIGN_BWOB` §3.2.B, §5.1 | BwoB defaults to enabled in `shardc cargo` and disabled in direct raw `RUSTC_WRAPPER` (`client.bwob: Option<bool> = None`, `resolved_bwob(is_cargo_subcommand)`). |
+| `DESIGN_BWOB` §3.3 | `omit_output_blobs` is additive on `ExecuteRequest` and `GetActionResultRequest` and is never hashed into `ActionKey` (`shardc-action-key-v2`). |
 
 ## Versions
 
@@ -65,7 +65,7 @@ Wave 2:   6b1a.3 (Coordinator omit_output_blobs)  ||  6b1a.4 (Stub-aware FileHas
 **Disjoint Edit lists:**
 - Wave 1:
   - **6b1a.1:** `src/stub.rs` (new), `src/lib.rs`.
-  - **6b1a.2:** `proto/many_rusts.proto`, `src/config.rs`, `src/action_key.rs`, `src/coordinator/state.rs`, `src/coordinator/service.rs`, `src/client/daemon.rs`, `src/client/wrap.rs`, `tests/m3_cluster_e2e.rs`, `tests/m4a2_sched_opt_e2e.rs`, `tests/m4a_perf_pipelining_e2e.rs`, `tests/m4b_cross_compile_e2e.rs`, `tests/m5a2_remote_rlib_sharding_e2e.rs`.
+  - **6b1a.2:** `proto/shardc.proto`, `src/config.rs`, `src/action_key.rs`, `src/coordinator/state.rs`, `src/coordinator/service.rs`, `src/client/daemon.rs`, `src/client/wrap.rs`, `tests/m3_cluster_e2e.rs`, `tests/m4a2_sched_opt_e2e.rs`, `tests/m4a_perf_pipelining_e2e.rs`, `tests/m4b_cross_compile_e2e.rs`, `tests/m5a2_remote_rlib_sharding_e2e.rs`.
 - Wave 2:
   - **6b1a.3:** `src/coordinator/service.rs`.
   - **6b1a.4:** `src/client/cache.rs`, `src/client/dag.rs`, `src/client/daemon.rs`, `src/client/collect.rs`, `src/client/wrap.rs`.
@@ -219,10 +219,10 @@ pub fn hydrate_stub_atomic(
 
 ## Phase 6b1a.2 — Proto `omit_output_blobs`, `ClientConfig.bwob` & Mechanical Stubs
 
-**Goal:** Add additive `omit_output_blobs` proto fields to `ExecuteRequest` and `GetActionResultRequest`, add `ClientConfig.bwob: Option<bool>` (`MANY_RUSTS_BWOB`, `resolved_bwob`, `client_bin_dir`), verify `ActionKey` ignores `omit_output_blobs`, and update all existing struct literals.
+**Goal:** Add additive `omit_output_blobs` proto fields to `ExecuteRequest` and `GetActionResultRequest`, add `ClientConfig.bwob: Option<bool>` (`SHARDC_BWOB`, `resolved_bwob`, `client_bin_dir`), verify `ActionKey` ignores `omit_output_blobs`, and update all existing struct literals.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/action_key.rs`
 - `src/coordinator/state.rs`
@@ -237,7 +237,7 @@ pub fn hydrate_stub_atomic(
 
 **Contracts:**
 
-1. `proto/many_rusts.proto` additive fields:
+1. `proto/shardc.proto` additive fields:
 ```protobuf
 message GetActionResultRequest {
   string action_key = 1;
@@ -255,14 +255,14 @@ message ExecuteRequest {
 - Add `pub bwob: Option<bool>` to `ClientConfig` (default `None` in `ClientConfig::default()`).
 - In `Config::load_with_env`:
   ```rust
-  if let Some(val) = env("MANY_RUSTS_BWOB") {
-      config.client.bwob = Some(parse_env_bool("MANY_RUSTS_BWOB", &val)?);
+  if let Some(val) = env("SHARDC_BWOB") {
+      config.client.bwob = Some(parse_env_bool("SHARDC_BWOB", &val)?);
   }
   ```
 - On `Config`:
   ```rust
   /// Resolves whether BwoB is enabled: `client.bwob` when explicitly set (TOML/env/CLI),
-  /// otherwise `true` for `many-rusts cargo` and `false` for direct raw `RUSTC_WRAPPER`.
+  /// otherwise `true` for `shardc cargo` and `false` for direct raw `RUSTC_WRAPPER`.
   pub fn resolved_bwob(&self, is_cargo_subcommand: bool) -> bool {
       self.client.bwob.unwrap_or(is_cargo_subcommand)
   }
@@ -273,13 +273,13 @@ message ExecuteRequest {
   ```
 
 **Steps:**
-1. Add `omit_output_blobs` fields to `GetActionResultRequest` (tag `3`) and `ExecuteRequest` (tag `20`) in `proto/many_rusts.proto`.
-2. Add `bwob: Option<bool>`, `MANY_RUSTS_BWOB` env parsing, `resolved_bwob`, and `client_bin_dir` in `src/config.rs`, plus unit test.
+1. Add `omit_output_blobs` fields to `GetActionResultRequest` (tag `3`) and `ExecuteRequest` (tag `20`) in `proto/shardc.proto`.
+2. Add `bwob: Option<bool>`, `SHARDC_BWOB` env parsing, `resolved_bwob`, and `client_bin_dir` in `src/config.rs`, plus unit test.
 3. Add `omit_output_blobs: false` to all existing `ExecuteRequest` and `GetActionResultRequest` struct literals across the files in **Edit** (and `bwob: None` in `src/client/daemon.rs` if `ClientConfig` is constructed without `..Default::default()`).
 4. Add unit test `action_key::tests::action_key_ignores_omit_output_blobs` in `src/action_key.rs`.
 
 **Tests:**
-- `config::tests::config_bwob_defaults_env_toml_and_bin_dir` — verifies `bwob == None` default, `resolved_bwob(true) == true`, `resolved_bwob(false) == false`, TOML `bwob = false` / `bwob = true`, `MANY_RUSTS_BWOB=0` / `MANY_RUSTS_BWOB=1` overriding TOML, invalid bool rejected, and `client_bin_dir()` == `<data_dir>/client/bin`.
+- `config::tests::config_bwob_defaults_env_toml_and_bin_dir` — verifies `bwob == None` default, `resolved_bwob(true) == true`, `resolved_bwob(false) == false`, TOML `bwob = false` / `bwob = true`, `SHARDC_BWOB=0` / `SHARDC_BWOB=1` overriding TOML, invalid bool rejected, and `client_bin_dir()` == `<data_dir>/client/bin`.
 - `action_key::tests::action_key_ignores_omit_output_blobs` — verifies `compute_action_key` returns identical digests for `omit_output_blobs: false` vs `true`.
 
 **Done when:**

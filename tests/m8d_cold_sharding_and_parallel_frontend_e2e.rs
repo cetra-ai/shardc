@@ -5,23 +5,23 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::action_key::compute_action_key;
-use many_rusts::cas::encode_inline_blob;
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::trace::TraceRecord;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::action_key::compute_action_key;
+use shardc::cas::encode_inline_blob;
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::trace::TraceRecord;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, AssignJob, ClusterStatus, ExecuteEvent, ExecuteRequest, GetActionResultRequest,
     GetClusterStatusRequest, JobCompleted, JobPipelinedMetadata, LinkMode, MAX_GRPC_MESSAGE_BYTES,
     OutputFile, PROTOCOL_VERSION, ToolchainInfo, WorkerHeartbeat, WorkerRegister, WorkerSummary,
     WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
 };
-use many_rusts::worker::codegen_plugin::is_nightly_release;
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
-use many_rusts::worker::toolchain::{DiscoveredToolchain, discover_toolchains};
+use shardc::worker::codegen_plugin::is_nightly_release;
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::worker::toolchain::{DiscoveredToolchain, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::{TcpListener, UnixStream};
 use tokio::process::{Child, Command};
@@ -31,7 +31,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 use tonic::transport::{Channel, Endpoint};
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -44,35 +44,35 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_CGU_SHARDING",
-    "MANY_RUSTS_WORKER_CGU_SHARDING",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-    "MANY_RUSTS_COORDINATOR_ENABLE_BITCODE_SHARDING",
-    "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES",
-    "MANY_RUSTS_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES",
-    "MANY_RUSTS_COORDINATOR_PARALLEL_FRONTEND_THREADS",
-    "MANY_RUSTS_CLIENT_PARALLEL_FRONTEND_THREADS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_WORK_DIR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_TRACE_FILE",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+    "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+    "SHARDC_COORDINATOR_ENABLE_BITCODE_SHARDING",
+    "SHARDC_COORDINATOR_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES",
+    "SHARDC_COORDINATOR_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES",
+    "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS",
+    "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_TRACE_FILE",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -212,15 +212,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         cmd
@@ -248,7 +248,7 @@ async fn spawn_daemon_and_wait(
     cwd: &Path,
     extra_env: &[(&str, &str)],
 ) -> ChildGuard {
-    let mut cmd = env.many_rusts_command(
+    let mut cmd = env.shardc_command(
         cwd,
         &[
             "daemon",
@@ -447,7 +447,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -476,7 +476,7 @@ impl RealWorkerHandle {
 
 struct MockNightlyWorker {
     tx: mpsc::Sender<WorkerToCoordinator>,
-    rx: Streaming<many_rusts::proto::CoordinatorToWorker>,
+    rx: Streaming<shardc::proto::CoordinatorToWorker>,
     hb_task: JoinHandle<()>,
 }
 
@@ -769,7 +769,7 @@ fn make_nightly_execute_request(
             "rlib".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: Vec::new(),
@@ -829,7 +829,7 @@ async fn m8d_cold_start_workspace_crate_triggers_bitcode_sharding_on_run1_and_sm
     let env = ClientTestEnv::new().await;
     assert!(
         !env.client_data_dir.join("crate_times.json").exists(),
-        "MANY_RUSTS_DATA_DIR must start brand-new without crate_times.json"
+        "SHARDC_DATA_DIR must start brand-new without crate_times.json"
     );
 
     let ws = TempDir::new().unwrap();
@@ -858,25 +858,25 @@ async fn m8d_cold_start_workspace_crate_triggers_bitcode_sharding_on_run1_and_sm
     );
 
     let mut daemon_env = vec![
-        ("MANY_RUSTS_COORDINATOR", coord.coord_url.as_str()),
-        ("MANY_RUSTS_BWOB", "0"),
-        ("MANY_RUSTS_COLOCATED_WORKER", "0"),
-        ("MANY_RUSTS_HEDGE_DELAY_MS", "0"),
-        ("MANY_RUSTS_CGU_SHARDING", "1"),
+        ("SHARDC_COORDINATOR", coord.coord_url.as_str()),
+        ("SHARDC_BWOB", "0"),
+        ("SHARDC_COLOCATED_WORKER", "0"),
+        ("SHARDC_HEDGE_DELAY_MS", "0"),
+        ("SHARDC_CGU_SHARDING", "1"),
     ];
     if let Some(hint) = toolchain_hint {
         daemon_env.push(("RUSTUP_TOOLCHAIN", hint));
     }
     let _daemon_guard = spawn_daemon_and_wait(&env, ws.path(), &daemon_env).await;
 
-    let mut build_cmd = env.many_rusts_command(ws.path(), &["cargo", "build", "--release"]);
+    let mut build_cmd = env.shardc_command(ws.path(), &["cargo", "build", "--release"]);
     build_cmd
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_BWOB", "0")
-        .env("MANY_RUSTS_COLOCATED_WORKER", "0")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
-        .env("MANY_RUSTS_CGU_SHARDING", "1")
-        .env("MANY_RUSTS_TRACE_FILE", "traces/cold.jsonl");
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_BWOB", "0")
+        .env("SHARDC_COLOCATED_WORKER", "0")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_CGU_SHARDING", "1")
+        .env("SHARDC_TRACE_FILE", "traces/cold.jsonl");
     if let Some(hint) = toolchain_hint {
         build_cmd.env("RUSTUP_TOOLCHAIN", hint);
     }

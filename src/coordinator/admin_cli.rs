@@ -121,7 +121,7 @@ fn build_remote_client_config(
         cfg.tls_ca_cert = Some(ca);
     }
     if let Some(tf) = auth_token_file {
-        // Explicit --auth-token-file must override MANY_RUSTS_AUTH_TOKEN from env.
+        // Explicit --auth-token-file must override SHARDC_AUTH_TOKEN from env.
         cfg.auth_token_file = Some(tf);
         cfg.auth_token_env = None;
     }
@@ -364,7 +364,7 @@ fn print_created_or_rotated(
     Ok(())
 }
 
-/// Executes `many-rusts token <create|list|revoke|rotate>` against either a local `auth.db`
+/// Executes `shardc token <create|list|revoke|rotate>` against either a local `auth.db`
 /// or a live remote Coordinator `AdminService`.
 pub async fn run_token_command(config: &Config, action: TokenCommand) -> anyhow::Result<()> {
     match action {
@@ -964,13 +964,13 @@ mod tests {
         // Check JSON schema shapes directly.
         let created_json: serde_json::Value = serde_json::to_value(CreatedTokenJson {
             record: TokenRecordJson::from(&listed[0]),
-            plaintext_token: "mr_live_dummy".to_string(),
+            plaintext_token: "sc_live_dummy".to_string(),
         })
         .unwrap();
         assert_eq!(created_json["record"]["role"], "tenant");
         assert_eq!(created_json["record"]["tenant_id"], "acme");
         assert_eq!(created_json["record"]["quotas"]["max_concurrent_jobs"], 128);
-        assert_eq!(created_json["plaintext_token"], "mr_live_dummy");
+        assert_eq!(created_json["plaintext_token"], "sc_live_dummy");
 
         run_token_command(
             &cfg,

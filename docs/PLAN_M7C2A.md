@@ -6,14 +6,14 @@ Milestone 7c-2a implements the complete production coordinator cut-through live 
 
 ## Prerequisites
 
-- Base commit: `main` at `69a1ba4` (includes M7a, M7b, `MANY_RUSTS_TRACE_FILE`, M7c-1a, M7c-1b, and M7e-1a).
+- Base commit: `main` at `69a1ba4` (includes M7a, M7b, `SHARDC_TRACE_FILE`, M7c-1a, M7c-1b, and M7e-1a).
 - Remote build/test host: `precision-5770-vm` (or `big-server-vm` with `RUSTC_WRAPPER="" ~/.cargo/bin/cargo`). Never run `cargo` locally on `ragnarok`.
 - No new external crate dependencies are required.
 
 ## Read First
 
 - [docs/DESIGN_COLD_BUILDS.md](DESIGN_COLD_BUILDS.md) — §3.3 (M7c-2), §4 (D4), §6 (Milestone 7c-2)
-- [proto/many_rusts.proto](../proto/many_rusts.proto) — `BlobChunk`/`UploadBlobResponse` (`:91–104`), `CasService` (`:139–147`)
+- [proto/shardc.proto](../proto/shardc.proto) — `BlobChunk`/`UploadBlobResponse` (`:91–104`), `CasService` (`:139–147`)
 - [src/cas.rs](../src/cas.rs) — `CasWriter` (`:130–208`), `CasStore::pin_with_size` (`:334–370`), `adaptive_zstd_level`/`compress_chunk_level` (`:688–701`), `spawn_stream_encode_file_chunks` (`:817–980`)
 - [src/action_key.rs](../src/action_key.rs) — `request_is_proc_macro` (`:81`)
 - [src/coordinator/state.rs](../src/coordinator/state.rs) — `CoordinatorState` (`:190–247`)
@@ -55,7 +55,7 @@ No new external crate dependencies are added in Milestone 7c-2a.
 ## Phase Dependency Graph
 
 ```text
-  Phase 7c2a.1 (proto/many_rusts.proto, src/cas.rs, src/action_key.rs,
+  Phase 7c2a.1 (proto/shardc.proto, src/cas.rs, src/action_key.rs,
                 src/coordinator/service.rs [stub], 33 mock CasService impls across 11 files)
          │
          ├──────────────────────────────────┐
@@ -72,10 +72,10 @@ No new external crate dependencies are added in Milestone 7c-2a.
 ## Phase 7c2a.1 — Additive `UploadBlobLive` Proto RPC, Shared `should_skip_action_cache` & `CasWriter::tmp_path()`
 
 ### Goal
-Add `CasService::UploadBlobLive` + `UploadBlobLiveAck` to `proto/many_rusts.proto`, expose `CasWriter::tmp_path()`, move `should_skip_action_cache` to `pub fn` in `src/action_key.rs`, and update all 34 `impl CasService` blocks (1 production + 33 test mocks across 12 files) so the workspace compiles and passes cleanly before parallel coordinator/worker implementation.
+Add `CasService::UploadBlobLive` + `UploadBlobLiveAck` to `proto/shardc.proto`, expose `CasWriter::tmp_path()`, move `should_skip_action_cache` to `pub fn` in `src/action_key.rs`, and update all 34 `impl CasService` blocks (1 production + 33 test mocks across 12 files) so the workspace compiles and passes cleanly before parallel coordinator/worker implementation.
 
 ### Edit
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/cas.rs`
 - `src/action_key.rs`
 - `src/coordinator/service.rs`
@@ -93,7 +93,7 @@ Add `CasService::UploadBlobLive` + `UploadBlobLiveAck` to `proto/many_rusts.prot
 
 ### Contracts
 
-In `proto/many_rusts.proto` (under `CasService` `:139–147`, keeping `PROTOCOL_VERSION = 1`):
+In `proto/shardc.proto` (under `CasService` `:139–147`, keeping `PROTOCOL_VERSION = 1`):
 ```protobuf
 enum UploadBlobLiveStage {
   UPLOAD_BLOB_LIVE_STAGE_UNSPECIFIED = 0;
@@ -134,7 +134,7 @@ In `src/action_key.rs`:
   ```
 
 In all **34** `impl CasService` blocks (`src/coordinator/service.rs` + 33 test mocks across `daemon.rs` [19], `hydrate.rs` [1], `wrap.rs` [1], `runner.rs` [4], and the 7 E2E test files [8]):
-- Add (using `crate::proto::...` inside `src/` and `many_rusts::proto::...` inside `tests/`):
+- Add (using `crate::proto::...` inside `src/` and `shardc::proto::...` inside `tests/`):
   ```rust
   type UploadBlobLiveStream =
       tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
@@ -148,7 +148,7 @@ In all **34** `impl CasService` blocks (`src/coordinator/service.rs` + 33 test m
   ```
 
 ### Steps
-1. Add `UploadBlobLiveStage`, `UploadBlobLiveAck`, and `rpc UploadBlobLive` to `proto/many_rusts.proto`.
+1. Add `UploadBlobLiveStage`, `UploadBlobLiveAck`, and `rpc UploadBlobLive` to `proto/shardc.proto`.
 2. Add `CasWriter::tmp_path()` in `src/cas.rs`.
 3. Move `should_skip_action_cache` and add `should_allow_overlapped_upload` (+ unit test) in `src/action_key.rs`, updating `src/coordinator/service.rs`.
 4. Add `upload_blob_live` stub to `CasServiceImpl` and all 33 test mock `impl CasService` blocks.

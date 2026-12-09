@@ -13,7 +13,7 @@ Milestone 7b introduces speed- and RTT-weighted predicted-completion-time remote
 ## Read First
 
 - [docs/DESIGN_COLD_BUILDS.md](../docs/DESIGN_COLD_BUILDS.md) — §3.2, §4 (D3), §5 (#1), §6 (Milestone 7b)
-- [proto/many_rusts.proto](../proto/many_rusts.proto) — `ExecuteEvent` (lines 239–254), `WorkerSummary` (lines 153–166)
+- [proto/shardc.proto](../proto/shardc.proto) — `ExecuteEvent` (lines 239–254), `WorkerSummary` (lines 153–166)
 - [src/coordinator/state.rs](../src/coordinator/state.rs) — `AssignedJob` (lines 66–71), `WorkerSessionEntry` (lines 106–122), `try_assign_job_for_waiter` (lines 525–655), `try_assign_sharded_job` & `try_assign_client_shards` (lines 733–932), `worker_slot_rank` / `worker_shard_slot_rank` / `sorted_free_workers` / `wake_eligible_waiters_locked` (lines 1315–1510)
 - [src/coordinator/service.rs](../src/coordinator/service.rs) — `send_execute_event_with_blobs` / `send_completed_event` / `send_accepted_event` (lines 181–233), completion call sites (`:1591`, `:1668`, `:2089`, `:2576`, `:2606`), `TryLocalReason` busy boundary (`:2211–2231`)
 - [src/client/cache.rs](../src/client/cache.rs) — `CrateTimeStore` (lines 716–882)
@@ -60,7 +60,7 @@ No new dependencies are added in Milestone 7b.
                   Phase 7b.4 (tests/m7b_speed_ranking_and_timings_e2e.rs)
 ```
 
-- **Sequential first:** Phase 7b.1 updates `proto/many_rusts.proto` and `ExecuteEvent` literals across coordinator/client.
+- **Sequential first:** Phase 7b.1 updates `proto/shardc.proto` and `ExecuteEvent` literals across coordinator/client.
 - **Parallelizable after 7b.1:** Phase 7b.2 (`src/client/cache.rs`, `src/client/daemon.rs`, `tests/m4a2_sched_opt_e2e.rs`, `tests/m5a2_remote_rlib_sharding_e2e.rs`, `tests/m5b_client_assembler_e2e.rs`) and Phase 7b.3 (`src/coordinator/state.rs`, `src/coordinator/service.rs`, `tests/m3_cluster_e2e.rs`) have completely disjoint **Edit** lists and may run in parallel from the Phase 7b.1 commit!
 - **Sequential after merge of 7b.2 + 7b.3:** Phase 7b.4 adds end-to-end Milestone 7b verification tests.
 
@@ -72,7 +72,7 @@ No new dependencies are added in Milestone 7b.
 Add `double executed_speed_score = 13;` to `ExecuteEvent`, carry the executing worker's `speed_score` from coordinator assignment/completion into `ExecuteEvent`, and update all existing `ExecuteEvent` struct literals across coordinator and client tests. (Client `RemotePipelineOutcome::Completed` wiring happens in Phase 7b.2 so there is zero `dead_code` in Phase 7b.1.)
 
 ### Edit
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/coordinator/state.rs`
 - `src/coordinator/service.rs`
 - `src/client/daemon.rs`
@@ -80,7 +80,7 @@ Add `double executed_speed_score = 13;` to `ExecuteEvent`, carry the executing w
 
 ### Contracts
 
-In `proto/many_rusts.proto`, extend `ExecuteEvent` (keep `PROTOCOL_VERSION = 1` in `src/proto.rs`):
+In `proto/shardc.proto`, extend `ExecuteEvent` (keep `PROTOCOL_VERSION = 1` in `src/proto.rs`):
 ```protobuf
 message ExecuteEvent {
   oneof event {
@@ -152,7 +152,7 @@ In `src/client/daemon.rs` and `src/client/wrap.rs`:
 - Update the 1 test `ExecuteEvent` literal in `src/client/wrap.rs` (`:7151`) to include `executed_speed_score: 0.0`.
 
 ### Steps
-1. Add `double executed_speed_score = 13;` to `ExecuteEvent` in `proto/many_rusts.proto`.
+1. Add `double executed_speed_score = 13;` to `ExecuteEvent` in `proto/shardc.proto`.
 2. Add `pub speed_score: f64` to `AssignedJob` and `pub fn worker_speed_score(&self, worker_id: &str) -> Option<f64>` on `CoordinatorState` in `src/coordinator/state.rs`; populate `speed_score` inside `try_assign_job_for_waiter` (sanitizing non-finite/`<= 0.0` to `1.0`).
 3. Update `send_execute_event_with_blobs`, `send_accepted_event`, `send_completed_event`, and all 6 `send_completed_event` call sites (`:1591`, `:1668`, `:1988`, `:2089`, `:2576`, `:2606`) in `src/coordinator/service.rs`. In `let AssignedJob { job_id, worker_id, speed_score: assigned_speed_score, worker_tx, mut event_rx } = assigned;` (`:2318–2323`), bind `assigned_speed_score` directly in the struct destructuring.
 4. Update all 12 test `ExecuteEvent` literals (`11` in `src/client/daemon.rs`, `1` in `src/client/wrap.rs`) to set `executed_speed_score: 0.0`.
@@ -533,19 +533,19 @@ Add end-to-end integration tests verifying speed-/RTT-weighted remote worker sel
      - Submit a heavy crate (`estimated_duration_ms = 5000`, `local_idle_slots = 4`, `local_speed_score = 10.0`) → assert it assigns to `w-fast-wan` (and NEVER emits `TryLocalReason`).
      - Submit a tiny crate (`estimated_duration_ms = 50`, `local_idle_slots = 4`, `local_speed_score = 10.0`) → assert it assigns to `w-low-rtt` (and NEVER emits `TryLocalReason`).
    - **Test 2 (`m7b_e2e_executed_speed_score_persists_unit_ewma_and_converts_wall_ms`)**:
-     - Pass `MANY_RUSTS_HEDGE_DELAY_MS=0` and `MANY_RUSTS_COLOCATED_WORKER=0` on all commands/daemons so local speculative hedging never races the mock worker; use distinct daemon socket paths (`daemon1.sock` / `daemon2.sock`) and await daemon #1 process exit after `shutdown()` before reading `crate_times.json`.
+     - Pass `SHARDC_HEDGE_DELAY_MS=0` and `SHARDC_COLOCATED_WORKER=0` on all commands/daemons so local speculative hedging never races the mock worker; use distinct daemon socket paths (`daemon1.sock` / `daemon2.sock`) and await daemon #1 process exit after `shutdown()` before reading `crate_times.json`.
      - Start coordinator + mock worker `w-fast` (`speed_score = 8.0`, `rtt_ms = 1.0`, real discovered toolchains) + client daemon #1.
-     - Run `many-rusts wrap rustc` on a test crate; `w-fast` returns `duration_ms = 500` (with a valid pre-compiled `.rlib`).
+     - Run `shardc wrap rustc` on a test crate; `w-fast` returns `duration_ms = 500` (with a valid pre-compiled `.rlib`).
      - Shut down daemon #1, await its exit, and inspect `crate_times.json`:
        - Assert it parses as `PersistedCrateTimesV2` with `version == CRATE_TIME_STORE_VERSION`, `samples == 1`, and `unit_ewma_ms` equals `500.0 * 8.0 = 4000.0`.
-     - Re-start coordinator with a **slower** mock worker `w-slow` (`speed_score = 2.0`, `rtt_ms = 1.0`, same toolchains) and start daemon #2 on the same `MANY_RUSTS_DATA_DIR`.
-     - Run `many-rusts wrap rustc` on the same crate name (modified source so it's a cache miss): assert the `ExecuteRequest` received by `w-slow` carries `estimated_duration_ms == 2000` (`4000.0 unit-ms / 2.0`)!
+     - Re-start coordinator with a **slower** mock worker `w-slow` (`speed_score = 2.0`, `rtt_ms = 1.0`, same toolchains) and start daemon #2 on the same `SHARDC_DATA_DIR`.
+     - Run `shardc wrap rustc` on the same crate name (modified source so it's a cache miss): assert the `ExecuteRequest` received by `w-slow` carries `estimated_duration_ms == 2000` (`4000.0 unit-ms / 2.0`)!
    - **Test 3 (`m7b_e2e_legacy_v1_crate_times_discarded_cleanly_on_daemon_start`)**:
      - Pre-write a legacy v1 JSON map `{"legacy_crate|lib|0|x86_64|0": {"ewma_ms": 5000.0, "samples": 3, "last_updated_unix_secs": 1700000000}}` to `<data_dir>/client/crate_times.json`.
      - Start daemon, record one new crate time via `DaemonClient::record_crate_time(key, CRATE_TIME_MIN_SAMPLE_MS + 40)` (`>= CRATE_TIME_MIN_SAMPLE_MS` so `flush_if_dirty()` writes the v2 file), shut down daemon, and await its exit.
      - Assert `crate_times.json` now parses as `PersistedCrateTimesV2` (`version == 2`), contains the new key, and does NOT contain the legacy v1 key.
    - **Test 4 (`m7b_e2e_heavy_crate_unit_timing_not_clamped_at_600k`)**:
-     - Use the same `MANY_RUSTS_HEDGE_DELAY_MS=0`, `MANY_RUSTS_COLOCATED_WORKER=0`, distinct daemon sockets, and daemon-exit wait discipline as Test 2.
+     - Use the same `SHARDC_HEDGE_DELAY_MS=0`, `SHARDC_COLOCATED_WORKER=0`, distinct daemon sockets, and daemon-exit wait discipline as Test 2.
      - Start coordinator + mock worker `w-m4` (`speed_score = 9.4`) + daemon #1.
      - Complete a job with `duration_ms = 105_000` (simulating `cetra-server`).
      - Shut down daemon #1, await its exit, inspect `crate_times.json`: assert `unit_ewma_ms` is `987_000.0` (not clamped to `600_000.0`!).

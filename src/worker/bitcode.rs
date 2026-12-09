@@ -1410,7 +1410,7 @@ pub fn compile_bc_to_obj(
 
 /// Compiles raw LLVM bitcode bytes into an ELF relocatable object (`.o`) respecting `sandbox_mode`:
 /// - `WorkerSandboxMode::None`: runs `compile_bc_to_obj` in `spawn_blocking` bounded by `timeout`.
-/// - `WorkerSandboxMode::LinuxNs`: executes `many-rusts __internal-bitcode-compile` inside a fresh
+/// - `WorkerSandboxMode::LinuxNs`: executes `shardc __internal-bitcode-compile` inside a fresh
 ///   `bwrap --unshare-all` sandbox via `helper_exe` (failing closed if `helper_exe` is `None`).
 pub async fn compile_bc_to_obj_in_sandbox(
     sandbox_mode: &crate::worker::bwrap::WorkerSandboxMode,
@@ -1455,7 +1455,7 @@ pub async fn compile_bc_to_obj_in_sandbox(
 }
 
 /// Synchronous internal helper entrypoint invoked inside `bwrap` via
-/// `many-rusts __internal-bitcode-compile --llvm-lib <path> --input <path> --spec <path> --output <path>`.
+/// `shardc __internal-bitcode-compile --llvm-lib <path> --input <path> --spec <path> --output <path>`.
 pub fn run_internal_bitcode_compile_cli(args: &[String]) -> anyhow::Result<()> {
     use std::io::Write as _;
 

@@ -13,27 +13,27 @@ use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use many_rusts::action_cache::PUBLIC_NAMESPACE;
-use many_rusts::cas::{CasBlobKey, decompress_chunk, encode_blob_chunks};
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::client::trace::TraceRecord;
-use many_rusts::config::Config;
-use many_rusts::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::usage_service_client::UsageServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::action_cache::PUBLIC_NAMESPACE;
+use shardc::cas::{CasBlobKey, decompress_chunk, encode_blob_chunks};
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::client::trace::TraceRecord;
+use shardc::config::Config;
+use shardc::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::usage_service_client::UsageServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, CObjectResult, CratesIoHint, DownloadBlobRequest, ExecuteEvent, ExecuteRequest, FindMissingBlobsRequest, GetCObjectResultRequest, GetClusterStatusRequest,
     GetUsageRequest, GlibcVersion, JobCompleted, LinkMode, MAX_GRPC_MESSAGE_BYTES, OutputFile,
     PROTOCOL_VERSION, PutCObjectResultRequest, RenewSessionLeaseRequest, ToolchainInfo,
     WorkerRegister, WorkerSummary, WorkerToCoordinator, coordinator_to_worker, execute_event,
     worker_to_coordinator,
 };
-use many_rusts::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
-use many_rusts::tree_bundle::{TreePackExclusions, pack_directory};
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
+use shardc::tree_bundle::{TreePackExclusions, pack_directory};
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,7 +45,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -59,64 +59,64 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
     "XDG_CONFIG_HOME",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_CGU_SHARDING",
-    "MANY_RUSTS_WORKER_CGU_SHARDING",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-    "MANY_RUSTS_COORDINATOR_MAX_CACHED_BINARY_BYTES",
-    "MANY_RUSTS_COORDINATOR_MULTI_TENANT",
-    "MANY_RUSTS_COORDINATOR_AUTH_DB",
-    "MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
-    "MANY_RUSTS_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
-    "MANY_RUSTS_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
-    "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
-    "MANY_RUSTS_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
-    "MANY_RUSTS_COORDINATOR_METRICS_LISTEN",
-    "MANY_RUSTS_CLIENT_CACHE_LINKED_BINARIES",
-    "MANY_RUSTS_CLIENT_CACHE_C_COMPILES",
-    "MANY_RUSTS_CLIENT_DIRECT_FETCH",
-    "MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY",
-    "MANY_RUSTS_TRACE_FILE",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_WORKER_TENANT_POOL",
-    "MANY_RUSTS_WORKER_CAS_LISTEN",
-    "MANY_RUSTS_WORKER_CAS_ADVERTISE",
-    "MANY_RUSTS_WORK_DIR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_BWOB_LOCAL_OVERFLOW",
-    "MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES",
-    "MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES",
-    "MANY_RUSTS_DIRECT_FETCH",
-    "MANY_RUSTS_COORDINATOR_TLS_CERT",
-    "MANY_RUSTS_COORDINATOR_TLS_KEY",
-    "MANY_RUSTS_COORDINATOR_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_TLS_CA_CERT",
-    "MANY_RUSTS_CLIENT_TLS_CA_CERT",
-    "MANY_RUSTS_WORKER_TLS_CA_CERT",
-    "MANY_RUSTS_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_CLIENT_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_WORKER_AUTH_TOKEN_FILE",
-    "MANY_RUSTS_AUTH_TOKEN",
-    "MANY_RUSTS_ALLOW_INSECURE_HTTP_TOKEN",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+    "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+    "SHARDC_COORDINATOR_MAX_CACHED_BINARY_BYTES",
+    "SHARDC_COORDINATOR_MULTI_TENANT",
+    "SHARDC_COORDINATOR_AUTH_DB",
+    "SHARDC_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT",
+    "SHARDC_COORDINATOR_MAX_QUEUED_JOBS_PER_TENANT",
+    "SHARDC_COORDINATOR_MAX_ESTIMATED_DURATION_MS",
+    "SHARDC_COORDINATOR_MAX_PRIVATE_AC_ENTRIES_PER_TENANT",
+    "SHARDC_COORDINATOR_CRATES_IO_MAX_CONCURRENT_PER_TENANT",
+    "SHARDC_COORDINATOR_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT",
+    "SHARDC_COORDINATOR_METRICS_LISTEN",
+    "SHARDC_CLIENT_CACHE_LINKED_BINARIES",
+    "SHARDC_CLIENT_CACHE_C_COMPILES",
+    "SHARDC_CLIENT_DIRECT_FETCH",
+    "SHARDC_CLIENT_AUTO_ENV_DISCOVERY",
+    "SHARDC_TRACE_FILE",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORKER_TENANT_POOL",
+    "SHARDC_WORKER_CAS_LISTEN",
+    "SHARDC_WORKER_CAS_ADVERTISE",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_DIRECT_FETCH",
+    "SHARDC_COORDINATOR_TLS_CERT",
+    "SHARDC_COORDINATOR_TLS_KEY",
+    "SHARDC_COORDINATOR_AUTH_TOKEN_FILE",
+    "SHARDC_TLS_CA_CERT",
+    "SHARDC_CLIENT_TLS_CA_CERT",
+    "SHARDC_WORKER_TLS_CA_CERT",
+    "SHARDC_AUTH_TOKEN_FILE",
+    "SHARDC_CLIENT_AUTH_TOKEN_FILE",
+    "SHARDC_WORKER_AUTH_TOKEN_FILE",
+    "SHARDC_AUTH_TOKEN",
+    "SHARDC_ALLOW_INSECURE_HTTP_TOKEN",
     "LD_LIBRARY_PATH",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -164,7 +164,7 @@ fn generate_ephemeral_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             "-days",
             "1",
             "-subj",
-            "/CN=many-rusts-test-ca",
+            "/CN=shardc-test-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -527,7 +527,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -620,16 +620,16 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
-            .env("MANY_RUSTS_BWOB", "1")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_BWOB", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if let Some(ref hint) = self.toolchain_hint {
@@ -758,7 +758,7 @@ fn make_mock_exec_request(
             "rlib".to_string(),
             "--cfg".to_string(),
             tag_cfg.to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: Vec::new(),
@@ -791,7 +791,7 @@ async fn connect_mock_worker(
     max_concurrent_jobs: u32,
 ) -> (
     mpsc::Sender<WorkerToCoordinator>,
-    tonic::Streaming<many_rusts::proto::CoordinatorToWorker>,
+    tonic::Streaming<shardc::proto::CoordinatorToWorker>,
 ) {
     let ch = coord.connect_channel_with_secret(secret).await;
     let mut wrk = TestCoordinator::worker_client(ch);
@@ -956,7 +956,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
     }
 }
 
-fn extract_tag_from_assign(aj: &many_rusts::proto::AssignJob) -> &'static str {
+fn extract_tag_from_assign(aj: &shardc::proto::AssignJob) -> &'static str {
     let args = &aj.request.as_ref().unwrap().normalized_args;
     if args.iter().any(|a| a == "tenant_starter") {
         "starter"
@@ -1774,7 +1774,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         .wait_for_worker_sysroot_lld_ready(&mut admin_exec, worker_id)
         .await;
 
-    // 1. Real remote cold build + warm AC hit via `many-rusts --bwob cargo build`.
+    // 1. Real remote cold build + warm AC hit via `shardc --bwob cargo build`.
     write_test_file(
         &ws.path().join("Cargo.toml"),
         "[workspace]\nmembers = [\"greeter\", \"app\"]\nresolver = \"2\"\n",
@@ -1796,7 +1796,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         "fn main() {\n    println!(\"{}\", greeter::greet());\n}\n",
     );
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_test_file(
         &cfg_path,
         &format!(
@@ -1809,14 +1809,14 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
 
     let cold_target = ws.path().join("target_cold");
     let cold_trace = ws.path().join("traces/cold.jsonl");
-    let mut cold_cmd = env.many_rusts_command(
+    let mut cold_cmd = env.shardc_command(
         ws.path(),
         &["--config", cfg_path.to_str().unwrap(), "--bwob", "cargo", "build"],
     );
     cold_cmd
         .env("CARGO_TARGET_DIR", &cold_target)
-        .env("MANY_RUSTS_TRACE_FILE", &cold_trace)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &cold_trace)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let cold_out = cold_cmd.output().await.unwrap();
     assert_output_ok(&cold_out, "m9d cold cargo build");
     let cold_recs = parse_trace_jsonl(&cold_trace);
@@ -1835,14 +1835,14 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
 
     let warm_target = ws.path().join("target_warm");
     let warm_trace = ws.path().join("traces/warm.jsonl");
-    let mut warm_cmd = env.many_rusts_command(
+    let mut warm_cmd = env.shardc_command(
         ws.path(),
         &["--config", cfg_path.to_str().unwrap(), "--bwob", "cargo", "build"],
     );
     warm_cmd
         .env("CARGO_TARGET_DIR", &warm_target)
-        .env("MANY_RUSTS_TRACE_FILE", &warm_trace)
-        .env("MANY_RUSTS_CLIENT_CACHE_C_COMPILES", "0");
+        .env("SHARDC_TRACE_FILE", &warm_trace)
+        .env("SHARDC_CLIENT_CACHE_C_COMPILES", "0");
     let warm_out = warm_cmd.output().await.unwrap();
     assert_output_ok(&warm_out, "m9d warm cargo build");
     let warm_recs = parse_trace_jsonl(&warm_trace);
@@ -1964,9 +1964,9 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         .into_inner();
     assert_eq!(globex_resp.totals.unwrap().jobs_executed, 0);
 
-    // 4. Verify `many-rusts usage --json` CLI (both Tenant self-query and Admin `--tenant-id acme`).
+    // 4. Verify `shardc usage --json` CLI (both Tenant self-query and Admin `--tenant-id acme`).
     let cli_tenant_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "usage",
@@ -1984,7 +1984,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&cli_tenant_out, "many-rusts usage --json (tenant)");
+    assert_output_ok(&cli_tenant_out, "shardc usage --json (tenant)");
     let cli_tenant_json: serde_json::Value =
         serde_json::from_slice(&cli_tenant_out.stdout).expect("parse tenant usage json");
     assert_eq!(cli_tenant_json["tenant_id"], "acme");
@@ -2020,7 +2020,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
     );
 
     let cli_admin_out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "usage",
@@ -2038,7 +2038,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         .output()
         .await
         .unwrap();
-    assert_output_ok(&cli_admin_out, "many-rusts usage --json (admin)");
+    assert_output_ok(&cli_admin_out, "shardc usage --json (admin)");
     let cli_admin_json: serde_json::Value =
         serde_json::from_slice(&cli_admin_out.stdout).expect("parse admin usage json");
     assert_eq!(cli_admin_json["tenant_id"], "acme");
@@ -2058,7 +2058,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         http_get_metrics(metrics_addr, Some(admin_secret.as_str())).await;
     assert_eq!(admin_code, 200);
     let expected_cpu_line = format!(
-        "many_rusts_tenant_remote_cpu_ms_total{{tenant=\"acme\"}} {}",
+        "shardc_tenant_remote_cpu_ms_total{{tenant=\"acme\"}} {}",
         totals.remote_cpu_ms
     );
     assert!(
@@ -2066,7 +2066,7 @@ async fn m9d_e2e_usage_service_cli_persistence_and_admin_prometheus_metrics() {
         "expected {expected_cpu_line:?} in /metrics body:\n{metrics_body}"
     );
     assert!(
-        metrics_body.contains("many_rusts_workers_connected 1"),
+        metrics_body.contains("shardc_workers_connected 1"),
         "expected connected worker gauge in /metrics body:\n{metrics_body}"
     );
 

@@ -1892,7 +1892,7 @@ mod tests {
                 assert_eq!(c.crate_name.as_deref(), Some("app"));
                 // --out-dir injected at index 0, shifting input_rs_arg_idx by 2.
                 assert_eq!(c.normalized_args[0], "--out-dir");
-                assert_eq!(c.normalized_args[1], "/__many_rusts__/emit");
+                assert_eq!(c.normalized_args[1], "/__shardc__/emit");
                 assert_eq!(c.normalized_args[c.input_rs_arg_idx], "src/main.rs");
             }
             Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
@@ -2061,11 +2061,11 @@ mod tests {
                 assert!(c
                     .normalized_args
                     .iter()
-                    .any(|a| a == "dependency=/__many_rusts__/deps/0"));
+                    .any(|a| a == "dependency=/__shardc__/deps/0"));
                 assert!(c
                     .normalized_args
                     .iter()
-                    .any(|a| a == "native=/__many_rusts__/native/1"));
+                    .any(|a| a == "native=/__shardc__/native/1"));
                 assert_eq!(c.verbatim_static_files, vec!["custom.obj".to_string()]);
             }
             Classification::RemoteLinkable { .. } | Classification::ShardableLocalLink(_) => {
@@ -2096,10 +2096,10 @@ mod tests {
             Classification::RemoteEligible(c) => {
                 assert!(c
                     .normalized_args
-                    .contains(&"/__many_rusts__/src=/workspace".to_string()));
+                    .contains(&"/__shardc__/src=/workspace".to_string()));
                 assert!(
                     c.normalized_args
-                        .contains(&"/__many_rusts__/out=/workspace/target/debug/build/foo/out".to_string())
+                        .contains(&"/__shardc__/out=/workspace/target/debug/build/foo/out".to_string())
                 );
                 assert!(!c
                     .normalized_args
@@ -2564,7 +2564,7 @@ mod tests {
                     assert_eq!(remote.remote_link_kind, expected_rlk);
                     assert_eq!(remote.crate_time_kind, expected_kind);
                     assert_eq!(remote.normalized_args[0], "--out-dir");
-                    assert_eq!(remote.normalized_args[1], "/__many_rusts__/emit");
+                    assert_eq!(remote.normalized_args[1], "/__shardc__/emit");
                     assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], ll.input_rs_raw);
                     assert_eq!(ll.crate_time_kind, expected_kind);
                     assert_eq!(ll.is_test_crate, expected_test);
@@ -2644,7 +2644,7 @@ mod tests {
                 assert!(!norm.iter().any(|a| a.contains("framework=")));
                 assert!(!norm.iter().any(|a| a == "-l" || a.starts_with("-l")));
                 assert!(norm.iter().any(|a| a == "link-dead-code"));
-                assert!(norm.iter().any(|a| a == "dependency=/__many_rusts__/deps/0"));
+                assert!(norm.iter().any(|a| a == "dependency=/__shardc__/deps/0"));
                 assert!(norm.iter().any(|a| a == "--emit=link,dep-info"));
                 assert_eq!(norm[ll.remote_shard.input_rs_arg_idx], "src/main.rs");
                 assert_eq!(ll.remote_shard.direct_externs.len(), 2);
@@ -2748,7 +2748,7 @@ mod tests {
                 assert!(remote.is_proc_macro_crate);
                 assert!(dag_ctx.is_proc_macro_crate);
                 assert_eq!(remote.normalized_args[0], "--out-dir");
-                assert_eq!(remote.normalized_args[1], "/__many_rusts__/emit");
+                assert_eq!(remote.normalized_args[1], "/__shardc__/emit");
                 assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/lib.rs");
                 assert_eq!(
                     remote.normalized_args[remote.direct_externs[0].arg_idx],
@@ -2819,7 +2819,7 @@ mod tests {
                 assert_eq!(remote.remote_link_kind, RemoteLinkKind::Bin);
                 assert_eq!(remote.crate_time_kind, CrateTimeKind::Bin);
                 assert_eq!(remote.native_search_dirs.len(), 1);
-                assert!(remote.normalized_args.iter().any(|a| a == "native=/__many_rusts__/native/0"));
+                assert!(remote.normalized_args.iter().any(|a| a == "native=/__shardc__/native/0"));
                 assert!(remote.normalized_args.iter().any(|a| a == "static:-bundle=foo"));
                 assert!(remote.normalized_args.iter().any(|a| a == "alias:m"));
                 assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/main.rs");
@@ -3243,7 +3243,7 @@ mod tests {
                             remote
                                 .normalized_args
                                 .iter()
-                                .any(|a| a == "native=/__many_rusts__/native/0")
+                                .any(|a| a == "native=/__shardc__/native/0")
                         );
                         assert!(remote.normalized_args.iter().any(|a| a == "static=foo"));
                         assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], "src/lib.rs");
@@ -3256,12 +3256,12 @@ mod tests {
                             remote
                                 .normalized_args
                                 .windows(2)
-                                .any(|w| w == ["--out-dir", "/__many_rusts__/emit"])
+                                .any(|w| w == ["--out-dir", "/__shardc__/emit"])
                         );
                         if !with_out_dir {
                             assert_eq!(
                                 &remote.normalized_args[0..2],
-                                &["--out-dir", "/__many_rusts__/emit"]
+                                &["--out-dir", "/__shardc__/emit"]
                             );
                         }
                     }

@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone 8a eliminates the three primary WAN/cold-build bottlenecks identified in `docs/DESIGN_M8_WAN_AND_CACHING.md` §3.1: (1) collapses the cold-miss 2-RTT `GetActionResult` → `FindMissingBlobs` waterfall into a single server-short-circuited unary `PrepareAction` RPC (with automatic `UNIMPLEMENTED` fallback to legacy coordinators and clean non-overlapping `ac_lookup_ms` telemetry in `MANY_RUSTS_TRACE_FILE` & `scripts/bench_diagnose.py`), (2) asynchronously synthesizes and session-pinned pre-uploads the client's base `ClientVirtualSysroot` bundle on BwoB build start (gated on `has_sysroot_lld_worker`) so final `bin`/`--test` links never stall `4+` seconds on lazy upload, and (3) adds Client↔Coordinator RTT EWMA tracking + WAN-adaptive download zstd level hints (`preferred_zstd_level` on `DownloadBlobRequest` / `BatchDownloadBlobsRequest`, with level-aware `HotChunkCache` and `DirectCasServiceImpl` support) while raising default `worker.job_timeout_secs` from `300s` to `600s`.
+Milestone 8a eliminates the three primary WAN/cold-build bottlenecks identified in `docs/DESIGN_M8_WAN_AND_CACHING.md` §3.1: (1) collapses the cold-miss 2-RTT `GetActionResult` → `FindMissingBlobs` waterfall into a single server-short-circuited unary `PrepareAction` RPC (with automatic `UNIMPLEMENTED` fallback to legacy coordinators and clean non-overlapping `ac_lookup_ms` telemetry in `SHARDC_TRACE_FILE` & `scripts/bench_diagnose.py`), (2) asynchronously synthesizes and session-pinned pre-uploads the client's base `ClientVirtualSysroot` bundle on BwoB build start (gated on `has_sysroot_lld_worker`) so final `bin`/`--test` links never stall `4+` seconds on lazy upload, and (3) adds Client↔Coordinator RTT EWMA tracking + WAN-adaptive download zstd level hints (`preferred_zstd_level` on `DownloadBlobRequest` / `BatchDownloadBlobsRequest`, with level-aware `HotChunkCache` and `DirectCasServiceImpl` support) while raising default `worker.job_timeout_secs` from `300s` to `600s`.
 
 ## Prerequisites
 
@@ -13,7 +13,7 @@ Milestone 8a eliminates the three primary WAN/cold-build bottlenecks identified 
 ## Read First
 
 - `docs/DESIGN_M8_WAN_AND_CACHING.md` (§1, §2, §3.1, §4 D5/D6, §5, §6 item 3)
-- `proto/many_rusts.proto` (lines 80–130, 195–210, 323–328)
+- `proto/shardc.proto` (lines 80–130, 195–210, 323–328)
 - `src/config.rs` (lines 22–83, 149–181, 350–468, 667–723)
 - `src/cas.rs` (lines 760–775, 895–1060, 1155–1278)
 - `src/coordinator/service.rs` (lines 225–275, 333–440, 488–535, 790–915, 1105–1255, 1495–1535, 1735–1790, 3750–3830, 10285–10315)
@@ -30,8 +30,8 @@ Milestone 8a eliminates the three primary WAN/cold-build bottlenecks identified 
 - Cold misses with non-inlined inputs run a single 1-RTT `PrepareAction` unary RPC instead of serial `GetActionResult` + `FindMissingBlobs`.
 - `PrepareAction` short-circuits on Action Cache hit (never invoking `crates_io_fetcher` and never pinning input digests into the session lease) and honors M8b's `is_linked_binary` + `max_cached_binary_bytes` cap via the shared `lookup_action_cache_entry` helper.
 - Against pre-M8a coordinators returning `Code::Unimplemented`, clients cache a per-coordinator `prepare_action_unsupported` flag keyed by `channel_gen` (cleared on `evict_channel`) and fall back cleanly to `GetActionResult` → `FindMissingBlobs`.
-- `MANY_RUSTS_TRACE_FILE` records non-overlapping `ac_lookup_ms` (with `#[serde(default)]` for backwards compatibility with pre-M8a traces), and `scripts/bench_diagnose.py` parses and budgets `ac_lookup_ms` cleanly.
-- `many-rusts cargo` (and the daemon's first BwoB `ExecuteRemote` for a `has_sysroot_lld_worker` coordinator) triggers a single-flight asynchronous background task (gated on `has_sysroot_lld_worker`) that synthesizes the base `ClientVirtualSysroot` bundle, establishes a session lease, uploads the base bundle to CAS pinned to that session, and records its digest in `known_remote_digests` — adding `0ms` to `cargo check` and eliminating the lazy upload stall on final `bin`/`--test` linking.
+- `SHARDC_TRACE_FILE` records non-overlapping `ac_lookup_ms` (with `#[serde(default)]` for backwards compatibility with pre-M8a traces), and `scripts/bench_diagnose.py` parses and budgets `ac_lookup_ms` cleanly.
+- `shardc cargo` (and the daemon's first BwoB `ExecuteRemote` for a `has_sysroot_lld_worker` coordinator) triggers a single-flight asynchronous background task (gated on `has_sysroot_lld_worker`) that synthesizes the base `ClientVirtualSysroot` bundle, establishes a session lease, uploads the base bundle to CAS pinned to that session, and records its digest in `known_remote_digests` — adding `0ms` to `cargo check` and eliminating the lazy upload stall on final `bin`/`--test` linking.
 - Client daemon tracks Client↔Coordinator network RTT via EWMA of unary coordinator RPCs (subtracting server-measured `ac_lookup_ms + find_missing_ms` on `PrepareAction` and excluding `crates_io_hints`-carrying `FindMissingBlobs` so server-side crates.io HTTP latency never poisons LAN RTT!) and requests `preferred_zstd_level` (default `5` when RTT `>= 10ms`) on `DownloadBlobRequest` and `BatchDownloadBlobsRequest`.
 - Coordinator `HotChunkCache` tracks `zstd_level` per entry (tagging uploaded blobs conservatively as `adaptive_zstd_level(expected_total_size)`), serves from disk at the requested level when cached level `< requested_level`, replaces cached entries when the new entry has `>=` zstd level, and leaves `BlobStreamSource::Live` relaying verbatim. Worker `DirectCasServiceImpl::download_blob` also honors `preferred_zstd_level`.
 - `worker.job_timeout_secs` defaults to `600`.
@@ -76,7 +76,7 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
 **Goal:** Add `PrepareAction` and `preferred_zstd_level` proto contracts, raise `worker.job_timeout_secs` to `600`, add WAN zstd `ClientConfig` fields, add `ac_lookup_ms` to `TraceRecord`/`bench_diagnose.py`, and update all exhaustive `ExecutionService` (31 sites), `DownloadBlobRequest` (38 sites), `BatchDownloadBlobsRequest` (9 sites), and `tests/m8b_binary_action_cache_e2e.rs` assertions so the entire workspace compiles and passes cleanly.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/client/trace.rs`
 - `scripts/bench_diagnose.py`
@@ -103,7 +103,7 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
 
 **Contracts (in full):**
 
-1. `proto/many_rusts.proto`:
+1. `proto/shardc.proto`:
    ```protobuf
    message DownloadBlobRequest {
      string digest = 1;
@@ -157,7 +157,7 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
      pub wan_zstd_level: u32,       // default: 5  (0 = disabled; valid range: 0..=9)
      ```
    - Inside `Config::load_with_env` (where both env overrides at `L350–411` and `anyhow::ensure!` validation at `L421–468` live):
-     - Parse `MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS` (`u64`) and `MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL` (`u32`).
+     - Parse `SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS` (`u64`) and `SHARDC_CLIENT_WAN_ZSTD_LEVEL` (`u32`).
      - Validate `anyhow::ensure!(config.client.wan_zstd_level <= 9, "client.wan_zstd_level must be in 0..=9, got {}", config.client.wan_zstd_level);`.
 
 3. `src/client/trace.rs`:
@@ -171,7 +171,7 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
    - Update `_make_record` to include `"ac_lookup_ms": 0` in the exact field order of `TRACE_RECORD_FIELDS`, and update `test_trace_record_schema_has_exact_28_fields` → `test_trace_record_schema_has_exact_29_fields`.
 
 **Steps:**
-1. Update `proto/many_rusts.proto` with the exact messages and RPC above.
+1. Update `proto/shardc.proto` with the exact messages and RPC above.
 2. Update `src/config.rs` (`job_timeout_secs: 600`, `wan_rtt_threshold_ms: 10`, `wan_zstd_level: 5`, env parsing & `anyhow::ensure!` validation in `Config::load_with_env`).
 3. Update `src/client/trace.rs` and its 4 test struct literals (`L504`, `L560`, `L573`, `L589`) for `ac_lookup_ms`.
 4. Update `scripts/bench_diagnose.py` for `ac_lookup_ms` (keeping existing phase budget math intact when `ac_lookup_ms == 0`, and adding a self-test covering both `ac_lookup_ms > 0` and legacy pre-M8a records omitting `ac_lookup_ms`).
@@ -186,7 +186,7 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
 **Tests:**
 - `src/config.rs`:
   - `config_defaults_and_role_partitioning`: assert `cfg.worker.job_timeout_secs == 600`, `cfg.client.wan_rtt_threshold_ms == 10`, `cfg.client.wan_zstd_level == 5`.
-  - `client_wan_zstd_env_overrides_and_validation`: verify `MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS=0`, `MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL=6` succeed, `wan_zstd_level=0` succeeds, and `wan_zstd_level=10` fails validation.
+  - `client_wan_zstd_env_overrides_and_validation`: verify `SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS=0`, `SHARDC_CLIENT_WAN_ZSTD_LEVEL=6` succeed, `wan_zstd_level=0` succeeds, and `wan_zstd_level=10` fails validation.
 - `src/client/trace.rs`:
   - `trace_record_deserializes_legacy_json_without_ac_lookup_ms`: deserialize a JSON line omitting `ac_lookup_ms` and assert `rec.ac_lookup_ms == 0`.
   - `trace_session_merges_ac_lookup_ms`: merge `RemoteTraceStats { ac_lookup_ms: 42, find_missing_ms: 15, .. }` and assert serialized JSON contains `"ac_lookup_ms":42` and `"find_missing_ms":15`.
@@ -327,7 +327,7 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
 
 ## Phase 8a.3 — Client 1-RTT `PrepareAction`, Coord RTT EWMA, WAN Zstd & Async Sysroot Pre-Upload
 
-**Goal:** Wire the client daemon and `many-rusts cargo` to use 1-RTT `PrepareAction` (with `UNIMPLEMENTED` legacy fallback and `ac_lookup_ms` attribution), track Client↔Coordinator network RTT EWMA to drive `preferred_zstd_level`, and asynchronously pre-upload the base `ClientVirtualSysroot` bundle (gated on `has_sysroot_lld_worker`) pinned to the coordinator session on BwoB build start.
+**Goal:** Wire the client daemon and `shardc cargo` to use 1-RTT `PrepareAction` (with `UNIMPLEMENTED` legacy fallback and `ac_lookup_ms` attribution), track Client↔Coordinator network RTT EWMA to drive `preferred_zstd_level`, and asynchronously pre-upload the base `ClientVirtualSysroot` bundle (gated on `has_sysroot_lld_worker`) pinned to the coordinator session on BwoB build start.
 
 **Edit:**
 - `src/client/daemon.rs`
@@ -503,7 +503,7 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
 
 ## Phase 8a.4 — End-to-End Verification (`tests/m8a_wan_latency_and_prewarm_e2e.rs`)
 
-**Goal:** Add an end-to-end test suite exercising real `many-rusts` coordinator, worker, daemon, and `cargo` processes across all M8a guarantees (1-RTT `PrepareAction` cold/warm, legacy `UNIMPLEMENTED` fallback, async base-sysroot pre-upload + session pinning, WAN `preferred_zstd_level` download + `HotChunkCache` upgrade, and `ac_lookup_ms` JSONL trace + `bench_diagnose.py` parsing).
+**Goal:** Add an end-to-end test suite exercising real `shardc` coordinator, worker, daemon, and `cargo` processes across all M8a guarantees (1-RTT `PrepareAction` cold/warm, legacy `UNIMPLEMENTED` fallback, async base-sysroot pre-upload + session pinning, WAN `preferred_zstd_level` download + `HotChunkCache` upgrade, and `ac_lookup_ms` JSONL trace + `bench_diagnose.py` parsing).
 
 **Edit:**
 - `tests/m8a_wan_latency_and_prewarm_e2e.rs` (new)
@@ -512,19 +512,19 @@ Phase 8a.1 (Proto + Config + Trace/bench_diagnose + Worker timeout + Proxy/Test 
 1. `m8a_prepare_action_cold_and_warm_rpc_counts_and_trace`:
    - Start coordinator + worker + counting `ProxyExecutionService`/`ProxyCasService` that records per-RPC counts (`prepare_action`, `get_action_result`, `find_missing_blobs`, `upload_blob`) and records `preferred_zstd_level` on `download_blob`.
    - Fixture workspace (lib + bin) includes a `> 64 KiB` non-inlined source/asset file (via `include_bytes!`) so `non_inlined_digests` is guaranteed non-empty!
-   - Run Cold run #1 with `ClientTestEnv` #1 + `MANY_RUSTS_TRACE_FILE`, then run Warm AC run #2 with a **fresh** `ClientTestEnv` #2 (fresh daemon, clean `target2/`) so `known_remote_digests` starts empty and Warm AC exercises `PrepareAction` hit directly!
+   - Run Cold run #1 with `ClientTestEnv` #1 + `SHARDC_TRACE_FILE`, then run Warm AC run #2 with a **fresh** `ClientTestEnv` #2 (fresh daemon, clean `target2/`) so `known_remote_digests` starts empty and Warm AC exercises `PrepareAction` hit directly!
    - Record the digest sets passed to `PrepareAction` and `FindMissingBlobs` in the proxy; assert Cold run #1 calls `PrepareAction >= 1`, calls `GetActionResult == 0`, and for the fixture's `> 64 KiB` non-inlined asset digest (`asset_digest`), `prepare_action_digests.contains(&asset_digest)` and `!find_missing_digests.contains(&asset_digest)` (and zero non-sysroot digests checked via `PrepareAction` are ever re-sent to `FindMissingBlobs` — staying 100% deterministic even if `PrewarmSysroot` concurrently checks `base_sysroot_digest`).
    - Assert Warm AC run #2 hits AC via `PrepareAction`, `ac_lookup_ms` is present in every trace record, and running `python3 scripts/bench_diagnose.py analyze --trace <trace>` succeeds with exit code `0`.
 2. `m8a_legacy_coordinator_unimplemented_prepare_action_fallback`:
    - Same `> 64 KiB` asset in `lib` (serial `lib` → `bin` chain); proxy intercepts `PrepareAction` and returns `Status::unimplemented("legacy coordinator")`, forwarding all other RPCs to the real coordinator.
-   - Run a real `many-rusts cargo build` (cold in `target1/` + warm AC in `target2/`, reusing the **same** `ClientTestEnv` / daemon channel across both runs) and assert build succeeds cleanly, `PrepareAction` is attempted strictly once (`== 1`) across the channel lifetime, and subsequent invocations go directly to `GetActionResult` + `FindMissingBlobs`.
+   - Run a real `shardc cargo build` (cold in `target1/` + warm AC in `target2/`, reusing the **same** `ClientTestEnv` / daemon channel across both runs) and assert build succeeds cleanly, `PrepareAction` is attempted strictly once (`== 1`) across the channel lifetime, and subsequent invocations go directly to `GetActionResult` + `FindMissingBlobs`.
 3. `m8a_async_sysroot_prewarm_uploads_base_bundle_before_final_link`:
    - Guarded for Linux glibc hosts (`if !cfg!(target_os = "linux") { return; }`; skips cleanly if local base sysroot probe is unavailable).
-   - Start coordinator + sysroot-lld worker + daemon; trigger `PrewarmSysroot` (and verify via `many-rusts cargo check`).
+   - Start coordinator + sysroot-lld worker + daemon; trigger `PrewarmSysroot` (and verify via `shardc cargo check`).
    - Assert the client's base `ClientVirtualSysroot` digest becomes present and session-pinned in Coordinator CAS before any `bin` link runs, and that `cargo check` completes cleanly without blocking on upload.
 4. `m8a_wan_preferred_zstd_level_compresses_downloads_and_upgrades_hot_cache`:
    - Fixture `bin` (built with `--release` so size stays `<= hot_cache_max_bytes / 4` and `> MAX_INLINE_OUTPUT_FILE_BYTES = 256 KiB`) embeds `~512 KiB` of structured varied repetitive data with long-distance matches spaced >16 KiB apart (checksummed and printed at runtime so it is NOT all-zeros RLE and not dead-code-eliminated, guaranteeing level-6 compressed size is strictly smaller than level-1!).
-   - Configure client with `MANY_RUSTS_CLIENT_WAN_RTT_THRESHOLD_MS=0` and `MANY_RUSTS_CLIENT_WAN_ZSTD_LEVEL=6` via a measuring `ProxyCasService` that records `preferred_zstd_level` and total compressed `zstd_data` bytes on `DownloadBlob`.
+   - Configure client with `SHARDC_CLIENT_WAN_RTT_THRESHOLD_MS=0` and `SHARDC_CLIENT_WAN_ZSTD_LEVEL=6` via a measuring `ProxyCasService` that records `preferred_zstd_level` and total compressed `zstd_data` bytes on `DownloadBlob`.
    - After compiling the binary (so it's in Coordinator CAS), explicitly call `coord.state.hot_cache.remove(&bin_digest)` (clearing the upload-populated level-3 entry!) before downloading once directly with `preferred_zstd_level: 1` (genuinely seeding `HotChunkCache` at level 1 and measuring baseline wire bytes).
    - Then run a fresh client Warm AC build with `wan_zstd_level=6` and assert: `preferred_zstd_level == 6` was received, `HotChunkCache` missed the level-1 entry and upgraded to level 6, the downloaded binary runs with identical output, and level-6 compressed wire bytes are strictly smaller than level-1 wire bytes.
 

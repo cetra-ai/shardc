@@ -238,7 +238,7 @@ impl CratesIoFetcher {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(connect_timeout)
             .timeout(request_timeout)
-            .user_agent(concat!("many-rusts/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("shardc/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build crates.io HTTP client")?;
 

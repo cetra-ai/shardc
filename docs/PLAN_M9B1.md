@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone M9b-1 closes worker execution and host-boundary escape vectors for multi-tenant cloud clusters while preserving 100% backwards compatibility for trusted LAN workers (`sandbox_mode = "none"`). It strips linker-only `-C`/`--codegen` flags on non-linking (`LinkMode::None`) client invocations so workspaces with custom Cargo linkers (`clang`, `mold`, `lld`) pass validation cleanly; adds a strict shared server/worker request allowlist (`src/coordinator/validate.rs`); adds a Linux/Unix no-symlink confined file-reader (`src/worker/safe_fs.rs`) and fd-based ELF inspection helpers (`src/elf.rs`) closing host symlink exfiltration and live TOCTOU races from sandbox-writable dirs; implements Linux `bwrap` per-job sandboxing (`sandbox_mode = "linux-ns"`) aligned to `/__many_rusts__` with `--unshare-all` (zero network), RO bind-mounted base-system/toolchain/CRT/CAS inputs and RO `many-rusts-lld-driver` binary, disabled shared `EpochJobserver` FIFO and nightly CGU plugin sharding, `bitcode_sharding_supported = false` until M9b-2, and a fail-closed startup `bwrap` self-test probe; and enforces `allowed_pools` + `require_sandboxed_workers` across all 5 Coordinator dispatch paths while blocking `Tenant` principals from triggering `auto_install_toolchains`.
+Milestone M9b-1 closes worker execution and host-boundary escape vectors for multi-tenant cloud clusters while preserving 100% backwards compatibility for trusted LAN workers (`sandbox_mode = "none"`). It strips linker-only `-C`/`--codegen` flags on non-linking (`LinkMode::None`) client invocations so workspaces with custom Cargo linkers (`clang`, `mold`, `lld`) pass validation cleanly; adds a strict shared server/worker request allowlist (`src/coordinator/validate.rs`); adds a Linux/Unix no-symlink confined file-reader (`src/worker/safe_fs.rs`) and fd-based ELF inspection helpers (`src/elf.rs`) closing host symlink exfiltration and live TOCTOU races from sandbox-writable dirs; implements Linux `bwrap` per-job sandboxing (`sandbox_mode = "linux-ns"`) aligned to `/__shardc__` with `--unshare-all` (zero network), RO bind-mounted base-system/toolchain/CRT/CAS inputs and RO `shardc-lld-driver` binary, disabled shared `EpochJobserver` FIFO and nightly CGU plugin sharding, `bitcode_sharding_supported = false` until M9b-2, and a fail-closed startup `bwrap` self-test probe; and enforces `allowed_pools` + `require_sandboxed_workers` across all 5 Coordinator dispatch paths while blocking `Tenant` principals from triggering `auto_install_toolchains`.
 
 ## Prerequisites
 
@@ -12,7 +12,7 @@ Milestone M9b-1 closes worker execution and host-boundary escape vectors for mul
 ## Read first
 
 - `docs/DESIGN_M9_CLOUD_SERVICE.md` §2, §3.3, §4 (D13), §5, §6 (M9b-1)
-- `proto/many_rusts.proto` (`WorkerRegister` lines 394–408)
+- `proto/shardc.proto` (`WorkerRegister` lines 394–408)
 - `src/config.rs` (`CoordinatorConfig`, `WorkerConfig`, env overrides)
 - `src/cli.rs` (`Command::Coordinator` lines 47–62 / exhaustive test 703–711, `Command::Worker` lines 63–88 / exhaustive test 512–525)
 - `src/client/classify.rs` (lines 525–700, 1060–1095, 1440–1765)
@@ -29,8 +29,8 @@ Milestone M9b-1 closes worker execution and host-boundary escape vectors for mul
 
 **What works when done:**
 - Workspaces using custom linkers (`-C linker=clang`, `-C link-arg=-fuse-ld=mold`) compile non-linking (`lib`/`rlib`/`check`) crates remotely without failing server validation, and client `classify.rs` keeps parity with server `validate.rs` (`-C ar`, `-C profile-generate`, `-C llvm-args` fall back cleanly to `LocalOnly`).
-- Coordinator and Worker reject malicious `ExecuteRequest` / `ExecuteShardsRequest` arguments (`@rsp`, `--target`, `-o`, `--sysroot`, `--emit=*=<path>`, `--env-set`, unsafe `-C`/`--codegen`, non-`embed-metadata` `-Z`, `..`/NUL/newlines, non-`/__many_rusts__` paths, stdin `-`) and dangerous env vars (`LD_*`, `DYLD_*`, `GCC_EXEC_PREFIX`, `PATH`, `TMPDIR`, `MANY_RUSTS_*`, etc.).
-- Workers configured with `worker.sandbox_mode = "linux-ns"` (`--sandbox-mode linux-ns`) run a fail-closed `bwrap` startup self-test probe, run every `rustc` job inside an isolated network/PID/mount/IPC/UTS namespace rooted at `/__many_rusts__` with RO base-system/CAS/toolchain/CRT/lld-driver mounts and ephemeral RW `emit`/`tmp`/`ctl`, read all outputs/sentinels/pipelined metadata strictly through no-symlink confined host opens (with zero live TOCTOU race and fd-based ELF inspection), disable shared jobserver FIFO / nightly CGU plugin / in-process bitcode sharding, and advertise `sandbox_mode = "linux-ns"`.
+- Coordinator and Worker reject malicious `ExecuteRequest` / `ExecuteShardsRequest` arguments (`@rsp`, `--target`, `-o`, `--sysroot`, `--emit=*=<path>`, `--env-set`, unsafe `-C`/`--codegen`, non-`embed-metadata` `-Z`, `..`/NUL/newlines, non-`/__shardc__` paths, stdin `-`) and dangerous env vars (`LD_*`, `DYLD_*`, `GCC_EXEC_PREFIX`, `PATH`, `TMPDIR`, `SHARDC_*`, etc.).
+- Workers configured with `worker.sandbox_mode = "linux-ns"` (`--sandbox-mode linux-ns`) run a fail-closed `bwrap` startup self-test probe, run every `rustc` job inside an isolated network/PID/mount/IPC/UTS namespace rooted at `/__shardc__` with RO base-system/CAS/toolchain/CRT/lld-driver mounts and ephemeral RW `emit`/`tmp`/`ctl`, read all outputs/sentinels/pipelined metadata strictly through no-symlink confined host opens (with zero live TOCTOU race and fd-based ELF inspection), disable shared jobserver FIFO / nightly CGU plugin / in-process bitcode sharding, and advertise `sandbox_mode = "linux-ns"`.
 - Multi-tenant Coordinators default `require_sandboxed_workers = true`, enforce `allowed_pools` and `sandbox_mode == "linux-ns"` across all 5 dispatch paths + `GetClusterStatus` + wait-queue slot reservation, and forbid `Tenant` principals from triggering `auto_install_toolchains`.
 
 **Out of scope:**
@@ -74,7 +74,7 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
 **Goal:** Add `sandbox_mode = 14` to `WorkerRegister`, add sandbox config/CLI flags, and strip linker-only `-C`/`--codegen` flags on `LinkMode::None` (`RemoteEligible`) builds while keeping `classify.rs` in parity with `validate.rs`.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/client/classify.rs`
 - `src/cli.rs`
@@ -86,7 +86,7 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
 
 **Contracts:**
 
-1. **`proto/many_rusts.proto` & existing `WorkerRegister` literals:**
+1. **`proto/shardc.proto` & existing `WorkerRegister` literals:**
    - Add field `14` to `WorkerRegister`:
      ```protobuf
      // Worker execution sandbox mode: "" / "none" or "linux-ns".
@@ -119,10 +119,10 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
      ```
    - Helper `pub fn normalize_and_validate_sandbox_mode(mode: &str) -> anyhow::Result<String>`: trims whitespace, lowercases, maps `""` → `"none"`, accepts `"none" | "linux-ns"`, and returns `Err` on any other value.
    - Env overrides & unconditional normalization in `Config::load_with_env`:
-     - `MANY_RUSTS_COORDINATOR_REQUIRE_SANDBOXED_WORKERS` (`Some(parse_env_bool(...))`)
-     - `MANY_RUSTS_WORKER_SANDBOX_MODE` (sets `config.worker.sandbox_mode`)
-     - `MANY_RUSTS_WORKER_BWRAP_PATH` (`filter(|s| !s.is_empty()).map(PathBuf::from)`)
-     - `MANY_RUSTS_WORKER_MAX_JOB_FSIZE_BYTES` (`u64`)
+     - `SHARDC_COORDINATOR_REQUIRE_SANDBOXED_WORKERS` (`Some(parse_env_bool(...))`)
+     - `SHARDC_WORKER_SANDBOX_MODE` (sets `config.worker.sandbox_mode`)
+     - `SHARDC_WORKER_BWRAP_PATH` (`filter(|s| !s.is_empty()).map(PathBuf::from)`)
+     - `SHARDC_WORKER_MAX_JOB_FSIZE_BYTES` (`u64`)
      - Unconditionally normalize & validate `config.worker.sandbox_mode = normalize_and_validate_sandbox_mode(&config.worker.sandbox_mode)?;` (covering TOML as well as env!) and normalize `if config.worker.bwrap_path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { config.worker.bwrap_path = None; }`.
 
 3. **CLI flags in `src/cli.rs` & `src/main.rs`:**
@@ -150,7 +150,7 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
    - **CRITICAL ordering in BOTH `RemoteEligible` return paths (`lines 1443–1532`):** Strip `linker_only_codegen_indices` from `normalized_args` (remapping `input_rs_arg_idx` and `direct_externs`) **BEFORE** the `if !saw_out_dir { normalized_args.splice(0..0, ...); }` prefix insertion!
 
 **Steps:**
-1. Update `proto/many_rusts.proto` and the 4 `WorkerRegister` initializers.
+1. Update `proto/shardc.proto` and the 4 `WorkerRegister` initializers.
 2. Update `src/config.rs`, `src/cli.rs`, `src/main.rs`.
 3. Update `src/client/classify.rs` with `linker_only_codegen_indices` stripping (before `!saw_out_dir` splice), `strip_indices_and_remap`, and `check_codegen_value` parity.
 4. Add unit tests in `src/config.rs`, `src/cli.rs`, and `src/client/classify.rs`.
@@ -203,11 +203,11 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
          - `-l <v>` / `-l<v>`: reject `/`, `\`, `..`, and `@` anywhere in the value; parse optional `kind[:mods]=` prefix (if `=` present, allow ONLY `static` or `dylib` kind before `:`/`=`, rejecting `framework` or unknown kinds) and optional `:rename` suffix on the name; require the library name (and optional rename) to be non-empty and NOT start with `'-'` (closing `-l dylib:+verbatim=@evil.rsp` / `-l dylib:+verbatim=-specs=evil.spec`, while still allowing modifiers like `-l static:-bundle=foo`!).
          - `-W <v>` / `-W<v>`, `-A <v>` / `-A<v>`, `-D <v>` / `-D<v>`, `-F <v>` / `-F<v>`: allow lint values (reject `-W help` / `-W=help` / `-Whelp`).
        - **Value-taking long flags** (both `--flag <v>` and `--flag=<v>`, all rejecting missing trailing value):
-         - `--out-dir`: optional, but when present MUST equal `"/__many_rusts__/emit"`.
+         - `--out-dir`: optional, but when present MUST equal `"/__shardc__/emit"`.
          - `--emit`: reject empty value, any empty comma-separated item (`--emit=link,`), or any item containing `=` (no custom output path redirection!).
          - `--codegen`: validated by codegen rules below.
          - `--extern`: if `v` contains `=`, the path after the first `=` MUST satisfy `is_under_canonical_root(path)`.
-         - `--remap-path-prefix`: split with `rsplit_once('=')`; `<from>` MUST satisfy `is_under_canonical_root(from)`; `<to>` is an arbitrary virtual display path (may be absolute outside `/__many_rusts__`, e.g., `/cargo/registry`, checked only for `\0`/`\n`/`\r`).
+         - `--remap-path-prefix`: split with `rsplit_once('=')`; `<from>` MUST satisfy `is_under_canonical_root(from)`; `<to>` is an arbitrary virtual display path (may be absolute outside `/__shardc__`, e.g., `/cargo/registry`, checked only for `\0`/`\n`/`\r`).
          - `--crate-name`, `--crate-type`, `--remap-path-scope`, `--allow`, `--warn` (reject value `"help"`), `--deny`, `--forbid`, `--force-warn`, `--edition`, `--cfg`, `--check-cfg`, `--error-format`, `--json`, `--color`, `--diagnostic-width`, `--cap-lints`: allowed with non-empty value (matching `src/client/classify.rs:851–1398`!).
        - **Any other arg starting with `'-'`** (including `"-"`, `-o*`, `-h*`, `-V*`, `-g*`/`-O*`/`-v*` with len > 2, `--target*`, `--sysroot*`, `--print*`, `--explain*`, `--env-set*`, or any unknown `--*` flag): **REJECT immediately!**
      - **Codegen rules (`-C` / `--codegen`):**
@@ -232,11 +232,11 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
                - Reject all other unsafe prefixes (`-T`, `-script`, `--script`, `-version-script`, `--version-script`, `-dynamic-list`, `--dynamic-list`, `-fuse-ld`, `--ld-path`, `--plugin`, `-plugin`, `-fplugin`, `-dynamic-linker`, `--dynamic-linker`, `-dependency-file`, `--dependency-file`, `-L`, `-l`, `-I`, `-specs`, `--specs`, `-wrapper`, `-o`, `--output`, `-sysroot`, `--sysroot`, `-Map`, `--Map`, `--reproduce`, `-mllvm`, `--mllvm`, `--chroot`).
                - If sub-token is `"-z"`, `"-u"`, or `"--undefined"`, set `expect_safe_val = true` (reject if trailing with no following value!).
        - For `"target-cpu"`: reject `"native"`.
-     - Helper `fn is_under_canonical_root(path: &str) -> bool { (path == "/__many_rusts__" || path.starts_with("/__many_rusts__/")) && !has_dotdot_component(path) }`.
+     - Helper `fn is_under_canonical_root(path: &str) -> bool { (path == "/__shardc__" || path.starts_with("/__shardc__/")) && !has_dotdot_component(path) }`.
      - Validate positional / non-flag arguments (any arg not starting with `'-'`, or any arg after `"--"`):
        - Reject `"-"` (stdin input!).
        - Reject any arg containing `..` as a path component.
-       - Reject any arg starting with `"/"` unless it starts with `"/__many_rusts__/"`.
+       - Reject any arg starting with `"/"` unless it starts with `"/__shardc__/"`.
    - **`validate_remap_overrides` & `validate_execute_shards_request`:**
      - `validate_execute_shards_request`: calls `validate_execute_request_args_and_env(base_request)?` and `validate_remap_overrides(&req.remap_overrides)?`.
      - `validate_remap_overrides`: for each `RemapOverride { from_canonical, to }`, reject `\0`/`\n`/`\r`, reject `from_canonical.contains('=')`, and require `is_under_canonical_root(from_canonical)`.
@@ -244,7 +244,7 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
      - Reject empty key, key `> 128` bytes, key containing `=` / `\0` / whitespace / ASCII control chars, or value containing `\0`.
      - Reject forbidden keys (exact match + uppercase check for exact & prefixes):
        - Exact: `"PATH"`, `"TMPDIR"`, `"TEMP"`, `"TMP"`, `"HOME"`, `"RUSTC"`, `"CARGO"`, `"RUSTC_WRAPPER"`, `"RUSTC_WORKSPACE_WRAPPER"`, `"CARGO_HOME"`, `"RUSTUP_HOME"`, `"CARGO_MAKEFLAGS"`, `"MAKEFLAGS"`, `"MFLAGS"`, `"GCC_EXEC_PREFIX"`, `"COMPILER_PATH"`, `"LIBRARY_PATH"`, `"CPATH"`, `"C_INCLUDE_PATH"`, `"CPLUS_INCLUDE_PATH"`, `"OBJC_INCLUDE_PATH"`, `"DEPENDENCIES_OUTPUT"`, `"SUNPRO_DEPENDENCIES"`, `"COLLECT_GCC"`, `"COLLECT_GCC_OPTIONS"`, `"LLVM_PROFILE_FILE"`, `"GCONV_PATH"`, `"GLIBC_TUNABLES"`, `"MALLOC_CHECK_"`, `"HOSTALIASES"`, `"LOCPATH"`, `"NLSPATH"`, `"ENV"`, `"BASH_ENV"`.
-       - Uppercase prefixes: `"LD_"`, `"DYLD_"`, `"MANY_RUSTS_"`.
+       - Uppercase prefixes: `"LD_"`, `"DYLD_"`, `"SHARDC_"`.
 
 2. **`src/worker/safe_fs.rs` (Unix `openat` + `O_NOFOLLOW` + `fstat` confined opens):**
    ```rust
@@ -272,7 +272,7 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
    pub fn hash_confined_file_streaming(root_dir: &Path, rel_path: &Path) -> anyhow::Result<(String, u64)>;
 
    /// Resolves an arbitrary path `candidate` (either host path under `host_root` or canonical
-   /// `/__many_rusts__/<subdir>/...`) into a safe relative path beneath `host_root`, returning `None`
+   /// `/__shardc__/<subdir>/...`) into a safe relative path beneath `host_root`, returning `None`
    /// if it escapes or contains non-Normal components.
    pub fn resolve_rel_under_root(
        host_root: &Path,
@@ -293,7 +293,7 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
 3. Add thorough unit tests in both modules.
 
 **Tests:**
-- `coordinator::validate::tests::rejects_malicious_args_envs_and_accepts_legitimate_rustc_invocations`: tests rejection of `@/etc/passwd`, `--target=evil.json`, `-target_triple` starting with `-`, invalid `link_mode = 99`, POSIX short-option bundling (`-gC linker=/bin/sh`, `-OC linker=/bin/sh`, `-gZ codegen-backend=evil.so`, `-go/tmp/pwn`), `-l dylib:+verbatim=@evil.rsp`, `-l dylib:+verbatim=-specs=evil.spec`, `-C link-arg=evil.c`, `-C link-arg=-Wl,evil_script`, `-C link-arg=-Wl,--as-needed,evil_script`, `-C linker=/bin/sh`, `-C ar=sh`, `-C profile-generate=/tmp`, `-C llvm-args=-x`, `-C passes=foo`, `-C extra-filename=../ctl/x`, `-C link-arg=-Wl,--plugin,evil.so`, `-C link-arg=-script=evil.ld`, `-Z codegen-backend=evil.so`, `-o /tmp/pwn`, `--emit=link=/tmp/x`, `--emit=link,`, `--env-set FOO=bar`, positional `-` and `/etc/passwd`, `-L framework=/tmp`, `LD_PRELOAD`, `GCC_EXEC_PREFIX`, `CPATH`, `TMPDIR`, `many_rusts_auth_token`, newline in `remap_overrides`; tests acceptance of real `lib`, `proc-macro`, `bin`, omitted `--out-dir`, `--out-dir /__many_rusts__/emit`, `--remap-path-prefix /__many_rusts__/src=/client/src`, `-Z embed-metadata=yes`, `-l static:-bundle=foo`, `-C link-arg=-Wl,--as-needed`, `-C link-arg=-Wl,-z,relro`, and `-C link-arg=-Wl,-Bsymbolic`.
+- `coordinator::validate::tests::rejects_malicious_args_envs_and_accepts_legitimate_rustc_invocations`: tests rejection of `@/etc/passwd`, `--target=evil.json`, `-target_triple` starting with `-`, invalid `link_mode = 99`, POSIX short-option bundling (`-gC linker=/bin/sh`, `-OC linker=/bin/sh`, `-gZ codegen-backend=evil.so`, `-go/tmp/pwn`), `-l dylib:+verbatim=@evil.rsp`, `-l dylib:+verbatim=-specs=evil.spec`, `-C link-arg=evil.c`, `-C link-arg=-Wl,evil_script`, `-C link-arg=-Wl,--as-needed,evil_script`, `-C linker=/bin/sh`, `-C ar=sh`, `-C profile-generate=/tmp`, `-C llvm-args=-x`, `-C passes=foo`, `-C extra-filename=../ctl/x`, `-C link-arg=-Wl,--plugin,evil.so`, `-C link-arg=-script=evil.ld`, `-Z codegen-backend=evil.so`, `-o /tmp/pwn`, `--emit=link=/tmp/x`, `--emit=link,`, `--env-set FOO=bar`, positional `-` and `/etc/passwd`, `-L framework=/tmp`, `LD_PRELOAD`, `GCC_EXEC_PREFIX`, `CPATH`, `TMPDIR`, `shardc_auth_token`, newline in `remap_overrides`; tests acceptance of real `lib`, `proc-macro`, `bin`, omitted `--out-dir`, `--out-dir /__shardc__/emit`, `--remap-path-prefix /__shardc__/src=/client/src`, `-Z embed-metadata=yes`, `-l static:-bundle=foo`, `-C link-arg=-Wl,--as-needed`, `-C link-arg=-Wl,-z,relro`, and `-C link-arg=-Wl,-Bsymbolic`.
 - `worker::safe_fs::tests::rejects_symlinks_intermediate_symlinks_traversal_and_fifos`: creates a real symlink to `/etc/passwd`, an intermediate symlinked dir, a `..` traversal, and a real `mkfifo` inside `TempDir`, asserting `open_confined_regular_file` rejects ALL four while reading regular files, bounded reads, and `hash_confined_file_streaming` cleanly!
 
 **Done when:**
@@ -342,15 +342,15 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
        pub ctl_dir: &'a Path,
        pub rustc_bin: &'a Path,
        pub rustc_sysroot: &'a Path,
-       pub lld_driver_host_exe: Option<&'a Path>, // mounted RO at `/__many_rusts__/bin/many-rusts-lld-driver`
+       pub lld_driver_host_exe: Option<&'a Path>, // mounted RO at `/__shardc__/bin/shardc-lld-driver`
        pub lld_bin_host: Option<&'a Path>,        // parent dir mounted RO if outside `/usr` & `rustc_sysroot`
        pub env_vars: &'a [(String, String)],
-       pub in_sandbox_cwd: &'a str,               // "/__many_rusts__/src"
+       pub in_sandbox_cwd: &'a str,               // "/__shardc__/src"
        pub in_sandbox_args: &'a [String],
        pub max_job_fsize_bytes: u64,
    }
 
-   /// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__many_rusts__`.
+   /// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__shardc__`.
    pub fn build_bwrap_rustc_command(spec: &BwrapMountSpec<'_>) -> anyhow::Result<tokio::process::Command>;
    ```
    - Shared helper `append_base_system_ro_mounts(args: &mut Vec<OsString>)` used by **BOTH** `probe_bwrap_sandbox` AND `build_bwrap_rustc_command`:
@@ -360,17 +360,17 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
    - `probe_bwrap_sandbox`: invokes `bwrap` with `--unshare-all --die-with-parent --new-session --clearenv` + `append_base_system_ro_mounts` + `--tmpfs /tmp --proc /proc --dev /dev --` + `/usr/bin/true` (falling back to `/bin/true` if `/usr/bin/true` is absent on host) so startup probing verifies the exact mount privileges (`--proc /proc`, `--dev /dev`, `--tmpfs /tmp`) required by `build_bwrap_rustc_command`! Returns `Ok(bwrap_bin)` iff exit status is 0.
    - `build_bwrap_rustc_command`:
      - `--unshare-all --die-with-parent --new-session --clearenv` + `append_base_system_ro_mounts`.
-     - Emit `--dir /__many_rusts__` BEFORE mounting any path under `/__many_rusts__`!
+     - Emit `--dir /__shardc__` BEFORE mounting any path under `/__shardc__`!
      - Toolchain RO mounts (only when not already under `/usr`, deduplicated):
        - `--ro-bind <rustc_sysroot> <rustc_sysroot>`
        - `--ro-bind <rustc_bin_parent> <rustc_bin_parent>` (if outside `rustc_sysroot` and `/usr`)
        - If `lld_bin_host` is outside `/usr` and `rustc_sysroot`: `--ro-bind <lld_bin_parent> <lld_bin_parent>`.
-       - If `lld_driver_host_exe` is `Some(exe)`: canonicalize `exe` and emit `--dir /__many_rusts__/bin` + `--ro-bind <canon_exe> /__many_rusts__/bin/many-rusts-lld-driver`.
-     - Job directory mounts at `CANONICAL_PREFIX` (`/__many_rusts__`):
-       - RO bind mounts for inputs (existing dirs only): `--ro-bind <job_dir>/src /__many_rusts__/src`, `--ro-bind <job_dir>/out /__many_rusts__/out`, and `--ro-bind-try` for `deps`, `native`, `sysroot`! *(Kernel `MS_RDONLY` prevents `chmod`/overwrite of hardlinked CAS inodes!)*
-       - RW bind mounts ONLY for ephemeral job outputs/scratch: `--bind <job_dir>/emit /__many_rusts__/emit`, `--bind <job_dir>/tmp /__many_rusts__/tmp`, `--bind <ctl_dir> /__many_rusts__/ctl`.
-       - `--tmpfs /tmp`, `--proc /proc`, `--dev /dev`, `--chdir /__many_rusts__/src`.
-     - Env vars via `--setenv <k> <v>` (including `TMPDIR=/__many_rusts__/tmp`, `PATH=/usr/bin:/bin`, and validated `normalized_env` with values kept at `/__many_rusts__/...`).
+       - If `lld_driver_host_exe` is `Some(exe)`: canonicalize `exe` and emit `--dir /__shardc__/bin` + `--ro-bind <canon_exe> /__shardc__/bin/shardc-lld-driver`.
+     - Job directory mounts at `CANONICAL_PREFIX` (`/__shardc__`):
+       - RO bind mounts for inputs (existing dirs only): `--ro-bind <job_dir>/src /__shardc__/src`, `--ro-bind <job_dir>/out /__shardc__/out`, and `--ro-bind-try` for `deps`, `native`, `sysroot`! *(Kernel `MS_RDONLY` prevents `chmod`/overwrite of hardlinked CAS inodes!)*
+       - RW bind mounts ONLY for ephemeral job outputs/scratch: `--bind <job_dir>/emit /__shardc__/emit`, `--bind <job_dir>/tmp /__shardc__/tmp`, `--bind <ctl_dir> /__shardc__/ctl`.
+       - `--tmpfs /tmp`, `--proc /proc`, `--dev /dev`, `--chdir /__shardc__/src`.
+     - Env vars via `--setenv <k> <v>` (including `TMPDIR=/__shardc__/tmp`, `PATH=/usr/bin:/bin`, and validated `normalized_env` with values kept at `/__shardc__/...`).
      - `-- <rustc_bin> <in_sandbox_args...>`
      - `pre_exec` (Linux): when `max_job_fsize_bytes > 0`, call `libc::getrlimit(libc::RLIMIT_FSIZE, &mut cur)` first, then clamp `rlim_cur = cur.rlim_max.min(max_job_fsize_bytes)` and `rlim_max = cur.rlim_max.min(max_job_fsize_bytes)` before `libc::setrlimit` (prevents `EPERM` inside containers with lower hard limits!).
      - In `executor.rs`, configure `.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0)` on the returned `Command` (same as `None` mode).
@@ -390,17 +390,17 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
 4. **`src/worker/executor.rs` & `tests/m6a1_tree_bundles_e2e.rs`:**
    - Change `pub struct LocalProcessExecutor;` → `pub struct LocalProcessExecutor { sandbox_mode: WorkerSandboxMode }` with `LocalProcessExecutor::new() -> Self` (`WorkerSandboxMode::None`), `Default`, and `LocalProcessExecutor::with_sandbox_mode(mode: WorkerSandboxMode) -> Self`. Update unit tests in `executor.rs` and `tests/m6a1_tree_bundles_e2e.rs:593` (`LocalProcessExecutor::new()`). Do **NOT** add unnecessary fields to `ExecutionContext` — derive `rustc_sysroot` from `ctx.rustc_bin.parent().and_then(Path::parent)` (`L1294`) and canonicalize `&lld_cfg.driver_bin` when `ctx.sysroot_lld` is `Some(...)`.
    - Move `lld_fallback.txt` and `args.rsp` into `ctx.sandbox.ctl_dir` unconditionally for both `None` and `LinuxNs` modes:
-     - `MANY_RUSTS_LLD_FALLBACK_FILE` points to `ctl_dir/lld_fallback.txt` in `None` mode and `/__many_rusts__/ctl/lld_fallback.txt` in `LinuxNs` mode.
+     - `SHARDC_LLD_FALLBACK_FILE` points to `ctl_dir/lld_fallback.txt` in `None` mode and `/__shardc__/ctl/lld_fallback.txt` in `LinuxNs` mode.
      - When writing `args.rsp` (`> 128 KiB`), host writes `ctx.sandbox.ctl_dir.join("args.rsp")`; `spawn_args` passes `vec![format!("@{CANONICAL_PREFIX}/ctl/args.rsp")]` in `LinuxNs` mode and `vec![format!("@{}", rsp_path.display())]` in `None` mode!
    - When `WorkerSandboxMode::LinuxNs { .. }`:
-     - Keep `final_args` and `normalized_env` using `CANONICAL_PREFIX` (`/__many_rusts__`) directly.
-     - **Omit** `--remap-path-prefix <host_sandbox_root_str>=/__many_rusts__` (`executor.rs:1354–1355`) so the host worker's filesystem path is NEVER leaked into `/proc/self/cmdline` inside the sandbox!
+     - Keep `final_args` and `normalized_env` using `CANONICAL_PREFIX` (`/__shardc__`) directly.
+     - **Omit** `--remap-path-prefix <host_sandbox_root_str>=/__shardc__` (`executor.rs:1354–1355`) so the host worker's filesystem path is NEVER leaked into `/proc/self/cmdline` inside the sandbox!
      - Do **NOT** pass `CARGO_MAKEFLAGS` / `jobserver_fifo`.
-     - For `ClientVirtualSysroot`: pass `-C linker=/__many_rusts__/bin/many-rusts-lld-driver`, `MANY_RUSTS_SYSROOT_DIR=/__many_rusts__/sysroot`, `MANY_RUSTS_LLD_FALLBACK_FILE=/__many_rusts__/ctl/lld_fallback.txt`, `MANY_RUSTS_LLD_BIN=<lld_bin>`, `MANY_RUSTS_RUSTC_SYSROOT=<rustc_sysroot>`.
+     - For `ClientVirtualSysroot`: pass `-C linker=/__shardc__/bin/shardc-lld-driver`, `SHARDC_SYSROOT_DIR=/__shardc__/sysroot`, `SHARDC_LLD_FALLBACK_FILE=/__shardc__/ctl/lld_fallback.txt`, `SHARDC_LLD_BIN=<lld_bin>`, `SHARDC_RUSTC_SYSROOT=<rustc_sysroot>`.
      - Spawn via `build_bwrap_rustc_command(...)` (configuring `stdin(null)`, `stdout(piped)`, `stderr(piped)`, `process_group(0)`).
    - **Mandatory TOCTOU-free no-symlink host-boundary reads (applied unconditionally in BOTH `None` and `LinuxNs` modes!):**
      1. **`stderr_task` (`PipelinedMetadata` `L1596–1698`, runs while `rustc` is still alive!):**
-        - Resolve `rel_path` via `safe_fs::resolve_rel_under_root(&emit_dir, "/__many_rusts__/emit", Path::new(artifact_str))`.
+        - Resolve `rel_path` via `safe_fs::resolve_rel_under_root(&emit_dir, "/__shardc__/emit", Path::new(artifact_str))`.
         - Never call `tokio::fs::metadata` or pass `OutputUploadPayload::File` by path while `rustc` is running!
         - Instead, inside `spawn_blocking`, open ONCE via `safe_fs::open_confined_regular_file(&emit_dir, &rel_path)` and read strictly from THAT verified fd via `safe_fs::read_opened_file_bounded(&mut file, MAX_PIPELINED_RMETA_BYTES)` (where `const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;`; if larger or rejected as symlink/FIFO, skip pipelining safely and let post-exit collection handle/reject it!). Hash `data` in memory; if `<= MAX_INLINE_OUTPUT_FILE_BYTES`, inline it; else upload via `OutputUploadPayload::Bytes(data)`. Zero live TOCTOU!
      2. **Sentinel files (`lld_fallback.txt` in `ctl_dir`, `bc_lld_err.txt` in `ctl_dir`/`job_dir`, `cgu_plugin.sentinel`):**
@@ -596,15 +596,15 @@ Phase 9b1.5 (tests/m9b1_worker_sandbox_and_validation_e2e.rs)
 1. Create `tests/m9b1_worker_sandbox_and_validation_e2e.rs` gated with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` (skipping gracefully with diagnostic ONLY if `probe_bwrap_sandbox(None).is_err()`, and verified actively executing all 4 tests on `big-server-vm`!).
 2. Implement **4 concrete E2E tests:**
    - **`m9b1_e2e_linux_ns_worker_builds_workspace_with_proc_macro_and_binary`:**
-     - Part A: Full HTTPS multi-tenant `many-rusts --bwob cargo build` on a workspace with `lib`, `proc-macro`, and linked `bin` (no `-fuse-ld`) against a real `sandbox_mode = "linux-ns"` worker — asserts exit 0, `outcome == "remote_miss"` for all three crates on the `linux-ns` worker, and compiled binary runs with expected output.
-     - Part B: Separate non-linking `many-rusts --bwob cargo check --lib` (and `cargo build --lib`) on a library crate with `.cargo/config.toml` setting `rustflags = ["-C", "linker=clang", "-C", "link-arg=-fuse-ld=mold"]` — asserts Phase 9b1.1 strips linker-only `-C` flags cleanly and produces `outcome == "remote_miss"` on the `linux-ns` worker!
+     - Part A: Full HTTPS multi-tenant `shardc --bwob cargo build` on a workspace with `lib`, `proc-macro`, and linked `bin` (no `-fuse-ld`) against a real `sandbox_mode = "linux-ns"` worker — asserts exit 0, `outcome == "remote_miss"` for all three crates on the `linux-ns` worker, and compiled binary runs with expected output.
+     - Part B: Separate non-linking `shardc --bwob cargo check --lib` (and `cargo build --lib`) on a library crate with `.cargo/config.toml` setting `rustflags = ["-C", "linker=clang", "-C", "link-arg=-fuse-ld=mold"]` — asserts Phase 9b1.1 strips linker-only `-C` flags cleanly and produces `outcome == "remote_miss"` on the `linux-ns` worker!
    - **`m9b1_e2e_adversarial_proc_macro_blocked_from_network_host_fs_symlink_exfil_and_cas_tamper`:**
      - Create a host secret file `SECRET_TOKEN_9B1` and bind a host TCP canary listener on `127.0.0.1:0`.
-     - Compile the adversarial `proc-macro` `.so` first (so we have its compiled dylib), then submit a **downstream consumer crate** that invokes that proc-macro **directly via gRPC `ExecutionService::Execute`** with `--error-format=json`, `--json=artifacts`, and `--emit=metadata,link` (so `should_pipeline_rmeta` is active and exercises the live `stderr_task` no-symlink path; NEVER via `many-rusts cargo build` so local unsandboxed fallback can NEVER run!). Include all 4 new `MANY_RUSTS_*` sandbox env vars in the harness `SANITIZED_ENV_VARS`.
-     - The proc-macro attempts: (a) TCP connect to the canary listener, (b) `std::os::unix::fs::symlink(host_secret_path, "/__many_rusts__/emit/leak.rmeta")` + emitting a fake JSON `PipelinedMetadata` line on stderr, (c) opening/chmodding a file in `/__many_rusts__/src` for write, (d) reading the host secret file directly.
+     - Compile the adversarial `proc-macro` `.so` first (so we have its compiled dylib), then submit a **downstream consumer crate** that invokes that proc-macro **directly via gRPC `ExecutionService::Execute`** with `--error-format=json`, `--json=artifacts`, and `--emit=metadata,link` (so `should_pipeline_rmeta` is active and exercises the live `stderr_task` no-symlink path; NEVER via `shardc cargo build` so local unsandboxed fallback can NEVER run!). Include all 4 new `SHARDC_*` sandbox env vars in the harness `SANITIZED_ENV_VARS`.
+     - The proc-macro attempts: (a) TCP connect to the canary listener, (b) `std::os::unix::fs::symlink(host_secret_path, "/__shardc__/emit/leak.rmeta")` + emitting a fake JSON `PipelinedMetadata` line on stderr, (c) opening/chmodding a file in `/__shardc__/src` for write, (d) reading the host secret file directly.
      - Assert: canary listener received **0** connections, worker rejects the symlink/job cleanly (zero secret bytes in any event, stderr, output, or CAS blob!), host/worker CAS file is untouched with `0o444` mode, and a subsequent clean remote compile on the same `linux-ns` worker succeeds!
    - **`m9b1_e2e_server_rejects_malicious_args_and_envs_before_dispatch`:**
-     - Sends direct gRPC `Execute` and `ExecuteShards` requests with `LD_PRELOAD`, `GCC_EXEC_PREFIX`, `CPATH`, `--target=/__many_rusts__/src/evil.json`, `@/etc/passwd`, `-C linker=/bin/sh`, `-C extra-filename=../ctl/x`, `-Z codegen-backend=evil.so`, `--env-set FOO=bar`, positional `-` — asserts `Code::InvalidArgument` with zero worker executions!
+     - Sends direct gRPC `Execute` and `ExecuteShards` requests with `LD_PRELOAD`, `GCC_EXEC_PREFIX`, `CPATH`, `--target=/__shardc__/src/evil.json`, `@/etc/passwd`, `-C linker=/bin/sh`, `-C extra-filename=../ctl/x`, `-Z codegen-backend=evil.so`, `--env-set FOO=bar`, positional `-` — asserts `Code::InvalidArgument` with zero worker executions!
    - **`m9b1_e2e_require_sandboxed_workers_pool_isolation_and_no_tenant_auto_install`:**
      - Starts multi-tenant Coordinator (`require_sandboxed_workers` default `true`) with 3 workers: (1) `"default"` + `"none"`, (2) `"enterprise"` + `"linux-ns"`, and (3) `"default"` + `"linux-ns"` with `auto_install_toolchains = true` hosting a *different* toolchain commit.
      - Asserts `"default"` Tenant sees only the `"default"` `"linux-ns"` worker in `GetClusterStatus` (neither the `"none"` nor `"enterprise"` worker), cannot dispatch to the `"none"` or `"enterprise"` workers, and submitting an `Execute` for an uninstalled toolchain triggers **zero** `InstallToolchain` messages on the `"default"` `"linux-ns"` worker (while a `Prewarmer` in `"default"` *does* trigger `InstallToolchain`!).

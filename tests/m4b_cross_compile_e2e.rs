@@ -5,20 +5,20 @@ use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, AssignJob, CancelJob, ClusterStatus, ExecuteEvent, ExecuteRequest,
     GetClusterStatusRequest, GlibcVersion, InputFile, InputKind, InstallToolchain, JobCompleted,
     MAX_GRPC_MESSAGE_BYTES, OutputFile, PROTOCOL_VERSION, ToolchainInfo, WorkerHeartbeat,
     WorkerRegister, WorkerToCoordinator, coordinator_to_worker, execute_event,
     worker_to_coordinator,
 };
-use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::toolchain::{DiscoveredToolchain, discover_toolchains};
+use shardc::worker::run_worker_with_shutdown;
+use shardc::worker::toolchain::{DiscoveredToolchain, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint};
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -47,8 +47,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTDOC",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_BWOB",
+    "SHARDC_REAL_RUSTDOC",
     "CARGO_MANIFEST_DIR",
     "OUT_DIR",
 ];
@@ -110,20 +110,20 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("MANY_RUSTS_") {
+            if key.to_string_lossy().starts_with("SHARDC_") {
                 cmd.env_remove(key);
             }
         }
-        cmd.env("MANY_RUSTS_BWOB", "0")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_BWOB", "0")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         cmd
@@ -552,15 +552,15 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
     // 1. Dev build targeting aarch64-apple-darwin (exercises -C split-debuginfo=unpacked,
     //    canonical --target stripping + worker --target injection, .rmeta pipelining, and .rcgu.o materialization).
     let out_dev1 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["cargo", "build", "--target", "aarch64-apple-darwin"],
         )
         .env("RUSTC", &tc.rustc_bin)
         .env("CARGO_INCREMENTAL", "0")
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
         .output()
         .await
         .unwrap();
@@ -619,7 +619,7 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
 
     // 2. Clean + second dev build hits Action Cache for both crates.
     let clean_out = env
-        .many_rusts_command(ws.path(), &["cargo", "clean"])
+        .shardc_command(ws.path(), &["cargo", "clean"])
         .env("RUSTC", &tc.rustc_bin)
         .output()
         .await
@@ -627,15 +627,15 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
     assert_output_ok(&clean_out, "cargo clean");
 
     let out_dev2 = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["cargo", "build", "--target", "aarch64-apple-darwin"],
         )
         .env("RUSTC", &tc.rustc_bin)
         .env("CARGO_INCREMENTAL", "0")
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
         .output()
         .await
         .unwrap();
@@ -654,7 +654,7 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
     // 3. Release build targeting aarch64-apple-darwin populates release cache entries.
     let entries_before_release = st_dev2.action_cache_entries;
     let out_release = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "cargo",
@@ -666,9 +666,9 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
         )
         .env("RUSTC", &tc.rustc_bin)
         .env("CARGO_INCREMENTAL", "0")
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
         .output()
         .await
         .unwrap();
@@ -687,7 +687,7 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
 
     // 4. Clean + cargo check targeting aarch64-apple-darwin populates metadata-only cache entries.
     let clean_out2 = env
-        .many_rusts_command(ws.path(), &["cargo", "clean"])
+        .shardc_command(ws.path(), &["cargo", "clean"])
         .env("RUSTC", &tc.rustc_bin)
         .output()
         .await
@@ -696,15 +696,15 @@ async fn e2e_cross_compile_cargo_darwin_dev_unpacked_and_release_with_cache() {
 
     let entries_before_check = st_release.action_cache_entries;
     let out_check = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &["cargo", "check", "--target", "aarch64-apple-darwin"],
         )
         .env("RUSTC", &tc.rustc_bin)
         .env("CARGO_INCREMENTAL", "0")
-        .env("MANY_RUSTS_COORDINATOR", &coord.coord_url)
-        .env("MANY_RUSTS_COLOCATED_WORKER", "1")
-        .env("MANY_RUSTS_HEDGE_DELAY_MS", "0")
+        .env("SHARDC_COORDINATOR", &coord.coord_url)
+        .env("SHARDC_COLOCATED_WORKER", "1")
+        .env("SHARDC_HEDGE_DELAY_MS", "0")
         .output()
         .await
         .unwrap();
@@ -778,8 +778,8 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
             "lib".to_string(),
             "--emit=dep-info,metadata,link".to_string(),
             "--out-dir".to_string(),
-            "/__many_rusts__/emit".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/emit".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: vec![InputFile {
@@ -801,7 +801,7 @@ async fn e2e_cross_host_simulated_darwin_client_executes_on_linux_worker_and_sha
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
-        link_mode: many_rusts::proto::LinkMode::None as i32,
+        link_mode: shardc::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
         source_bytes: 0,
@@ -935,7 +935,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
             "macro_consumer".to_string(),
             "--crate-type".to_string(),
             "lib".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: vec![
@@ -966,7 +966,7 @@ async fn e2e_dylib_proc_macro_enforces_host_abi_isolation_and_skips_linux_auto_i
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
-        link_mode: many_rusts::proto::LinkMode::None as i32,
+        link_mode: shardc::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
         source_bytes: 0,
@@ -1107,7 +1107,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
             "pure_cross".to_string(),
             "--crate-type".to_string(),
             "lib".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: vec![InputFile {
@@ -1129,7 +1129,7 @@ async fn e2e_cross_target_auto_install_dispatched_to_linux_worker() {
         omit_output_blobs: false,
         session_id: String::new(),
         prefer_remote_queue: false,
-        link_mode: many_rusts::proto::LinkMode::None as i32,
+        link_mode: shardc::proto::LinkMode::None as i32,
         min_worker_glibc: None,
         max_worker_glibc: None,
         source_bytes: 0,

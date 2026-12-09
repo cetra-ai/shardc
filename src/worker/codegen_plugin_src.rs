@@ -26,30 +26,30 @@ use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, 
 use rustc_errors::DiagCtxtHandle;
 use rustc_metadata::EncodedMetadata;
 use rustc_metadata::creader::MetadataLoaderDyn;
-#[cfg(many_rusts_rustc_102)]
+#[cfg(shardc_rustc_102)]
 use rustc_middle::dep_graph::IncrCompSession;
-#[cfg(not(many_rusts_rustc_102))]
+#[cfg(not(shardc_rustc_102))]
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
-#[cfg(many_rusts_rustc_102)]
+#[cfg(shardc_rustc_102)]
 use rustc_session::config::{OutputFilenames, PrintRequest};
-#[cfg(not(many_rusts_rustc_102))]
+#[cfg(not(shardc_rustc_102))]
 use rustc_session::config::{OutputFilenames, OutputType, PrintRequest};
-#[cfg(many_rusts_rustc_102)]
+#[cfg(shardc_rustc_102)]
 use rustc_session::output::OutputType;
-#[cfg(many_rusts_rustc_102)]
+#[cfg(shardc_rustc_102)]
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
-#[cfg(not(many_rusts_rustc_102))]
+#[cfg(not(shardc_rustc_102))]
 use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
 use rustc_structures::CrateType;
 
-const ENV_CGU_MODE: &str = "MANY_RUSTS_CGU_MODE";
-const ENV_CGU_SHARD: &str = "MANY_RUSTS_CGU_SHARD";
-const ENV_CGU_SHARD_DIR: &str = "MANY_RUSTS_CGU_SHARD_DIR";
-const ENV_CGU_IPC_SOCKET: &str = "MANY_RUSTS_CGU_IPC_SOCKET";
-const ENV_CGU_SENTINEL: &str = "MANY_RUSTS_CGU_SENTINEL";
+const ENV_CGU_MODE: &str = "SHARDC_CGU_MODE";
+const ENV_CGU_SHARD: &str = "SHARDC_CGU_SHARD";
+const ENV_CGU_SHARD_DIR: &str = "SHARDC_CGU_SHARD_DIR";
+const ENV_CGU_IPC_SOCKET: &str = "SHARDC_CGU_IPC_SOCKET";
+const ENV_CGU_SENTINEL: &str = "SHARDC_CGU_SENTINEL";
 const SHARD_MANIFEST_FILENAME: &str = "shard_manifest.tsv";
 const IMPORTED_MANIFEST_FILENAME: &str = "imported_manifest.tsv";
 
@@ -71,13 +71,13 @@ struct ImportedModule {
     dwarf_file: Option<String>,
 }
 
-struct ManyRustsCodegenBackend {
+struct ShardcCodegenBackend {
     inner: Box<dyn CodegenBackend>,
 }
 
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    Box::new(ManyRustsCodegenBackend {
+    Box::new(ShardcCodegenBackend {
         inner: LlvmCodegenBackend::new(),
     })
 }
@@ -527,7 +527,7 @@ fn handle_assemble_import(
     }
 }
 
-#[cfg(not(many_rusts_rustc_102_v2))]
+#[cfg(not(shardc_rustc_102_v2))]
 fn handle_post_join_codegen(
     compiled: &mut CompiledModules,
     sess: &Session,
@@ -546,17 +546,17 @@ fn handle_post_join_codegen(
     }
 }
 
-impl CodegenBackend for ManyRustsCodegenBackend {
+impl CodegenBackend for ShardcCodegenBackend {
     fn name(&self) -> &'static str {
         self.inner.name()
     }
 
-    #[cfg(not(many_rusts_rustc_102_v2))]
+    #[cfg(not(shardc_rustc_102_v2))]
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
         self.inner.init(sess)
     }
 
-    #[cfg(many_rusts_rustc_102_v2)]
+    #[cfg(shardc_rustc_102_v2)]
     fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
         self.inner.init(sess)
     }
@@ -565,7 +565,7 @@ impl CodegenBackend for ManyRustsCodegenBackend {
         self.inner.print(req, out, sess)
     }
 
-    #[cfg(not(many_rusts_rustc_102_v2))]
+    #[cfg(not(shardc_rustc_102_v2))]
     fn target_config(&self, sess: &EarlySession) -> TargetConfig {
         self.inner.target_config(sess)
     }
@@ -609,7 +609,7 @@ impl CodegenBackend for ManyRustsCodegenBackend {
         providers.queries.collect_and_partition_mono_items = sharded_collect;
     }
 
-    #[cfg(not(many_rusts_rustc_102))]
+    #[cfg(not(shardc_rustc_102))]
     fn join_codegen(
         &self,
         ongoing_codegen: Box<dyn Any>,
@@ -629,7 +629,7 @@ impl CodegenBackend for ManyRustsCodegenBackend {
         (compiled, work_products)
     }
 
-    #[cfg(all(many_rusts_rustc_102, not(many_rusts_rustc_102_v2)))]
+    #[cfg(all(shardc_rustc_102, not(shardc_rustc_102_v2)))]
     fn join_codegen(
         &self,
         ongoing_codegen: Box<dyn Any>,
@@ -649,7 +649,7 @@ impl CodegenBackend for ManyRustsCodegenBackend {
         compiled
     }
 
-    #[cfg(many_rusts_rustc_102_v2)]
+    #[cfg(shardc_rustc_102_v2)]
     fn join_codegen(
         &self,
         ongoing_codegen: Box<dyn Any>,
@@ -682,7 +682,7 @@ impl CodegenBackend for ManyRustsCodegenBackend {
                     .link(sess, compiled_modules, crate_info, metadata, outputs);
             }
             Ok(Mode::Assemble) => {
-                #[cfg(many_rusts_rustc_102_v2)]
+                #[cfg(shardc_rustc_102_v2)]
                 handle_assemble_import(&mut compiled_modules, sess, outputs);
                 self.inner
                     .link(sess, compiled_modules, crate_info, metadata, outputs);

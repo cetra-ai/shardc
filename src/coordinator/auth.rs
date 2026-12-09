@@ -66,10 +66,10 @@ impl AuthRole {
     /// Returns the bearer token prefix for persistent roles, or `None` for `Legacy`.
     pub fn token_prefix(self) -> Option<&'static str> {
         match self {
-            Self::Tenant => Some("mr_live_"),
-            Self::Worker => Some("mr_wrk_"),
-            Self::Prewarmer => Some("mr_pw_"),
-            Self::Admin => Some("mr_adm_"),
+            Self::Tenant => Some("sc_live_"),
+            Self::Worker => Some("sc_wrk_"),
+            Self::Prewarmer => Some("sc_pw_"),
+            Self::Admin => Some("sc_adm_"),
             Self::Legacy => None,
         }
     }
@@ -1162,8 +1162,8 @@ mod tests {
                 label: "acme-ci".to_string(),
             })
             .unwrap();
-        assert!(tenant.plaintext_token.as_str().starts_with("mr_live_"));
-        assert_eq!(tenant.plaintext_token.as_str().len(), "mr_live_".len() + 64);
+        assert!(tenant.plaintext_token.as_str().starts_with("sc_live_"));
+        assert_eq!(tenant.plaintext_token.as_str().len(), "sc_live_".len() + 64);
         assert_eq!(tenant.record.allowed_pools, vec!["default", "gpu-a"]);
 
         let worker = store
@@ -1177,7 +1177,7 @@ mod tests {
                 label: "worker-pool".to_string(),
             })
             .unwrap();
-        assert!(worker.plaintext_token.as_str().starts_with("mr_wrk_"));
+        assert!(worker.plaintext_token.as_str().starts_with("sc_wrk_"));
         assert_eq!(worker.record.allowed_pools, vec!["default"]);
 
         let prewarmer = store
@@ -1191,7 +1191,7 @@ mod tests {
                 label: "pw".to_string(),
             })
             .unwrap();
-        assert!(prewarmer.plaintext_token.as_str().starts_with("mr_pw_"));
+        assert!(prewarmer.plaintext_token.as_str().starts_with("sc_pw_"));
 
         let admin = store
             .create_token(CreateTokenParams {
@@ -1204,7 +1204,7 @@ mod tests {
                 label: "ops".to_string(),
             })
             .unwrap();
-        assert!(admin.plaintext_token.as_str().starts_with("mr_adm_"));
+        assert!(admin.plaintext_token.as_str().starts_with("sc_adm_"));
 
         // Raw auth.db bytes must NOT contain any plaintext token.
         let db_bytes = fs::read(&db_path).unwrap();

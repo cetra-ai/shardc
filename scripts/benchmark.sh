@@ -8,15 +8,15 @@ unset CARGO_BUILD_INCREMENTAL
 unset CARGO_TARGET_DIR
 unset CARGO_BUILD_TARGET_DIR
 unset CARGO_BUILD_JOBS
-unset MANY_RUSTS_DISABLE
-unset MANY_RUSTS_NO_CACHE
-unset MANY_RUSTS_CONFIG
-unset MANY_RUSTS_WRAPPER_MODE
-unset MANY_RUSTS_COORDINATOR
-unset MANY_RUSTS_DATA_DIR
-unset MANY_RUSTS_DAEMON_SOCKET
-unset MANY_RUSTS_COLOCATED_WORKER
-unset MANY_RUSTS_WORK_DIR
+unset SHARDC_DISABLE
+unset SHARDC_NO_CACHE
+unset SHARDC_CONFIG
+unset SHARDC_WRAPPER_MODE
+unset SHARDC_COORDINATOR
+unset SHARDC_DATA_DIR
+unset SHARDC_DAEMON_SOCKET
+unset SHARDC_COLOCATED_WORKER
+unset SHARDC_WORK_DIR
 unset RUSTFLAGS
 unset CARGO_ENCODED_RUSTFLAGS
 unset CARGO_BUILD_RUSTFLAGS
@@ -35,7 +35,7 @@ COORDINATOR_URL=""
 WORKERS=2
 CORES_PER_WORKER=4
 CRATES=16
-BIN="$REPO_ROOT/target/release/many-rusts"
+BIN="$REPO_ROOT/target/release/shardc"
 BIN_EXPLICIT=0
 
 usage() {
@@ -43,7 +43,7 @@ usage() {
 Usage: scripts/benchmark.sh [OPTIONS]
 
 Run a reproducible multi-crate Rust build benchmark comparing local cargo
-against a distributed many-rusts cluster (cold build and warm Action Cache).
+against a distributed shardc cluster (cold build and warm Action Cache).
 
 Modes (mutually exclusive; defaults to --local):
   --local                   Launch an isolated local Coordinator + N Workers
@@ -53,7 +53,7 @@ Options:
   --workers <N>             Number of local workers (--local mode, default: 2)
   --cores-per-worker <C>    Cores per worker and baseline -j (--local mode, default: 4)
   --crates <K>              Number of independent leaf crates (default: 16)
-  --binary <PATH>           Path to many-rusts binary (default: target/release/many-rusts)
+  --binary <PATH>           Path to shardc binary (default: target/release/shardc)
   -h, --help                Show this help message
 EOF
 }
@@ -202,17 +202,17 @@ mkdir -p \
     "$BENCH_DIR/logs" \
     "$BENCH_DIR/workspace"
 
-export MANY_RUSTS_DATA_DIR="$BENCH_DIR/client"
+export SHARDC_DATA_DIR="$BENCH_DIR/client"
 export CARGO_HOME="$BENCH_DIR/cargo-home"
 export XDG_CONFIG_HOME="$BENCH_DIR/xdg-config"
-export MANY_RUSTS_DAEMON_SOCKET="$BENCH_DIR/daemon.sock"
+export SHARDC_DAEMON_SOCKET="$BENCH_DIR/daemon.sock"
 
 if [[ "$MODE" == "local" ]]; then
     PORT="$(find_free_port)"
     COORDINATOR_URL="http://127.0.0.1:$PORT"
     mkdir -p "$BENCH_DIR/coordinator"
 
-    MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS=30000 \
+    SHARDC_COORDINATOR_QUEUE_WAIT_MS=30000 \
         "$BIN" coordinator \
         --listen "127.0.0.1:$PORT" \
         --data-dir "$BENCH_DIR/coordinator" \
@@ -232,11 +232,11 @@ if [[ "$MODE" == "local" ]]; then
     done
 fi
 
-export MANY_RUSTS_COORDINATOR="$COORDINATOR_URL"
+export SHARDC_COORDINATOR="$COORDINATOR_URL"
 
-MANY_RUSTS_DATA_DIR="$BENCH_DIR/client" \
+SHARDC_DATA_DIR="$BENCH_DIR/client" \
     "$BIN" daemon \
-    --socket "$MANY_RUSTS_DAEMON_SOCKET" \
+    --socket "$SHARDC_DAEMON_SOCKET" \
     --idle-timeout 600 \
     >"$BENCH_DIR/logs/daemon.log" 2>&1 &
 PIDS+=($!)
@@ -256,7 +256,7 @@ wait_until_ready() {
                 return 1
             fi
         done
-        if [[ -S "$MANY_RUSTS_DAEMON_SOCKET" ]]; then
+        if [[ -S "$SHARDC_DAEMON_SOCKET" ]]; then
             local status_out=""
             if status_out="$("$BIN" status --coordinator "$COORDINATOR_URL" 2>/dev/null)"; then
                 if [[ "$MODE" == "local" ]]; then
@@ -608,7 +608,7 @@ echo "=== Phase 2: Distributed Cold Build ==="
 (cd "$WS_DIR" && cargo clean >/dev/null 2>&1)
 t0=$(now_ms)
 if [[ "$MODE" == "local" ]]; then
-    (cd "$WS_DIR" && MANY_RUSTS_COLOCATED_WORKER=1 CARGO_BUILD_JOBS=$((WORKERS * CORES_PER_WORKER)) "$BIN" cargo build --release)
+    (cd "$WS_DIR" && SHARDC_COLOCATED_WORKER=1 CARGO_BUILD_JOBS=$((WORKERS * CORES_PER_WORKER)) "$BIN" cargo build --release)
 else
     (cd "$WS_DIR" && "$BIN" cargo build --release)
 fi
@@ -625,7 +625,7 @@ echo "=== Phase 3: Distributed Warm Cache Build ==="
 (cd "$WS_DIR" && cargo clean >/dev/null 2>&1)
 t0=$(now_ms)
 if [[ "$MODE" == "local" ]]; then
-    (cd "$WS_DIR" && MANY_RUSTS_COLOCATED_WORKER=1 CARGO_BUILD_JOBS=$((WORKERS * CORES_PER_WORKER)) "$BIN" cargo build --release)
+    (cd "$WS_DIR" && SHARDC_COLOCATED_WORKER=1 CARGO_BUILD_JOBS=$((WORKERS * CORES_PER_WORKER)) "$BIN" cargo build --release)
 else
     (cd "$WS_DIR" && "$BIN" cargo build --release)
 fi

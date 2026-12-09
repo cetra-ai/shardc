@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-pub const ENV_LLD_BIN: &str = "MANY_RUSTS_LLD_BIN";
-pub const ENV_SYSROOT_DIR: &str = "MANY_RUSTS_SYSROOT_DIR";
-pub const ENV_RUSTC_SYSROOT: &str = "MANY_RUSTS_RUSTC_SYSROOT";
-pub const ENV_LLD_FALLBACK_FILE: &str = "MANY_RUSTS_LLD_FALLBACK_FILE";
-pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "MANY_RUSTS_LLD_BITCODE_IPC_SOCKET";
-pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "MANY_RUSTS_LLD_BITCODE_ERROR_FILE";
-pub const LLD_DRIVER_BIN_NAME: &str = "many-rusts-lld-driver";
+pub const ENV_LLD_BIN: &str = "SHARDC_LLD_BIN";
+pub const ENV_SYSROOT_DIR: &str = "SHARDC_SYSROOT_DIR";
+pub const ENV_RUSTC_SYSROOT: &str = "SHARDC_RUSTC_SYSROOT";
+pub const ENV_LLD_FALLBACK_FILE: &str = "SHARDC_LLD_FALLBACK_FILE";
+pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "SHARDC_LLD_BITCODE_IPC_SOCKET";
+pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "SHARDC_LLD_BITCODE_ERROR_FILE";
+pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
 const MAX_RSP_DEPTH: usize = 8;
 const MAX_RSP_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
@@ -52,7 +52,7 @@ enum LinkFlavor {
     Shared,
 }
 
-/// Atomically creates or updates `<canonical_bin_dir>/many-rusts-lld-driver` pointing to
+/// Atomically creates or updates `<canonical_bin_dir>/shardc-lld-driver` pointing to
 /// absolutized `self_exe` (unique temp symlink + rename, mirroring `ensure_rustdoc_wrapper_symlink`).
 /// After `std::fs::create_dir_all(bin_dir)`, canonicalizes `bin_dir` via `std::fs::canonicalize`
 /// so the returned path is always absolute (working even when worker `--data-dir` is relative and
@@ -1011,7 +1011,7 @@ fn run_lld_driver_inner(
     }
 }
 
-/// Entry point invoked synchronously from `main.rs` when `argv[0]` is `many-rusts-lld-driver`.
+/// Entry point invoked synchronously from `main.rs` when `argv[0]` is `shardc-lld-driver`.
 /// - Reads `ENV_LLD_BIN`, `ENV_SYSROOT_DIR`, `ENV_RUSTC_SYSROOT`, optional `ENV_LLD_FALLBACK_FILE`,
 ///   and optional `ENV_LLD_BITCODE_IPC_SOCKET` / `ENV_LLD_BITCODE_ERROR_FILE`.
 /// - Delegates to `run_lld_driver_inner` to validate sysroot metadata, translate args (stripping

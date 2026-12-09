@@ -1,8 +1,8 @@
-# Plan: Per-Crate Diagnostic Trace Profiler & Benchmark Analyzer (`MANY_RUSTS_TRACE_FILE`)
+# Plan: Per-Crate Diagnostic Trace Profiler & Benchmark Analyzer (`SHARDC_TRACE_FILE`)
 
 ## Summary
 
-Adds an opt-in, zero-overhead-when-unset per-crate JSONL trace profiler (`MANY_RUSTS_TRACE_FILE` / `client.trace_file`) and a standalone diagnostic analyzer (`scripts/bench_diagnose.py`) that correlates per-crate phase timings (`classify`, `collect`, `find_missing`, `upload`, `queue_wait`, `remote_exec`, `download`, `local_exec`), byte & BwoB-savings counters, local-fallback reasons, Cargo `--timings` critical-path data, and 1-second Linux system telemetry (CPU, process RSS, network MB/s). Slotted immediately after Milestone 7b so both the upcoming M7c/M7e milestones and the GCP `C4D` benchmarks can be profiled with exact millisecond-level diagnostics.
+Adds an opt-in, zero-overhead-when-unset per-crate JSONL trace profiler (`SHARDC_TRACE_FILE` / `client.trace_file`) and a standalone diagnostic analyzer (`scripts/bench_diagnose.py`) that correlates per-crate phase timings (`classify`, `collect`, `find_missing`, `upload`, `queue_wait`, `remote_exec`, `download`, `local_exec`), byte & BwoB-savings counters, local-fallback reasons, Cargo `--timings` critical-path data, and 1-second Linux system telemetry (CPU, process RSS, network MB/s). Slotted immediately after Milestone 7b so both the upcoming M7c/M7e milestones and the GCP `C4D` benchmarks can be profiled with exact millisecond-level diagnostics.
 
 ## Prerequisites
 
@@ -14,14 +14,14 @@ Adds an opt-in, zero-overhead-when-unset per-crate JSONL trace profiler (`MANY_R
 
 - [src/config.rs](../src/config.rs) — `ClientConfig` (lines 17–65), `Config::load_with_env` (lines 156–348)
 - [src/client/mod.rs](../src/client/mod.rs) — module exports (lines 1–12)
-- [src/client/cargo_cmd.rs](../src/client/cargo_cmd.rs) — `run_cargo` relative path normalization (`MANY_RUSTS_CONFIG`, lines 442–455)
+- [src/client/cargo_cmd.rs](../src/client/cargo_cmd.rs) — `run_cargo` relative path normalization (`SHARDC_CONFIG`, lines 442–455)
 - [src/client/daemon.rs](../src/client/daemon.rs) — `ClientShardsEvent` (`:248–269`), `RemoteDaemonOutcomeWire` (`:271–288`), `DaemonResponse` (`:290–363`), `RemoteDaemonOutcome` (`:386–401`), `RemotePipelineOutcome` (`:2932–2949`), `execute_remote_pipeline` (`:3200–3890`), `run_execute_shards_uds` (`:3905–4290`), `upload_missing_blobs_from_paths` (`:4350–4628`), `download_action_outputs` (`:4630–4700`)
 - [src/client/wrap.rs](../src/client/wrap.rs) — `run_wrap` (`:208–286`), `run_wrap_inner` (`:819–2202`), `try_finalize_remote` (`:3168–3281`), `run_local_with_dag` (`:3284–3551`), `try_client_assembler_sharding` (`:3635–4592`)
 
 ## What It Is, and What It Is Not
 
 **What works when done:**
-- Setting `MANY_RUSTS_TRACE_FILE=/path/to/trace.jsonl` (or `client.trace_file` in `config.toml`; relative paths are resolved once against `many-rusts cargo`'s `cwd`) emits one valid JSON line per `rustc` wrapper invocation via a single atomic `O_APPEND` write, safe under parallel Cargo jobs, and never fails a build on trace I/O error.
+- Setting `SHARDC_TRACE_FILE=/path/to/trace.jsonl` (or `client.trace_file` in `config.toml`; relative paths are resolved once against `shardc cargo`'s `cwd`) emits one valid JSON line per `rustc` wrapper invocation via a single atomic `O_APPEND` write, safe under parallel Cargo jobs, and never fails a build on trace I/O error.
 - When `trace_file` is unset (`None`), `wrap.rs` performs zero arg scanning, zero `SystemTime` calls, and zero trace allocations.
 - Every `TraceRecord` captures crate identity, start timestamp, wall duration, per-phase milliseconds (`classify_ms`, `collect_ms`, `find_missing_ms`, `upload_ms`, `queue_wait_ms`, `remote_exec_ms`, `download_ms`, `local_exec_ms`), bytes (`bytes_uploaded`, `bytes_downloaded`, `bwob_bytes_avoided`), counts (`input_files`, `output_files`), `outcome`, `fallback_reason`, `cgu_sharded`, `from_action_cache`, `link_mode`, and `exit_code`.
 - `scripts/bench_diagnose.py` samples 1-second Linux `/proc` CPU/RSS/network telemetry (`sample-sys`) and generates a correlated Markdown diagnostic report (`analyze`) with phase time-budget breakdown, top 15 slowest crates, fallback audit, Amdahl critical-path lower bound (from `--timings` HTML or trace span), and system telemetry peaks.
@@ -33,7 +33,7 @@ Adds an opt-in, zero-overhead-when-unset per-crate JSONL trace profiler (`MANY_R
 
 ## Decisions This Plan Relies On
 
-- User explicitly approved adding the 3-phase `MANY_RUSTS_TRACE_FILE` JSONL profiler + `scripts/bench_diagnose.py` right after Milestone 7b (before M7c–M7e).
+- User explicitly approved adding the 3-phase `SHARDC_TRACE_FILE` JSONL profiler + `scripts/bench_diagnose.py` right after Milestone 7b (before M7c–M7e).
 - All daemon UDS additions use `#[serde(default)]` so wire compatibility is preserved.
 - Zero external dependencies (`serde` / `serde_json` already in `Cargo.toml`; Python 3 stdlib only for `scripts/bench_diagnose.py`).
 
@@ -61,7 +61,7 @@ No new dependencies are added.
 ## Phase T.1 — Config, `TraceRecord` / `TraceSession` Schema & `cargo` Path Normalization
 
 ### Goal
-Add `ClientConfig.trace_file` (`MANY_RUSTS_TRACE_FILE`), implement the `src/client/trace.rs` schema + zero-I/O arg metadata extractor + atomic `O_APPEND` JSONL writer, and normalize relative `trace_file` paths in `many-rusts cargo`.
+Add `ClientConfig.trace_file` (`SHARDC_TRACE_FILE`), implement the `src/client/trace.rs` schema + zero-I/O arg metadata extractor + atomic `O_APPEND` JSONL writer, and normalize relative `trace_file` paths in `shardc cargo`.
 
 ### Edit
 - `src/config.rs`
@@ -73,9 +73,9 @@ Add `ClientConfig.trace_file` (`MANY_RUSTS_TRACE_FILE`), implement the `src/clie
 
 In `src/config.rs`:
 - Add `pub trace_file: Option<PathBuf>,` to `ClientConfig` (default `None` in `ClientConfig::default()`).
-- In `Config::load_with_env` (after `MANY_RUSTS_DETERMINISTIC_BUILD_SCRIPTS`):
+- In `Config::load_with_env` (after `SHARDC_DETERMINISTIC_BUILD_SCRIPTS`):
   ```rust
-  if let Some(tf) = env("MANY_RUSTS_TRACE_FILE").filter(|s| !s.is_empty()) {
+  if let Some(tf) = env("SHARDC_TRACE_FILE").filter(|s| !s.is_empty()) {
       config.client.trace_file = Some(PathBuf::from(tf));
   }
   if config
@@ -225,17 +225,17 @@ In `src/client/cargo_cmd.rs`:
       }
   }
   ```
-- In `run_cargo` (right after `MANY_RUSTS_CONFIG` normalization inside the non-disabled branch):
+- In `run_cargo` (right after `SHARDC_CONFIG` normalization inside the non-disabled branch):
   ```rust
   if let Some(resolved_trace) =
       resolve_trace_file_for_cargo(config.client.trace_file.as_deref(), cwd)
   {
-      cmd.env("MANY_RUSTS_TRACE_FILE", resolved_trace);
+      cmd.env("SHARDC_TRACE_FILE", resolved_trace);
   }
   ```
 
 ### Steps
-1. Add `pub trace_file: Option<PathBuf>` and `MANY_RUSTS_TRACE_FILE` parsing to `src/config.rs`.
+1. Add `pub trace_file: Option<PathBuf>` and `SHARDC_TRACE_FILE` parsing to `src/config.rs`.
 2. Add `pub mod trace;` to `src/client/mod.rs`.
 3. Create `src/client/trace.rs` implementing `RemoteTraceStats`, `TraceCrateMeta`, `TraceRecord`, `extract_trace_crate_meta`, `write_trace_record`, and `TraceSession`.
 4. Add `resolve_trace_file_for_cargo` and env propagation in `src/client/cargo_cmd.rs`.
@@ -243,7 +243,7 @@ In `src/client/cargo_cmd.rs`:
 
 ### Tests
 - In `src/config.rs`:
-  - `config_trace_file_default_toml_and_env`: default is `None`, TOML `[client] trace_file = "out/trace.jsonl"` parses, TOML `[client] trace_file = ""` normalizes to `None`, `MANY_RUSTS_TRACE_FILE=/tmp/t.jsonl` overrides TOML, empty string `MANY_RUSTS_TRACE_FILE=""` is ignored (does not clear TOML value, matching `MANY_RUSTS_DAEMON_SOCKET` `.filter(|s| !s.is_empty())`).
+  - `config_trace_file_default_toml_and_env`: default is `None`, TOML `[client] trace_file = "out/trace.jsonl"` parses, TOML `[client] trace_file = ""` normalizes to `None`, `SHARDC_TRACE_FILE=/tmp/t.jsonl` overrides TOML, empty string `SHARDC_TRACE_FILE=""` is ignored (does not clear TOML value, matching `SHARDC_DAEMON_SOCKET` `.filter(|s| !s.is_empty())`).
 - In `src/client/trace.rs`:
   - `extract_trace_crate_meta_handles_lib_bin_test_build_script_proc_macro_and_opt_levels`: tests all flag variants (`--crate-name`, `--crate-type=proc-macro`, comma-separated `--crate-type rlib,dylib`, `--test`, `--target`, `-O`, `-C opt-level=3`, `-Copt_level=s`, `--codegen=opt-level=2`, `build_script_build`, stopping at `--`).
   - `write_trace_record_concurrent_append_produces_valid_jsonl`: spawns 16 threads each appending 20 `TraceRecord`s to the same file; verifies all 320 lines parse cleanly back to `TraceRecord` with zero corruption or interleaving.
@@ -258,7 +258,7 @@ In `src/client/cargo_cmd.rs`:
 - `cargo clippy --all-targets -- -D warnings` passes.
 
 ### Commit
-`feat(trace): add MANY_RUSTS_TRACE_FILE config, TraceRecord JSONL writer, and cargo path normalization`
+`feat(trace): add SHARDC_TRACE_FILE config, TraceRecord JSONL writer, and cargo path normalization`
 
 ---
 
@@ -363,16 +363,16 @@ In `src/client/wrap.rs`:
    - `:13063`: add `..` to `RemoteDaemonOutcome::Fallback` match pattern.
 2. Update `src/client/wrap.rs` with zero-overhead `Option<TraceSession>`, single-exit wrapper for `run_wrap_inner`, early-branch tracing in `run_wrap`, direct non-daemon tracing, `try_client_assembler_sharding` `Done { stats }` polling + error-vs-sharded outcome tagging, and full phase/outcome/fallback instrumentation.
 3. Add unit tests in `src/client/daemon.rs` verifying `RemoteDaemonOutcomeWire` legacy JSON deserialization still succeeds with default `RemoteTraceStats` and verifying `RemoteTraceStats` populated by `execute_remote_pipeline` (AC hit vs miss with BwoB stub skipping).
-4. Create `tests/m7_trace_profiler_e2e.rs` (sanitizing `SANITIZED_ENV_VARS` including `CARGO_TARGET_DIR`, `RUSTC_WRAPPER`, `MANY_RUSTS_TRACE_FILE`, `MANY_RUSTS_BWOB`, `MANY_RUSTS_MAX_SOURCE_BYTES`, and shutting down the daemon in `Drop`) with 2 focused E2E tests:
+4. Create `tests/m7_trace_profiler_e2e.rs` (sanitizing `SANITIZED_ENV_VARS` including `CARGO_TARGET_DIR`, `RUSTC_WRAPPER`, `SHARDC_TRACE_FILE`, `SHARDC_BWOB`, `SHARDC_MAX_SOURCE_BYTES`, and shutting down the daemon in `Drop`) with 2 focused E2E tests:
    - `m7_trace_workspace_cold_bwob_and_warm_ac_emits_valid_jsonl`:
-     - Workspace with a `build.rs` crate + library + binary built via `many-rusts cargo build` with `MANY_RUSTS_TRACE_FILE=traces/build.jsonl` (relative path, testing `cargo_cmd.rs` normalization!) and BwoB enabled (`MANY_RUSTS_BWOB=1`), followed by plain `cargo clean` (without `MANY_RUSTS_TRACE_FILE` set, deleting `<ws>/target` including `target/bwob`) + warm rebuild with `MANY_RUSTS_TRACE_FILE=traces/build.jsonl`.
+     - Workspace with a `build.rs` crate + library + binary built via `shardc cargo build` with `SHARDC_TRACE_FILE=traces/build.jsonl` (relative path, testing `cargo_cmd.rs` normalization!) and BwoB enabled (`SHARDC_BWOB=1`), followed by plain `cargo clean` (without `SHARDC_TRACE_FILE` set, deleting `<ws>/target` including `target/bwob`) + warm rebuild with `SHARDC_TRACE_FILE=traces/build.jsonl`.
      - Verifies `<ws>/traces/build.jsonl` exists, every line parses as `TraceRecord`, no corrupted lines under parallel Cargo jobs:
        - `build_script_build` has `outcome == "local_only"`, `is_build_script == true`, `fallback_reason == Some("build script")`.
        - Cold remote lib has `outcome == "remote_miss"`, `from_action_cache == false`, `input_files > 0`, `bytes_uploaded > 0`, `bwob_bytes_avoided > 0`.
        - Warm rebuild lib has `outcome == "remote_hit"`, `from_action_cache == true`, `bwob_bytes_avoided > 0`.
    - `m7_trace_forced_fallback_and_unset_zero_file`:
-     - With `MANY_RUSTS_TRACE_FILE` set and `MANY_RUSTS_MAX_SOURCE_BYTES=1`, verifies `outcome == "local_fallback"`, `fallback_reason == Some("input_collection_failed")`, `exit_code == 0`.
-     - With `MANY_RUSTS_TRACE_FILE` unset, verifies no trace file is created.
+     - With `SHARDC_TRACE_FILE` set and `SHARDC_MAX_SOURCE_BYTES=1`, verifies `outcome == "local_fallback"`, `fallback_reason == Some("input_collection_failed")`, `exit_code == 0`.
+     - With `SHARDC_TRACE_FILE` unset, verifies no trace file is created.
 
 ### Tests
 - Unit tests in `src/client/daemon.rs` (`remote_daemon_outcome_wire_legacy_json_defaults_stats`, `execute_remote_pipeline_populates_trace_stats_on_miss_hit_and_bwob`).
@@ -386,14 +386,14 @@ In `src/client/wrap.rs`:
 - `cargo clippy --all-targets -- -D warnings` passes.
 
 ### Commit
-`feat(trace): instrument daemon and wrapper for MANY_RUSTS_TRACE_FILE JSONL diagnostics`
+`feat(trace): instrument daemon and wrapper for SHARDC_TRACE_FILE JSONL diagnostics`
 
 ---
 
 ## Phase T.3 — Diagnostic Benchmark & Telemetry Analyzer (`scripts/bench_diagnose.py`)
 
 ### Goal
-Create a standalone Python 3 stdlib-only diagnostic CLI `scripts/bench_diagnose.py` that samples 1-second Linux `/proc` system telemetry (`sample-sys`) and produces a correlated Markdown diagnostic report (`analyze`) from `MANY_RUSTS_TRACE_FILE`, optional Cargo `--timings` HTML, and optional system telemetry.
+Create a standalone Python 3 stdlib-only diagnostic CLI `scripts/bench_diagnose.py` that samples 1-second Linux `/proc` system telemetry (`sample-sys`) and produces a correlated Markdown diagnostic report (`analyze`) from `SHARDC_TRACE_FILE`, optional Cargo `--timings` HTML, and optional system telemetry.
 
 ### Edit
 - `scripts/bench_diagnose.py`
@@ -401,10 +401,10 @@ Create a standalone Python 3 stdlib-only diagnostic CLI `scripts/bench_diagnose.
 ### Contracts
 
 CLI interface (`chmod +x scripts/bench_diagnose.py`, `#!/usr/bin/env python3`):
-1. `scripts/bench_diagnose.py sample-sys --out <sys.jsonl> [--interval 1.0] [--duration <secs>] [--procs many-rusts]`
+1. `scripts/bench_diagnose.py sample-sys --out <sys.jsonl> [--interval 1.0] [--duration <secs>] [--procs shardc]`
    - Takes an initial baseline `/proc/stat` and `/proc/net/dev` snapshot (summing all non-loopback interfaces, excluding `lo`) before the first `--interval` sleep so even short runs (`--interval 0.1 --duration 0.25`) emit real delta rates (`cpu_busy_pct`, `net_rx_mb_s`, `net_tx_mb_s`) on every recorded sample.
    - Reads `/proc/meminfo` using `(MemTotal - MemAvailable) / 1024.0` MiB (falling back to `(MemTotal - MemFree - Buffers - Cached) / 1024.0`).
-   - Scans `/proc/[0-9]+/{cmdline,status}` (`VmRSS` in kB → MiB) and classifies process roles by `argv = [t for t in cmdline.split('\0') if t]` (where `--procs` sets the binary basename, default `"many-rusts"`):
+   - Scans `/proc/[0-9]+/{cmdline,status}` (`VmRSS` in kB → MiB) and classifies process roles by `argv = [t for t in cmdline.split('\0') if t]` (where `--procs` sets the binary basename, default `"shardc"`):
      - If `os.path.basename(argv[0]) == proc_name`: skip leading `Cli` flags (`--config <val>`, `--config=<val>`, `--no-cache`, `--bwob`, `--no-bwob`) to find the **first positional subcommand token** `subcmd`:
        - `subcmd == "coordinator"` → add RSS to `coordinator_rss_mib`.
        - `subcmd == "worker"` → add RSS to `worker_rss_mib`.

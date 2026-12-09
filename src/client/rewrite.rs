@@ -714,23 +714,23 @@ mod tests {
 
         let json_line = serde_json::json!({
             "$message_type": "diagnostic",
-            "message": "mismatched types in /__many_rusts__/src/src/lib.rs",
-            "artifact": "/__many_rusts__/emit/libfoo.rlib",
+            "message": "mismatched types in /__shardc__/src/src/lib.rs",
+            "artifact": "/__shardc__/emit/libfoo.rlib",
             "spans": [
-                {"file_name": "/__many_rusts__/src/src/lib.rs", "line_start": 4}
+                {"file_name": "/__shardc__/src/src/lib.rs", "line_start": 4}
             ],
             "expansion": {
-                "span": {"file_name": "/__many_rusts__/out/generated.rs"}
+                "span": {"file_name": "/__shardc__/out/generated.rs"}
             },
             "children": [
                 {
-                    "message": "check /__many_rusts__/deps/10/libbar.rlib and /__many_rusts__/deps/1/libbaz.rlib",
+                    "message": "check /__shardc__/deps/10/libbar.rlib and /__shardc__/deps/1/libbaz.rlib",
                     "spans": [
-                        {"file_name": "/__many_rusts__/deps/10/libbar.rlib"}
+                        {"file_name": "/__shardc__/deps/10/libbar.rlib"}
                     ]
                 }
             ],
-            "rendered": "error: /__many_rusts__/src/src/lib.rs:4\n  note: /__many_rusts__/deps/10/libbar.rlib /__many_rusts__/deps/1/libbaz.rlib /__many_rusts__/src2/keep.rs\n"
+            "rendered": "error: /__shardc__/src/src/lib.rs:4\n  note: /__shardc__/deps/10/libbar.rlib /__shardc__/deps/1/libbaz.rlib /__shardc__/src2/keep.rs\n"
         });
         let json_bytes = serde_json::to_vec(&json_line).unwrap();
 
@@ -738,9 +738,9 @@ mod tests {
         stderr_in.extend_from_slice(&json_bytes);
         stderr_in.extend_from_slice(b"\r\n");
         stderr_in.extend_from_slice(
-            b"\x1b[0m/__many_rusts__/deps/10/liba.rlib and \x1b[31m/__many_rusts__/deps/1/libb.rlib\n",
+            b"\x1b[0m/__shardc__/deps/10/liba.rlib and \x1b[31m/__shardc__/deps/1/libb.rlib\n",
         );
-        stderr_in.extend_from_slice(b"tail /__many_rusts__/native/0/libn.a");
+        stderr_in.extend_from_slice(b"tail /__shardc__/native/0/libn.a");
 
         let out = rewrite_stderr(&stderr_in, &mapping);
         let out_str = String::from_utf8(out).unwrap();
@@ -771,7 +771,7 @@ mod tests {
         assert!(rendered.contains("/client/my proj/src/lib.rs:4"));
         assert!(rendered.contains("/client/deps/ten/libbar.rlib"));
         assert!(rendered.contains("/client/deps/one/libbaz.rlib"));
-        assert!(rendered.contains("/__many_rusts__/src2/keep.rs"));
+        assert!(rendered.contains("/__shardc__/src2/keep.rs"));
 
         assert_eq!(
             lines[1],
@@ -798,7 +798,7 @@ mod tests {
             "a\\nb\nc\rd".to_string(),
         );
 
-        let dep_ok = b"/__many_rusts__/emit/libfoo.rlib: /__many_rusts__/src/src/lib.rs /__many_rusts__/out/gen.rs\r\n# comment /__many_rusts__/src/src/lib.rs\n# env-dep:CARGO_MANIFEST_DIR=/__many_rusts__/src\n# env-dep:OUT_DIR=/__many_rusts__/out\r\n# env-dep:COMPLEX_VAR=a\\\\nb\\nc\\rd\n# env-dep:UNSET_VAR\n";
+        let dep_ok = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/src/lib.rs /__shardc__/out/gen.rs\r\n# comment /__shardc__/src/src/lib.rs\n# env-dep:CARGO_MANIFEST_DIR=/__shardc__/src\n# env-dep:OUT_DIR=/__shardc__/out\r\n# env-dep:COMPLEX_VAR=a\\\\nb\\nc\\rd\n# env-dep:UNSET_VAR\n";
         let rewritten = rewrite_dep_info_and_verify_env(dep_ok, &mapping, &env)
             .expect("matching env-deps must pass");
         let rewritten_str = String::from_utf8(rewritten).unwrap();
@@ -817,7 +817,7 @@ mod tests {
 
         // Mismatch when remote saw `# env-dep:MY_FLAG` (unset) while client_env has MY_FLAG=1
         env.insert("MY_FLAG".to_string(), "1".to_string());
-        let dep_mismatch = b"/__many_rusts__/emit/libfoo.rlib: /__many_rusts__/src/lib.rs\n# env-dep:MY_FLAG\n";
+        let dep_mismatch = b"/__shardc__/emit/libfoo.rlib: /__shardc__/src/lib.rs\n# env-dep:MY_FLAG\n";
         let err = rewrite_dep_info_and_verify_env(dep_mismatch, &mapping, &env)
             .expect_err("unset remote env-dep with local MY_FLAG=1 must fail");
         assert_eq!(
@@ -851,13 +851,13 @@ mod tests {
         env.insert("COMPLEX".to_string(), "a\\nb\nc\rd".to_string());
 
         let ok_lines = vec![
-            "# env-dep:OUT_DIR=/__many_rusts__/out".to_string(),
-            "# env-dep:GENERATED_ASSET=/__many_rusts__/out/assets/table.bin".to_string(),
+            "# env-dep:OUT_DIR=/__shardc__/out".to_string(),
+            "# env-dep:GENERATED_ASSET=/__shardc__/out/assets/table.bin".to_string(),
             "# env-dep:COMPLEX=a\\\\nb\\nc\\rd".to_string(),
             "# env-dep:ABSENT_VAR".to_string(),
         ];
         verify_env_dep_lines(&ok_lines, &mapping, &env)
-            .expect("matching present/absent env-deps and canonical /__many_rusts__/out paths must pass");
+            .expect("matching present/absent env-deps and canonical /__shardc__/out paths must pass");
 
         // Mismatch: present locally, absent remotely.
         env.insert("LOCAL_ONLY".to_string(), "yes".to_string());
@@ -1139,16 +1139,16 @@ mod tests {
 
     #[test]
     fn rewrite_dep_info_paths_and_stderr_rules_handle_spaces_and_json() {
-        let staging = "/client/my proj/target/debug/deps/.many-rusts-hedge-abc123";
+        let staging = "/client/my proj/target/debug/deps/.shardc-hedge-abc123";
         let emit_root = "/client/my proj/target/debug/deps";
         let rules = [(staging.as_bytes(), emit_root.as_bytes())];
 
         let dep_in = concat!(
-            "/client/my\\ proj/target/debug/deps/.many-rusts-hedge-abc123/libfoo.rlib: ",
+            "/client/my\\ proj/target/debug/deps/.shardc-hedge-abc123/libfoo.rlib: ",
             "/client/my\\ proj/src/lib.rs ",
-            "/client/my\\ proj/target/debug/deps/.many-rusts-hedge-abc1234/other.rlib\r\n",
-            "# comment /client/my proj/target/debug/deps/.many-rusts-hedge-abc123/extra.rs\n",
-            "# env-dep:OUT=/client/my proj/target/debug/deps/.many-rusts-hedge-abc123/sub",
+            "/client/my\\ proj/target/debug/deps/.shardc-hedge-abc1234/other.rlib\r\n",
+            "# comment /client/my proj/target/debug/deps/.shardc-hedge-abc123/extra.rs\n",
+            "# env-dep:OUT=/client/my proj/target/debug/deps/.shardc-hedge-abc123/sub",
         );
         let dep_out = rewrite_dep_info_paths(dep_in.as_bytes(), &rules);
         let dep_str = String::from_utf8(dep_out).unwrap();
@@ -1156,7 +1156,7 @@ mod tests {
         assert_eq!(dep_lines.len(), 3);
         assert_eq!(
             dep_lines[0],
-            "/client/my\\ proj/target/debug/deps/libfoo.rlib: /client/my\\ proj/src/lib.rs /client/my\\ proj/target/debug/deps/.many-rusts-hedge-abc1234/other.rlib\r\n"
+            "/client/my\\ proj/target/debug/deps/libfoo.rlib: /client/my\\ proj/src/lib.rs /client/my\\ proj/target/debug/deps/.shardc-hedge-abc1234/other.rlib\r\n"
         );
         assert_eq!(
             dep_lines[1],

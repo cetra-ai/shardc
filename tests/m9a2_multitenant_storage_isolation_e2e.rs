@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::action_cache::PUBLIC_NAMESPACE;
-use many_rusts::action_key::compute_action_key;
-use many_rusts::cas::{decompress_chunk, encode_blob_chunks};
-use many_rusts::config::Config;
-use many_rusts::coordinator::auth::{AuthRole, CreateTokenParams};
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::{
+use shardc::action_cache::PUBLIC_NAMESPACE;
+use shardc::action_key::compute_action_key;
+use shardc::cas::{decompress_chunk, encode_blob_chunks};
+use shardc::config::Config;
+use shardc::coordinator::auth::{AuthRole, CreateTokenParams};
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::{
     ActionResult, BatchDownloadBlobsRequest, BlobChunk, CObjectResult, CratesIoHint,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsRequest,
     FindMissingBlobsRequest, GetActionResultRequest, GetCObjectResultRequest,
@@ -28,8 +28,8 @@ use many_rusts::proto::{
     batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
     worker_to_coordinator,
 };
-use many_rusts::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::transport::{AuthTokenSecret, CoordinatorChannel, CoordinatorClientTransport};
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -39,7 +39,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 fn run_openssl(args: &[&str], context: &str) {
     let out = std::process::Command::new("openssl")
@@ -78,7 +78,7 @@ fn generate_ephemeral_test_pki(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             "-days",
             "1",
             "-subj",
-            "/CN=many-rusts-test-ca",
+            "/CN=shardc-test-ca",
             "-addext",
             "basicConstraints=critical,CA:TRUE",
             "-addext",
@@ -336,7 +336,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -451,7 +451,7 @@ fn make_mock_bin_execute_request(commit_hash: &str) -> ExecuteRequest {
         normalized_args: vec![
             "--crate-type".to_string(),
             "bin".to_string(),
-            "/__many_rusts__/src/main.rs".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: Vec::new(),
@@ -500,8 +500,8 @@ fn make_real_rlib_execute_request(
             "--edition".to_string(),
             "2021".to_string(),
             "--out-dir".to_string(),
-            "/__many_rusts__/emit".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/emit".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ],
         normalized_env: Vec::new(),
         input_manifest: vec![InputFile {
@@ -552,7 +552,7 @@ async fn connect_mock_worker(
     supports_conditional_overlapped_upload: bool,
 ) -> (
     mpsc::Sender<WorkerToCoordinator>,
-    tonic::Streaming<many_rusts::proto::CoordinatorToWorker>,
+    tonic::Streaming<shardc::proto::CoordinatorToWorker>,
 ) {
     let ch = coord.connect_channel_with_secret(secret).await;
     let mut wrk = TestCoordinator::worker_client(ch);
@@ -596,7 +596,7 @@ async fn connect_mock_worker(
 async fn recv_execute_terminal(
     stream: &mut tonic::Streaming<ExecuteEvent>,
     timeout: Duration,
-) -> (ActionResult, Vec<many_rusts::proto::InlineBlob>) {
+) -> (ActionResult, Vec<shardc::proto::InlineBlob>) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let ev = tokio::time::timeout_at(deadline, stream.message())

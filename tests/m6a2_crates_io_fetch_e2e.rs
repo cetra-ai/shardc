@@ -8,20 +8,20 @@ use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use many_rusts::cas::CasBlobKey;
-use many_rusts::client::classify::lexical_normalize;
-use many_rusts::client::daemon::{DaemonClient, run_daemon_with_shutdown};
-use many_rusts::client::wrap::run_wrap_with_daemon;
-use many_rusts::config::{Config, CoordinatorConfig};
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::{
+use shardc::cas::CasBlobKey;
+use shardc::client::classify::lexical_normalize;
+use shardc::client::daemon::{DaemonClient, run_daemon_with_shutdown};
+use shardc::client::wrap::run_wrap_with_daemon;
+use shardc::config::{Config, CoordinatorConfig};
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::{
     ClusterStatus, CratesIoHint, FindMissingBlobsRequest, GetClusterStatusRequest,
     MAX_GRPC_MESSAGE_BYTES,
 };
-use many_rusts::tree_bundle::{TreePackExclusions, pack_directory};
-use many_rusts::worker::run_worker_with_shutdown;
+use shardc::tree_bundle::{TreePackExclusions, pack_directory};
+use shardc::worker::run_worker_with_shutdown;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

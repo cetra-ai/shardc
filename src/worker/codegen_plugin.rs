@@ -13,11 +13,11 @@ use tokio::sync::oneshot;
 
 use crate::worker::toolchain::validate_toolchain_spec;
 
-pub const ENV_CGU_MODE: &str = "MANY_RUSTS_CGU_MODE";
-pub const ENV_CGU_SHARD: &str = "MANY_RUSTS_CGU_SHARD";
-pub const ENV_CGU_SHARD_DIR: &str = "MANY_RUSTS_CGU_SHARD_DIR";
-pub const ENV_CGU_IPC_SOCKET: &str = "MANY_RUSTS_CGU_IPC_SOCKET";
-pub const ENV_CGU_SENTINEL: &str = "MANY_RUSTS_CGU_SENTINEL";
+pub const ENV_CGU_MODE: &str = "SHARDC_CGU_MODE";
+pub const ENV_CGU_SHARD: &str = "SHARDC_CGU_SHARD";
+pub const ENV_CGU_SHARD_DIR: &str = "SHARDC_CGU_SHARD_DIR";
+pub const ENV_CGU_IPC_SOCKET: &str = "SHARDC_CGU_IPC_SOCKET";
+pub const ENV_CGU_SENTINEL: &str = "SHARDC_CGU_SENTINEL";
 pub const SHARD_MANIFEST_FILENAME: &str = "shard_manifest.tsv";
 pub const IMPORTED_MANIFEST_FILENAME: &str = "imported_manifest.tsv";
 
@@ -148,11 +148,11 @@ pub fn plugin_source_hash() -> String {
 pub fn plugin_filename() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "libmany_rusts_codegen.dylib"
+        "libshardc_codegen.dylib"
     }
     #[cfg(not(target_os = "macos"))]
     {
-        "libmany_rusts_codegen.so"
+        "libshardc_codegen.so"
     }
 }
 
@@ -325,8 +325,8 @@ fn parse_rustc_minor_version(rustc_release: &str) -> Option<u32> {
 fn plugin_api_cfg_variants(rustc_release: &str) -> &'static [&'static [&'static str]] {
     if parse_rustc_minor_version(rustc_release).is_some_and(|minor| minor >= 102) {
         &[
-            &["many_rusts_rustc_102", "many_rusts_rustc_102_v2"],
-            &["many_rusts_rustc_102"],
+            &["shardc_rustc_102", "shardc_rustc_102_v2"],
+            &["shardc_rustc_102"],
         ]
     } else {
         &[&[]]
@@ -343,7 +343,7 @@ fn plugin_rustc_args(
         "--edition".into(),
         "2021".into(),
         "--crate-name".into(),
-        "many_rusts_codegen".into(),
+        "shardc_codegen".into(),
         "--crate-type".into(),
         "dylib".into(),
         "-C".into(),

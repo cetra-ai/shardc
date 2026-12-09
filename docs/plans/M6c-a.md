@@ -14,7 +14,7 @@ Milestone 6c is split cleanly into two cohesive sub-milestones across the client
 ## Read first
 
 - `docs/DESIGN_BWOB.md` §3.2.D, §3.3, §4, §5.3, §6 (`Milestone 6c`).
-- `proto/many_rusts.proto` (`ActionResult`, `WorkerSummary`, `GetActionResultRequest`, `ExecuteRequest`, `ExecuteEvent`, `WorkerRegister`, `InstallToolchain`, `WorkerToCoordinator`).
+- `proto/shardc.proto` (`ActionResult`, `WorkerSummary`, `GetActionResultRequest`, `ExecuteRequest`, `ExecuteEvent`, `WorkerRegister`, `InstallToolchain`, `WorkerToCoordinator`).
 - `src/action_key.rs` (`request_requires_host_abi`, `request_needs_glibc`, `compute_action_key`, `analyze_cgu_sharding`, `compute_sharded_action_key`).
 - `src/coordinator/state.rs` (`JobEvent`, `WorkerSessionEntry`, `QueuedWaiter`, `glibc_at_least`, `worker_matches_spec`, `matches_requirements`, `waiter_matches_worker`, `try_assign_job_for_waiter`, `cluster_status`).
 - `src/coordinator/service.rs` (`try_lookup_single_key`, `lookup_action_cache_entry`, `get_action_result`, `run_execute_task`, `handle_w0_terminal_event`, `worker_session`).
@@ -71,7 +71,7 @@ Wave 2:   6c-a.2 (action_key.rs) || 6c-a.3 (coordinator/) || 6c-a.4 (worker/) ||
 **Goal:** Add additive Milestone 6c/6d proto3 definitions, implement the zero-dependency ELF `DT_NEEDED` parser + OS runtime allowlist in `src/elf.rs`, add `request_link_mode` / `request_is_proc_macro` helpers in `src/action_key.rs`, and update all struct literals / exhaustive oneof matches so the entire workspace compiles cleanly.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/elf.rs` (new)
 - `src/lib.rs`
 - `src/action_key.rs` (add `request_link_mode` & `request_is_proc_macro` + mechanical `sample_request()` literals; full `6c-a.2` keying/sharding changes happen in Wave 2)
@@ -94,7 +94,7 @@ Wave 2:   6c-a.2 (action_key.rs) || 6c-a.3 (coordinator/) || 6c-a.4 (worker/) ||
 
 **Contracts:**
 
-1. `proto/many_rusts.proto` additive changes:
+1. `proto/shardc.proto` additive changes:
 ```protobuf
 enum LinkMode {
   LINK_MODE_NONE = 0;
@@ -198,7 +198,7 @@ pub fn request_is_proc_macro(req: &ExecuteRequest) -> bool
 ```
 
 **Steps:**
-1. Update `proto/many_rusts.proto`.
+1. Update `proto/shardc.proto`.
 2. Create `src/elf.rs` and export `pub mod elf;` in `src/lib.rs`, with comprehensive unit tests (synthetic ELF64 LE, ELF64 BE, ELF32 LE, allowed vs disallowed `libssl.so.3`, static ELF with no `PT_DYNAMIC`, truncated/malformed ELF, and real `std::env::current_exe()` on Linux!).
 3. Add `request_link_mode` and `request_is_proc_macro` to `src/action_key.rs`.
 4. Update struct literals and oneof match arms across the Edit list so `cargo clippy --all-targets -- -D warnings` is completely green.

@@ -59,11 +59,11 @@ jobs:
             echo "Invalid release tag: $VERSION" >&2
             exit 1
           fi
-          ARCHIVE="many-rusts-${VERSION}-${TARGET}.tar.gz"
+          ARCHIVE="shardc-${VERSION}-${TARGET}.tar.gz"
           cargo build --release --locked --target "$TARGET"
-          "./target/${TARGET}/release/many-rusts" --version
+          "./target/${TARGET}/release/shardc" --version
           mkdir -p dist
-          tar -czf "dist/${ARCHIVE}" -C "target/${TARGET}/release" many-rusts
+          tar -czf "dist/${ARCHIVE}" -C "target/${TARGET}/release" shardc
           (cd dist && sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256")
 
       - uses: actions/upload-artifact@v4
@@ -109,11 +109,11 @@ jobs:
             echo "Invalid release tag: $VERSION" >&2
             exit 1
           fi
-          ARCHIVE="many-rusts-${VERSION}-${TARGET}.tar.gz"
+          ARCHIVE="shardc-${VERSION}-${TARGET}.tar.gz"
           cargo build --release --locked --target aarch64-apple-darwin
-          ./target/aarch64-apple-darwin/release/many-rusts --version
+          ./target/aarch64-apple-darwin/release/shardc --version
           mkdir -p dist
-          COPYFILE_DISABLE=1 tar -czf "dist/${ARCHIVE}" -C target/aarch64-apple-darwin/release many-rusts
+          COPYFILE_DISABLE=1 tar -czf "dist/${ARCHIVE}" -C target/aarch64-apple-darwin/release shardc
           (cd dist && shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256")
 
       - uses: actions/upload-artifact@v4

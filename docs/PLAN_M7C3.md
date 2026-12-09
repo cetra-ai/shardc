@@ -13,7 +13,7 @@ Milestone 7c-3 adds opt-in authenticated direct LAN worker-to-client artifact fe
 ## Read First
 
 - [docs/DESIGN_COLD_BUILDS.md](DESIGN_COLD_BUILDS.md) — §3.3 (M7c-3), §4 (D4), §6 (Milestone 7c-3)
-- [proto/many_rusts.proto](../proto/many_rusts.proto) — `ExecuteEvent`, `WorkerRegister`, `WorkerRegistered`, `CasService`
+- [proto/shardc.proto](../proto/shardc.proto) — `ExecuteEvent`, `WorkerRegister`, `WorkerRegistered`, `CasService`
 - [src/cas.rs](../src/cas.rs) — `CasStore::pin_with_size`, `CasStore::commit_temp_file_locked`, `spawn_stream_encode_file_chunks`
 - [src/cli.rs](../src/cli.rs) & [src/main.rs](../src/main.rs) — `Command::Worker`
 - [src/config.rs](../src/config.rs) — `WorkerConfig`, `ClientConfig`, `Config::load_with_env`
@@ -24,7 +24,7 @@ Milestone 7c-3 adds opt-in authenticated direct LAN worker-to-client artifact fe
 ## What It Is, and What It Is Not
 
 **What works when done:**
-- Opt-in worker `--cas-listen <bind_addr>` and `--cas-advertise <http(s)://host:port>` flags + TOML/env config (`MANY_RUSTS_WORKER_CAS_LISTEN`, `MANY_RUSTS_WORKER_CAS_ADVERTISE`), default **off** (outbound-only remains default).
+- Opt-in worker `--cas-listen <bind_addr>` and `--cas-advertise <http(s)://host:port>` flags + TOML/env config (`SHARDC_WORKER_CAS_LISTEN`, `SHARDC_WORKER_CAS_ADVERTISE`), default **off** (outbound-only remains default).
 - Strict SSRF URL validation (`http`/`https` + `host:port` only; rejects userinfo, non-root paths, queries, fragments) enforced independently at worker config/startup, coordinator registration, AND client hint consumption.
 - Per-session 32-byte CSPRNG secret minted by coordinator on `WorkerRegistered` (rotated on every reconnect, cleared on disconnect), constant-time RFC 2104 HMAC-SHA256 bearer token auth scoped to `(digest, expires_at, worker_id)` with 120s TTL.
 - Worker read-only gRPC `CasService` listener accepting ONLY `DownloadBlob` (all other `CasService` RPCs return `Status::permission_denied`), probing BOTH `is_executable = false` and `true` CAS keys, streaming chunks via `spawn_stream_encode_file_chunks`, and persisting outputs to worker local `CasStore` via O(1) `CasStore::put_verified_file` (60s grace TTL) before `UploadBlobLive`/`UploadBlob`.
@@ -70,10 +70,10 @@ No new external crate dependencies are added in Milestone 7c-3.
 ## Phase 7c3.1 — Proto Additions, Shared `direct_fetch` URL/HMAC Module, `CasStore::put_verified_file` & CLI/Config
 
 ### Goal
-Add `DirectBlobHint` / `ExecuteEvent.direct_blob_hints` / `WorkerRegister.cas_advertise_url` / `WorkerRegistered.direct_fetch_hmac_secret` to `proto/many_rusts.proto`, create `src/direct_fetch.rs` (SSRF URL validation + constant-time RFC 2104 HMAC-SHA256 token mint/verify), add `CasStore::put_verified_file` to `src/cas.rs`, wire `--cas-listen` / `--cas-advertise` & `ClientConfig` direct-fetch settings, and update all existing proto struct literals so the workspace compiles cleanly before parallel Phases 7c3.2–7c3.4.
+Add `DirectBlobHint` / `ExecuteEvent.direct_blob_hints` / `WorkerRegister.cas_advertise_url` / `WorkerRegistered.direct_fetch_hmac_secret` to `proto/shardc.proto`, create `src/direct_fetch.rs` (SSRF URL validation + constant-time RFC 2104 HMAC-SHA256 token mint/verify), add `CasStore::put_verified_file` to `src/cas.rs`, wire `--cas-listen` / `--cas-advertise` & `ClientConfig` direct-fetch settings, and update all existing proto struct literals so the workspace compiles cleanly before parallel Phases 7c3.2–7c3.4.
 
 ### Edit
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/direct_fetch.rs` (new)
 - `src/lib.rs`
 - `src/cas.rs`
@@ -100,7 +100,7 @@ Add `DirectBlobHint` / `ExecuteEvent.direct_blob_hints` / `WorkerRegister.cas_ad
 
 ### Contracts
 
-In `proto/many_rusts.proto` (keeping `PROTOCOL_VERSION = 1`):
+In `proto/shardc.proto` (keeping `PROTOCOL_VERSION = 1`):
 ```protobuf
 message DirectBlobHint {
   string digest = 1;
@@ -135,7 +135,7 @@ In `src/direct_fetch.rs` (exported via `pub mod direct_fetch;` in `src/lib.rs`):
   - `pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32]`: full RFC 2104 HMAC-SHA256 using `sha2::Sha256` (64-byte block size: if `key.len() > 64`, hash with `Sha256` first, then zero-pad to 64 bytes; `ipad = 0x36`, `opad = 0x5c`). Accepts `&[u8]` so both 32-byte session secrets (`&secret[..]`) and RFC 4231 test vectors (e.g., `b"Jefe"`) work cleanly!
   - `pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool`: XOR-accumulates all 32 bytes (`let mut diff = 0u8; for i in 0..32 { diff |= a[i] ^ b[i]; } std::hint::black_box(diff) == 0`).
   - `pub fn mint_direct_fetch_token(secret: &[u8; 32], worker_id: &str, digest: &str, expires_at_unix_secs: u64) -> String`:
-    - Builds payload `format!("many-rusts-direct-fetch-v1\0{digest}\0{expires_at_unix_secs}\0{worker_id}")`, computes `mac = hmac_sha256(secret, payload.as_bytes())`, returns `format!("{expires_at_unix_secs}.{}", hex_encode_32(&mac))`.
+    - Builds payload `format!("shardc-direct-fetch-v1\0{digest}\0{expires_at_unix_secs}\0{worker_id}")`, computes `mac = hmac_sha256(secret, payload.as_bytes())`, returns `format!("{expires_at_unix_secs}.{}", hex_encode_32(&mac))`.
   - `pub fn verify_direct_fetch_token(secret: &[u8; 32], worker_id: &str, digest: &str, token: &str, now_unix_secs: u64) -> bool`:
     - Splits `token` on `'.'` into `(exp_str, hex_mac)`; verifies `!exp_str.is_empty() && exp_str.bytes().all(|b| b.is_ascii_digit())` (rejecting `"+123"` / junk) and parses `expires_at: u64`; requires `expires_at >= now_unix_secs` and `expires_at <= now_unix_secs.saturating_add(DIRECT_FETCH_MAX_CLOCK_SKEW_SECS)`; decodes exact 64 lowercase hex chars to `[u8; 32]`; recomputes expected MAC and compares with `constant_time_eq_32`.
   - `pub fn current_unix_secs() -> u64`: `SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())`.
@@ -152,12 +152,12 @@ In `src/cas.rs`:
   - Under `self.inner.lock()`: calls `self.commit_temp_file_locked(&mut inner, &tmp_path, &final_path, &key, size_bytes, grace)?`, calls `tmp_guard.disarm()`, and returns `Ok(size_bytes)`.
 
 In `src/cli.rs`, `src/config.rs`, `src/main.rs`:
-- `WorkerConfig`: add `pub cas_listen: Option<String>` (`None`, env `MANY_RUSTS_WORKER_CAS_LISTEN`, CLI `--cas-listen`) and `pub cas_advertise: Option<String>` (`None`, env `MANY_RUSTS_WORKER_CAS_ADVERTISE`, CLI `--cas-advertise`). In `Config::load_with_env`, validate individual syntax when present (so TOML/env + CLI split configuration works cleanly!), and in `src/main.rs` (avoiding `.filter(|s| !s.is_empty())` so `--cas-listen ""` errors!) call `validate_worker_direct_cas_config(&config.worker.cas_listen, &config.worker.cas_advertise)?` after CLI merge (and also enforce paired completeness inside `run_worker_with_shutdown_with_driver_exe`!). Update `cli_parses_worker_auto_install_and_worker_id` (`src/cli.rs:351–359`) for the new `Command::Worker` fields.
-- `ClientConfig`: add `pub direct_fetch: bool` (initialized `true` in `ClientConfig::default()` — struct already has `#[serde(default)]`, do NOT use non-existent `default_true`!, env `MANY_RUSTS_CLIENT_DIRECT_FETCH`) and `pub direct_fetch_connect_timeout_ms: u64` (default `200`, bounds `10..=5000`, env `MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS`).
+- `WorkerConfig`: add `pub cas_listen: Option<String>` (`None`, env `SHARDC_WORKER_CAS_LISTEN`, CLI `--cas-listen`) and `pub cas_advertise: Option<String>` (`None`, env `SHARDC_WORKER_CAS_ADVERTISE`, CLI `--cas-advertise`). In `Config::load_with_env`, validate individual syntax when present (so TOML/env + CLI split configuration works cleanly!), and in `src/main.rs` (avoiding `.filter(|s| !s.is_empty())` so `--cas-listen ""` errors!) call `validate_worker_direct_cas_config(&config.worker.cas_listen, &config.worker.cas_advertise)?` after CLI merge (and also enforce paired completeness inside `run_worker_with_shutdown_with_driver_exe`!). Update `cli_parses_worker_auto_install_and_worker_id` (`src/cli.rs:351–359`) for the new `Command::Worker` fields.
+- `ClientConfig`: add `pub direct_fetch: bool` (initialized `true` in `ClientConfig::default()` — struct already has `#[serde(default)]`, do NOT use non-existent `default_true`!, env `SHARDC_CLIENT_DIRECT_FETCH`) and `pub direct_fetch_connect_timeout_ms: u64` (default `200`, bounds `10..=5000`, env `SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS`).
 - Update all existing `ExecuteEvent { ... }`, `WorkerRegister { ... }`, and `WorkerRegistered { ... }` struct literals with empty defaults (`direct_blob_hints: Vec::new()`, `cas_advertise_url: String::new()`, `direct_fetch_hmac_secret: Vec::new()`).
 
 ### Steps
-1. Update `proto/many_rusts.proto`.
+1. Update `proto/shardc.proto`.
 2. Create `src/direct_fetch.rs` and export in `src/lib.rs`.
 3. Add `CasStore::put_verified_file` in `src/cas.rs`.
 4. Add CLI/Config fields and validation in `src/cli.rs`, `src/config.rs`, `src/main.rs`.
@@ -170,7 +170,7 @@ In `src/cli.rs`, `src/config.rs`, `src/main.rs`:
 - In `src/cas.rs`:
   - `cas_put_verified_file_hardlinks_sets_mode_and_dedups`: verifies `put_verified_file` stores both exec and non-exec keys with `pin_with_size` parity and deduplicates cleanly.
 - In `src/config.rs` & `src/cli.rs`:
-  - Verify `--cas-listen`/`--cas-advertise` CLI parsing, individual syntax validation in `Config::load_with_env` (paired completeness tested via `validate_worker_direct_cas_config` in `src/direct_fetch.rs`), and `MANY_RUSTS_CLIENT_DIRECT_FETCH` / `MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS` bounds.
+  - Verify `--cas-listen`/`--cas-advertise` CLI parsing, individual syntax validation in `Config::load_with_env` (paired completeness tested via `validate_worker_direct_cas_config` in `src/direct_fetch.rs`), and `SHARDC_CLIENT_DIRECT_FETCH` / `SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS` bounds.
 
 ### Done When
 - `cargo test --lib direct_fetch::tests` passes.
@@ -297,7 +297,7 @@ Forward `direct_fetch` and `direct_fetch_connect_timeout_ms` on daemon spawn, ca
 ### Contracts
 
 In `src/client/daemon.rs`:
-1. **Env forwarding in `DaemonClient::connect_or_spawn`:** forward `MANY_RUSTS_CLIENT_DIRECT_FETCH` and `MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS` (matching `MANY_RUSTS_CLIENT_CAS_POOL_SIZE`).
+1. **Env forwarding in `DaemonClient::connect_or_spawn`:** forward `SHARDC_CLIENT_DIRECT_FETCH` and `SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS` (matching `SHARDC_CLIENT_CAS_POOL_SIZE`).
 2. **`#[derive(Clone)] struct DirectCasPool` on `DaemonState` (required for `'static` `join_set.spawn`!):**
    - Define:
      ```rust
@@ -323,7 +323,7 @@ In `src/client/daemon.rs`:
      - On `Err(err)`: `tracing::debug!(%digest, url = %canonical_url, error = ?err, "direct worker fetch failed; falling back to coordinator CAS")` (using `?err` since `OutputDownloadError` derives `Debug`!), call `direct_pool.evict(&canonical_url).await`, and immediately fall back to `cas_pool.next_client()` Coordinator CAS download!
 
 ### Steps
-1. Forward `MANY_RUSTS_CLIENT_DIRECT_FETCH` / `MANY_RUSTS_CLIENT_DIRECT_FETCH_TIMEOUT_MS` in `DaemonClient::connect_or_spawn` and initialize `DaemonState::direct_cas_pool` in `run_daemon_with_shutdown`.
+1. Forward `SHARDC_CLIENT_DIRECT_FETCH` / `SHARDC_CLIENT_DIRECT_FETCH_TIMEOUT_MS` in `DaemonClient::connect_or_spawn` and initialize `DaemonState::direct_cas_pool` in `run_daemon_with_shutdown`.
 2. Add `DirectCasPool` (`get_or_connect` / `evict`) + optional bearer header & header timeout on `download_verified_blob[_to_file]`.
 3. Wire `ev.direct_blob_hints` into `download_outputs_for_pipeline` with transparent fallback to Coordinator CAS.
 4. Add unit tests in `src/client/daemon.rs`.

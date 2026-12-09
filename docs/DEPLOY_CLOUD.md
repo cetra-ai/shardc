@@ -1,6 +1,6 @@
-# Cloud Deployment Guide (`many-rusts` / `shardc`)
+# Cloud Deployment Guide (`shardc` / `shardc`)
 
-This runbook covers deploying a multi-tenant `many-rusts` cluster in production using the Coordinator and `bwrap`-sandboxed Worker container images (or dedicated Linux VMs), TLS, 2-step token provisioning, Prometheus `/metrics`, and client/CI onboarding.
+This runbook covers deploying a multi-tenant `shardc` cluster in production using the Coordinator and `bwrap`-sandboxed Worker container images (or dedicated Linux VMs), TLS, 2-step token provisioning, Prometheus `/metrics`, and client/CI onboarding.
 
 ---
 
@@ -15,10 +15,10 @@ A multi-tenant cloud deployment consists of:
   - Defaults to `require_sandboxed_workers = true` in multi-tenant mode, rejecting jobs from unsandboxed workers (`sandbox_mode != "linux-ns"`).
 - **Sandboxed Linux Workers** (`deploy/Dockerfile.worker`):
   - Connect outbound to the Coordinator over HTTPS/gRPC using a server-bound `worker` bearer token (`--auth-token-file`) and optional `--tenant-pool`.
-  - Run as non-root (`UID 1000` / `GID 1000`) with `MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns` and execute untrusted tenant compilations and LLVM bitcode codegen inside per-job `bubblewrap` (`bwrap`) namespaces.
+  - Run as non-root (`UID 1000` / `GID 1000`) with `SHARDC_WORKER_SANDBOX_MODE=linux-ns` and execute untrusted tenant compilations and LLVM bitcode codegen inside per-job `bubblewrap` (`bwrap`) namespaces.
   - Run a fail-closed `bwrap` startup self-test probe before registering with the Coordinator.
 - **Clients & CI Runners**:
-  - Authenticate via `many-rusts login` (or `.github/actions/setup-many-rusts` in GitHub Actions), storing the bearer token in a `0600` file rather than plaintext config or global environment variables.
+  - Authenticate via `shardc login` (or `.github/actions/setup-shardc` in GitHub Actions), storing the bearer token in a `0600` file rather than plaintext config or global environment variables.
 
 ---
 
@@ -29,12 +29,12 @@ Run `docker build` from the repository root (`.dockerignore` excludes `.git`, `.
 ```bash
 # Coordinator image (glibc 2.36 / Debian Bookworm slim)
 docker build -f deploy/Dockerfile.coordinator \
-  -t many-rusts-coordinator:latest .
+  -t shardc-coordinator:latest .
 
 # Sandboxed Worker image (installs bubblewrap, gcc, libc6-dev, binutils, lld, pkg-config, and rustup)
 docker build -f deploy/Dockerfile.worker \
   --build-arg RUST_TOOLCHAIN=stable \
-  -t many-rusts-worker:latest .
+  -t shardc-worker:latest .
 ```
 
 Optional build args supported by both Dockerfiles:
@@ -42,21 +42,21 @@ Optional build args supported by both Dockerfiles:
 - `RUNTIME_BASE_IMAGE` (default: `debian:bookworm-slim`)
 - `RUST_TOOLCHAIN` (`Dockerfile.worker` only, default: `stable`)
 
-Both runtime images run as `USER 1000:1000`, keep `/usr/local/bin/many-rusts` owned by `0:0` (`0755`), persist state under `/var/lib/many-rusts` (`0700`), and set `ENV MANY_RUSTS_DATA_DIR=/var/lib/many-rusts`.
+Both runtime images run as `USER 1000:1000`, keep `/usr/local/bin/shardc` owned by `0:0` (`0755`), persist state under `/var/lib/shardc` (`0700`), and set `ENV SHARDC_DATA_DIR=/var/lib/shardc`.
 
-> **Host bind-mount permissions:** Because both container images run as non-root `USER 1000:1000`, host bind-mounted private key and bearer token files (such as `/etc/many-rusts/certs/tls.key` and `/etc/many-rusts/worker.token`) should be owned by `1000:1000` with mode `0600` (`chown 1000:1000 <file> && chmod 0600 <file>`) so the container process can read them without exposing secrets to other host users.
+> **Host bind-mount permissions:** Because both container images run as non-root `USER 1000:1000`, host bind-mounted private key and bearer token files (such as `/etc/shardc/certs/tls.key` and `/etc/shardc/worker.token`) should be owned by `1000:1000` with mode `0600` (`chown 1000:1000 <file> && chmod 0600 <file>`) so the container process can read them without exposing secrets to other host users.
 
 ---
 
 ## 3. Worker `bwrap` (`linux-ns`) Container & Host Kernel Requirements
 
-When `MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns` (or `--sandbox-mode linux-ns`) is set, the worker invokes `bwrap` (see `src/worker/bwrap.rs`) with:
+When `SHARDC_WORKER_SANDBOX_MODE=linux-ns` (or `--sandbox-mode linux-ns`) is set, the worker invokes `bwrap` (see `src/worker/bwrap.rs`) with:
 
 ```text
-bwrap --unshare-all --cap-drop ALL --hostname many-rusts --die-with-parent --new-session --clearenv ...
+bwrap --unshare-all --cap-drop ALL --hostname shardc --die-with-parent --new-session --clearenv ...
 ```
 
-This creates unprivileged user, mount, network, PID, IPC, and UTS namespaces for every compilation job, mounts job inputs and `/usr`/`/lib`/`/lib64`/sysroot read-only, and isolates `/proc`, `/tmp`, and `/__many_rusts__/emit`.
+This creates unprivileged user, mount, network, PID, IPC, and UTS namespaces for every compilation job, mounts job inputs and `/usr`/`/lib`/`/lib64`/sysroot read-only, and isolates `/proc`, `/tmp`, and `/__shardc__/emit`.
 
 At startup, the worker runs a fail-closed `bwrap` probe. If the container runtime or host kernel blocks unprivileged user namespaces or namespace/mount syscalls, the worker refuses to start rather than falling back to unsandboxed execution.
 
@@ -65,7 +65,7 @@ At startup, the worker runs a fail-closed `bwrap` probe. If the container runtim
 
 ### Docker Run Posture
 
-Choose one of the following non-privileged options when running `many-rusts-worker` in Docker:
+Choose one of the following non-privileged options when running `shardc-worker` in Docker:
 
 1. **Custom Seccomp Profile (recommended for containers):**
    Extend Docker's default seccomp profile to additionally permit the namespace, mount, and session syscalls required by `bwrap` inside an unprivileged user namespace:
@@ -73,16 +73,16 @@ Choose one of the following non-privileged options when running `many-rusts-work
    Pair this with `--security-opt apparmor=unconfined` (or a host AppArmor profile allowing `userns` and `mount` inside the container):
 
    ```bash
-   docker run -d --name many-rusts-worker \
-     --security-opt seccomp=/etc/many-rusts/seccomp-bwrap.json \
+   docker run -d --name shardc-worker \
+     --security-opt seccomp=/etc/shardc/seccomp-bwrap.json \
      --security-opt apparmor=unconfined \
-     -v many-rusts-worker-data:/var/lib/many-rusts \
-     -v /etc/many-rusts/certs/ca.crt:/etc/many-rusts/ca.crt:ro \
-     -v /etc/many-rusts/worker.token:/etc/many-rusts/worker.token:ro \
-     many-rusts-worker:latest \
+     -v shardc-worker-data:/var/lib/shardc \
+     -v /etc/shardc/certs/ca.crt:/etc/shardc/ca.crt:ro \
+     -v /etc/shardc/worker.token:/etc/shardc/worker.token:ro \
+     shardc-worker:latest \
      --coordinator https://build.example.com:9876 \
-     --tls-ca-cert /etc/many-rusts/ca.crt \
-     --auth-token-file /etc/many-rusts/worker.token \
+     --tls-ca-cert /etc/shardc/ca.crt \
+     --auth-token-file /etc/shardc/worker.token \
      --worker-id worker-01 \
      --tenant-pool default \
      --sandbox-mode linux-ns
@@ -92,27 +92,27 @@ Choose one of the following non-privileged options when running `many-rusts-work
    If your orchestration layer does not yet distribute a custom seccomp JSON profile:
 
    ```bash
-   docker run -d --name many-rusts-worker \
+   docker run -d --name shardc-worker \
      --security-opt seccomp=unconfined \
      --security-opt apparmor=unconfined \
-     -v many-rusts-worker-data:/var/lib/many-rusts \
-     -v /etc/many-rusts/worker.token:/etc/many-rusts/worker.token:ro \
-     many-rusts-worker:latest \
+     -v shardc-worker-data:/var/lib/shardc \
+     -v /etc/shardc/worker.token:/etc/shardc/worker.token:ro \
+     shardc-worker:latest \
      --coordinator https://build.example.com:9876 \
-     --auth-token-file /etc/many-rusts/worker.token \
+     --auth-token-file /etc/shardc/worker.token \
      --worker-id worker-01 \
      --tenant-pool default \
      --sandbox-mode linux-ns
    ```
 
-Note that `ENV MANY_RUSTS_WORKER_SANDBOX_MODE=linux-ns` is baked into `Dockerfile.worker`, so overriding `CMD` with `--coordinator ...` never silently reverts `sandbox_mode` to `"none"`.
+Note that `ENV SHARDC_WORKER_SANDBOX_MODE=linux-ns` is baked into `Dockerfile.worker`, so overriding `CMD` with `--coordinator ...` never silently reverts `sandbox_mode` to `"none"`.
 
-> **Worker ID prefix requirement:** When a worker token is minted with `--worker-id-prefix` (such as `--worker-id-prefix worker-` in Section 4), you must pass a matching `--worker-id` (or `MANY_RUSTS_WORKER_ID`, e.g., `worker-01`) on the worker. Default auto-generated worker IDs are bare UUID v4 strings and will be rejected by a prefix-restricted token.
+> **Worker ID prefix requirement:** When a worker token is minted with `--worker-id-prefix` (such as `--worker-id-prefix worker-` in Section 4), you must pass a matching `--worker-id` (or `SHARDC_WORKER_ID`, e.g., `worker-01`) on the worker. Default auto-generated worker IDs are bare UUID v4 strings and will be rejected by a prefix-restricted token.
 
 ### Ubuntu 24.04+ Host Sysctl & Dedicated VM Gold Standard
 
 - On Ubuntu 24.04+ hosts, `kernel.apparmor_restrict_unprivileged_userns=1` is enabled by default and blocks unprivileged `bwrap` user namespaces unless an AppArmor profile permits `userns` for `bwrap` (or the container runtime). Either install an AppArmor profile granting `userns` to `bwrap` (for VM/bare-metal workers) or pass `--security-opt apparmor=unconfined` for Docker containers on hosts where the container runtime is blocked by the default `docker-default` profile.
-- **Production Gold Standard — Dedicated Linux VMs via `systemd`:** For maximum kernel-boundary simplicity and bare-metal-like I/O, run workers directly on dedicated Linux VMs under a non-root `systemd` service (`many-rusts worker --sandbox-mode linux-ns`). This avoids nested container seccomp/AppArmor overrides while keeping full per-job `bwrap` isolation.
+- **Production Gold Standard — Dedicated Linux VMs via `systemd`:** For maximum kernel-boundary simplicity and bare-metal-like I/O, run workers directly on dedicated Linux VMs under a non-root `systemd` service (`shardc worker --sandbox-mode linux-ns`). This avoids nested container seccomp/AppArmor overrides while keeping full per-job `bwrap` isolation.
 
 ### Kubernetes `Pod` `securityContext`
 
@@ -142,39 +142,39 @@ The Coordinator loads `auth.db` into an in-memory `TokenStore` lookup cache on s
 
 Create the initial `admin` token directly against `auth.db` before starting the Coordinator.
 
-Because `deploy/Dockerfile.coordinator` sets `ENTRYPOINT ["/usr/local/bin/many-rusts", "coordinator"]`, one-shot `docker run` admin commands **must** override `--entrypoint /usr/local/bin/many-rusts`:
+Because `deploy/Dockerfile.coordinator` sets `ENTRYPOINT ["/usr/local/bin/shardc", "coordinator"]`, one-shot `docker run` admin commands **must** override `--entrypoint /usr/local/bin/shardc`:
 
 ```bash
-docker volume create many-rusts-coord-data
+docker volume create shardc-coord-data
 
 docker run --rm \
-  -v many-rusts-coord-data:/var/lib/many-rusts \
-  --entrypoint /usr/local/bin/many-rusts \
-  many-rusts-coordinator:latest \
+  -v shardc-coord-data:/var/lib/shardc \
+  --entrypoint /usr/local/bin/shardc \
+  shardc-coordinator:latest \
   token create \
     --role admin \
     --label bootstrap-admin \
-    --auth-db /var/lib/many-rusts/coordinator/auth.db
+    --auth-db /var/lib/shardc/coordinator/auth.db
 ```
 
-Save the printed plaintext `mr_adm_...` token into a `0600` file on your operator host (for example `/etc/many-rusts/admin.token`, `chmod 0600`).
+Save the printed plaintext `sc_adm_...` token into a `0600` file on your operator host (for example `/etc/shardc/admin.token`, `chmod 0600`).
 
 ### Step 2 — Start Coordinator & Manage Tokens Live via Admin RPC
 
 Start the Coordinator with TLS and `--multi-tenant`:
 
 ```bash
-docker run -d --name many-rusts-coordinator \
+docker run -d --name shardc-coordinator \
   -p 9876:9876 \
   -p 127.0.0.1:9090:9090 \
-  -v many-rusts-coord-data:/var/lib/many-rusts \
-  -v /etc/many-rusts/certs:/etc/many-rusts/certs:ro \
-  many-rusts-coordinator:latest \
+  -v shardc-coord-data:/var/lib/shardc \
+  -v /etc/shardc/certs:/etc/shardc/certs:ro \
+  shardc-coordinator:latest \
   --listen 0.0.0.0:9876 \
-  --data-dir /var/lib/many-rusts \
+  --data-dir /var/lib/shardc \
   --multi-tenant \
-  --tls-cert /etc/many-rusts/certs/tls.crt \
-  --tls-key /etc/many-rusts/certs/tls.key \
+  --tls-cert /etc/shardc/certs/tls.crt \
+  --tls-key /etc/shardc/certs/tls.key \
   --metrics-listen 0.0.0.0:9090
 ```
 
@@ -182,39 +182,39 @@ Now mint, list, rotate, and revoke worker and tenant tokens **live** via the Coo
 
 ```bash
 # 1. Provision a worker token bound to pool "default" and ID prefix "worker-"
-many-rusts token create \
+shardc token create \
   --role worker \
   --pool default \
   --worker-id-prefix worker- \
   --label pool-default-workers \
   --coordinator https://build.example.com:9876 \
-  --tls-ca-cert /etc/many-rusts/certs/ca.crt \
-  --auth-token-file /etc/many-rusts/admin.token
+  --tls-ca-cert /etc/shardc/certs/ca.crt \
+  --auth-token-file /etc/shardc/admin.token
 
 # 2. Provision a tenant token (starter or pro plan)
-many-rusts token create \
+shardc token create \
   --role tenant \
   --tenant-id acme \
   --plan pro \
   --pool default \
   --label acme-ci \
   --coordinator https://build.example.com:9876 \
-  --tls-ca-cert /etc/many-rusts/certs/ca.crt \
-  --auth-token-file /etc/many-rusts/admin.token
+  --tls-ca-cert /etc/shardc/certs/ca.crt \
+  --auth-token-file /etc/shardc/admin.token
 
 # 3. List, rotate, or revoke tokens live (zero downtime, zero restart)
-many-rusts token list \
+shardc token list \
   --coordinator https://build.example.com:9876 \
-  --auth-token-file /etc/many-rusts/admin.token
+  --auth-token-file /etc/shardc/admin.token
 
-many-rusts token rotate <token_id> \
+shardc token rotate <token_id> \
   --expires-in-days 90 \
   --coordinator https://build.example.com:9876 \
-  --auth-token-file /etc/many-rusts/admin.token
+  --auth-token-file /etc/shardc/admin.token
 
-many-rusts token revoke <token_id> \
+shardc token revoke <token_id> \
   --coordinator https://build.example.com:9876 \
-  --auth-token-file /etc/many-rusts/admin.token
+  --auth-token-file /etc/shardc/admin.token
 ```
 
 ---
@@ -236,13 +236,13 @@ In `--multi-tenant` mode, `/metrics` requires an **`Admin` bearer token** via `A
 
 ```yaml
 scrape_configs:
-  - job_name: many-rusts-coordinator
+  - job_name: shardc-coordinator
     metrics_path: /metrics
     static_configs:
       - targets: ["127.0.0.1:9090"]
     authorization:
       type: Bearer
-      credentials_file: /etc/prometheus/many-rusts-admin.token
+      credentials_file: /etc/prometheus/shardc-admin.token
 ```
 
 ---
@@ -257,22 +257,22 @@ scrape_configs:
    ```
 2. Authenticate once (stores the token in a `0600` file, updates client config, and refreshes any running local daemon):
    ```bash
-   printf '%s\n' "$MANY_RUSTS_TOKEN" | many-rusts login \
+   printf '%s\n' "$SHARDC_TOKEN" | shardc login \
      --coordinator https://build.example.com:9876 \
      --token-stdin
    ```
    (Pass `--tls-ca-cert /path/to/ca.crt` if using a private CA.)
 3. Verify connectivity, toolchain, and cluster readiness, then build:
    ```bash
-   many-rusts init
-   many-rusts doctor
-   many-rusts cargo build --release
-   many-rusts usage
+   shardc init
+   shardc doctor
+   shardc cargo build --release
+   shardc usage
    ```
 
 ### GitHub Actions CI
 
-Use `.github/actions/setup-many-rusts` **after** installing the Rust toolchain on the runner whenever `run-doctor: 'true'` (the default), since `many-rusts doctor` checks local `rustc`:
+Use `.github/actions/setup-shardc` **after** installing the Rust toolchain on the runner whenever `run-doctor: 'true'` (the default), since `shardc doctor` checks local `rustc`:
 
 ```yaml
 jobs:
@@ -281,11 +281,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: shardc/many-rusts/.github/actions/setup-many-rusts@v1
+      - uses: cetra-ai/shardc/.github/actions/setup-shardc@v1
         with:
           coordinator-url: https://build.example.com:9876
-          token: ${{ secrets.MANY_RUSTS_TOKEN }}
+          token: ${{ secrets.SHARDC_TOKEN }}
       - run: cargo build --release
 ```
 
-`setup-many-rusts` writes the token strictly into a `0600` temp file via `--token-stdin` and configures `MANY_RUSTS_CONFIG`, `RUSTC_WRAPPER=many-rusts`, and `CARGO_INCREMENTAL=0` without exporting the raw token into `build.rs` subprocess environments.
+`setup-shardc` writes the token strictly into a `0600` temp file via `--token-stdin` and configures `SHARDC_CONFIG`, `RUSTC_WRAPPER=shardc`, and `CARGO_INCREMENTAL=0` without exporting the raw token into `build.rs` subprocess environments.

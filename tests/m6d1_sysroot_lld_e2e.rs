@@ -9,16 +9,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use many_rusts::client::daemon::{DaemonClient, DaemonRequest};
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::cas_service_client::CasServiceClient;
-use many_rusts::proto::cas_service_server::{CasService, CasServiceServer};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
-use many_rusts::proto::worker_service_client::WorkerServiceClient;
-use many_rusts::proto::worker_service_server::{WorkerService, WorkerServiceServer};
-use many_rusts::proto::{
+use shardc::client::daemon::{DaemonClient, DaemonRequest};
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::cas_service_client::CasServiceClient;
+use shardc::proto::cas_service_server::{CasService, CasServiceServer};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
+use shardc::proto::worker_service_client::WorkerServiceClient;
+use shardc::proto::worker_service_server::{WorkerService, WorkerServiceServer};
+use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ClusterStatus, CoordinatorToWorker, DownloadBlobRequest, ExecuteEvent, ExecuteRequest,
     ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
@@ -30,9 +30,9 @@ use many_rusts::proto::{
     UploadBlobResponse, WorkerToCoordinator, coordinator_to_worker, execute_event,
     worker_to_coordinator,
 };
-use many_rusts::stub::{STUB_FILE_LEN, StubMetadata, read_stub_file};
-use many_rusts::worker::run_worker_with_shutdown_with_driver_exe;
-use many_rusts::worker::toolchain::detect_glibc_version;
+use shardc::stub::{STUB_FILE_LEN, StubMetadata, read_stub_file};
+use shardc::worker::run_worker_with_shutdown_with_driver_exe;
+use shardc::worker::toolchain::detect_glibc_version;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -44,7 +44,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status, Streaming};
 use walkdir::WalkDir;
 
-const MANY_RUSTS_BIN: &str = env!("CARGO_BIN_EXE_many-rusts");
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
 
 const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTFLAGS",
@@ -57,32 +57,32 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_JOBS",
     "RUSTUP_TOOLCHAIN",
-    "MANY_RUSTS_DISABLE",
-    "MANY_RUSTS_NO_CACHE",
-    "MANY_RUSTS_CONFIG",
-    "MANY_RUSTS_WRAPPER_MODE",
-    "MANY_RUSTS_COLOCATED_WORKER",
-    "MANY_RUSTS_MAX_LOCAL_JOBS",
-    "MANY_RUSTS_MAX_CARGO_JOBS",
-    "MANY_RUSTS_HEDGE_DELAY_MS",
-    "MANY_RUSTS_CGU_SHARDING",
-    "MANY_RUSTS_WORKER_CGU_SHARDING",
-    "MANY_RUSTS_COORDINATOR",
-    "MANY_RUSTS_COORDINATOR_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_BWOB_QUEUE_WAIT_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
-    "MANY_RUSTS_COORDINATOR_CGU_MAX_SHARDS",
-    "MANY_RUSTS_WORKER_MAX_JOBS",
-    "MANY_RUSTS_WORKER_AUTO_INSTALL",
-    "MANY_RUSTS_WORKER_ID",
-    "MANY_RUSTS_WORK_DIR",
-    "MANY_RUSTS_DATA_DIR",
-    "MANY_RUSTS_DAEMON_SOCKET",
-    "MANY_RUSTS_BWOB",
-    "MANY_RUSTS_BWOB_LOCAL_OVERFLOW",
-    "MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_MAX_LOCAL_JOBS",
+    "SHARDC_MAX_CARGO_JOBS",
+    "SHARDC_HEDGE_DELAY_MS",
+    "SHARDC_CGU_SHARDING",
+    "SHARDC_WORKER_CGU_SHARDING",
+    "SHARDC_COORDINATOR",
+    "SHARDC_COORDINATOR_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_BWOB_QUEUE_WAIT_MS",
+    "SHARDC_COORDINATOR_CGU_SHARD_MIN_DURATION_MS",
+    "SHARDC_COORDINATOR_CGU_MAX_SHARDS",
+    "SHARDC_WORKER_MAX_JOBS",
+    "SHARDC_WORKER_AUTO_INSTALL",
+    "SHARDC_WORKER_ID",
+    "SHARDC_WORK_DIR",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_BWOB_LOCAL_OVERFLOW",
+    "SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES",
     "RUSTDOC",
-    "MANY_RUSTS_REAL_RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "RUSTC",
@@ -158,15 +158,15 @@ impl ClientTestEnv {
         }
     }
 
-    fn many_rusts_command(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(MANY_RUSTS_BIN);
+    fn shardc_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(SHARDC_BIN);
         cmd.current_dir(cwd).args(args);
         for key in SANITIZED_ENV_VARS {
             cmd.env_remove(key);
         }
-        cmd.env("MANY_RUSTS_COLOCATED_WORKER", "1")
-            .env("MANY_RUSTS_DATA_DIR", &self.client_data_dir)
-            .env("MANY_RUSTS_DAEMON_SOCKET", &self.daemon_socket)
+        cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_DATA_DIR", &self.client_data_dir)
+            .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("CARGO_HOME", &self.cargo_home);
         if self.pin_stable_toolchain {
@@ -341,7 +341,7 @@ impl RealWorkerHandle {
             run_worker_with_shutdown_with_driver_exe(
                 &worker_cfg,
                 shutdown_rx,
-                Some(PathBuf::from(MANY_RUSTS_BIN)),
+                Some(PathBuf::from(SHARDC_BIN)),
             )
             .await
         });
@@ -515,12 +515,12 @@ impl CasService for ProxyCasService {
     }
 
     type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
-        Result<many_rusts::proto::UploadBlobLiveAck, tonic::Status>,
+        Result<shardc::proto::UploadBlobLiveAck, tonic::Status>,
     >;
 
     async fn upload_blob_live(
         &self,
-        _request: tonic::Request<tonic::Streaming<many_rusts::proto::BlobChunk>>,
+        _request: tonic::Request<tonic::Streaming<shardc::proto::BlobChunk>>,
     ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
         Err(tonic::Status::unimplemented(
             "UploadBlobLive not implemented",
@@ -1210,7 +1210,7 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
     let ws = TempDir::new().unwrap();
     write_macro_core_app_workspace(ws.path());
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
@@ -1218,14 +1218,14 @@ async fn e2e_m6d1_newer_glibc_worker_links_runnable_bin_test_and_proc_macro_via_
     let cfg_arg = cfg_path.to_str().unwrap();
 
     let out_build = env
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
     assert_output_ok(&out_build, "BwoB cargo build --release");
 
     let out_test = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1351,14 +1351,14 @@ async fn e2e_m6d1_artifact_aware_precedence_proc_macro_native_bin_virtual_sysroo
     let ws = TempDir::new().unwrap();
     write_macro_core_app_workspace(ws.path());
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
     );
 
     let out = env
-        .many_rusts_command(
+        .shardc_command(
             ws.path(),
             &[
                 "--config",
@@ -1474,7 +1474,7 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
     let ws = TempDir::new().unwrap();
     write_macro_core_app_workspace(ws.path());
 
-    let cfg_path = ws.path().join("many-rusts.toml");
+    let cfg_path = ws.path().join("shardc.toml");
     write_file(
         &cfg_path,
         &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
@@ -1483,7 +1483,7 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
 
     // 1. Cold build: my_macro compiles remotely via ClientVirtualSysroot and records real client glibc.
     let out1 = env1
-        .many_rusts_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
+        .shardc_command(ws.path(), &["--config", cfg_arg, "cargo", "build", "--release"])
         .output()
         .await
         .unwrap();
@@ -1522,7 +1522,7 @@ async fn e2e_m6d1_virtual_sysroot_proc_macro_action_cache_sharing_and_linked_gli
     client_proxy.clear_observations().await;
 
     let target2_bwob = ws.path().join("target2/bwob");
-    let mut cmd2 = env2.many_rusts_command(
+    let mut cmd2 = env2.shardc_command(
         ws.path(),
         &["--config", cfg_arg, "cargo", "build", "--release"],
     );
@@ -1603,14 +1603,14 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
         let ws = TempDir::new().unwrap();
         write_core_app_workspace(ws.path());
 
-        let cfg_path = ws.path().join("many-rusts.toml");
+        let cfg_path = ws.path().join("shardc.toml");
         write_file(
             &cfg_path,
             &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
         );
 
         let out = env
-            .many_rusts_command(
+            .shardc_command(
                 ws.path(),
                 &[
                     "--config",
@@ -1670,13 +1670,13 @@ async fn e2e_m6d1_disqualified_flags_and_pre_6d1_worker_fall_back_cleanly() {
         let ws = TempDir::new().unwrap();
         write_core_app_workspace(ws.path());
 
-        let cfg_path = ws.path().join("many-rusts.toml");
+        let cfg_path = ws.path().join("shardc.toml");
         write_file(
             &cfg_path,
             &format!("[client]\ncoordinator_url = \"{}\"\n", client_proxy.proxy_url),
         );
 
-        let mut cmd = env.many_rusts_command(
+        let mut cmd = env.shardc_command(
             ws.path(),
             &[
                 "--config",

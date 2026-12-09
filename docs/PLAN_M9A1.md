@@ -2,7 +2,7 @@
 
 ## Summary
 
-Milestone M9a-1 introduces Coordinator multi-tenant authentication and role separation without breaking legacy single-token or unauthenticated LAN deployments. It adds a SQLite-backed hashed bearer token registry (`auth.db`, `0600`) with an in-memory `RwLock` lookup cache for sub-microsecond synchronous `tonic::service::Interceptor` auth; defines four distinct roles (`Tenant`, `Prewarmer`, `Worker`, `Admin`) plus `Legacy` LAN fallback; enforces exact role permissions across all RPCs in `CasService`, `ExecutionService`, and `WorkerService`; adds server-bound `allowed_pools` / `worker_id_prefix` validation and anti-hijack `(token_id, tenant_pool)` session ownership on `WorkerRegister`; suppresses `direct_fetch_hmac_secret` and `DirectBlobHint` minting in multi-tenant mode unless explicitly enabled; exposes dedicated `IdentityService` (`WhoAmI`) and `AdminService` (`CreateToken`, `ListTokens`, `RevokeToken`, `RotateToken`) gRPC services plus `many-rusts token` / `many-rusts whoami` CLI commands; and sanitizes `GetClusterStatus` for `Tenant` / `Prewarmer` callers into anonymized, quota-capped capability-grouped worker summaries.
+Milestone M9a-1 introduces Coordinator multi-tenant authentication and role separation without breaking legacy single-token or unauthenticated LAN deployments. It adds a SQLite-backed hashed bearer token registry (`auth.db`, `0600`) with an in-memory `RwLock` lookup cache for sub-microsecond synchronous `tonic::service::Interceptor` auth; defines four distinct roles (`Tenant`, `Prewarmer`, `Worker`, `Admin`) plus `Legacy` LAN fallback; enforces exact role permissions across all RPCs in `CasService`, `ExecutionService`, and `WorkerService`; adds server-bound `allowed_pools` / `worker_id_prefix` validation and anti-hijack `(token_id, tenant_pool)` session ownership on `WorkerRegister`; suppresses `direct_fetch_hmac_secret` and `DirectBlobHint` minting in multi-tenant mode unless explicitly enabled; exposes dedicated `IdentityService` (`WhoAmI`) and `AdminService` (`CreateToken`, `ListTokens`, `RevokeToken`, `RotateToken`) gRPC services plus `shardc token` / `shardc whoami` CLI commands; and sanitizes `GetClusterStatus` for `Tenant` / `Prewarmer` callers into anonymized, quota-capped capability-grouped worker summaries.
 
 ## Prerequisites
 
@@ -12,7 +12,7 @@ Milestone M9a-1 introduces Coordinator multi-tenant authentication and role sepa
 ## Read first
 
 - `docs/DESIGN_M9_CLOUD_SERVICE.md` §1, §2, §3.1, §4 (D14, D15), §5, §6 (M9a-1)
-- `proto/many_rusts.proto` (lines 158–201, 382–408, 579–620)
+- `proto/shardc.proto` (lines 158–201, 382–408, 579–620)
 - `src/config.rs` (lines 109–222, 478–590, 606–616)
 - `src/transport.rs` (entire file, lines 1–455)
 - `src/coordinator/mod.rs` (lines 1–6)
@@ -24,9 +24,9 @@ Milestone M9a-1 introduces Coordinator multi-tenant authentication and role sepa
 ## What it is, and what it is not
 
 **What works when done:**
-- Operators can enable `coordinator.multi_tenant = true` (CLI `--multi-tenant` / env `MANY_RUSTS_COORDINATOR_MULTI_TENANT=1`), bootstrap initial `admin`, `worker`, and `tenant` tokens via `many-rusts token create --auth-db <path> ...`, and manage/rotate/revoke tokens live via `many-rusts token create|list|revoke|rotate --coordinator https://...` without restarting the Coordinator.
+- Operators can enable `coordinator.multi_tenant = true` (CLI `--multi-tenant` / env `SHARDC_COORDINATOR_MULTI_TENANT=1`), bootstrap initial `admin`, `worker`, and `tenant` tokens via `shardc token create --auth-db <path> ...`, and manage/rotate/revoke tokens live via `shardc token create|list|revoke|rotate --coordinator https://...` without restarting the Coordinator.
 - Every gRPC request resolves to an `AuthPrincipal` attached to `tonic::Request::extensions()`. Role enforcement blocks Tenants from `WorkerService`, `UploadBlobLive`, and `AdminService`; blocks Prewarmers from `PutCObjectResult`, `GetCObjectResult`, `ExecuteShards`, `WorkerService`, `UploadBlobLive`, and `AdminService`; blocks Workers from `ExecutionService`, `FindMissingBlobs`, `BatchUploadBlobs`, `RenewSessionLease`, `ReleaseSessionLease`, and `AdminService`; and restricts `AdminService` strictly to `Admin`.
-- Workers pass `tenant_pool` on `WorkerRegister` (configured via `worker.tenant_pool` / `--tenant-pool` / `MANY_RUSTS_WORKER_TENANT_POOL`, normalized `""` → `"default"`). Coordinator validates `tenant_pool` and optional `worker_id_prefix` against the `Worker` token's server-bound grant, rejects cross-token/cross-pool `worker_id` hijacking while an active session exists, and suppresses `direct_fetch_hmac_secret` and `DirectBlobHint` minting in multi-tenant mode (unless `coordinator.allow_direct_fetch_in_multi_tenant = true`).
+- Workers pass `tenant_pool` on `WorkerRegister` (configured via `worker.tenant_pool` / `--tenant-pool` / `SHARDC_WORKER_TENANT_POOL`, normalized `""` → `"default"`). Coordinator validates `tenant_pool` and optional `worker_id_prefix` against the `Worker` token's server-bound grant, rejects cross-token/cross-pool `worker_id` hijacking while an active session exists, and suppresses `direct_fetch_hmac_secret` and `DirectBlobHint` minting in multi-tenant mode (unless `coordinator.allow_direct_fetch_in_multi_tenant = true`).
 - `IdentityService::WhoAmI` returns the caller's role, tenant ID, pools, quotas, and server capabilities; `ExecutionService::GetClusterStatus` returns anonymized, quota-capped capability-grouped `WorkerSummary` entries with zeroed CAS/AC stats for `Tenant` / `Prewarmer` callers while preserving full client compatibility (TreeBundles, linking, glibc, concurrency).
 - Legacy single-token (`coordinator.auth_token_file`) and unauthenticated LAN clusters continue working identically with zero breaking changes.
 
@@ -35,7 +35,7 @@ Milestone M9a-1 introduces Coordinator multi-tenant authentication and role sepa
 - Worker `bwrap` OS sandboxing and server-side arg/env allowlist (M9b-1 / M9b-2).
 - Public pre-warmer CLI & ActionKey canonicalization (M9c, currently deferred).
 - Weighted fair-share wait-queue scheduling, per-tenant CAS quota enforcement, and SQLite usage rollups (M9d).
-- `many-rusts login`, `init`, `doctor` (M9e-1).
+- `shardc login`, `init`, `doctor` (M9e-1).
 
 ## Decisions this plan relies on
 
@@ -72,10 +72,10 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
 
 ## Phase 9a1.1 — Protocol Definitions, Config Fields & `WorkerRegister.tenant_pool`
 
-**Goal:** Add `WorkerRegister.tenant_pool`, `IdentityService`, and `AdminService` to `proto/many_rusts.proto`, add multi-tenant Coordinator & Worker config fields/env overrides in `src/config.rs`, and wire `tenant_pool` in `src/worker/runner.rs` and existing `WorkerRegister` test literals.
+**Goal:** Add `WorkerRegister.tenant_pool`, `IdentityService`, and `AdminService` to `proto/shardc.proto`, add multi-tenant Coordinator & Worker config fields/env overrides in `src/config.rs`, and wire `tenant_pool` in `src/worker/runner.rs` and existing `WorkerRegister` test literals.
 
 **Edit:**
-- `proto/many_rusts.proto`
+- `proto/shardc.proto`
 - `src/config.rs`
 - `src/worker/runner.rs`
 - Existing `WorkerRegister { ... }` test literals only (adding `..Default::default()`):
@@ -100,13 +100,13 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
 
 **Contracts:**
 
-1. **`proto/many_rusts.proto` additions:**
+1. **`proto/shardc.proto` additions:**
    - Add field `13` to `WorkerRegister` (after `bool supports_conditional_overlapped_upload = 12;`):
      ```protobuf
      // Optional worker pool affinity (empty treated as "default").
      string tenant_pool = 13;
      ```
-   - Append `IdentityService` and `AdminService` definitions at the end of `proto/many_rusts.proto`:
+   - Append `IdentityService` and `AdminService` definitions at the end of `proto/shardc.proto`:
      ```protobuf
      // --- Identity & Admin Services (M9a-1) ---
 
@@ -224,10 +224,10 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
      pub tenant_pool: String,                     // default: String::new() (normalized to "default")
      ```
    - Env overrides in `Config::load_with_env`:
-     - `MANY_RUSTS_COORDINATOR_MULTI_TENANT` (`parse_env_bool`)
-     - `MANY_RUSTS_COORDINATOR_AUTH_DB` (`filter(|s| !s.is_empty()).map(PathBuf::from)`)
-     - `MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT` (`parse_env_bool`)
-     - `MANY_RUSTS_WORKER_TENANT_POOL` (`config.worker.tenant_pool = val.trim().to_string()`)
+     - `SHARDC_COORDINATOR_MULTI_TENANT` (`parse_env_bool`)
+     - `SHARDC_COORDINATOR_AUTH_DB` (`filter(|s| !s.is_empty()).map(PathBuf::from)`)
+     - `SHARDC_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT` (`parse_env_bool`)
+     - `SHARDC_WORKER_TENANT_POOL` (`config.worker.tenant_pool = val.trim().to_string()`)
    - Validation & normalization in `Config::load_with_env`:
      - Normalize empty `config.coordinator.auth_db_path` (`Some(p)` with `p.as_os_str().is_empty()`) to `None` (matching `trace_file` at `src/config.rs:525-532`).
      - Trim `config.worker.tenant_pool` (`config.worker.tenant_pool = config.worker.tenant_pool.trim().to_string()`) before checking `!is_empty()`.
@@ -250,7 +250,7 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
    - Set `tenant_pool: config.worker.tenant_pool.clone(),` in `WorkerRegister` at line `2029`.
 
 **Steps:**
-1. Update `proto/many_rusts.proto` with `WorkerRegister.tenant_pool = 13`, `IdentityService`, and `AdminService`.
+1. Update `proto/shardc.proto` with `WorkerRegister.tenant_pool = 13`, `IdentityService`, and `AdminService`.
 2. Update `src/config.rs` with the new fields, defaults, env overrides, validation, `coordinator_auth_db_path()`, `normalize_tenant_pool()`, `validate_pool_name()`, and unit tests.
 3. Update `src/worker/runner.rs` and all existing `WorkerRegister { ... }` literals in `src/` and `tests/` (adding `..Default::default()` on test literals so future additive fields like `sandbox_mode` in M9b-1 don't churn test files again).
 
@@ -302,8 +302,8 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
        /// Trims and ASCII-lowercases input; accepts "legacy" | "tenant" | "prewarmer" | "worker" | "admin".
        pub fn parse(s: &str) -> anyhow::Result<Self>;
        pub fn token_prefix(self) -> Option<&'static str>;
-       // Tenant -> Some("mr_live_"), Worker -> Some("mr_wrk_"),
-       // Prewarmer -> Some("mr_pw_"), Admin -> Some("mr_adm_"), Legacy -> None
+       // Tenant -> Some("sc_live_"), Worker -> Some("sc_wrk_"),
+       // Prewarmer -> Some("sc_pw_"), Admin -> Some("sc_adm_"), Legacy -> None
        pub fn to_proto(self) -> crate::proto::TokenRole;
        /// Maps all 5 valid `AuthRole` variants (`Legacy | Tenant | Prewarmer | Worker | Admin`)
        /// and rejects ONLY `TokenRole::Unspecified` (so `WhoAmI` works cleanly on Legacy LAN Coordinators,
@@ -454,7 +454,7 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
    CREATE INDEX IF NOT EXISTS idx_auth_tokens_tenant ON auth_tokens(tenant_id);
    ```
    - Create parent dirs automatically; on Unix pre-create the file with `OpenOptions::new().create(true).write(true).mode(0o600)` before calling `rusqlite::Connection::open` and also enforce `set_permissions(0o600)` (avoiding any `0o644` creation race).
-   - **`token_id` & plaintext token generation:** `token_id = format!("tok_{}", uuid::Uuid::new_v4().simple())`. Generate 32 high-entropy bytes by hashing 3 fresh `uuid::Uuid::new_v4()` values with `blake3::Hasher` (`366` bits of OS CSPRNG input → `256`-bit output), hex-encode to 64 lowercase hex chars, and prepend `role.token_prefix()` (`mr_live_<64hex>`, `mr_wrk_<64hex>`, `mr_pw_<64hex>`, `mr_adm_<64hex>`). Compute `Sha256::digest(plaintext.as_bytes())` and store ONLY the 32-byte digest in `token_sha256`.
+   - **`token_id` & plaintext token generation:** `token_id = format!("tok_{}", uuid::Uuid::new_v4().simple())`. Generate 32 high-entropy bytes by hashing 3 fresh `uuid::Uuid::new_v4()` values with `blake3::Hasher` (`366` bits of OS CSPRNG input → `256`-bit output), hex-encode to 64 lowercase hex chars, and prepend `role.token_prefix()` (`sc_live_<64hex>`, `sc_wrk_<64hex>`, `sc_pw_<64hex>`, `sc_adm_<64hex>`). Compute `Sha256::digest(plaintext.as_bytes())` and store ONLY the 32-byte digest in `token_sha256`.
    - **Redacted `Debug` (required by `#[derive(Debug)] pub struct CoordinatorState`):** Implement `impl std::fmt::Debug for TokenStore` printing only `TokenStore { cached_tokens: <len> }` (never raw SHA-256 hashes or secrets).
    - **In-memory cache & constant-time verification:**
      - `TokenStore` holds `db: Mutex<rusqlite::Connection>` and `cache: RwLock<HashMap<[u8; 32], CachedToken>>` (containing all non-revoked tokens loaded at `open()` and updated synchronously inside `create_token`, `revoke_token`, `rotate_token` while holding `db` lock so SQLite and memory never diverge!).
@@ -505,7 +505,7 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
 4. Add thorough unit tests in `src/coordinator/auth.rs` and `src/transport.rs`.
 
 **Tests:**
-- `coordinator::auth::tests::token_store_create_authenticate_list_revoke_rotate_and_reload`: tests all 4 roles (`mr_live_`, `mr_wrk_`, `mr_pw_`, `mr_adm_`), SHA-256-only persistence (asserting raw `auth.db` bytes do NOT contain the plaintext token!), `0o600` permissions, expiry rejection, instant revocation, atomic rotation (old token fails, new token inherits role/tenant/pools/quotas), persistence across `TokenStore::open` reload, and validation errors (e.g., `Tenant` without `tenant_id`, `tenant_id == "public"`, `worker_id_prefix` on non-`Worker`, `quotas` on non-`Tenant`).
+- `coordinator::auth::tests::token_store_create_authenticate_list_revoke_rotate_and_reload`: tests all 4 roles (`sc_live_`, `sc_wrk_`, `sc_pw_`, `sc_adm_`), SHA-256-only persistence (asserting raw `auth.db` bytes do NOT contain the plaintext token!), `0o600` permissions, expiry rejection, instant revocation, atomic rotation (old token fails, new token inherits role/tenant/pools/quotas), persistence across `TokenStore::open` reload, and validation errors (e.g., `Tenant` without `tenant_id`, `tenant_id == "public"`, `worker_id_prefix` on non-`Worker`, `quotas` on non-`Tenant`).
 - `transport::tests::server_bearer_interceptor_multi_tenant_attaches_principal_and_rejects_revoked`: verifies `MultiTenant` interceptor attaches exact `AuthPrincipal` to `Request::extensions()`, rejects missing/invalid/expired/revoked tokens with `Unauthenticated`, and `Unauthenticated`/`LegacySingleToken` attach `AuthPrincipal::Legacy`.
 
 **Done when:**
@@ -646,11 +646,11 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
 
 ---
 
-## Phase 9a1.4 — CLI Admin Token Management (`many-rusts token`), `many-rusts whoami` & Flags
+## Phase 9a1.4 — CLI Admin Token Management (`shardc token`), `shardc whoami` & Flags
 
 *(Runs in parallel with Phase 9a1.3 after Phase 9a1.2.)*
 
-**Goal:** Add CLI flags (`--multi-tenant`, `--auth-db`, `--tenant-pool`), `many-rusts token create|list|revoke|rotate` (supporting both local offline `auth.db` bootstrap and live remote `AdminService` RPCs), and `many-rusts whoami`.
+**Goal:** Add CLI flags (`--multi-tenant`, `--auth-db`, `--tenant-pool`), `shardc token create|list|revoke|rotate` (supporting both local offline `auth.db` bootstrap and live remote `AdminService` RPCs), and `shardc whoami`.
 
 **Edit:**
 - `src/coordinator/admin_cli.rs` (new)
@@ -718,7 +718,7 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
    - Export `pub async fn run_token_command(config: &Config, action: TokenCommand) -> anyhow::Result<()>` and `pub async fn run_whoami(config: &Config) -> anyhow::Result<()>`.
    - Mode selection & token override handling in `run_token_command`:
      - If BOTH `--coordinator` and `--auth-db` are passed: return an error (`"--coordinator and --auth-db are mutually exclusive"`).
-     - If `--coordinator` is specified: clone `config`, apply `--coordinator`, `--tls-ca-cert`, and if `--auth-token-file` is passed set BOTH `cfg.client.auth_token_file = Some(tf)` AND `cfg.client.auth_token_env = None` (so `MANY_RUSTS_AUTH_TOKEN` in env never silently overrides explicit `--auth-token-file`!). Connect via `CoordinatorClientTransport::from_client_config(&cfg.client)` (`10s` for `https://`, `5s` for `http://`) and call `AdminServiceClient::{create_token, list_tokens, revoke_token, rotate_token}`.
+     - If `--coordinator` is specified: clone `config`, apply `--coordinator`, `--tls-ca-cert`, and if `--auth-token-file` is passed set BOTH `cfg.client.auth_token_file = Some(tf)` AND `cfg.client.auth_token_env = None` (so `SHARDC_AUTH_TOKEN` in env never silently overrides explicit `--auth-token-file`!). Connect via `CoordinatorClientTransport::from_client_config(&cfg.client)` (`10s` for `https://`, `5s` for `http://`) and call `AdminServiceClient::{create_token, list_tokens, revoke_token, rotate_token}`.
      - Otherwise: open local `TokenStore::open(&auth_db_path)` (using `--auth-db` or `config.coordinator_auth_db_path()`) directly for zero-downtime offline bootstrapping!
    - Exact `--json` output schemas (`serde::Serialize`):
      - `TokenRecordJson` fields: `token_id`, `role`, `tenant_id`, `allowed_pools`, `worker_id_prefix`, `quotas` (`Option<TenantQuotasJson>` with `fair_share_weight`, `max_concurrent_jobs`, `max_private_cas_bytes`, `max_session_pin_bytes`), `created_at_unix_secs`, `expires_at_unix_secs`, `revoked_at_unix_secs`, `label`.
@@ -738,7 +738,7 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
      ```
 
 3. **`src/main.rs`:**
-   - Wire `--multi-tenant`, `--auth-db` in `Command::Coordinator`; wire `--tenant-pool` in `Command::Worker` (trim and call `many_rusts::config::validate_pool_name(&config.worker.tenant_pool)?` when non-empty); wire `Command::Whoami` (setting `config.client.auth_token_env = None` when `--auth-token-file` is passed!) to `run_whoami`; dispatch `Command::Token` to `run_token_command`.
+   - Wire `--multi-tenant`, `--auth-db` in `Command::Coordinator`; wire `--tenant-pool` in `Command::Worker` (trim and call `shardc::config::validate_pool_name(&config.worker.tenant_pool)?` when non-empty); wire `Command::Whoami` (setting `config.client.auth_token_env = None` when `--auth-token-file` is passed!) to `run_whoami`; dispatch `Command::Token` to `run_token_command`.
 
 **Steps:**
 1. Create `src/coordinator/admin_cli.rs` and export `pub mod admin_cli;` in `src/coordinator/mod.rs`.
@@ -754,25 +754,25 @@ Phases **9a1.3** and **9a1.4** have disjoint **Edit** lists (`state.rs`, `servic
 - `cargo test --lib coordinator::admin_cli::tests` passes.
 - `cargo clippy --all-targets -- -D warnings` passes.
 
-**Commit:** `m9a1: add many-rusts token admin CLI, whoami command, and multi-tenant/pool CLI flags`
+**Commit:** `m9a1: add shardc token admin CLI, whoami command, and multi-tenant/pool CLI flags`
 
 ---
 
 ## Phase 9a1.5 — End-to-End Multi-Tenant Auth, Role Isolation & Live Token Lifecycle Tests
 
-**Goal:** Add comprehensive E2E tests proving full multi-tenant `many-rusts cargo build` over HTTPS TLS with separate `Admin`, `Worker`, `Tenant`, and `Prewarmer` tokens, live revocation/rotation without restart, worker anti-hijack, anonymized `GetClusterStatus`, and direct-fetch suppression.
+**Goal:** Add comprehensive E2E tests proving full multi-tenant `shardc cargo build` over HTTPS TLS with separate `Admin`, `Worker`, `Tenant`, and `Prewarmer` tokens, live revocation/rotation without restart, worker anti-hijack, anonymized `GetClusterStatus`, and direct-fetch suppression.
 
 **Edit:**
 - `tests/m9a1_multitenant_auth_e2e.rs` (new)
 
 **Steps:**
-1. Create `tests/m9a1_multitenant_auth_e2e.rs` gated with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` (reusing `generate_ephemeral_test_pki` + `ClientTestEnv` patterns from `tests/m8e_tls_and_auth_e2e.rs` and `tests/m8g_auto_env_discovery_e2e.rs`). Extend `SANITIZED_ENV_VARS` to also clear `MANY_RUSTS_COORDINATOR_MULTI_TENANT`, `MANY_RUSTS_COORDINATOR_AUTH_DB`, `MANY_RUSTS_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT`, `MANY_RUSTS_WORKER_TENANT_POOL`, `MANY_RUSTS_WORKER_CAS_LISTEN`, `MANY_RUSTS_WORKER_CAS_ADVERTISE`, `MANY_RUSTS_CLIENT_DIRECT_FETCH`, and `MANY_RUSTS_CLIENT_AUTO_ENV_DISCOVERY`. Use `https://` TLS across all 4 tests, hold an `Admin`-authenticated `ExecutionServiceClient` for `wait_for_worker_sysroot_lld_ready(real_worker_id)` (since `Tenant` only sees `"pool-0"`), set `worker.allow_root = true` + `Some(PathBuf::from(MANY_RUSTS_BIN))`, and bind `cas_listen = Some("127.0.0.1:0")` to avoid fixed-port collisions.
+1. Create `tests/m9a1_multitenant_auth_e2e.rs` gated with `#![cfg(all(target_os = "linux", target_env = "gnu"))]` (reusing `generate_ephemeral_test_pki` + `ClientTestEnv` patterns from `tests/m8e_tls_and_auth_e2e.rs` and `tests/m8g_auto_env_discovery_e2e.rs`). Extend `SANITIZED_ENV_VARS` to also clear `SHARDC_COORDINATOR_MULTI_TENANT`, `SHARDC_COORDINATOR_AUTH_DB`, `SHARDC_COORDINATOR_ALLOW_DIRECT_FETCH_IN_MULTI_TENANT`, `SHARDC_WORKER_TENANT_POOL`, `SHARDC_WORKER_CAS_LISTEN`, `SHARDC_WORKER_CAS_ADVERTISE`, `SHARDC_CLIENT_DIRECT_FETCH`, and `SHARDC_CLIENT_AUTO_ENV_DISCOVERY`. Use `https://` TLS across all 4 tests, hold an `Admin`-authenticated `ExecutionServiceClient` for `wait_for_worker_sysroot_lld_ready(real_worker_id)` (since `Tenant` only sees `"pool-0"`), set `worker.allow_root = true` + `Some(PathBuf::from(SHARDC_BIN))`, and bind `cas_listen = Some("127.0.0.1:0")` to avoid fixed-port collisions.
 2. Implement **4 E2E tests:**
    - **Test 1 — `m9a1_e2e_multitenant_https_build_with_separate_worker_and_tenant_tokens`**:
-     - Bootstrap an `Admin` token via `many-rusts token create --role admin --auth-db <db> --json`, start Coordinator over `https://` with `multi_tenant = true`.
-     - Create `Worker` (`--pool default`) and `Tenant` (`--tenant-id acme --plan pro --pool default`) tokens **live** via `many-rusts token create --coordinator https://...` (proving live creation without restart!).
-     - Run `many-rusts whoami` with the `Tenant` token and assert output reports `tenant`, `acme`, `128` max concurrent jobs.
-     - Start a real worker using ONLY the `Worker` token (with `cas_listen`/`cas_advertise` set on the worker) and run a real `many-rusts --bwob cargo build` using ONLY the `Tenant` token: assert exit 0, trace shows `outcome == "remote_miss"` (remote compile succeeded!), and verify `GetClusterStatus` with the `Tenant` token returns anonymized `"pool-0"` (never the real `worker_id`) with zeroed CAS/AC stats, while `Admin` sees the real `worker_id` and non-zero CAS/AC stats.
+     - Bootstrap an `Admin` token via `shardc token create --role admin --auth-db <db> --json`, start Coordinator over `https://` with `multi_tenant = true`.
+     - Create `Worker` (`--pool default`) and `Tenant` (`--tenant-id acme --plan pro --pool default`) tokens **live** via `shardc token create --coordinator https://...` (proving live creation without restart!).
+     - Run `shardc whoami` with the `Tenant` token and assert output reports `tenant`, `acme`, `128` max concurrent jobs.
+     - Start a real worker using ONLY the `Worker` token (with `cas_listen`/`cas_advertise` set on the worker) and run a real `shardc --bwob cargo build` using ONLY the `Tenant` token: assert exit 0, trace shows `outcome == "remote_miss"` (remote compile succeeded!), and verify `GetClusterStatus` with the `Tenant` token returns anonymized `"pool-0"` (never the real `worker_id`) with zeroed CAS/AC stats, while `Admin` sees the real `worker_id` and non-zero CAS/AC stats.
    - **Test 2 — `m9a1_e2e_live_token_rotation_and_revocation_without_restart`**:
      - Start multi-tenant Coordinator, create a `Tenant` token, verify `WhoAmI` succeeds.
      - Rotate via `AdminService::rotate_token`: verify old token immediately fails with `Unauthenticated` and new token immediately succeeds with the same `tenant_id` and `quotas`.

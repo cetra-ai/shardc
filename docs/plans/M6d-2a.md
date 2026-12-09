@@ -5,7 +5,7 @@
 Milestone 6d-2 is split cleanly into two sub-milestones across the foundation/integration boundary:
 - **Milestone 6d-2a (this plan — 4 phases across 2 parallel waves):**
   - **Wave 1 (parallel, disjoint Edit lists):**
-    - **Phase `6d-2a.1`:** `ClientConfig.bwob_max_external_static_bytes = 64 MiB` (`MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES`), shared `action_key::args_are_proc_macro`, and path-independent `DagStore` `-l` spec persistence (`<digest>.libs.json`) + `ResolvedDeps.native_libs` transitive propagation.
+    - **Phase `6d-2a.1`:** `ClientConfig.bwob_max_external_static_bytes = 64 MiB` (`SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES`), shared `action_key::args_are_proc_macro`, and path-independent `DagStore` `-l` spec persistence (`<digest>.libs.json`) + `ResolvedDeps.native_libs` transitive propagation.
     - **Phase `6d-2a.2`:** `SysrootMetadata.ext_dirs`, reusable `CachedBaseSysrootData`, stat-fingerprinted ELF64 stub cache, `build_augmented_sysroot` (`ext/<idx>/` `-L`-order resolution, GNU linker script `=/ext/<idx>/` rewriting, `allow_external_dylibs` `proc-macro` guard, `bwob_max_external_static_bytes` cap, reactive `AnyHint` resolution), `collect_in_target_native_so_entries` (in-target `OUT_DIR` `.so` stubs for `native/<idx>/`), and `worker::lld_driver` emitting `-L <sysroot>/<ext_dir>` ahead of `-L <sysroot>/lib` — verified live with `rust-lld`!
   - **Wave 2 (parallel, disjoint Edit lists):**
     - **Phase `6d-2a.3`:** Worker `executor.rs` `proc-macro`-scoped `DT_NEEDED` check for `ClientVirtualSysroot` (allowing external `.so` `DT_NEEDED` on `bin`/`--test` while keeping strict OS runtime allowlist on `proc-macro` and `WorkerNativeLibc`) + `parse_lld_missing_native_libs` populating `ExecutionOutcome::LinkFallback.missing_native_libs`.
@@ -81,7 +81,7 @@ Wave 2:   6d-2a.3 (worker executor)             ||   6d-2a.4 (client classify)  
 1. `src/config.rs`:
    - Add `pub const DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;`.
    - Add `pub bwob_max_external_static_bytes: u64` to `ClientConfig` (default `DEFAULT_BWOB_MAX_EXTERNAL_STATIC_BYTES`, covered by `#[serde(default)]`).
-   - Parse `MANY_RUSTS_BWOB_MAX_EXTERNAL_STATIC_BYTES` in `Config::load_with_env` right after `MANY_RUSTS_BWOB_MAX_LOCAL_HYDRATE_BYTES` using `parse_env_int`.
+   - Parse `SHARDC_BWOB_MAX_EXTERNAL_STATIC_BYTES` in `Config::load_with_env` right after `SHARDC_BWOB_MAX_LOCAL_HYDRATE_BYTES` using `parse_env_int`.
 
 2. `src/action_key.rs`:
    - Extract `pub fn args_are_proc_macro(args: &[String]) -> bool` from `request_is_proc_macro(req: &ExecuteRequest) -> bool`, and have `request_is_proc_macro` call `args_are_proc_macro(&req.normalized_args)`.
@@ -516,7 +516,7 @@ Wave 2:   6d-2a.3 (worker executor)             ||   6d-2a.4 (client classify)  
 
 2. Exact `-L native=` & `-l` classification rules in `classify_rustc_invocation`:
    - **`LibSearchKind::Native(d)` (`src/client/classify.rs:1009-1024`):**
-     - If `is_in_allowed_target_roots(&dir_abs)`: unchanged (intern into `native_search_dirs`, emit `-L native=/__many_rusts__/native/{idx}`).
+     - If `is_in_allowed_target_roots(&dir_abs)`: unchanged (intern into `native_search_dirs`, emit `-L native=/__shardc__/native/{idx}`).
      - Else (external `-L native=<dir>`): push `dir_abs` to `external_native_search_dirs` (deduplicating while preserving first-seen CLI order!) and set `has_external_native_search_dir = true`. Do **NOT** emit into `normalized_args` (never leak host paths to workers!) and do **NOT** immediately set `remote_link_disqualified = true`!
    - **`-l` parsing (`src/client/classify.rs:1048-1128`):**
      - Validate `lookup_name` is non-empty, not `"."`, not `".."`, and contains no `'/'`, `'\0'`, `'"'`, or control chars (else set `remote_link_disqualified = true`, and if bundled static `local_only!("unsafe static library name")`).

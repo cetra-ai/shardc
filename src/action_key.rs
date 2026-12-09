@@ -139,7 +139,7 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
     let mut h = blake3::Hasher::new();
     let requires_host_abi = request_requires_host_abi(req);
 
-    write_str(&mut h, "many-rusts-action-key-v2");
+    write_str(&mut h, "shardc-action-key-v2");
     write_u32(&mut h, req.protocol_version);
     write_str(&mut h, &req.rustc_release);
     write_str(&mut h, &req.rustc_commit_hash);
@@ -207,7 +207,7 @@ pub struct CguShardingAnalysis {
     pub explicit_codegen_units: Option<u32>,
 }
 
-const SHARDED_LTO_OFF_DOMAIN: &str = "many-rusts-action-key-v2-sharded-lto-off";
+const SHARDED_LTO_OFF_DOMAIN: &str = "shardc-action-key-v2-sharded-lto-off";
 
 fn is_off_value(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "n")
@@ -395,7 +395,7 @@ pub fn compute_sharded_action_key(req: &ExecuteRequest) -> Option<String> {
     Some(hasher.finalize().to_hex().to_string())
 }
 
-pub const BITCODE_SHARDED_DOMAIN: &str = "many-rusts-action-key-v2-bitcode-sharded";
+pub const BITCODE_SHARDED_DOMAIN: &str = "shardc-action-key-v2-bitcode-sharded";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitcodeShardingAnalysis {
@@ -697,7 +697,7 @@ mod tests {
             normalized_args: vec![
                 "--crate-name".to_string(),
                 "foo".to_string(),
-                "/__many_rusts__/src/lib.rs".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
             ],
             normalized_env: vec![
                 EnvVar {
@@ -879,9 +879,9 @@ mod tests {
         };
 
         // 1. allow_cgu_sharding does NOT change compute_action_key (K_normal unchanged).
-        let mut req_no_shard = base_nightly(s(&["--crate-type", "rlib", "-O", "/__many_rusts__/src/lib.rs"]));
+        let mut req_no_shard = base_nightly(s(&["--crate-type", "rlib", "-O", "/__shardc__/src/lib.rs"]));
         req_no_shard.allow_cgu_sharding = false;
-        let req_shard = base_nightly(s(&["--crate-type", "rlib", "-O", "/__many_rusts__/src/lib.rs"]));
+        let req_shard = base_nightly(s(&["--crate-type", "rlib", "-O", "/__shardc__/src/lib.rs"]));
         let k_normal = compute_action_key(&req_no_shard);
         assert_eq!(k_normal, compute_action_key(&req_shard));
 
@@ -908,7 +908,7 @@ mod tests {
         assert_eq!(compute_sharded_action_key(&req_no_shard), None);
 
         // 3. Nightly rlib at opt-level=0 -> eligible, inject_lto_off = false, None.
-        let opt0_req = base_nightly(s(&["--crate-type", "rlib", "/__many_rusts__/src/lib.rs"]));
+        let opt0_req = base_nightly(s(&["--crate-type", "rlib", "/__shardc__/src/lib.rs"]));
         assert_eq!(
             analyze_cgu_sharding(&opt0_req),
             CguShardingAnalysis {
@@ -1166,7 +1166,7 @@ mod tests {
             "--crate-type".to_string(),
             "rlib".to_string(),
             "-O".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
 
         let base_key = compute_action_key(&base);
@@ -1300,7 +1300,7 @@ mod tests {
             "--crate-type".to_string(),
             "rlib".to_string(),
             "-O".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         assert!(analyze_cgu_sharding(&base).eligible);
         assert!(compute_sharded_action_key(&base).is_some());
@@ -1374,7 +1374,7 @@ mod tests {
             "rlib".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
 
         // Stable and nightly Linux ELF rlib with opt levels 1/2/3/s/z are eligible.
@@ -1415,7 +1415,7 @@ mod tests {
             "code-model=small".to_string(),
             "-C".to_string(),
             "codegen-units=8".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         let custom_analysis = analyze_bitcode_sharding(&custom);
         assert!(custom_analysis.eligible);
@@ -1504,7 +1504,7 @@ mod tests {
             "bin".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/main.rs".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
         ];
         let a_bin = analyze_bitcode_sharding(&explicit_bin);
         assert!(a_bin.eligible);
@@ -1520,7 +1520,7 @@ mod tests {
         implicit_bin.normalized_args = vec![
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/main.rs".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
         ];
         let a_imp = analyze_bitcode_sharding(&implicit_bin);
         assert!(a_imp.eligible);
@@ -1549,7 +1549,7 @@ mod tests {
             "proc-macro".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
         assert!(!analyze_bitcode_sharding(&proc_macro).eligible);
         assert_eq!(compute_bitcode_sharded_action_key(&proc_macro), None);
@@ -1759,7 +1759,7 @@ mod tests {
             "rlib".to_string(),
             "-C".to_string(),
             "opt-level=2".to_string(),
-            "/__many_rusts__/src/lib.rs".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
         ];
 
         let mut req2 = req1.clone();

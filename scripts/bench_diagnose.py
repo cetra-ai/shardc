@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnostic telemetry sampler and trace analyzer for many-rusts."""
+"""Diagnostic telemetry sampler and trace analyzer for shardc."""
 
 from __future__ import annotations
 
@@ -130,7 +130,7 @@ def read_proc_mem_used_mib(meminfo_path: str = "/proc/meminfo") -> float:
     return used_kb / 1024.0
 
 
-def classify_proc_role(argv: list[str], proc_name: str = "many-rusts") -> str | None:
+def classify_proc_role(argv: list[str], proc_name: str = "shardc") -> str | None:
     """Classifies a process argv into coordinator, worker, daemon, rustc, or None."""
     if not argv:
         return None
@@ -159,7 +159,7 @@ def classify_proc_role(argv: list[str], proc_name: str = "many-rusts") -> str | 
 
 
 def scan_proc_rss_mib(
-    proc_root: str = "/proc", proc_name: str = "many-rusts"
+    proc_root: str = "/proc", proc_name: str = "shardc"
 ) -> dict[str, float]:
     """Scans /proc/[0-9]+/{cmdline,status} and sums VmRSS MiB by process role."""
     rss_by_role: dict[str, float] = {
@@ -201,7 +201,7 @@ def run_sample_sys(
     out_path: Path,
     interval: float = 1.0,
     duration: float | None = None,
-    proc_name: str = "many-rusts",
+    proc_name: str = "shardc",
 ) -> int:
     """Samples Linux /proc CPU, memory, network, and process RSS to JSONL."""
     if interval <= 0:
@@ -511,7 +511,7 @@ def _md_escape(text: str) -> str:
 
 def build_diagnostic_report(
     records: list[dict[str, Any]],
-    title: str = "many-rusts Diagnostic Report",
+    title: str = "shardc Diagnostic Report",
     cargo_cp: dict[str, Any] | None = None,
     sys_samples: list[dict[str, Any]] | None = None,
     malformed_lines: int = 0,
@@ -1081,13 +1081,13 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
 
     def test_classify_proc_role_handles_cli_flags_and_wrapper(self) -> None:
         self.assertEqual(
-            classify_proc_role(["/usr/local/bin/many-rusts", "coordinator", "--listen", "0.0.0.0:9000"]),
+            classify_proc_role(["/usr/local/bin/shardc", "coordinator", "--listen", "0.0.0.0:9000"]),
             "coordinator",
         )
         self.assertEqual(
             classify_proc_role(
                 [
-                    "many-rusts",
+                    "shardc",
                     "--config",
                     "/etc/mr.toml",
                     "--no-cache",
@@ -1101,7 +1101,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
         )
         self.assertEqual(
             classify_proc_role(
-                ["many-rusts", "--config=/etc/mr.toml", "--no-bwob", "daemon"]
+                ["shardc", "--config=/etc/mr.toml", "--no-bwob", "daemon"]
             ),
             "daemon",
         )
@@ -1109,7 +1109,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
         self.assertIsNone(
             classify_proc_role(
                 [
-                    "many-rusts",
+                    "shardc",
                     "/home/u/.rustup/toolchains/stable/bin/rustc",
                     "--crate-name",
                     "worker",
@@ -1131,7 +1131,7 @@ class BenchDiagnoseSelfTests(unittest.TestCase):
             report_path = Path(tmp) / "report.md"
 
             rc = run_sample_sys(
-                out_path=sys_path, interval=0.1, duration=0.25, proc_name="many-rusts"
+                out_path=sys_path, interval=0.1, duration=0.25, proc_name="shardc"
             )
             self.assertEqual(rc, 0)
             sys_samples = parse_sys_jsonl(sys_path)
@@ -1230,7 +1230,7 @@ def run_self_test() -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench_diagnose.py",
-        description="many-rusts Linux telemetry sampler and trace diagnostic analyzer.",
+        description="shardc Linux telemetry sampler and trace diagnostic analyzer.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1253,8 +1253,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sys.add_argument(
         "--procs",
-        default="many-rusts",
-        help="Binary basename for coordinator/worker/daemon classification (default: many-rusts).",
+        default="shardc",
+        help="Binary basename for coordinator/worker/daemon classification (default: shardc).",
     )
 
     p_an = sub.add_parser(
@@ -1262,7 +1262,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate a correlated Markdown diagnostic report from trace JSONL.",
     )
     p_an.add_argument(
-        "--trace", required=True, type=Path, help="Path to MANY_RUSTS_TRACE_FILE JSONL."
+        "--trace", required=True, type=Path, help="Path to SHARDC_TRACE_FILE JSONL."
     )
     p_an.add_argument(
         "--timings-html",

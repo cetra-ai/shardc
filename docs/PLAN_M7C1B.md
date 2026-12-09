@@ -2,11 +2,11 @@
 
 ## Summary
 
-Milestone 7c-1b completes the end-to-end streaming CAS pipeline begun in Milestone 7c-1a (`a4a2ed1`) by eliminating full-blob RAM buffering and single-channel head-of-line blocking on the client daemon and `rustc` wrapper: the client daemon maintains a dedicated round-robin CAS gRPC channel pool (`cas_pool_size`, default `4`, env `MANY_RUSTS_CLIENT_CAS_POOL_SIZE`), streams large (`> 8 MiB`) file inputs via `spawn_stream_encode_file_chunks`, downloads CAS outputs through off-executor `spawn_blocking` decompression + incremental BLAKE3 directly into target-side staging files (`.mr-stage-<daemon_pid>-<uuid>`), hands verified file paths over the local UDS with a `UdsClaimGuard` for zero-copy atomic `rename(2)` (with `EXDEV` streaming copy fallback and duplicate-digest safe copying), cleans up unclaimed staging files on UDS disconnect/abort plus dead-PID orphans on daemon startup, and streams BwoB stub hydration via `hydrate_stub_from_file`.
+Milestone 7c-1b completes the end-to-end streaming CAS pipeline begun in Milestone 7c-1a (`a4a2ed1`) by eliminating full-blob RAM buffering and single-channel head-of-line blocking on the client daemon and `rustc` wrapper: the client daemon maintains a dedicated round-robin CAS gRPC channel pool (`cas_pool_size`, default `4`, env `SHARDC_CLIENT_CAS_POOL_SIZE`), streams large (`> 8 MiB`) file inputs via `spawn_stream_encode_file_chunks`, downloads CAS outputs through off-executor `spawn_blocking` decompression + incremental BLAKE3 directly into target-side staging files (`.mr-stage-<daemon_pid>-<uuid>`), hands verified file paths over the local UDS with a `UdsClaimGuard` for zero-copy atomic `rename(2)` (with `EXDEV` streaming copy fallback and duplicate-digest safe copying), cleans up unclaimed staging files on UDS disconnect/abort plus dead-PID orphans on daemon startup, and streams BwoB stub hydration via `hydrate_stub_from_file`.
 
 ## Prerequisites
 
-- Base commit: `main` at `a4a2ed1` (includes Milestones 7a, 7b, `MANY_RUSTS_TRACE_FILE`, and Milestone 7c-1a).
+- Base commit: `main` at `a4a2ed1` (includes Milestones 7a, 7b, `SHARDC_TRACE_FILE`, and Milestone 7c-1a).
 - Remote build/test host: `precision-5770-vm` (never run `cargo` locally on `ragnarok`).
 - No new external crate dependencies are required (`blake3`, `zstd`, `tempfile`, `tokio`, `tokio-stream`, `uuid`, `libc` are already in `Cargo.toml`).
 
@@ -21,7 +21,7 @@ Milestone 7c-1b completes the end-to-end streaming CAS pipeline begun in Milesto
 ## What It Is, and What It Is Not
 
 **What works when done:**
-- Client daemon maintains a round-robin `CasChannelPool` (`ClientConfig.cas_pool_size`, default `4`, env `MANY_RUSTS_CLIENT_CAS_POOL_SIZE`, validated `1..=16`, forwarded through `DaemonClient::connect_or_spawn`) across all CAS RPCs (`FindMissingBlobs`, `UploadBlob`, `BatchUploadBlobs`, `DownloadBlob`, `BatchDownloadBlobs`), keeping `ensure_session_lease` bound to the main control/execute channel's `channel_gen`.
+- Client daemon maintains a round-robin `CasChannelPool` (`ClientConfig.cas_pool_size`, default `4`, env `SHARDC_CLIENT_CAS_POOL_SIZE`, validated `1..=16`, forwarded through `DaemonClient::connect_or_spawn`) across all CAS RPCs (`FindMissingBlobs`, `UploadBlob`, `BatchUploadBlobs`, `DownloadBlob`, `BatchDownloadBlobs`), keeping `ensure_session_lease` bound to the main control/execute channel's `channel_gen`.
 - Large standalone file inputs (`> 8 MiB`) stream directly from disk via `spawn_stream_encode_file_chunks` in `upload_missing_blobs_from_paths` instead of buffering into RAM.
 - Non-inline CAS output downloads for `ExecuteRemote` (when `output_staging_dir` is `Some`) stream through off-executor `spawn_blocking` decompression + incremental BLAKE3 directly into `.mr-stage-<daemon_pid>-<uuid>` files, returning verified paths over UDS alongside `UdsClaimGuard`. `wrap.rs` atomically `rename(2)`s single-use files into `target/` (with `EXDEV` streaming copy fallback and duplicate-digest safe copying) and drops `UdsClaimGuard` immediately on both `Ok` and `Err`.
 - Unclaimed staged files are unlinked immediately via `SharedStagedTracker` + `StagedFilesGuard` on UDS disconnect, cancellation, or error, and dead-PID orphans are swept once per staging dir on daemon startup / first use.
@@ -67,7 +67,7 @@ All 4 phases run sequentially because Phases 7c1b.1–7c1b.3 build cleanly on su
 ## Phase 7c1b.1 — Client CAS Channel Pool & Streaming Large-File Input Uploads
 
 ### Goal
-Add `ClientConfig.cas_pool_size` (`MANY_RUSTS_CLIENT_CAS_POOL_SIZE`), a round-robin `CasChannelPool` on `DaemonState` wired across all 8 CAS transport-error handlers without breaking `ensure_session_lease`, and streaming file-backed uploads for `> 8 MiB` standalone input files in `upload_missing_blobs_from_paths`.
+Add `ClientConfig.cas_pool_size` (`SHARDC_CLIENT_CAS_POOL_SIZE`), a round-robin `CasChannelPool` on `DaemonState` wired across all 8 CAS transport-error handlers without breaking `ensure_session_lease`, and streaming file-backed uploads for `> 8 MiB` standalone input files in `upload_missing_blobs_from_paths`.
 
 ### Edit
 - `src/config.rs`
@@ -78,7 +78,7 @@ Add `ClientConfig.cas_pool_size` (`MANY_RUSTS_CLIENT_CAS_POOL_SIZE`), a round-ro
 In `src/config.rs`:
 - Add `pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;`
 - Add `pub cas_pool_size: usize` to `ClientConfig` (default `DEFAULT_CLIENT_CAS_POOL_SIZE`). All 3 external `ClientConfig` literals (`src/client/collect.rs:2420, :2726`, `src/client/daemon.rs:6335`) already use `..Default::default()`.
-- In `Config::load_with_env`: parse `MANY_RUSTS_CLIENT_CAS_POOL_SIZE` via `parse_env_int`, and enforce `(1..=16).contains(&config.client.cas_pool_size)` via `anyhow::ensure!`.
+- In `Config::load_with_env`: parse `SHARDC_CLIENT_CAS_POOL_SIZE` via `parse_env_int`, and enforce `(1..=16).contains(&config.client.cas_pool_size)` via `anyhow::ensure!`.
 
 In `src/client/daemon.rs`:
 - Import `ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES`, `CasError`, `spawn_stream_encode_file_chunks` from `crate::cas` and `tokio_stream::wrappers::ReceiverStream` at top level. Import `crate::config::DEFAULT_CLIENT_CAS_POOL_SIZE` inside `#[cfg(test)] mod tests` (NOT at top level, where it would trigger `unused_imports` under `--lib` `-D warnings`).
@@ -124,7 +124,7 @@ impl CasChannelPool {
   - Update `DaemonState::evict_channel(&self, coordinator_url: &str, expected_gen: u64)` (`:1302–1337`):
     - After dropping `self.channels` lock, if `evicted`, also `self.cas_channels.lock().await.remove(coordinator_url);` (maintaining strict lock ordering: never hold `self.channels` while locking `self.cas_channels`).
 - Update `DaemonClient::connect_or_spawn` (`:5485–5510`):
-  - Follow the exact pattern of `data_dir` (`:5488, :5505–5507`) and `max_local_jobs` (`:5489, :5508–5510`): capture `let cas_pool_size = config.client.cas_pool_size;` before the closure and unconditionally pass `cmd.env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", cas_pool_size.to_string());` so both TOML-configured `[client] cas_pool_size` and env-configured `MANY_RUSTS_CLIENT_CAS_POOL_SIZE` propagate into the spawned daemon (despite `.env_remove("MANY_RUSTS_CONFIG")`).
+  - Follow the exact pattern of `data_dir` (`:5488, :5505–5507`) and `max_local_jobs` (`:5489, :5508–5510`): capture `let cas_pool_size = config.client.cas_pool_size;` before the closure and unconditionally pass `cmd.env("SHARDC_CLIENT_CAS_POOL_SIZE", cas_pool_size.to_string());` so both TOML-configured `[client] cas_pool_size` and env-configured `SHARDC_CLIENT_CAS_POOL_SIZE` propagate into the spawned daemon (despite `.env_remove("SHARDC_CONFIG")`).
 - Wire `cas_pool` across ALL CAS callers and **all 8 CAS transport-error handlers** while preserving `ensure_session_lease`:
   - **`ensure_session_lease` invariant:** In both `execute_remote_pipeline` (`:3264–3274`) and `run_execute_shards_uds` (`:4150–4160`), keep `lease_cas_client = CasServiceClient::new(channel.clone()).max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES).max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)` and call `state.ensure_session_lease(coordinator_url, channel_gen, &lease_cas_client).await` using `channel_gen` from `get_or_connect_channel` (NEVER `cas_pool.channel_gen`, because `ensure_session_lease` checks `self.channels`!).
   - Connect `let cas_pool = state.get_or_connect_cas_pool(coordinator_url).await` in:
@@ -168,7 +168,7 @@ async fn upload_missing_blobs_from_paths(
   - **Update `daemon_batch_upload_and_unimplemented_fallback` (`:9151–9186`):** currently section 1 writes a single `33 MiB` file (`big.bin`) expecting `batch_calls == 2 && upload_calls == 0`, which now routes to streaming `UploadBlob` (`> 8 MiB`). Replace `big.bin` in section 1 with five `7 MiB` files with **distinct** contents (e.g., `vec![(i + 1) as u8; 7 * 1024 * 1024]` so BLAKE3 deduplication keeps all five separate; each `<= ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES`, `35 MiB > MAX_BATCH_UPLOAD_BYTES`) so section 1 continues verifying `MAX_BATCH_UPLOAD_BYTES` batch splitting (`batch_calls == 2 && upload_calls == 0`) while our new `upload_missing_blobs_streams_large_file_over_8mib_without_batch_buffering` test explicitly verifies the `> 8 MiB` streaming `UploadBlob` path.
 
 ### Steps
-1. Add `DEFAULT_CLIENT_CAS_POOL_SIZE`, `ClientConfig.cas_pool_size`, `MANY_RUSTS_CLIENT_CAS_POOL_SIZE` env parsing, and `1..=16` validation in `src/config.rs`.
+1. Add `DEFAULT_CLIENT_CAS_POOL_SIZE`, `ClientConfig.cas_pool_size`, `SHARDC_CLIENT_CAS_POOL_SIZE` env parsing, and `1..=16` validation in `src/config.rs`.
 2. Add `CasChannelPool`, `AbortOnDrop`, `DaemonState::{cas_channels, cas_pool_size, get_or_connect_cas_pool, evict_cas_pool}`, `evict_channel` pool cleanup, and `DaemonClient::connect_or_spawn` env forwarding in `src/client/daemon.rs`.
 3. Wire `cas_pool` across all CAS callers and all 8 CAS transport-error handlers while keeping `ensure_session_lease` bound to the main `channel_gen`.
 4. Update `download_action_outputs` and `upload_missing_blobs_from_paths` (adding streaming `> 8 MiB` file uploads) and update existing unit-test call sites in `src/client/daemon.rs`.
@@ -176,7 +176,7 @@ async fn upload_missing_blobs_from_paths(
 
 ### Tests
 - In `src/config.rs`:
-  - `config_client_cas_pool_size_bounds_and_env`: verifies default `4`, TOML override, `MANY_RUSTS_CLIENT_CAS_POOL_SIZE` override, and rejects `0` and `17` from both TOML and env.
+  - `config_client_cas_pool_size_bounds_and_env`: verifies default `4`, TOML override, `SHARDC_CLIENT_CAS_POOL_SIZE` override, and rejects `0` and `17` from both TOML and env.
 - In `src/client/daemon.rs`:
   - `cas_channel_pool_round_robins_and_evicts_independently_of_main_channel`: verifies `get_or_connect_cas_pool` creates `cas_pool_size` channels, `next_client` round-robins across them, `evict_cas_pool` clears `batch_cas_unsupported` + `known_remote_digests` without evicting `self.channels` (preserving `ensure_session_lease`), and `evict_channel` evicts `self.cas_channels` too.
   - `upload_missing_blobs_streams_large_file_over_8mib_without_batch_buffering`: creates a `9 MiB` input file, uploads via `upload_missing_blobs_from_paths` to a mock coordinator, asserts single-blob `UploadBlob` receives valid ordered chunks with `session_id` on chunk 0 and exact BLAKE3 + byte count match.
@@ -343,7 +343,7 @@ async fn download_action_outputs_staged(
   - `RemoteDaemonOutcome::Completed` (`:401`): add `staged_output_files: HashMap<String, PathBuf>,` and `uds_claim_guard: Option<UdsClaimGuard>,`.
   - `RemotePipelineOutcome::Completed` (`:2966`): add `staged_output_files: HashMap<String, PathBuf>,` (including `staged_output_files: HashMap::new()` on the non-zero `exit_code` return at `:3922`).
   - `execute_remote_pipeline` (`:3239`): append `staging_target: Option<(&Path, &SharedStagedTracker)>` **after** `event_tx`:
-    - When `staging_target` is `Some((dir, tracker))`: calls `download_action_outputs_staged(&cas_pool, &result, preloaded, omit_stub_eligible, dir, tracker)` on both AC-hit (`:3404`) and Executed (`:3858`) paths, assigning `stats.bytes_downloaded = dl.bytes_downloaded;` (so `MANY_RUSTS_TRACE_FILE` accurately counts staged CAS bytes at `:3416` and `:3871`!).
+    - When `staging_target` is `Some((dir, tracker))`: calls `download_action_outputs_staged(&cas_pool, &result, preloaded, omit_stub_eligible, dir, tracker)` on both AC-hit (`:3404`) and Executed (`:3858`) paths, assigning `stats.bytes_downloaded = dl.bytes_downloaded;` (so `SHARDC_TRACE_FILE` accurately counts staged CAS bytes at `:3416` and `:3871`!).
     - When `staging_target` is `None`: calls existing in-memory `download_action_outputs(&cas_pool, ...)` with `staged_output_files: HashMap::new()` — NEVER coerces `None` to `state.staging_dir` (preserves wire backward compatibility and unit test `:10388`!).
     - Update the 15 unit-test callers of `execute_remote_pipeline` (`:7373, :7415, :7455, :8157, :9532, :11412, :11457, :11894, :11939, :11969, :12031, :12699, :14105, :14139, :14170`) to pass `None` as the new final argument.
   - `handle_connection` `ExecuteRemote` arm (`:2286–2512`):
@@ -537,13 +537,13 @@ Add a dedicated end-to-end integration test suite exercising the complete M7c-1a
 
 ### Contracts & Tests
 
-Create `tests/m7c1_streaming_cas_e2e.rs` reusing the cluster test harness pattern from `tests/m7_trace_profiler_e2e.rs` (which already includes `"MANY_RUSTS_TRACE_FILE"` in `SANITIZED_ENV_VARS` and does NOT hardcode `MANY_RUSTS_BWOB=0` in `many_rusts_command`, adding `"MANY_RUSTS_CLIENT_CAS_POOL_SIZE"` to `SANITIZED_ENV_VARS`) with 6 end-to-end tests:
+Create `tests/m7c1_streaming_cas_e2e.rs` reusing the cluster test harness pattern from `tests/m7_trace_profiler_e2e.rs` (which already includes `"SHARDC_TRACE_FILE"` in `SANITIZED_ENV_VARS` and does NOT hardcode `SHARDC_BWOB=0` in `shardc_command`, adding `"SHARDC_CLIENT_CAS_POOL_SIZE"` to `SANITIZED_ENV_VARS`) with 6 end-to-end tests:
 1. **`m7c1_e2e_large_rlib_over_8mib_streams_end_to_end_with_hot_cache_disabled`:**
-   - Starts coordinator with `hot_cache_max_bytes: 0` (forcing coordinator disk-read streaming), a worker, and client daemon with `bwob = false`, `speculative_hedge_delay_ms = 0`, `cgu_sharding = false`, and `MANY_RUSTS_TRACE_FILE` set (proving remote execution rather than silent local fallback).
+   - Starts coordinator with `hot_cache_max_bytes: 0` (forcing coordinator disk-read streaming), a worker, and client daemon with `bwob = false`, `speculative_hedge_delay_ms = 0`, `cgu_sharding = false`, and `SHARDC_TRACE_FILE` set (proving remote execution rather than silent local fallback).
    - Builds a Cargo library crate embedding a `9.5 MiB` pseudo-random file via `pub static PAYLOAD: &[u8] = include_bytes!("payload.bin"); pub fn payload_len() -> usize { PAYLOAD.len() }` (ensuring the `9.5 MiB` payload lands in the `.rlib` object without duplicating into `.rmeta`).
    - Asserts remote compilation succeeds (`trace` record for the lib crate has `outcome == "remote_miss"` and `bytes_downloaded > 9 * 1024 * 1024`), the materialized `.rlib` exists in `target/debug/deps` and is `> 9 MiB`, a dependent binary compiles and prints `9961472`, and **zero** `.mr-stage-*` files remain in `target/debug/deps` or `client/staging`.
 2. **`m7c1_e2e_bwob_large_stub_hydration_streams_and_preserves_mtime`:**
-   - Builds the same `9.5 MiB` crate with BwoB enabled (`bwob = true`), locates the 108-byte `.rlib` stub under `target/bwob/debug/deps`, backdates its mtime (e.g. `-60s`, matching `tests/m6b1_bwob_e2e.rs:1411`), runs `many-rusts hydrate`, and asserts the hydrated `.rlib` is `> 9 MiB` with identical backdated mtime and zero leftover `.mr-stage-*` files.
+   - Builds the same `9.5 MiB` crate with BwoB enabled (`bwob = true`), locates the 108-byte `.rlib` stub under `target/bwob/debug/deps`, backdates its mtime (e.g. `-60s`, matching `tests/m6b1_bwob_e2e.rs:1411`), runs `shardc hydrate`, and asserts the hydrated `.rlib` is `> 9 MiB` with identical backdated mtime and zero leftover `.mr-stage-*` files.
 3. **`m7c1_e2e_legacy_coordinator_download_blob_fallback_hydrates_large_stub`:**
    - Runs a mock `CasService` returning `Code::Unimplemented` on `BatchDownloadBlobs` while serving `DownloadBlob` chunks for a `> 2 MiB` blob; hydrates via daemon `HydrateStubs` and via `DaemonClient::hydrate_stubs_direct`, asserting both succeed with zero leftover `.mr-stage-*` files.
 4. **`m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately`:**
@@ -552,9 +552,9 @@ Create `tests/m7c1_streaming_cas_e2e.rs` reusing the cluster test harness patter
    - Pre-populates `client/staging` with `.mr-stage-99999999-orphan` (dead PID) and `.mr-stage-<current_pid>-live` (live PID), starts a real daemon pointed at that data dir, and polls up to 2s (since startup sweep runs in `spawn_blocking`) asserting `!orphan.exists()` while `live.exists()` remains true.
 6. **`m7c1_e2e_cas_pool_size_config_and_env_forwarded_on_daemon_spawn`:**
    - Runs a tiny TCP connection-counting proxy in front of the mock/real coordinator so the test directly observes how many CAS pool connections the spawned daemon opens (`2` vs default `4`):
-     - Sub-case A: invokes `MANY_RUSTS_BIN` (`env!("CARGO_BIN_EXE_many-rusts")`) with `[client] cas_pool_size = 2` in `config.toml`, runs a Cargo build, asserts remote execution succeeds and total TCP connections opened by the daemon match `cas_pool_size = 2` (specifically `<= 4` total: control + main + 2 CAS channels, strictly `< 6` that default pool size `4` would open), then shuts down the daemon cleanly.
-     - Sub-case B: with a fresh daemon socket/env (no `[client] cas_pool_size` in TOML), invokes `MANY_RUSTS_BIN` with `.env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", "2")`, runs a Cargo build, asserts remote execution succeeds cleanly, then shuts down the daemon.
-     - Sub-case C: invokes a `MANY_RUSTS_BIN` subprocess with `.env("MANY_RUSTS_CLIENT_CAS_POOL_SIZE", "0")` (never mutating test-process env with `std::env::set_var`) and asserts non-zero exit with a config validation error.
+     - Sub-case A: invokes `SHARDC_BIN` (`env!("CARGO_BIN_EXE_shardc")`) with `[client] cas_pool_size = 2` in `config.toml`, runs a Cargo build, asserts remote execution succeeds and total TCP connections opened by the daemon match `cas_pool_size = 2` (specifically `<= 4` total: control + main + 2 CAS channels, strictly `< 6` that default pool size `4` would open), then shuts down the daemon cleanly.
+     - Sub-case B: with a fresh daemon socket/env (no `[client] cas_pool_size` in TOML), invokes `SHARDC_BIN` with `.env("SHARDC_CLIENT_CAS_POOL_SIZE", "2")`, runs a Cargo build, asserts remote execution succeeds cleanly, then shuts down the daemon.
+     - Sub-case C: invokes a `SHARDC_BIN` subprocess with `.env("SHARDC_CLIENT_CAS_POOL_SIZE", "0")` (never mutating test-process env with `std::env::set_var`) and asserts non-zero exit with a config validation error.
 
 ### Steps
 1. Create `tests/m7c1_streaming_cas_e2e.rs` implementing all 6 E2E tests.

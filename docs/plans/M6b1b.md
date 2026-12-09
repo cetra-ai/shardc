@@ -5,8 +5,8 @@
 Milestone 6b-1b builds on Milestone 6b-1a's compiled and verified foundations (`src/stub.rs`, Coordinator `omit_output_blobs`, stub-aware `FileHashCache`, `InspectDepFiles` UDS RPC, and bidirectional `DagStore`) to deliver complete **Build Without the Bytes (BwoB)** client execution and unit tests (with full multi-process E2E integration tests in follow-up sub-milestone `M6b1c` right after `M6b1b` compiles and passes unit + existing E2E regression tests):
 1. Strict separation of stubbed input digests from local uploadable files across `collect.rs`, `daemon.rs`, and `wrap.rs` (both daemon and direct paths, plus `ExecuteShards`), exiting non-zero with clear diagnostics on missing CAS stubs instead of attempting to upload stub bytes or invoking `rustc` against an unhydrated stub.
 2. BwoB remote output omission (`omit_output_blobs = true`) with atomic `MRSTUB01` stub writing on `Completed` and `PipelinedMetadata` events while always materializing `.d` dep-info files (including oversized `.d` via CAS) and verifying `# env-dep:`, plus speculative-hedge suppression whenever any input is an unhydrated stub.
-3. Unconditional pre-local on-demand hydration (`src/client/hydrate.rs`) via `BatchDownloadBlobs` (with `UNIMPLEMENTED` fallback and `mtime`-preserving atomic rename) covering `rustc`, `LocalOnly` (`build.rs`, `-C incremental`), `clippy-driver` (shifted `rustc` arg prefix), Milestone 5b pre-reservation hydration, `many-rusts-rustdoc` (`cargo test` doctests and `cargo doc`), and `many-rusts hydrate [path]`.
-4. Default-on BwoB in `many-rusts cargo` (opt-out via `--no-bwob` / `MANY_RUSTS_BWOB=0` / `client.bwob = false`; opt-in for direct raw `RUSTC_WRAPPER=many-rusts`), workspace-aware `<resolved_target_dir>/bwob` isolation, and `<data_dir>/client/bin/many-rusts-rustdoc` wrapper symlink with `argv[0]` dispatch and recursion-safe `MANY_RUSTS_REAL_RUSTDOC`.
+3. Unconditional pre-local on-demand hydration (`src/client/hydrate.rs`) via `BatchDownloadBlobs` (with `UNIMPLEMENTED` fallback and `mtime`-preserving atomic rename) covering `rustc`, `LocalOnly` (`build.rs`, `-C incremental`), `clippy-driver` (shifted `rustc` arg prefix), Milestone 5b pre-reservation hydration, `shardc-rustdoc` (`cargo test` doctests and `cargo doc`), and `shardc hydrate [path]`.
+4. Default-on BwoB in `shardc cargo` (opt-out via `--no-bwob` / `SHARDC_BWOB=0` / `client.bwob = false`; opt-in for direct raw `RUSTC_WRAPPER=shardc`), workspace-aware `<resolved_target_dir>/bwob` isolation, and `<data_dir>/client/bin/shardc-rustdoc` wrapper symlink with `argv[0]` dispatch and recursion-safe `SHARDC_REAL_RUSTDOC`.
 
 ## Prerequisites
 
@@ -30,9 +30,9 @@ Milestone 6b-1b builds on Milestone 6b-1a's compiled and verified foundations (`
 ## What it is, and what it is not
 
 **What it is:**
-- Complete Milestone 6b-1 BwoB implementation and unit tests across `many-rusts cargo`, `RUSTC_WRAPPER=many-rusts`, `many-rusts-rustdoc`, and `many-rusts hydrate`.
+- Complete Milestone 6b-1 BwoB implementation and unit tests across `shardc cargo`, `RUSTC_WRAPPER=shardc`, `shardc-rustdoc`, and `shardc hydrate`.
 - Zero intermediate `.rlib`/`.rmeta` downloads across multi-crate builds, transparent pre-local hydration with preserved `mtime` (preventing Cargo cascading rebuilds), `cargo check` / `cargo clippy` / `cargo doc` / doctest compatibility, stub-input hedge safety, and 100% Action Cache sharing with non-BwoB clients.
-- Hermetic `MANY_RUSTS_BWOB=0` opt-out in pre-BwoB E2E test helpers (`tests/m2b..m6a1`) that specifically verify non-BwoB `target/release/` layouts, preserving full non-BwoB regression coverage.
+- Hermetic `SHARDC_BWOB=0` opt-out in pre-BwoB E2E test helpers (`tests/m2b..m6a1`) that specifically verify non-BwoB `target/release/` layouts, preserving full non-BwoB regression coverage.
 
 **What it is not (deferred to later milestones):**
 - Multi-process BwoB E2E test suite (`tests/m6b1_bwob_e2e.rs`, immediate follow-up `M6b1c`).
@@ -43,10 +43,10 @@ Milestone 6b-1b builds on Milestone 6b-1a's compiled and verified foundations (`
 
 | ID | Summary |
 |---|---|
-| `DESIGN_BWOB` §3.2.B, §5.1 | BwoB enabled by default in `many-rusts cargo` with automatic `<resolved_target_dir>/bwob` isolation and `<data_dir>/client/bin/many-rusts-rustdoc` wrapper; opt-out via `--no-bwob` / `MANY_RUSTS_BWOB=0` / `client.bwob = false`; opt-in for direct raw `RUSTC_WRAPPER=many-rusts`. |
+| `DESIGN_BWOB` §3.2.B, §5.1 | BwoB enabled by default in `shardc cargo` with automatic `<resolved_target_dir>/bwob` isolation and `<data_dir>/client/bin/shardc-rustdoc` wrapper; opt-out via `--no-bwob` / `SHARDC_BWOB=0` / `client.bwob = false`; opt-in for direct raw `RUSTC_WRAPPER=shardc`. |
 | `DESIGN_BWOB` §3.2.B | Strict separation of stubbed input digests from uploadable files; never upload stub bytes; exit non-zero with clear missing-stub diagnostic rather than running `rustc`/`rustdoc` on an unhydrated stub; suppress speculative local hedging whenever any input is a stub. |
 | `DESIGN_BWOB` §3.2.B | Unconditional pre-local hydration via `BatchDownloadBlobs` (preserving stub `mtime`): direct `--extern`s verbatim (plus companion `.rmeta` on linking runs for `-Z embed-metadata=no`), transitive `-L` closure by invocation kind (linking vs non-linking), complete-closure `-L` scan fallback guard, covering `rustc`, `LocalOnly`, `clippy-driver` (shifted prefix), Milestone 5b pre-reservation, and `rustdoc`. |
-| `DESIGN_BWOB` §3.2.B | `many-rusts-rustdoc` dispatches on `argv[0]` basename *before* `MANY_RUSTS_WRAPPER_MODE` and `Cli::try_parse_from`, preserves pre-existing non-wrapper `RUSTDOC` in `MANY_RUSTS_REAL_RUSTDOC`, and otherwise resolves `rustdoc` via `PATH` at invocation time (preserving `cargo +toolchain`, `RUSTUP_TOOLCHAIN`, `rust-toolchain.toml`). |
+| `DESIGN_BWOB` §3.2.B | `shardc-rustdoc` dispatches on `argv[0]` basename *before* `SHARDC_WRAPPER_MODE` and `Cli::try_parse_from`, preserves pre-existing non-wrapper `RUSTDOC` in `SHARDC_REAL_RUSTDOC`, and otherwise resolves `rustdoc` via `PATH` at invocation time (preserving `cargo +toolchain`, `RUSTUP_TOOLCHAIN`, `rust-toolchain.toml`). |
 
 ## Versions
 
@@ -218,7 +218,7 @@ pub enum HydrateOutcome {
     5. Else return `Ok((HydrateOutcome::Ok { hydrated_count, hydrated_bytes }, ...))`.
   - Handle `DaemonRequest::HydrateStubs { coordinator_url, targets }` in `handle_connection`: short-circuit `targets.is_empty()` before connecting; otherwise use the daemon's pooled channel + `batch_cas_unsupported` flag (recording `newly_detected_batch_unsupported` in `state.batch_cas_unsupported` when `true`, evicting channel on `OutputDownloadError::Transport`, calling `state.forget_remote_digests(&coordinator_url, missing_digests)` when `HydrateOutcome::MissingBlobs` is returned, and racing with `wait_for_uds_eof(&mut read_half)` so killed callers cancel downloads cleanly).
   - Add `pub async fn hydrate_stubs(&self, coordinator_url: &str, targets: &[HydrateTarget]) -> anyhow::Result<HydrateOutcome>` on `DaemonClient` (short-circuiting `targets.is_empty()` to `Ok(HydrateOutcome::Ok { hydrated_count: 0, hydrated_bytes: 0 })` before opening a UDS connection).
-  - Add `pub async fn hydrate_stubs_direct(coordinator_url: &str, targets: &[HydrateTarget]) -> anyhow::Result<HydrateOutcome>` for direct no-daemon hydration (used by `src/client/hydrate.rs` and `many-rusts hydrate`; also short-circuiting `targets.is_empty()` before opening a gRPC channel).
+  - Add `pub async fn hydrate_stubs_direct(coordinator_url: &str, targets: &[HydrateTarget]) -> anyhow::Result<HydrateOutcome>` for direct no-daemon hydration (used by `src/client/hydrate.rs` and `shardc hydrate`; also short-circuiting `targets.is_empty()` before opening a gRPC channel).
 - Update `DaemonClient::execute_remote_streaming` and `DaemonClient::open_execute_shards` to accept `stub_input_paths: &HashMap<String, PathBuf>` (keeping `DaemonClient::execute_remote` passing an empty map, and updating existing daemon unit-test callers/matches at `src/client/daemon.rs:5320, 5344, 5358, 5371, 5394, 5407, 5791, 5811, 5879, 6190, 6233, 7055, 7068`).
 
 3. `src/client/wrap.rs` minimal mechanical wiring in Phase 6b1b.1 (full BwoB handling happens in Phase 6b1b.4):
@@ -252,9 +252,9 @@ pub enum HydrateOutcome {
 
 ---
 
-## Phase 6b1b.2 — `many-rusts cargo` Default-On BwoB Isolation, `many-rusts-rustdoc` Symlink & Pre-BwoB Test Hermeticity
+## Phase 6b1b.2 — `shardc cargo` Default-On BwoB Isolation, `shardc-rustdoc` Symlink & Pre-BwoB Test Hermeticity
 
-**Goal:** Enable BwoB by default in `many-rusts cargo` (`config.resolved_bwob(true)`), propagate `MANY_RUSTS_BWOB=1|0`, isolate `CARGO_TARGET_DIR` to `<resolved_target_dir>/bwob` when not explicitly overridden, atomically install `<data_dir>/client/bin/many-rusts-rustdoc` with recursion-safe `MANY_RUSTS_REAL_RUSTDOC`, and keep pre-BwoB E2E tests hermetic with `MANY_RUSTS_BWOB=0`.
+**Goal:** Enable BwoB by default in `shardc cargo` (`config.resolved_bwob(true)`), propagate `SHARDC_BWOB=1|0`, isolate `CARGO_TARGET_DIR` to `<resolved_target_dir>/bwob` when not explicitly overridden, atomically install `<data_dir>/client/bin/shardc-rustdoc` with recursion-safe `SHARDC_REAL_RUSTDOC`, and keep pre-BwoB E2E tests hermetic with `SHARDC_BWOB=0`.
 
 **Edit:**
 - `src/client/cargo_cmd.rs`
@@ -270,7 +270,7 @@ pub enum HydrateOutcome {
 
 **Contracts:**
 
-1. `src/client/cargo_cmd.rs` public helpers (reused by `many-rusts hydrate` in Phase 6b1b.3):
+1. `src/client/cargo_cmd.rs` public helpers (reused by `shardc hydrate` in Phase 6b1b.3):
 ```rust
 /// Returns `true` when `args` (before `--`) explicitly specify `--target-dir`.
 pub fn cargo_args_specify_target_dir(args: &[String]) -> bool;
@@ -303,40 +303,40 @@ pub async fn resolve_cargo_bwob_target_dir(
     plus_toolchain: Option<&str>,
 ) -> Option<PathBuf>;
 
-/// Atomically creates or updates `<bin_dir>/many-rusts-rustdoc` pointing to `self_exe`
+/// Atomically creates or updates `<bin_dir>/shardc-rustdoc` pointing to `self_exe`
 /// (creating `bin_dir` if needed; using a unique temporary symlink in `bin_dir` +
-/// `fs::rename` so concurrent `many-rusts cargo` processes never race with `EEXIST`).
+/// `fs::rename` so concurrent `shardc cargo` processes never race with `EEXIST`).
 pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Result<PathBuf>;
 
-/// Returns `true` if `candidate` refers to our `many-rusts-rustdoc` wrapper symlink or
-/// `self_exe` (by basename `"many-rusts-rustdoc"` or matching `fs::canonicalize`).
+/// Returns `true` if `candidate` refers to our `shardc-rustdoc` wrapper symlink or
+/// `self_exe` (by basename `"shardc-rustdoc"` or matching `fs::canonicalize`).
 pub fn is_rustdoc_wrapper_path(candidate: &Path, wrapper_symlink: &Path, self_exe: &Path) -> bool;
 ```
 
 2. `run_cargo` behavior in `src/client/cargo_cmd.rs`:
 - Compute `let bwob_enabled = config.resolved_bwob(true);`.
-- Always set `cmd.env("MANY_RUSTS_BWOB", if bwob_enabled { "1" } else { "0" });` on the spawned `cargo` command (so child `rustc` / `many-rusts-rustdoc` wrapper processes unambiguously observe the effective `many-rusts cargo` BwoB setting, including default-on!).
+- Always set `cmd.env("SHARDC_BWOB", if bwob_enabled { "1" } else { "0" });` on the spawned `cargo` command (so child `rustc` / `shardc-rustdoc` wrapper processes unambiguously observe the effective `shardc cargo` BwoB setting, including default-on!).
 - When `bwob_enabled`:
   1. **Target dir isolation:** If `!cargo_args_specify_target_dir(cargo_args)` && `std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty()).is_none()` && `!is_non_project_cargo_invocation(cargo_args)`:
      - Call `resolve_cargo_bwob_target_dir(cwd, extract_cargo_manifest_path(cargo_args).as_deref(), extract_cargo_plus_toolchain(cargo_args).as_deref()).await`.
      - If `Some(bwob_target_dir)`: `cmd.env("CARGO_TARGET_DIR", &bwob_target_dir);`.
-  2. **`many-rusts-rustdoc` wrapper wiring:**
+  2. **`shardc-rustdoc` wrapper wiring:**
      - Call `ensure_rustdoc_wrapper_symlink(&config.client_bin_dir(), &exe)`:
      - On `Ok(wrapper_symlink)`:
        - Inspect pre-existing `RUSTDOC` env var (`std::env::var_os("RUSTDOC").filter(|s| !s.is_empty())`):
          - If `Some(existing)` and `!is_rustdoc_wrapper_path(Path::new(&existing), &wrapper_symlink, &exe)`:
-           `cmd.env("MANY_RUSTS_REAL_RUSTDOC", existing);`
-         - Else if pre-existing `MANY_RUSTS_REAL_RUSTDOC` is set to a path that IS our wrapper: `cmd.env_remove("MANY_RUSTS_REAL_RUSTDOC");` (otherwise leave an existing valid `MANY_RUSTS_REAL_RUSTDOC` intact for nested invocations!).
+           `cmd.env("SHARDC_REAL_RUSTDOC", existing);`
+         - Else if pre-existing `SHARDC_REAL_RUSTDOC` is set to a path that IS our wrapper: `cmd.env_remove("SHARDC_REAL_RUSTDOC");` (otherwise leave an existing valid `SHARDC_REAL_RUSTDOC` intact for nested invocations!).
        - `cmd.env("RUSTDOC", &wrapper_symlink);`
      - On `Err(err)`: log a warning and proceed without breaking `cargo`.
 
 3. Pre-BwoB E2E test hermeticity:
-- Add `"MANY_RUSTS_BWOB"`, `"RUSTDOC"`, and `"MANY_RUSTS_REAL_RUSTDOC"` to `SANITIZED_ENV_VARS` in `tests/m2a_cargo_e2e.rs` and all 8 `many_rusts_command` test files (`m2b`, `m3`, `m4a2`, `m4a`, `m4b`, `m5a2`, `m5b`, `m6a1`).
-- In those 8 `many_rusts_command` helpers (which test pre-BwoB `target/release/` layouts), set `.env("MANY_RUSTS_BWOB", "0")` *after* all env-removal loops (note `tests/m4b_cross_compile_e2e.rs:116–119` has a second loop removing all `MANY_RUSTS_*` env vars, so place `.env("MANY_RUSTS_BWOB", "0")` after that loop alongside `.env("MANY_RUSTS_DATA_DIR", ...)`!).
+- Add `"SHARDC_BWOB"`, `"RUSTDOC"`, and `"SHARDC_REAL_RUSTDOC"` to `SANITIZED_ENV_VARS` in `tests/m2a_cargo_e2e.rs` and all 8 `shardc_command` test files (`m2b`, `m3`, `m4a2`, `m4a`, `m4b`, `m5a2`, `m5b`, `m6a1`).
+- In those 8 `shardc_command` helpers (which test pre-BwoB `target/release/` layouts), set `.env("SHARDC_BWOB", "0")` *after* all env-removal loops (note `tests/m4b_cross_compile_e2e.rs:116–119` has a second loop removing all `SHARDC_*` env vars, so place `.env("SHARDC_BWOB", "0")` after that loop alongside `.env("SHARDC_DATA_DIR", ...)`!).
 
 **Steps:**
-1. Implement all helpers and BwoB isolation + `many-rusts-rustdoc` symlink setup in `src/client/cargo_cmd.rs`, plus unit tests.
-2. Update `SANITIZED_ENV_VARS` / `many_rusts_command` in the 9 pre-BwoB test files listed in **Edit**.
+1. Implement all helpers and BwoB isolation + `shardc-rustdoc` symlink setup in `src/client/cargo_cmd.rs`, plus unit tests.
+2. Update `SANITIZED_ENV_VARS` / `shardc_command` in the 9 pre-BwoB test files listed in **Edit**.
 
 **Tests:**
 - `client::cargo_cmd::tests::cargo_bwob_arg_parsers_and_non_project_detection` — tests `cargo_args_specify_target_dir` (`--target-dir foo`, `--target-dir=foo`, ignores after `--`), `extract_cargo_manifest_path`, `extract_cargo_plus_toolchain`, and `is_non_project_cargo_invocation` (`--version`, `new foo`, `help` vs `build`, `+nightly test`).
@@ -351,13 +351,13 @@ pub fn is_rustdoc_wrapper_path(candidate: &Path, wrapper_symlink: &Path, self_ex
   - `cargo test --lib client::cargo_cmd::tests` passes.
   - `cargo clippy --all-targets -- -D warnings` passes with 0 warnings.
 
-**Commit:** `feat(m6b1b): enable default BwoB target/bwob isolation and many-rusts-rustdoc symlink in cargo_cmd`
+**Commit:** `feat(m6b1b): enable default BwoB target/bwob isolation and shardc-rustdoc symlink in cargo_cmd`
 
 ---
 
-## Phase 6b1b.3 — Unconditional Pre-Local Hydration Engine, `many-rusts-rustdoc` & `many-rusts hydrate` (`src/client/hydrate.rs`)
+## Phase 6b1b.3 — Unconditional Pre-Local Hydration Engine, `shardc-rustdoc` & `shardc hydrate` (`src/client/hydrate.rs`)
 
-**Goal:** Implement the standalone client hydration module (`src/client/hydrate.rs`) covering local `rustc`/`clippy-driver`/`rustdoc` invocation planning (direct-verbatim + companion `.rmeta` + transitive DAG by kind + complete-closure `-L` scan fallback guard), `hydrate_for_local_invocation`, `run_rustdoc_wrapper`, and `run_hydrate` (`many-rusts hydrate [path]`).
+**Goal:** Implement the standalone client hydration module (`src/client/hydrate.rs`) covering local `rustc`/`clippy-driver`/`rustdoc` invocation planning (direct-verbatim + companion `.rmeta` + transitive DAG by kind + complete-closure `-L` scan fallback guard), `hydrate_for_local_invocation`, `run_rustdoc_wrapper`, and `run_hydrate` (`shardc hydrate [path]`).
 
 **Edit:**
 - `src/client/hydrate.rs` (new)
@@ -457,8 +457,8 @@ pub async fn hydrate_for_local_invocation(
 /// Formats a clear, actionable stderr diagnostic naming missing CAS stub file(s) and digest(s).
 pub fn format_missing_stubs_error(missing: &[(String, PathBuf)]) -> String;
 
-/// Executes the `many-rusts-rustdoc` wrapper: resolves real `rustdoc` (honoring non-wrapper
-/// `MANY_RUSTS_REAL_RUSTDOC` or scanning `PATH` skipping wrapper symlink/`current_exe`),
+/// Executes the `shardc-rustdoc` wrapper: resolves real `rustdoc` (honoring non-wrapper
+/// `SHARDC_REAL_RUSTDOC` or scanning `PATH` skipping wrapper symlink/`current_exe`),
 /// and for non-probe invocations (when `!config.client.disable`) probes an *already-running*
 /// daemon via the shared non-spawning helper `connect_running_daemon(config)` (NEVER calling
 /// `connect_or_spawn`), calls `hydrate_for_local_invocation(config, LocalInvocationKind::Rustdoc,
@@ -474,7 +474,7 @@ pub async fn run_rustdoc_wrapper(
     cwd: &Path,
 ) -> anyhow::Result<i32>;
 
-/// Implements `many-rusts hydrate [path]`: recursively discovers all `MRSTUB01` stubs under
+/// Implements `shardc hydrate [path]`: recursively discovers all `MRSTUB01` stubs under
 /// `path` (or defaults to `CARGO_TARGET_DIR` / `resolve_cargo_bwob_target_dir(cwd, None, None)` /
 /// `cwd.join("target/bwob")`), batch-hydrates them via the shared non-spawning
 /// `connect_running_daemon(config)` helper (`if let Ok(sock) = config.resolved_daemon_socket()
@@ -513,8 +513,8 @@ pub async fn run_hydrate(
     - Else `has_test_flag || crate_types.is_empty() || crate_types.iter().any(|ct| matches!(ct.as_str(), "bin" | "dylib" | "cdylib" | "proc-macro" | "staticlib")) || (prefer_dynamic && crate_types.iter().any(|ct| ct == "lib"))`.
 
 4. Exact `resolve_real_rustdoc` helper in `src/client/hydrate.rs`:
-- Uses `std::env::current_exe()` and `config.client_bin_dir().join("many-rusts-rustdoc")` with `crate::client::cargo_cmd::is_rustdoc_wrapper_path`:
-  1. If `MANY_RUSTS_REAL_RUSTDOC` env var is non-empty: if it contains a path separator (`val.contains('/')`), resolve relative paths against `cwd`; if `!is_rustdoc_wrapper_path(...)`, return that `PathBuf`.
+- Uses `std::env::current_exe()` and `config.client_bin_dir().join("shardc-rustdoc")` with `crate::client::cargo_cmd::is_rustdoc_wrapper_path`:
+  1. If `SHARDC_REAL_RUSTDOC` env var is non-empty: if it contains a path separator (`val.contains('/')`), resolve relative paths against `cwd`; if `!is_rustdoc_wrapper_path(...)`, return that `PathBuf`.
   2. Scan `std::env::split_paths(&path_env)`: resolve empty/relative `PATH` entries against `cwd` (matching `src/client/cache.rs:554–562`), check `dir.join("rustdoc")` where `is_executable_file(&candidate)` and `!is_rustdoc_wrapper_path(&candidate, &wrapper_symlink, &self_exe)`, and return the first match.
   3. Fallback `PathBuf::from("rustdoc")`.
 - Note on `is_rustdoc_fast_probe(args)`: return `true` when `args` (before `--`) contains `--version`, `-V`, `-vV`, `-Vv`, `--help`, `-h`.
@@ -533,7 +533,7 @@ pub async fn run_hydrate(
   2. Non-linking run (`is_linking = false`) with complete DAG prefers transitive `.rmeta` stub over `.rlib` stub and sets `used_search_dir_fallback == false` (does NOT touch unrelated stub in `-L` dir!).
   3. Linking run (`is_linking = true`) upgrades transitive pipelined `.rmeta` edge to paired `.rlib` stub + companion `.rmeta` stub and sets `used_search_dir_fallback == false`.
   4. Missing `DagStore` entry on a direct real file OR `has_untracked_externs == true` triggers `used_search_dir_fallback == true` and picks up stubs in `-L` dirs.
-- `client::hydrate::tests::resolve_real_rustdoc_skips_wrapper_symlink_and_honors_env` — verifies `MANY_RUSTS_REAL_RUSTDOC` honored when non-wrapper, ignored when pointing to wrapper, and `PATH` scan skips wrapper symlink to find a real executable `rustdoc`.
+- `client::hydrate::tests::resolve_real_rustdoc_skips_wrapper_symlink_and_honors_env` — verifies `SHARDC_REAL_RUSTDOC` honored when non-wrapper, ignored when pointing to wrapper, and `PATH` scan skips wrapper symlink to find a real executable `rustdoc`.
 - `client::hydrate::tests::run_hydrate_recursively_hydrates_target_dir_and_preserves_mtime` — starts an in-process mock `CasService`, populates a nested temp dir with real files + 2 stubs (including top-level hardlinked-like duplicate and nested `deps/` stub with backdated `mtime`), runs `run_hydrate`, and verifies both stubs are hydrated with exact original `mtime` and exit code `0` (and returns non-zero on missing CAS blob).
 
 **Done when:**
@@ -541,13 +541,13 @@ pub async fn run_hydrate(
   - `cargo test --lib client::hydrate::tests` passes.
   - `cargo clippy --all-targets -- -D warnings` passes with 0 warnings.
 
-**Commit:** `feat(m6b1b): implement pre-local hydration engine, many-rusts-rustdoc wrapper, and hydrate command`
+**Commit:** `feat(m6b1b): implement pre-local hydration engine, shardc-rustdoc wrapper, and hydrate command`
 
 ---
 
 ## Phase 6b1b.4 — CLI Flags, `argv[0]` Dispatch, `wrap.rs` BwoB Stub Emission, Pre-Local Hydration & Hedge Guard
 
-**Goal:** Wire `--bwob`/`--no-bwob`, `Command::Hydrate`, and `Invocation::Rustdoc` (`argv[0]` basename dispatch before `MANY_RUSTS_WRAPPER_MODE`) into `cli.rs`/`main.rs`, and wire full BwoB execution into `wrap.rs` (sending `omit_output_blobs`, emitting `MRSTUB01` stubs on `Completed` and `PipelinedMetadata` while materializing `.d` and verifying `# env-dep:`, stub-safe direct path, fatal missing-stub exit, speculative-hedge suppression on stub inputs, unconditional pre-local hydration in `run_local_with_dag` and Milestone 5b pre-reservation).
+**Goal:** Wire `--bwob`/`--no-bwob`, `Command::Hydrate`, and `Invocation::Rustdoc` (`argv[0]` basename dispatch before `SHARDC_WRAPPER_MODE`) into `cli.rs`/`main.rs`, and wire full BwoB execution into `wrap.rs` (sending `omit_output_blobs`, emitting `MRSTUB01` stubs on `Completed` and `PipelinedMetadata` while materializing `.d` and verifying `# env-dep:`, stub-safe direct path, fatal missing-stub exit, speculative-hedge suppression on stub inputs, unconditional pre-local hydration in `run_local_with_dag` and Milestone 5b pre-reservation).
 
 **Edit:**
 - `src/cli.rs`
@@ -573,7 +573,7 @@ pub async fn run_hydrate(
         .first()
         .and_then(|a| Path::new(a).file_name())
         .and_then(|n| n.to_str())
-        == Some("many-rusts-rustdoc")
+        == Some("shardc-rustdoc")
     {
         return Ok(Invocation::Rustdoc {
             args: raw_args[1..].to_vec(),
@@ -583,7 +583,7 @@ pub async fn run_hydrate(
 
 2. `src/main.rs`:
 - Update `is_wrapper` check to include `Invocation::Rustdoc { .. }`.
-- Handle `Invocation::Rustdoc { args }`: load `Config::load(None)?`, call `rt.block_on(many_rusts::client::hydrate::run_rustdoc_wrapper(&config, &args, &cwd))`.
+- Handle `Invocation::Rustdoc { args }`: load `Config::load(None)?`, call `rt.block_on(shardc::client::hydrate::run_rustdoc_wrapper(&config, &args, &cwd))`.
 - Under `Invocation::Command(cli)`:
   - Apply CLI BwoB flags onto `config.client.bwob`:
     ```rust
@@ -593,10 +593,10 @@ pub async fn run_hydrate(
         config.client.bwob = Some(false);
     }
     ```
-  - Handle `Command::Hydrate { path }` -> `rt.block_on(many_rusts::client::hydrate::run_hydrate(&config, path.as_deref(), &cwd))`.
+  - Handle `Command::Hydrate { path }` -> `rt.block_on(shardc::client::hydrate::run_hydrate(&config, path.as_deref(), &cwd))`.
 
 3. `src/client/wrap.rs` full BwoB integration:
-- Determine `let bwob_enabled = config.resolved_bwob(false);` inside `run_wrap_inner` (remember: `many-rusts cargo` sets `MANY_RUSTS_BWOB=1|0`, so `config.client.bwob` is `Some(true)` under default `many-rusts cargo` and `None` -> `false` under direct raw `RUSTC_WRAPPER=many-rusts`!).
+- Determine `let bwob_enabled = config.resolved_bwob(false);` inside `run_wrap_inner` (remember: `shardc cargo` sets `SHARDC_BWOB=1|0`, so `config.client.bwob` is `Some(true)` under default `shardc cargo` and `None` -> `false` under direct raw `RUSTC_WRAPPER=shardc`!).
 - **Remote `omit_output_blobs`:**
   - On `ExecuteRequest` (both daemon path at `run_wrap_inner` and direct path): set `omit_output_blobs: bwob_enabled` (all currently `RemoteEligible` invocations are intermediate `.rlib`/`.rmeta` builds; `.d` files are always materialized as real files!).
   - On direct path `GetActionResultRequest`: set `omit_output_blobs: bwob_enabled`.
@@ -659,12 +659,12 @@ pub async fn run_hydrate(
 3. Wire full BwoB output stubbing, pipelined stubbing, stub-safe direct path, missing-stub fatal exit, hedge suppression, and unconditional pre-local hydration (`run_local_with_dag` + Milestone 5b pre-reservation) in `src/client/wrap.rs`, plus unit tests.
 
 **Tests:**
-- `cli::tests::cli_dispatches_many_rusts_rustdoc_before_wrapper_mode_and_parses_bwob_hydrate` — tests:
-  - `["/some/dir/many-rusts-rustdoc", "--test", "src/lib.rs"]` with `wrapper_mode_env = true` -> `Invocation::Rustdoc` (beats `wrapper_mode_env`!),
-  - `["many-rusts", "--no-bwob", "cargo", "build"]` -> `cli.no_bwob == true`,
-  - `["many-rusts", "--bwob", "--no-bwob", "cargo", "build"]` -> rejected by clap conflict,
-  - `["many-rusts", "hydrate", "target/bwob"]` -> `Command::Hydrate { path: Some(...) }`,
-  - `["many-rusts", "hydrate"]` -> `Command::Hydrate { path: None }`.
+- `cli::tests::cli_dispatches_shardc_rustdoc_before_wrapper_mode_and_parses_bwob_hydrate` — tests:
+  - `["/some/dir/shardc-rustdoc", "--test", "src/lib.rs"]` with `wrapper_mode_env = true` -> `Invocation::Rustdoc` (beats `wrapper_mode_env`!),
+  - `["shardc", "--no-bwob", "cargo", "build"]` -> `cli.no_bwob == true`,
+  - `["shardc", "--bwob", "--no-bwob", "cargo", "build"]` -> rejected by clap conflict,
+  - `["shardc", "hydrate", "target/bwob"]` -> `Command::Hydrate { path: Some(...) }`,
+  - `["shardc", "hydrate"]` -> `Command::Hydrate { path: None }`.
 - `client::wrap::tests::materialize_remote_outputs_writes_stubs_and_real_dep_info_with_env_dep_check` — tests `materialize_remote_outputs` with `emit_stubs = true`: writes `MRSTUB01` stub for `.rlib`/`.rmeta`, writes real rewritten `.d` file, records bidirectional DAG under real digests, and fails with `EnvDepMismatch` BEFORE writing any stub when `# env-dep:` mismatches!
 - `client::wrap::tests::missing_stub_exits_nonzero_without_running_rustc` — creates a `MRSTUB01` stub whose digest is NOT in a live empty Coordinator's CAS, invokes `run_wrap_with_daemon` on a local-only compilation referencing that stub, and asserts `exit_code != 0`, stderr mentions missing CAS stub + path, and `rustc` was not run against the unhydrated stub.
 

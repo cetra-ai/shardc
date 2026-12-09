@@ -4,20 +4,20 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use many_rusts::client::wrap::format_cluster_status;
-use many_rusts::config::Config;
-use many_rusts::coordinator::{CoordinatorState, serve_coordinator_on_listener};
-use many_rusts::proto::execution_service_client::ExecutionServiceClient;
-use many_rusts::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
-use many_rusts::worker::codegen_plugin::{
+use shardc::client::wrap::format_cluster_status;
+use shardc::config::Config;
+use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::proto::execution_service_client::ExecutionServiceClient;
+use shardc::proto::{ClusterStatus, GetClusterStatusRequest, MAX_GRPC_MESSAGE_BYTES};
+use shardc::worker::codegen_plugin::{
     AssembleIpcBarrier, BarrierDecision, ENV_CGU_IPC_SOCKET, ENV_CGU_MODE, ENV_CGU_SENTINEL,
     ENV_CGU_SHARD, ENV_CGU_SHARD_DIR, IMPORTED_MANIFEST_FILENAME, SHARD_MANIFEST_FILENAME,
     ShardManifest, ShardManifestModule, cached_plugin_path, ensure_plugin_built,
     format_imported_manifest, is_nightly_release, parse_shard_manifest, plugin_filename,
     read_plugin_sentinel, sysroot_has_rustc_dev,
 };
-use many_rusts::worker::run_worker_with_shutdown;
-use many_rusts::worker::toolchain::{DiscoveredToolchain, discover_toolchains};
+use shardc::worker::run_worker_with_shutdown;
+use shardc::worker::toolchain::{DiscoveredToolchain, discover_toolchains};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -834,7 +834,7 @@ async fn e2e_nightly_plugin_abort_and_cgu_mismatch_write_sentinel_and_fail_clean
         "assemble after ABORT must exit non-zero"
     );
     let sentinel_msg =
-        read_plugin_sentinel(&abort_sentinel).expect("ABORT must write MANY_RUSTS_CGU_SENTINEL");
+        read_plugin_sentinel(&abort_sentinel).expect("ABORT must write SHARDC_CGU_SENTINEL");
     assert!(
         sentinel_msg.contains("shard 1 disconnected"),
         "expected sentinel to contain 'shard 1 disconnected', got {sentinel_msg:?}"
@@ -914,7 +914,7 @@ pub fn run(x: u32) -> u32 { d::fd(x) }
         "assemble with missing CGUs must exit non-zero"
     );
     let mismatch_msg = read_plugin_sentinel(&mismatch_sentinel)
-        .expect("CGU mismatch must write MANY_RUSTS_CGU_SENTINEL");
+        .expect("CGU mismatch must write SHARDC_CGU_SENTINEL");
     assert!(
         mismatch_msg.contains("CGU set mismatch"),
         "expected sentinel to report CGU set mismatch, got {mismatch_msg:?}"

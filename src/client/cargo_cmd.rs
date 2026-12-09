@@ -238,7 +238,7 @@ pub async fn resolve_cargo_bwob_target_dir(
     cmd.current_dir(cwd)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -298,9 +298,9 @@ fn install_wrapper_symlink(
     Ok(link_path)
 }
 
-/// Atomically creates or updates `<bin_dir>/many-rusts-rustdoc` pointing to `self_exe`
+/// Atomically creates or updates `<bin_dir>/shardc-rustdoc` pointing to `self_exe`
 /// (creating `bin_dir` if needed; using a unique temporary symlink in `bin_dir` +
-/// `fs::rename` so concurrent `many-rusts cargo` processes never race with `EEXIST`).
+/// `fs::rename` so concurrent `shardc cargo` processes never race with `EEXIST`).
 pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(bin_dir).with_context(|| {
         format!(
@@ -308,10 +308,10 @@ pub fn ensure_rustdoc_wrapper_symlink(bin_dir: &Path, self_exe: &Path) -> anyhow
             bin_dir.display()
         )
     })?;
-    install_wrapper_symlink(bin_dir, self_exe, "many-rusts-rustdoc")
+    install_wrapper_symlink(bin_dir, self_exe, "shardc-rustdoc")
 }
 
-/// Atomically creates or updates `<bin_dir>/many-rusts-cc` and `<bin_dir>/many-rusts-cxx`
+/// Atomically creates or updates `<bin_dir>/shardc-cc` and `<bin_dir>/shardc-cxx`
 /// pointing to canonical `self_exe`.
 pub fn ensure_cc_wrapper_symlinks(
     bin_dir: &Path,
@@ -327,8 +327,8 @@ pub fn ensure_cc_wrapper_symlinks(
         std::fs::canonicalize(bin_dir).unwrap_or_else(|_| lexical_normalize(bin_dir));
     let canon_self_exe =
         std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
-    let cc_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "many-rusts-cc")?;
-    let cxx_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "many-rusts-cxx")?;
+    let cc_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "shardc-cc")?;
+    let cxx_link = install_wrapper_symlink(&canon_bin_dir, &canon_self_exe, "shardc-cxx")?;
     Ok((cc_link, cxx_link))
 }
 
@@ -359,7 +359,7 @@ async fn probe_host_triple_via_rustc(rustc_bin: &str, cwd: &Path) -> Option<Stri
         .current_dir(cwd)
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -383,13 +383,13 @@ async fn probe_host_triple_via_rustc(rustc_bin: &str, cwd: &Path) -> Option<Stri
     None
 }
 
-/// Returns `true` if `candidate` refers to our `many-rusts-rustdoc` wrapper symlink or
-/// `self_exe` (by basename `"many-rusts-rustdoc"` or matching `fs::canonicalize`).
+/// Returns `true` if `candidate` refers to our `shardc-rustdoc` wrapper symlink or
+/// `self_exe` (by basename `"shardc-rustdoc"` or matching `fs::canonicalize`).
 pub fn is_rustdoc_wrapper_path(candidate: &Path, wrapper_symlink: &Path, self_exe: &Path) -> bool {
     if candidate.as_os_str().is_empty() {
         return false;
     }
-    if candidate.file_name().and_then(|n| n.to_str()) == Some("many-rusts-rustdoc") {
+    if candidate.file_name().and_then(|n| n.to_str()) == Some("shardc-rustdoc") {
         return true;
     }
     if candidate == wrapper_symlink || candidate == self_exe {
@@ -491,7 +491,7 @@ pub async fn run_cargo(
         let status = tokio::process::Command::new("cargo")
             .args(cargo_args)
             .current_dir(cwd)
-            .env_remove("MANY_RUSTS_AUTH_TOKEN")
+            .env_remove("SHARDC_AUTH_TOKEN")
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -504,7 +504,7 @@ pub async fn run_cargo(
     let mut cmd = tokio::process::Command::new("cargo");
     cmd.args(cargo_args)
         .current_dir(cwd)
-        .env_remove("MANY_RUSTS_AUTH_TOKEN")
+        .env_remove("SHARDC_AUTH_TOKEN")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -524,7 +524,7 @@ pub async fn run_cargo(
     }
 
     let bwob_enabled = config.resolved_bwob(true);
-    cmd.env("MANY_RUSTS_BWOB", if bwob_enabled { "1" } else { "0" });
+    cmd.env("SHARDC_BWOB", if bwob_enabled { "1" } else { "0" });
 
     if bwob_enabled {
         if !cargo_args_specify_target_dir(cargo_args)
@@ -552,19 +552,19 @@ pub async fn run_cargo(
                         &exe,
                     )
                 {
-                    cmd.env("MANY_RUSTS_REAL_RUSTDOC", existing_rustdoc);
+                    cmd.env("SHARDC_REAL_RUSTDOC", existing_rustdoc);
                 } else if let Some(existing_real) =
-                    std::env::var_os("MANY_RUSTS_REAL_RUSTDOC").filter(|s| !s.is_empty())
+                    std::env::var_os("SHARDC_REAL_RUSTDOC").filter(|s| !s.is_empty())
                     && is_rustdoc_wrapper_path(Path::new(&existing_real), &wrapper_symlink, &exe)
                 {
-                    cmd.env_remove("MANY_RUSTS_REAL_RUSTDOC");
+                    cmd.env_remove("SHARDC_REAL_RUSTDOC");
                 }
                 cmd.env("RUSTDOC", &wrapper_symlink);
             }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "failed to install many-rusts-rustdoc wrapper symlink; leaving RUSTDOC unchanged"
+                    "failed to install shardc-rustdoc wrapper symlink; leaving RUSTDOC unchanged"
                 );
             }
         }
@@ -572,21 +572,21 @@ pub async fn run_cargo(
 
     if let Some(p) = cli_config_path {
         let resolved = lexical_normalize(&cwd.join(p));
-        cmd.env("MANY_RUSTS_CONFIG", resolved);
-    } else if let Some(env_p) = std::env::var_os("MANY_RUSTS_CONFIG").filter(|s| !s.is_empty()) {
+        cmd.env("SHARDC_CONFIG", resolved);
+    } else if let Some(env_p) = std::env::var_os("SHARDC_CONFIG").filter(|s| !s.is_empty()) {
         let p = Path::new(&env_p);
         if p.is_relative() {
             let resolved = lexical_normalize(&cwd.join(p));
-            cmd.env("MANY_RUSTS_CONFIG", resolved);
+            cmd.env("SHARDC_CONFIG", resolved);
         }
     }
     if let Some(resolved_trace) =
         resolve_trace_file_for_cargo(config.client.trace_file.as_deref(), cwd)
     {
-        cmd.env("MANY_RUSTS_TRACE_FILE", resolved_trace);
+        cmd.env("SHARDC_TRACE_FILE", resolved_trace);
     }
     if cli_no_cache {
-        cmd.env("MANY_RUSTS_NO_CACHE", "1");
+        cmd.env("SHARDC_NO_CACHE", "1");
     }
     if let Some(ca) = config
         .client
@@ -595,10 +595,10 @@ pub async fn run_cargo(
         .filter(|p| !p.as_os_str().is_empty())
     {
         let resolved = lexical_normalize(&cwd.join(ca));
-        cmd.env("MANY_RUSTS_CLIENT_TLS_CA_CERT", resolved);
+        cmd.env("SHARDC_CLIENT_TLS_CA_CERT", resolved);
     }
     if let Ok(sock_path) = config.resolved_daemon_socket() {
-        cmd.env("MANY_RUSTS_DAEMON_SOCKET", &sock_path);
+        cmd.env("SHARDC_DAEMON_SOCKET", &sock_path);
     }
 
     let rustc_bin = std::env::var("RUSTC")
@@ -607,7 +607,7 @@ pub async fn run_cargo(
         .unwrap_or_else(|| "rustc".to_string());
     let client_env: HashMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .filter(|(k, _)| k != "MANY_RUSTS_AUTH_TOKEN")
+        .filter(|(k, _)| k != "SHARDC_AUTH_TOKEN")
         .collect();
     let should_amplify_jobs =
         !cargo_args_specify_jobs(cargo_args) && std::env::var_os("CARGO_BUILD_JOBS").is_none();
@@ -709,7 +709,7 @@ pub async fn run_cargo(
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "failed to install many-rusts-cc/cxx wrapper symlinks; leaving CC/CXX unchanged"
+                    "failed to install shardc-cc/cxx wrapper symlinks; leaving CC/CXX unchanged"
                 );
             }
         }
@@ -1076,13 +1076,13 @@ mod tests {
     fn ensure_rustdoc_wrapper_symlink_is_atomic_and_detects_recursion() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("client/bin");
-        let exe_v1 = tmp.path().join("many-rusts-v1");
-        let exe_v2 = tmp.path().join("many-rusts-v2");
+        let exe_v1 = tmp.path().join("shardc-v1");
+        let exe_v2 = tmp.path().join("shardc-v2");
         std::fs::write(&exe_v1, b"v1").unwrap();
         std::fs::write(&exe_v2, b"v2").unwrap();
 
         let symlink_path = ensure_rustdoc_wrapper_symlink(&bin_dir, &exe_v1).unwrap();
-        assert_eq!(symlink_path, bin_dir.join("many-rusts-rustdoc"));
+        assert_eq!(symlink_path, bin_dir.join("shardc-rustdoc"));
         assert_eq!(std::fs::read_link(&symlink_path).unwrap(), exe_v1);
 
         // Updates cleanly when self_exe changes.
@@ -1095,7 +1095,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["many-rusts-rustdoc".to_string()]);
+        assert_eq!(entries, vec!["shardc-rustdoc".to_string()]);
 
         let other_rustdoc = Path::new("/usr/bin/rustdoc");
         assert!(is_rustdoc_wrapper_path(&symlink_path, &symlink_path, &exe_v2));
@@ -1193,8 +1193,8 @@ mod tests {
     fn ensure_cc_wrapper_symlinks_and_env_gating_respects_all_user_cc_spellings() {
         let tmp = tempfile::tempdir().unwrap();
         let bin_dir = tmp.path().join("client/bin");
-        let exe_v1 = tmp.path().join("many-rusts-v1");
-        let exe_v2 = tmp.path().join("many-rusts-v2");
+        let exe_v1 = tmp.path().join("shardc-v1");
+        let exe_v2 = tmp.path().join("shardc-v2");
         std::fs::write(&exe_v1, b"v1").unwrap();
         std::fs::write(&exe_v2, b"v2").unwrap();
 
@@ -1203,8 +1203,8 @@ mod tests {
 
         let (cc_link, cxx_link) = ensure_cc_wrapper_symlinks(&bin_dir, &exe_v1).unwrap();
         let canon_bin = std::fs::canonicalize(&bin_dir).unwrap();
-        assert_eq!(cc_link, canon_bin.join("many-rusts-cc"));
-        assert_eq!(cxx_link, canon_bin.join("many-rusts-cxx"));
+        assert_eq!(cc_link, canon_bin.join("shardc-cc"));
+        assert_eq!(cxx_link, canon_bin.join("shardc-cxx"));
         assert_eq!(std::fs::read_link(&cc_link).unwrap(), canon_v1);
         assert_eq!(std::fs::read_link(&cxx_link).unwrap(), canon_v1);
 
@@ -1222,7 +1222,7 @@ mod tests {
         entries.sort();
         assert_eq!(
             entries,
-            vec!["many-rusts-cc".to_string(), "many-rusts-cxx".to_string()]
+            vec!["shardc-cc".to_string(), "shardc-cxx".to_string()]
         );
 
         // Env gating checks all 5 spellings per family.
