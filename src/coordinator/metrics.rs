@@ -1,0 +1,681 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+use crate::coordinator::auth::{AuthPrincipal, now_unix_secs};
+use crate::coordinator::state::CoordinatorState;
+use crate::coordinator::usage::UsageCounters;
+use crate::direct_fetch::constant_time_eq_32;
+
+const MAX_CONCURRENT_METRICS_CONNECTIONS: usize = 64;
+const MAX_METRICS_HEADER_BYTES: usize = 8 * 1024;
+const METRICS_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum AuthCheck {
+    Allowed,
+    Unauthorized,
+    Forbidden,
+}
+
+fn escape_prom_label(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders all coordinator and per-tenant metrics in Prometheus text exposition format (`0.0.4`).
+pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
+    let snap = state.metrics_snapshot();
+    let mut out = String::with_capacity(2048);
+
+    let _ = writeln!(out, "# TYPE many_rusts_workers_connected gauge");
+    let _ = writeln!(
+        out,
+        "many_rusts_workers_connected {}",
+        snap.workers_connected
+    );
+
+    let _ = writeln!(out, "# TYPE many_rusts_cluster_cores gauge");
+    let _ = writeln!(out, "many_rusts_cluster_cores {}", snap.cluster_cores);
+
+    let _ = writeln!(out, "# TYPE many_rusts_active_jobs gauge");
+    let _ = writeln!(out, "many_rusts_active_jobs {}", snap.active_jobs);
+
+    let _ = writeln!(out, "# TYPE many_rusts_wait_queue_depth gauge");
+    let _ = writeln!(out, "many_rusts_wait_queue_depth {}", snap.wait_queue_depth);
+
+    let _ = writeln!(out, "# TYPE many_rusts_cas_bytes gauge");
+    let _ = writeln!(out, "many_rusts_cas_bytes {}", snap.cas_bytes);
+
+    let _ = writeln!(out, "# TYPE many_rusts_cas_blobs gauge");
+    let _ = writeln!(out, "many_rusts_cas_blobs {}", snap.cas_blobs);
+
+    let active_jobs: BTreeMap<&str, usize> = snap
+        .tenant_active_jobs
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_active_jobs gauge");
+    for (tenant, count) in active_jobs {
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_active_jobs{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            count
+        );
+    }
+
+    let queued_jobs: BTreeMap<&str, usize> = snap
+        .tenant_queued_jobs
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_queued_jobs gauge");
+    for (tenant, count) in queued_jobs {
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_queued_jobs{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            count
+        );
+    }
+
+    let private_cas_bytes: BTreeMap<&str, u64> = snap
+        .tenant_private_cas_bytes
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_private_cas_bytes gauge");
+    for (tenant, bytes) in private_cas_bytes {
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_private_cas_bytes{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            bytes
+        );
+    }
+
+    let session_pinned_bytes: BTreeMap<&str, u64> = snap
+        .tenant_session_pinned_bytes
+        .iter()
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_session_pinned_bytes gauge");
+    for (tenant, bytes) in session_pinned_bytes {
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_session_pinned_bytes{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            bytes
+        );
+    }
+
+    let usage_totals: BTreeMap<&str, &UsageCounters> = snap
+        .tenant_usage_totals
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_jobs_total counter");
+    for (&tenant, c) in &usage_totals {
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_jobs_total{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            c.jobs_executed
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_remote_cpu_ms_total counter");
+    for (&tenant, c) in &usage_totals {
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_remote_cpu_ms_total{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            c.remote_cpu_ms
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_ac_hits_total counter");
+    for (&tenant, c) in &usage_totals {
+        let escaped = escape_prom_label(tenant);
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_ac_hits_total{{tenant=\"{escaped}\",tier=\"private\"}} {}",
+            c.private_ac_hits
+        );
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_ac_hits_total{{tenant=\"{escaped}\",tier=\"public\"}} {}",
+            c.public_ac_hits
+        );
+    }
+
+    let _ = writeln!(out, "# TYPE many_rusts_tenant_ac_misses_total counter");
+    for (&tenant, c) in &usage_totals {
+        let _ = writeln!(
+            out,
+            "many_rusts_tenant_ac_misses_total{{tenant=\"{}\"}} {}",
+            escape_prom_label(tenant),
+            c.ac_misses
+        );
+    }
+
+    out
+}
+
+/// Serves Prometheus `/metrics` over hardened HTTP/1.x on `listener`.
+///
+/// Auth is enforced fail-closed before any method/path routing or state snapshot.
+pub async fn serve_metrics_http(
+    listener: TcpListener,
+    state: Arc<CoordinatorState>,
+    legacy_token_sha256: Option<[u8; 32]>,
+) {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_METRICS_CONNECTIONS));
+    loop {
+        match listener.accept().await {
+            Ok((stream, _peer)) => match semaphore.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        handle_metrics_connection(stream, state, legacy_token_sha256).await;
+                    });
+                }
+                Err(_) => {
+                    let _ = stream.try_write(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    drop(stream);
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "metrics HTTP listener accept failed");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos + 4);
+    }
+    buf.windows(2).position(|w| w == b"\n\n").map(|pos| pos + 2)
+}
+
+enum ParsedRequest<'a> {
+    Valid {
+        method: &'a str,
+        path: &'a str,
+        bearer_token: Option<&'a str>,
+        duplicate_auth: bool,
+    },
+    BadRequest,
+}
+
+fn parse_http_request(raw: &str) -> ParsedRequest<'_> {
+    let mut lines = raw.split('\n').map(|l| l.trim_end_matches('\r'));
+    let Some(req_line) = lines.next() else {
+        return ParsedRequest::BadRequest;
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return ParsedRequest::BadRequest;
+    };
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return ParsedRequest::BadRequest;
+    }
+    let path = target.split('?').next().unwrap_or(target);
+
+    let mut bearer_token: Option<&str> = None;
+    let mut duplicate_auth = false;
+    let mut saw_auth_header = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("authorization") {
+            if saw_auth_header {
+                duplicate_auth = true;
+            }
+            saw_auth_header = true;
+            if let Some((scheme, rest)) = value.trim().split_once(' ')
+                && scheme.eq_ignore_ascii_case("bearer")
+            {
+                let token = rest.trim();
+                if !token.is_empty() {
+                    bearer_token = Some(token);
+                }
+            }
+        }
+    }
+
+    ParsedRequest::Valid {
+        method,
+        path,
+        bearer_token,
+        duplicate_auth,
+    }
+}
+
+fn check_metrics_auth(
+    state: &CoordinatorState,
+    legacy_token_sha256: Option<[u8; 32]>,
+    bearer_token: Option<&str>,
+    duplicate_auth: bool,
+) -> AuthCheck {
+    if duplicate_auth {
+        return AuthCheck::Unauthorized;
+    }
+    if state.is_multi_tenant() {
+        let Some(token_store) = &state.auth_store else {
+            return AuthCheck::Unauthorized;
+        };
+        let Some(token) = bearer_token else {
+            return AuthCheck::Unauthorized;
+        };
+        match token_store.authenticate(token, now_unix_secs()) {
+            None => AuthCheck::Unauthorized,
+            Some(AuthPrincipal::Admin { .. }) => AuthCheck::Allowed,
+            Some(_) => AuthCheck::Forbidden,
+        }
+    } else if let Some(expected_sha256) = legacy_token_sha256 {
+        let Some(token) = bearer_token else {
+            return AuthCheck::Unauthorized;
+        };
+        let actual: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if constant_time_eq_32(&actual, &expected_sha256) {
+            AuthCheck::Allowed
+        } else {
+            AuthCheck::Unauthorized
+        }
+    } else {
+        AuthCheck::Allowed
+    }
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    extra_headers: &str,
+    content_type: Option<&str>,
+    body: &str,
+) {
+    let mut resp = Vec::with_capacity(256 + body.len());
+    let _ = write!(
+        resp,
+        "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(ct) = content_type {
+        let _ = write!(resp, "Content-Type: {ct}\r\n");
+    }
+    resp.extend_from_slice(b"\r\n");
+    resp.extend_from_slice(body.as_bytes());
+    let _ = tokio::time::timeout(METRICS_IO_TIMEOUT, async {
+        stream.write_all(&resp).await?;
+        stream.flush().await
+    })
+    .await;
+}
+
+async fn handle_metrics_connection(
+    mut stream: TcpStream,
+    state: Arc<CoordinatorState>,
+    legacy_token_sha256: Option<[u8; 32]>,
+) {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let read_res = tokio::time::timeout(METRICS_IO_TIMEOUT, async {
+        loop {
+            if let Some(end) = find_header_end(&buf) {
+                return Ok::<Option<usize>, std::io::Error>(Some(end));
+            }
+            if buf.len() >= MAX_METRICS_HEADER_BYTES {
+                return Ok(None);
+            }
+            let max_read = (MAX_METRICS_HEADER_BYTES - buf.len()).min(tmp.len());
+            let n = stream.read(&mut tmp[..max_read]).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    })
+    .await;
+
+    let header_end = match read_res {
+        Ok(Ok(Some(end))) => end,
+        Ok(Ok(None)) => {
+            if !buf.is_empty() {
+                write_http_response(&mut stream, "400 Bad Request", "", None, "").await;
+            }
+            return;
+        }
+        Ok(Err(_)) | Err(_) => return,
+    };
+
+    let Ok(raw_req) = std::str::from_utf8(&buf[..header_end]) else {
+        write_http_response(&mut stream, "400 Bad Request", "", None, "").await;
+        return;
+    };
+
+    let ParsedRequest::Valid {
+        method,
+        path,
+        bearer_token,
+        duplicate_auth,
+    } = parse_http_request(raw_req)
+    else {
+        write_http_response(&mut stream, "400 Bad Request", "", None, "").await;
+        return;
+    };
+
+    // Fail-closed auth BEFORE method/path routing and BEFORE metrics_snapshot().
+    match check_metrics_auth(&state, legacy_token_sha256, bearer_token, duplicate_auth) {
+        AuthCheck::Allowed => {}
+        AuthCheck::Unauthorized => {
+            write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                "WWW-Authenticate: Bearer\r\n",
+                None,
+                "",
+            )
+            .await;
+            return;
+        }
+        AuthCheck::Forbidden => {
+            write_http_response(&mut stream, "403 Forbidden", "", None, "").await;
+            return;
+        }
+    }
+
+    if method != "GET" {
+        write_http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "Allow: GET\r\n",
+            None,
+            "",
+        )
+        .await;
+        return;
+    }
+
+    if path != "/metrics" {
+        write_http_response(&mut stream, "404 Not Found", "", None, "").await;
+        return;
+    }
+
+    let body = render_prometheus_metrics(&state);
+    write_http_response(
+        &mut stream,
+        "200 OK",
+        "",
+        Some("text/plain; version=0.0.4; charset=utf-8"),
+        &body,
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action_cache::ActionCache;
+    use crate::cas::{CasKeyMode, CasStore};
+    use crate::config::CoordinatorConfig;
+    use crate::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas, TokenStore};
+    use crate::coordinator::cas_visibility::CasVisibilityStore;
+    use tempfile::TempDir;
+
+    async fn send_raw_http(addr: std::net::SocketAddr, req: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let status_line = head.lines().next().unwrap();
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status_code, head.to_string(), body.to_string())
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_auth_modes_and_text_format() {
+        let dir = TempDir::new().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas"),
+            CasKeyMode::DigestOnly,
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(&dir.path().join("ac.db"), 1000, 1024 * 1024).unwrap(),
+        );
+        let vis = CasVisibilityStore::open(&dir.path().join("vis.db")).unwrap();
+
+        // 1. Multi-tenant fail-closed check when config.multi_tenant = true and auth_store = None.
+        let mt_cfg = CoordinatorConfig {
+            multi_tenant: true,
+            ..CoordinatorConfig::default()
+        };
+        let fail_closed_state = CoordinatorState::with_auth_and_visibility(
+            Arc::clone(&cas),
+            Arc::clone(&ac),
+            mt_cfg.clone(),
+            None,
+            None,
+            Some(Arc::clone(&vis)),
+        );
+        let listener_fc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fc_addr = listener_fc.local_addr().unwrap();
+        let fc_task = tokio::spawn(serve_metrics_http(listener_fc, fail_closed_state, None));
+        let (code, _, _) =
+            send_raw_http(fc_addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert_eq!(code, 401);
+        let (code, _, _) = send_raw_http(
+            fc_addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer anything\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 401);
+        fc_task.abort();
+
+        // 2. Multi-tenant with TokenStore (Admin 200, Tenant 403, missing/wrong 401).
+        let store = TokenStore::open(&dir.path().join("auth.db")).unwrap();
+        let admin_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "admin".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::starter()),
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+
+        let mt_state = CoordinatorState::with_auth_and_visibility(
+            Arc::clone(&cas),
+            Arc::clone(&ac),
+            mt_cfg,
+            None,
+            Some(store),
+            Some(Arc::clone(&vis)),
+        );
+        // Seed usage + visibility for Prometheus output assertions.
+        let blob_digest = cas.put_bytes(None, false, b"hello-prom", Duration::from_secs(60)).unwrap();
+        vis.record_blob("acme", &blob_digest, 10).unwrap();
+        mt_state.usage.record_job("acme", false, 420, 150);
+        mt_state.usage.record_ac_hit("acme", false);
+        mt_state.usage.record_ac_hit("acme", true);
+        mt_state.usage.record_ac_miss("acme");
+        assert_eq!(escape_prom_label("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+
+        let listener_mt = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mt_addr = listener_mt.local_addr().unwrap();
+        let mt_task = tokio::spawn(serve_metrics_http(listener_mt, Arc::clone(&mt_state), None));
+
+        // Missing auth on POST /unknown still returns 401 (auth runs BEFORE routing).
+        let (code, _, _) = send_raw_http(
+            mt_addr,
+            "POST /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        // Wrong token returns 401.
+        let (code, _, _) = send_raw_http(
+            mt_addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-tok\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 401);
+
+        // Tenant token returns 403 even on non-/metrics paths (auth runs BEFORE routing).
+        let tenant_tok_str = tenant_tok.as_str();
+        let admin_tok_str = admin_tok.as_str();
+        let (code, _, _) = send_raw_http(
+            mt_addr,
+            &format!(
+                "GET /nope HTTP/1.1\r\nHost: localhost\r\nauthorization: bearer {tenant_tok_str}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // Admin token on /nope returns 404, on POST /metrics returns 405.
+        let (code, _, _) = send_raw_http(
+            mt_addr,
+            &format!(
+                "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {admin_tok_str}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 404);
+        let (code, _, _) = send_raw_http(
+            mt_addr,
+            &format!(
+                "POST /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {admin_tok_str}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 405);
+
+        // Admin token with case-insensitive header, HTTP/1.0, and ?query returns 200 with valid Prometheus text.
+        let (code, head, body) = send_raw_http(
+            mt_addr,
+            &format!(
+                "GET /metrics?format=prom HTTP/1.0\r\nHost: localhost\r\nauthorization: Bearer {admin_tok_str}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+        for required in [
+            "# TYPE many_rusts_workers_connected gauge",
+            "# TYPE many_rusts_cluster_cores gauge",
+            "# TYPE many_rusts_active_jobs gauge",
+            "# TYPE many_rusts_wait_queue_depth gauge",
+            "# TYPE many_rusts_cas_bytes gauge",
+            "# TYPE many_rusts_cas_blobs gauge",
+            "# TYPE many_rusts_tenant_active_jobs gauge",
+            "# TYPE many_rusts_tenant_queued_jobs gauge",
+            "# TYPE many_rusts_tenant_private_cas_bytes gauge",
+            "# TYPE many_rusts_tenant_session_pinned_bytes gauge",
+            "# TYPE many_rusts_tenant_jobs_total counter",
+            "# TYPE many_rusts_tenant_remote_cpu_ms_total counter",
+            "# TYPE many_rusts_tenant_ac_hits_total counter",
+            "# TYPE many_rusts_tenant_ac_misses_total counter",
+            "many_rusts_cas_blobs 1",
+            "many_rusts_tenant_private_cas_bytes{tenant=\"acme\"} 10",
+            "many_rusts_tenant_jobs_total{tenant=\"acme\"} 1",
+            "many_rusts_tenant_remote_cpu_ms_total{tenant=\"acme\"} 420",
+            "many_rusts_tenant_ac_hits_total{tenant=\"acme\",tier=\"private\"} 1",
+            "many_rusts_tenant_ac_hits_total{tenant=\"acme\",tier=\"public\"} 1",
+            "many_rusts_tenant_ac_misses_total{tenant=\"acme\"} 1",
+        ] {
+            assert!(
+                body.contains(required),
+                "missing line `{required}` in Prometheus output:\n{body}"
+            );
+        }
+        mt_task.abort();
+
+        // 3. Legacy single-token mode: 401 wrong, 200 right.
+        let legacy_state = CoordinatorState::with_auth_and_visibility(
+            Arc::clone(&cas),
+            Arc::clone(&ac),
+            CoordinatorConfig::default(),
+            None,
+            None,
+            None,
+        );
+        let legacy_secret = "super-secret-legacy";
+        let legacy_sha: [u8; 32] = Sha256::digest(legacy_secret.as_bytes()).into();
+        let listener_leg = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let leg_addr = listener_leg.local_addr().unwrap();
+        let leg_task = tokio::spawn(serve_metrics_http(
+            listener_leg,
+            Arc::clone(&legacy_state),
+            Some(legacy_sha),
+        ));
+        let (code, _, _) = send_raw_http(
+            leg_addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 401);
+        let (code, _, body) = send_raw_http(
+            leg_addr,
+            &format!(
+                "GET /metrics HTTP/1.1\r\nHost: localhost\r\nauthorization: bearer {legacy_secret}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(body.contains("many_rusts_cas_blobs 1"));
+        leg_task.abort();
+    }
+}

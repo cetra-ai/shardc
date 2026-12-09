@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -19,6 +19,7 @@ use crate::config::{
 use crate::coordinator::auth::{AuthPrincipal, TokenStore};
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
+use crate::coordinator::usage::{UsageCounters, UsageStore};
 use crate::direct_fetch::{
     DIRECT_FETCH_TOKEN_TTL_SECS, DirectFetchSecret, current_unix_secs, generate_session_secret,
     mint_direct_fetch_token, validate_direct_cas_url,
@@ -485,6 +486,9 @@ pub struct DispatchAccess {
     pub allowed_pools: Option<Vec<String>>,
     pub require_sandboxed: bool,
     pub allow_auto_install: bool,
+    pub namespace: String,
+    pub fair_share_weight: u32,
+    pub max_concurrent_jobs: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -607,6 +611,7 @@ fn reserve_parallel_frontend_slots(
 struct InFlightBitcodeTask {
     worker_id: String,
     session_id: u64,
+    namespace: String,
     parent_job_id: String,
     cgu_id: String,
     done_tx: oneshot::Sender<BitcodeCguDone>,
@@ -623,14 +628,9 @@ struct OrphanedBitcodeTask {
 struct InFlightJob {
     worker_id: String,
     session_id: u64,
+    namespace: String,
     event_tx: mpsc::UnboundedSender<JobEvent>,
     pipelined_sent: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct WaiterPriorityKey {
-    rev_est_ms: std::cmp::Reverse<u64>,
-    seq: u64,
 }
 
 #[derive(Debug)]
@@ -647,6 +647,8 @@ struct QueuedWaiter {
     requires_host_abi: bool,
     requires_tree_bundles: bool,
     exclude_worker_id: Option<String>,
+    clamped_est_ms: u64,
+    seq: u64,
     access: DispatchAccess,
     notify: Arc<Notify>,
     woken: bool,
@@ -655,7 +657,7 @@ struct QueuedWaiter {
 #[derive(Debug)]
 pub struct QueueWaiterGuard {
     state: Arc<CoordinatorState>,
-    key: WaiterPriorityKey,
+    key: u64,
     notify: Arc<Notify>,
 }
 
@@ -668,7 +670,7 @@ impl QueueWaiterGuard {
 impl Drop for QueueWaiterGuard {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.state.inner.lock()
-            && let Some(removed) = inner.wait_queue.remove(&self.key)
+            && let Some(removed) = remove_waiter_locked(&mut inner, self.key)
             && removed.woken
         {
             wake_eligible_waiters_locked(&mut inner);
@@ -682,8 +684,10 @@ struct RegistryInner {
     in_flight_jobs: HashMap<String, InFlightJob>,
     bitcode_emit_txs: HashMap<String, mpsc::UnboundedSender<BitcodeCguEmit>>,
     bitcode_tasks: HashMap<String, InFlightBitcodeTask>,
+    tenant_active_jobs: HashMap<String, usize>,
+    tenant_queued_waiters: HashMap<String, usize>,
     auto_install_history: HashMap<(String, String, String), Instant>,
-    wait_queue: BTreeMap<WaiterPriorityKey, QueuedWaiter>,
+    wait_queue: BTreeMap<u64, QueuedWaiter>,
     next_waiter_seq: u64,
 }
 
@@ -733,6 +737,21 @@ impl Drop for WorkerDigestLease {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CoordinatorMetricsSnapshot {
+    pub workers_connected: usize,
+    pub cluster_cores: u32,
+    pub active_jobs: usize,
+    pub wait_queue_depth: usize,
+    pub cas_bytes: u64,
+    pub cas_blobs: u64,
+    pub tenant_active_jobs: HashMap<String, usize>,
+    pub tenant_queued_jobs: HashMap<String, usize>,
+    pub tenant_private_cas_bytes: HashMap<String, u64>,
+    pub tenant_session_pinned_bytes: HashMap<String, u64>,
+    pub tenant_usage_totals: HashMap<String, UsageCounters>,
+}
+
 #[derive(Debug)]
 pub struct CoordinatorState {
     pub cas: Arc<CasStore>,
@@ -742,10 +761,13 @@ pub struct CoordinatorState {
     pub auth_store: Option<Arc<TokenStore>>,
     pub cas_visibility: Option<Arc<CasVisibilityStore>>,
     pub crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+    pub usage: Arc<UsageStore>,
     pub live_uploads: Arc<LiveUploadRegistry>,
     inner: Mutex<RegistryInner>,
     worker_cas_auth: Mutex<WorkerCasAuthInner>,
     session_leases: Mutex<SessionLeaseInner>,
+    tenant_cas_quotas: Mutex<HashMap<String, u64>>,
+    metrics_local_addr: OnceLock<std::net::SocketAddr>,
     action_cache_hits: AtomicU64,
     action_cache_misses: AtomicU64,
     next_session_id: AtomicU64,
@@ -753,7 +775,12 @@ pub struct CoordinatorState {
 
 fn build_crates_io_fetcher(config: &CoordinatorConfig) -> Option<Arc<CratesIoFetcher>> {
     if config.crates_io_fetch {
-        match CratesIoFetcher::new(&config.crates_io_base_url, config.max_source_bytes) {
+        match CratesIoFetcher::with_tenant_limits(
+            &config.crates_io_base_url,
+            config.max_source_bytes,
+            config.crates_io_max_concurrent_per_tenant,
+            config.crates_io_max_fetches_per_min_per_tenant,
+        ) {
             Ok(fetcher) => Some(Arc::new(fetcher)),
             Err(err) => {
                 tracing::warn!(
@@ -813,7 +840,31 @@ impl CoordinatorState {
         auth_store: Option<Arc<TokenStore>>,
         cas_visibility: Option<Arc<CasVisibilityStore>>,
     ) -> Arc<Self> {
+        Self::with_auth_visibility_and_usage(
+            cas,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            auth_store,
+            cas_visibility,
+            UsageStore::in_memory(),
+        )
+    }
+
+    pub fn with_auth_visibility_and_usage(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+        auth_store: Option<Arc<TokenStore>>,
+        cas_visibility: Option<Arc<CasVisibilityStore>>,
+        usage: Arc<UsageStore>,
+    ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
+        action_cache.set_max_private_entries_per_namespace(
+            (config.max_private_ac_entries_per_tenant > 0)
+                .then_some(config.max_private_ac_entries_per_tenant),
+        );
         if let Some(vis) = &cas_visibility {
             let vis_p = Arc::clone(vis);
             cas.set_protected_policy(
@@ -842,10 +893,13 @@ impl CoordinatorState {
             auth_store,
             cas_visibility,
             crates_io_fetcher,
+            usage,
             live_uploads: Arc::new(LiveUploadRegistry::default()),
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
             session_leases: Mutex::new(SessionLeaseInner::default()),
+            tenant_cas_quotas: Mutex::new(HashMap::new()),
+            metrics_local_addr: OnceLock::new(),
             action_cache_hits: AtomicU64::new(0),
             action_cache_misses: AtomicU64::new(0),
             next_session_id: AtomicU64::new(1),
@@ -883,14 +937,16 @@ impl CoordinatorState {
         } else {
             None
         };
+        let usage = UsageStore::open(&config.coordinator_usage_db_path())?;
         let crates_io_fetcher = build_crates_io_fetcher(&config.coordinator);
-        Ok(Self::with_auth_and_visibility(
+        Ok(Self::with_auth_visibility_and_usage(
             cas,
             action_cache,
             config.coordinator.clone(),
             crates_io_fetcher,
             auth_store,
             cas_visibility,
+            usage,
         ))
     }
 
@@ -933,21 +989,38 @@ impl CoordinatorState {
                 allowed_pools: None,
                 require_sandboxed,
                 allow_auto_install: true,
+                namespace: LEGACY_NAMESPACE.to_string(),
+                fair_share_weight: 1,
+                max_concurrent_jobs: None,
             },
-            AuthPrincipal::Tenant { allowed_pools, .. } => DispatchAccess {
+            AuthPrincipal::Tenant {
+                tenant_id,
+                allowed_pools,
+                quotas,
+                ..
+            } => DispatchAccess {
                 allowed_pools: Some(allowed_pools.clone()),
                 require_sandboxed,
                 allow_auto_install: false, // Tenants NEVER trigger InstallToolchain!
+                namespace: tenant_id.clone(),
+                fair_share_weight: quotas.fair_share_weight.max(1),
+                max_concurrent_jobs: Some(quotas.max_concurrent_jobs),
             },
             AuthPrincipal::Prewarmer { allowed_pools, .. } => DispatchAccess {
                 allowed_pools: Some(allowed_pools.clone()),
                 require_sandboxed,
                 allow_auto_install: true,
+                namespace: PUBLIC_NAMESPACE.to_string(),
+                fair_share_weight: 1,
+                max_concurrent_jobs: None,
             },
             AuthPrincipal::Worker { .. } | AuthPrincipal::Admin { .. } => DispatchAccess {
                 allowed_pools: Some(Vec::new()),
                 require_sandboxed: true,
                 allow_auto_install: false,
+                namespace: String::new(),
+                fair_share_weight: 1,
+                max_concurrent_jobs: Some(0),
             },
         }
     }
@@ -957,6 +1030,60 @@ impl CoordinatorState {
             allowed_pools: None,
             require_sandboxed: self.config.resolved_require_sandboxed_workers(),
             allow_auto_install: true,
+            namespace: LEGACY_NAMESPACE.to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: None,
+        }
+    }
+
+    fn insert_queue_waiter_locked(
+        self: &Arc<Self>,
+        inner: &mut RegistryInner,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        access: DispatchAccess,
+    ) -> QueueWaiterGuard {
+        let needs_glibc = request_needs_glibc(req);
+        let requires_host_abi = request_requires_host_abi(req);
+        let requires_tree_bundles = request_has_tree_bundles(req);
+        let clamped_est_ms = req
+            .estimated_duration_ms
+            .min(self.config.max_estimated_duration_ms);
+        let notify = Arc::new(Notify::new());
+        let seq = inner.next_waiter_seq;
+        inner.next_waiter_seq = inner.next_waiter_seq.wrapping_add(1);
+        if !access.namespace.is_empty() {
+            *inner
+                .tenant_queued_waiters
+                .entry(access.namespace.clone())
+                .or_insert(0) += 1;
+        }
+        inner.wait_queue.insert(
+            seq,
+            QueuedWaiter {
+                rustc_release: req.rustc_release.clone(),
+                rustc_commit_hash: req.rustc_commit_hash.clone(),
+                host_triple: req.host_triple.clone(),
+                llvm_version: req.llvm_version.clone(),
+                target_triple: req.target_triple.clone(),
+                min_worker_glibc: req.min_worker_glibc.or(req.client_glibc),
+                max_worker_glibc: req.max_worker_glibc,
+                link_mode: req.link_mode,
+                needs_glibc,
+                requires_host_abi,
+                requires_tree_bundles,
+                exclude_worker_id: exclude_worker_id.map(str::to_string),
+                clamped_est_ms,
+                seq,
+                access,
+                notify: Arc::clone(&notify),
+                woken: false,
+            },
+        );
+        QueueWaiterGuard {
+            state: Arc::clone(self),
+            key: seq,
+            notify,
         }
     }
 
@@ -974,42 +1101,28 @@ impl CoordinatorState {
         exclude_worker_id: Option<&str>,
         access: DispatchAccess,
     ) -> QueueWaiterGuard {
-        let needs_glibc = request_needs_glibc(req);
-        let requires_host_abi = request_requires_host_abi(req);
-        let requires_tree_bundles = request_has_tree_bundles(req);
-        let notify = Arc::new(Notify::new());
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        let seq = inner.next_waiter_seq;
-        inner.next_waiter_seq = inner.next_waiter_seq.wrapping_add(1);
-        let key = WaiterPriorityKey {
-            rev_est_ms: std::cmp::Reverse(req.estimated_duration_ms),
-            seq,
-        };
-        inner.wait_queue.insert(
-            key,
-            QueuedWaiter {
-                rustc_release: req.rustc_release.clone(),
-                rustc_commit_hash: req.rustc_commit_hash.clone(),
-                host_triple: req.host_triple.clone(),
-                llvm_version: req.llvm_version.clone(),
-                target_triple: req.target_triple.clone(),
-                min_worker_glibc: req.min_worker_glibc.or(req.client_glibc),
-                max_worker_glibc: req.max_worker_glibc,
-                link_mode: req.link_mode,
-                needs_glibc,
-                requires_host_abi,
-                requires_tree_bundles,
-                exclude_worker_id: exclude_worker_id.map(str::to_string),
-                access,
-                notify: Arc::clone(&notify),
-                woken: false,
-            },
-        );
-        QueueWaiterGuard {
-            state: Arc::clone(self),
-            key,
-            notify,
+        self.insert_queue_waiter_locked(&mut inner, req, exclude_worker_id, access)
+    }
+
+    pub fn try_register_queue_waiter_with_access(
+        self: &Arc<Self>,
+        req: &ExecuteRequest,
+        exclude_worker_id: Option<&str>,
+        access: DispatchAccess,
+    ) -> Option<QueueWaiterGuard> {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        if self.is_multi_tenant() && access.max_concurrent_jobs.is_some() {
+            let queued = inner
+                .tenant_queued_waiters
+                .get(&access.namespace)
+                .copied()
+                .unwrap_or(0);
+            if queued >= self.config.max_queued_jobs_per_tenant {
+                return None;
+            }
         }
+        Some(self.insert_queue_waiter_locked(&mut inner, req, exclude_worker_id, access))
     }
 
     pub fn register_worker(
@@ -1529,8 +1642,11 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
 
+        let clamped_est_ms = req
+            .estimated_duration_ms
+            .min(self.config.max_estimated_duration_ms);
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-        let mut has_busy_match = false;
+        let mut has_matching_worker = false;
         let mut free_candidates: Vec<&WorkerSessionEntry> = inner
             .workers
             .values()
@@ -1547,27 +1663,266 @@ impl CoordinatorState {
                     )
             })
             .filter(|w| {
-                has_busy_match = true;
+                has_matching_worker = true;
                 worker_active_load(w) < w.max_concurrent_jobs as usize
             })
             .collect();
 
-        let remaining_free = if !inner.wait_queue.is_empty() && !free_candidates.is_empty() {
+        if !has_matching_worker {
+            drop(free_candidates);
+            remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
+
+            let mut auto_install_targets = Vec::new();
+            if access.allow_auto_install && exclude_worker_id.is_none() {
+                let now = Instant::now();
+                let RegistryInner {
+                    workers,
+                    auto_install_history,
+                    ..
+                } = &mut *inner;
+                auto_install_history
+                    .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
+                let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
+                for w in workers.values() {
+                    if !w.auto_install_toolchains || !worker_matches_access(w, access) {
+                        continue;
+                    }
+                    if requires_tree_bundles && !w.supports_tree_bundles {
+                        continue;
+                    }
+                    if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc)
+                    {
+                        continue;
+                    }
+                    match crate::proto::LinkMode::try_from(req.link_mode) {
+                        Ok(crate::proto::LinkMode::None) => {}
+                        Ok(crate::proto::LinkMode::WorkerNativeLibc) => {
+                            if !w.supports_native_linking
+                                || req.target_triple != req.host_triple
+                                || !glibc_at_most(
+                                    w.glibc_version.as_ref(),
+                                    req.max_worker_glibc.as_ref(),
+                                )
+                            {
+                                continue;
+                            }
+                            if !w.toolchains.is_empty()
+                                && !w
+                                    .toolchains
+                                    .iter()
+                                    .any(|tc| tc.host_triple == req.target_triple)
+                            {
+                                continue;
+                            }
+                        }
+                        Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
+                            if !w.supports_tree_bundles {
+                                continue;
+                            }
+                            if !w.toolchains.is_empty()
+                                && !w.toolchains.iter().any(|tc| tc.supports_sysroot_lld_linking)
+                            {
+                                continue;
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                    if requires_host_abi
+                        && !w.toolchains.is_empty()
+                        && !w.toolchains.iter().any(|tc| tc.host_triple == req.host_triple)
+                    {
+                        continue;
+                    }
+                    let key = (
+                        w.worker_id.clone(),
+                        req.rustc_commit_hash.clone(),
+                        req.target_triple.clone(),
+                    );
+                    if let Entry::Vacant(e) = auto_install_history.entry(key) {
+                        e.insert(now);
+                        auto_install_targets.push(w.tx.clone());
+                    }
+                }
+            }
+
+            return AssignDecision::NoEligibleWorker {
+                auto_install_targets,
+            };
+        }
+
+        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        if access
+            .max_concurrent_jobs
+            .is_some_and(|cap| tenant_active >= cap as usize)
+        {
+            drop(free_candidates);
+            if let Some(g) = waiter_guard {
+                if let Some(w) = inner.wait_queue.get_mut(&g.key) {
+                    w.woken = false;
+                }
+                wake_eligible_waiters_locked(&mut inner);
+            }
+            return AssignDecision::Busy;
+        }
+
+        if free_candidates.is_empty() {
+            drop(free_candidates);
+            if let Some(g) = waiter_guard {
+                if let Some(w) = inner.wait_queue.get_mut(&g.key) {
+                    w.woken = false;
+                }
+                wake_eligible_waiters_locked(&mut inner);
+            }
+            return AssignDecision::Busy;
+        }
+
+        let remaining_free = if !inner.wait_queue.is_empty() {
             let mut free_counts = free_worker_slot_counts(&inner.workers);
-            let req_rev_est = std::cmp::Reverse(req.estimated_duration_ms);
-            for (k, w) in &inner.wait_queue {
-                let is_higher = match waiter_guard {
-                    Some(g) => *k < g.key,
-                    None => k.rev_est_ms <= req_rev_est,
-                };
-                if !is_higher {
+            let mut sim_active = inner.tenant_active_jobs.clone();
+            let mut remaining_keys: Vec<u64> = inner.wait_queue.keys().copied().collect();
+            let virtual_pending = waiter_guard.is_none();
+            let mut picked_self = false;
+
+            loop {
+                if free_counts.values().all(|&c| c == 0) {
                     break;
                 }
-                let _ = reserve_waiter_slot(&inner.workers, &mut free_counts, k.rev_est_ms.0, w);
-            }
-            free_candidates.retain(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
 
+                enum SimWinner {
+                    Waiter(usize),
+                    VirtualSelf,
+                }
+
+                let mut best: Option<(SimWinner, &str, u32, u64, u64)> = None;
+
+                for (idx, &k) in remaining_keys.iter().enumerate() {
+                    let w = &inner.wait_queue[&k];
+                    let ns = w.access.namespace.as_str();
+                    let cap_ok = w.access.max_concurrent_jobs.is_none_or(|cap| {
+                        sim_active.get(ns).copied().unwrap_or(0) < cap as usize
+                    });
+                    if !cap_ok {
+                        continue;
+                    }
+                    let has_free = inner.workers.values().any(|worker| {
+                        free_counts.get(&worker.worker_id).copied().unwrap_or(0) > 0
+                            && waiter_matches_worker(w, worker)
+                    });
+                    if !has_free {
+                        continue;
+                    }
+                    let cand = FairShareCandidateKey {
+                        namespace: ns,
+                        fair_share_weight: w.access.fair_share_weight,
+                        clamped_est_ms: w.clamped_est_ms,
+                        seq: w.seq,
+                    };
+                    let replace = match &best {
+                        None => true,
+                        Some(cur) => cmp_fair_share_candidate(
+                            &sim_active,
+                            cand,
+                            FairShareCandidateKey {
+                                namespace: cur.1,
+                                fair_share_weight: cur.2,
+                                clamped_est_ms: cur.3,
+                                seq: cur.4,
+                            },
+                        )
+                        .is_lt(),
+                    };
+                    if replace {
+                        best = Some((
+                            SimWinner::Waiter(idx),
+                            ns,
+                            w.access.fair_share_weight,
+                            w.clamped_est_ms,
+                            w.seq,
+                        ));
+                    }
+                }
+
+                if virtual_pending {
+                    let ns = access.namespace.as_str();
+                    let cap_ok = access.max_concurrent_jobs.is_none_or(|cap| {
+                        sim_active.get(ns).copied().unwrap_or(0) < cap as usize
+                    });
+                    let has_free = cap_ok
+                        && free_candidates
+                            .iter()
+                            .any(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
+                    if has_free {
+                        let cand = FairShareCandidateKey {
+                            namespace: ns,
+                            fair_share_weight: access.fair_share_weight,
+                            clamped_est_ms,
+                            seq: u64::MAX,
+                        };
+                        let replace = match &best {
+                            None => true,
+                            Some(cur) => cmp_fair_share_candidate(
+                                &sim_active,
+                                cand,
+                                FairShareCandidateKey {
+                                    namespace: cur.1,
+                                    fair_share_weight: cur.2,
+                                    clamped_est_ms: cur.3,
+                                    seq: cur.4,
+                                },
+                            )
+                            .is_lt(),
+                        };
+                        if replace {
+                            best = Some((
+                                SimWinner::VirtualSelf,
+                                ns,
+                                access.fair_share_weight,
+                                clamped_est_ms,
+                                u64::MAX,
+                            ));
+                        }
+                    }
+                }
+
+                let Some((winner, ..)) = best else {
+                    break;
+                };
+
+                match winner {
+                    SimWinner::VirtualSelf => {
+                        picked_self = true;
+                        break;
+                    }
+                    SimWinner::Waiter(idx) => {
+                        let key = remaining_keys.swap_remove(idx);
+                        if waiter_guard.is_some_and(|g| g.key == key) {
+                            picked_self = true;
+                            break;
+                        }
+                        let w = &inner.wait_queue[&key];
+                        let _ =
+                            reserve_waiter_slot(&inner.workers, &mut free_counts, w.clamped_est_ms, w);
+                        if !w.access.namespace.is_empty() {
+                            *sim_active.entry(w.access.namespace.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+
+            if !picked_self {
+                drop(free_candidates);
+                if let Some(g) = waiter_guard
+                    && let Some(w) = inner.wait_queue.get_mut(&g.key)
+                {
+                    w.woken = false;
+                }
+                wake_eligible_waiters_locked(&mut inner);
+                return AssignDecision::Busy;
+            }
+
+            free_candidates.retain(|w| free_counts.get(&w.worker_id).copied().unwrap_or(0) > 0);
             if free_candidates.is_empty() {
+                drop(free_candidates);
                 if let Some(g) = waiter_guard
                     && let Some(w) = inner.wait_queue.get_mut(&g.key)
                 {
@@ -1581,164 +1936,75 @@ impl CoordinatorState {
             None
         };
 
-        if !free_candidates.is_empty() {
-            let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &free_candidates);
-            let chosen_id = free_candidates
-                .iter()
-                .copied()
-                .min_by(|a, b| {
-                    let free_for = |w: &WorkerSessionEntry| {
-                        remaining_free
-                            .as_ref()
-                            .and_then(|fc| fc.get(&w.worker_id).copied())
-                            .unwrap_or_else(|| {
-                                (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
-                            })
-                    };
-                    cmp_single_job_worker(a, free_for(a), b, free_for(b), unit_work_ms)
-                })
-                .map(|w| w.worker_id.clone())
-                .expect("free_candidates non-empty");
+        let unit_work_ms = request_unit_work_ms(clamped_est_ms, &free_candidates);
+        let chosen_id = free_candidates
+            .iter()
+            .copied()
+            .min_by(|a, b| {
+                let free_for = |w: &WorkerSessionEntry| {
+                    remaining_free
+                        .as_ref()
+                        .and_then(|fc| fc.get(&w.worker_id).copied())
+                        .unwrap_or_else(|| {
+                            (w.max_concurrent_jobs as usize).saturating_sub(worker_active_load(w))
+                        })
+                };
+                cmp_single_job_worker(a, free_for(a), b, free_for(b), unit_work_ms)
+            })
+            .map(|w| w.worker_id.clone())
+            .expect("free_candidates non-empty");
 
-            let job_id = Uuid::new_v4().to_string();
-            let (event_tx, event_rx) = mpsc::unbounded_channel();
-            let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
-            let available_free = remaining_free
-                .as_ref()
-                .and_then(|fc| fc.get(&chosen_id).copied())
-                .unwrap_or_else(|| {
-                    (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker))
-                });
-            let parallel_frontend_threads = reserve_parallel_frontend_slots(
-                &self.config,
-                worker,
-                req,
-                &job_id,
-                available_free,
-                allow_parallel_frontend,
-                None,
-            );
-            worker.active_jobs.insert(job_id.clone());
-            let worker_id = worker.worker_id.clone();
-            let speed_score = effective_worker_speed(worker.last_speed_score);
-            let session_id = worker.session_id;
-            let owner_token_id = worker.owner_token_id.clone();
-            let supports_conditional_overlapped_upload =
-                worker.supports_conditional_overlapped_upload;
-            let worker_tx = worker.tx.clone();
-            inner.in_flight_jobs.insert(
-                job_id.clone(),
-                InFlightJob {
-                    worker_id: worker_id.clone(),
-                    session_id,
-                    event_tx,
-                    pipelined_sent: 0,
-                },
-            );
-            remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
-            return AssignDecision::Assigned(AssignedJob {
-                job_id,
-                worker_id,
-                session_id,
-                owner_token_id,
-                speed_score,
-                supports_conditional_overlapped_upload,
-                worker_tx,
-                event_rx,
-                parallel_frontend_threads,
+        let job_id = Uuid::new_v4().to_string();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+        let available_free = remaining_free
+            .as_ref()
+            .and_then(|fc| fc.get(&chosen_id).copied())
+            .unwrap_or_else(|| {
+                (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker))
             });
-        }
-
-        if has_busy_match {
-            if let Some(g) = waiter_guard
-                && let Some(w) = inner.wait_queue.get_mut(&g.key)
-            {
-                let was_woken = w.woken;
-                w.woken = false;
-                if was_woken && !inner.wait_queue.is_empty() {
-                    wake_eligible_waiters_locked(&mut inner);
-                }
-            }
-            return AssignDecision::Busy;
-        }
-
+        let capped_available_free = access.max_concurrent_jobs.map_or(available_free, |cap| {
+            available_free.min((cap as usize).saturating_sub(tenant_active))
+        });
+        let parallel_frontend_threads = reserve_parallel_frontend_slots(
+            &self.config,
+            worker,
+            req,
+            &job_id,
+            capped_available_free,
+            allow_parallel_frontend,
+            None,
+        );
+        worker.active_jobs.insert(job_id.clone());
+        let worker_id = worker.worker_id.clone();
+        let speed_score = effective_worker_speed(worker.last_speed_score);
+        let session_id = worker.session_id;
+        let owner_token_id = worker.owner_token_id.clone();
+        let supports_conditional_overlapped_upload = worker.supports_conditional_overlapped_upload;
+        let worker_tx = worker.tx.clone();
+        inner.in_flight_jobs.insert(
+            job_id.clone(),
+            InFlightJob {
+                worker_id: worker_id.clone(),
+                session_id,
+                namespace: access.namespace.clone(),
+                event_tx,
+                pipelined_sent: 0,
+            },
+        );
+        inc_tenant_active(&mut inner, &access.namespace);
         remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
-
-        let mut auto_install_targets = Vec::new();
-        if access.allow_auto_install && exclude_worker_id.is_none() {
-            let now = Instant::now();
-            let RegistryInner {
-                workers,
-                auto_install_history,
-                ..
-            } = &mut *inner;
-            auto_install_history
-                .retain(|_, ts| now.saturating_duration_since(*ts) < AUTO_INSTALL_COOLDOWN);
-            let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
-            for w in workers.values() {
-                if !w.auto_install_toolchains || !worker_matches_access(w, access) {
-                    continue;
-                }
-                if requires_tree_bundles && !w.supports_tree_bundles {
-                    continue;
-                }
-                if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc) {
-                    continue;
-                }
-                match crate::proto::LinkMode::try_from(req.link_mode) {
-                    Ok(crate::proto::LinkMode::None) => {}
-                    Ok(crate::proto::LinkMode::WorkerNativeLibc) => {
-                        if !w.supports_native_linking
-                            || req.target_triple != req.host_triple
-                            || !glibc_at_most(
-                                w.glibc_version.as_ref(),
-                                req.max_worker_glibc.as_ref(),
-                            )
-                        {
-                            continue;
-                        }
-                        if !w.toolchains.is_empty()
-                            && !w
-                                .toolchains
-                                .iter()
-                                .any(|tc| tc.host_triple == req.target_triple)
-                        {
-                            continue;
-                        }
-                    }
-                    Ok(crate::proto::LinkMode::ClientVirtualSysroot) => {
-                        if !w.supports_tree_bundles {
-                            continue;
-                        }
-                        if !w.toolchains.is_empty()
-                            && !w.toolchains.iter().any(|tc| tc.supports_sysroot_lld_linking)
-                        {
-                            continue;
-                        }
-                    }
-                    Err(_) => continue,
-                }
-                if requires_host_abi
-                    && !w.toolchains.is_empty()
-                    && !w.toolchains.iter().any(|tc| tc.host_triple == req.host_triple)
-                {
-                    continue;
-                }
-                let key = (
-                    w.worker_id.clone(),
-                    req.rustc_commit_hash.clone(),
-                    req.target_triple.clone(),
-                );
-                if let Entry::Vacant(e) = auto_install_history.entry(key) {
-                    e.insert(now);
-                    auto_install_targets.push(w.tx.clone());
-                }
-            }
-        }
-
-        AssignDecision::NoEligibleWorker {
-            auto_install_targets,
-        }
+        AssignDecision::Assigned(AssignedJob {
+            job_id,
+            worker_id,
+            session_id,
+            owner_token_id,
+            speed_score,
+            supports_conditional_overlapped_upload,
+            worker_tx,
+            event_rx,
+            parallel_frontend_threads,
+        })
     }
 
     pub fn try_assign_sharded_job(
@@ -1766,8 +2032,18 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
 
+        let clamped_est_ms = req
+            .estimated_duration_ms
+            .min(self.config.max_estimated_duration_ms);
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if !inner.wait_queue.is_empty() {
+            return None;
+        }
+        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_remaining = access
+            .max_concurrent_jobs
+            .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(tenant_active));
+        if tenant_remaining < 2 {
             return None;
         }
 
@@ -1790,12 +2066,13 @@ impl CoordinatorState {
             })
             .collect();
 
-        let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &candidates);
+        let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
         candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms));
 
         let mut best_k = candidates
             .len()
-            .min(self.config.cgu_max_shards.clamp(2, 8) as usize);
+            .min(self.config.cgu_max_shards.clamp(2, 8) as usize)
+            .min(tenant_remaining);
         if let Some(cgu) = explicit_codegen_units {
             best_k = best_k.min(cgu as usize);
         }
@@ -1828,10 +2105,12 @@ impl CoordinatorState {
                 InFlightJob {
                     worker_id: worker_id.clone(),
                     session_id,
+                    namespace: access.namespace.clone(),
                     event_tx,
                     pipelined_sent: 0,
                 },
             );
+            inc_tenant_active(&mut inner, &access.namespace);
             shards.push(AssignedShard {
                 shard_index: idx as u32,
                 job_id,
@@ -1884,8 +2163,18 @@ impl CoordinatorState {
         let requires_host_abi = request_requires_host_abi(req);
         let requires_tree_bundles = request_has_tree_bundles(req);
 
+        let clamped_est_ms = req
+            .estimated_duration_ms
+            .min(self.config.max_estimated_duration_ms);
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if !inner.wait_queue.is_empty() {
+            return None;
+        }
+        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        let tenant_remaining = access
+            .max_concurrent_jobs
+            .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(tenant_active));
+        if tenant_remaining < 1 {
             return None;
         }
 
@@ -1909,14 +2198,15 @@ impl CoordinatorState {
             })
             .collect();
 
-        let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &candidates);
+        let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
         candidates.sort_by(|a, b| cmp_shard_worker(a, b, unit_work_ms));
 
         let cgu_cap = self.config.cgu_max_shards.clamp(2, 8).saturating_sub(1) as usize;
         let mut best_m = candidates
             .len()
             .min(max_remote_shards as usize)
-            .min(cgu_cap);
+            .min(cgu_cap)
+            .min(tenant_remaining);
         if let Some(cgu) = explicit_codegen_units {
             best_m = best_m.min(cgu.saturating_sub(1) as usize);
         }
@@ -1946,10 +2236,12 @@ impl CoordinatorState {
                 InFlightJob {
                     worker_id: worker_id.clone(),
                     session_id,
+                    namespace: access.namespace.clone(),
                     event_tx,
                     pipelined_sent: 0,
                 },
             );
+            inc_tenant_active(&mut inner, &access.namespace);
             shards.push(AssignedShard {
                 shard_index,
                 job_id,
@@ -1993,8 +2285,18 @@ impl CoordinatorState {
         let requires_tree_bundles = request_has_tree_bundles(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
+        let clamped_est_ms = req
+            .estimated_duration_ms
+            .min(self.config.max_estimated_duration_ms);
         let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
         if !inner.wait_queue.is_empty() {
+            return None;
+        }
+        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        if access
+            .max_concurrent_jobs
+            .is_some_and(|cap| tenant_active >= cap as usize)
+        {
             return None;
         }
 
@@ -2039,7 +2341,7 @@ impl CoordinatorState {
             return None;
         }
 
-        let unit_work_ms = request_unit_work_ms(req.estimated_duration_ms, &candidates);
+        let unit_work_ms = request_unit_work_ms(clamped_est_ms, &candidates);
         let chosen_id = candidates
             .iter()
             .copied()
@@ -2055,12 +2357,15 @@ impl CoordinatorState {
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
         let available_free =
             (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
+        let capped_available_free = access.max_concurrent_jobs.map_or(available_free, |cap| {
+            available_free.min((cap as usize).saturating_sub(tenant_active))
+        });
         let parallel_frontend_threads = reserve_parallel_frontend_slots(
             &self.config,
             worker,
             req,
             &job_id,
-            available_free,
+            capped_available_free,
             true,
             Some(target_arch),
         );
@@ -2077,10 +2382,12 @@ impl CoordinatorState {
             InFlightJob {
                 worker_id: worker_id.clone(),
                 session_id,
+                namespace: access.namespace.clone(),
                 event_tx,
                 pipelined_sent: 0,
             },
         );
+        inc_tenant_active(&mut inner, &access.namespace);
         Some(AssignedJob {
             job_id,
             worker_id,
@@ -2173,6 +2480,13 @@ impl CoordinatorState {
         if !inner.bitcode_emit_txs.contains_key(parent_job_id) {
             return None;
         }
+        let tenant_active = tenant_active_for(&inner, &access.namespace);
+        if access
+            .max_concurrent_jobs
+            .is_some_and(|cap| tenant_active >= cap as usize)
+        {
+            return None;
+        }
         let chosen_id = inner
             .workers
             .values()
@@ -2201,11 +2515,13 @@ impl CoordinatorState {
             InFlightBitcodeTask {
                 worker_id: worker_id.clone(),
                 session_id,
+                namespace: access.namespace.clone(),
                 parent_job_id: parent_job_id.to_string(),
                 cgu_id: cgu_id.to_string(),
                 done_tx,
             },
         );
+        inc_tenant_active(&mut inner, &access.namespace);
         Some(AssignedBitcodeCguTask {
             task_id,
             worker_id,
@@ -2226,6 +2542,7 @@ impl CoordinatorState {
                 return;
             }
             let task = inner.bitcode_tasks.remove(&done.task_id).expect("checked above");
+            dec_tenant_active(&mut inner, &task.namespace);
             if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
@@ -2244,6 +2561,7 @@ impl CoordinatorState {
             let Some(task) = inner.bitcode_tasks.remove(task_id) else {
                 return;
             };
+            dec_tenant_active(&mut inner, &task.namespace);
             let tx = if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
@@ -2281,12 +2599,14 @@ impl CoordinatorState {
             let had_tasks = !task_ids.is_empty();
             let mut targets = Vec::new();
             for task_id in task_ids {
-                if let Some(task) = inner.bitcode_tasks.remove(&task_id)
-                    && let Some(worker) = inner.workers.get_mut(&task.worker_id)
-                    && worker.session_id == task.session_id
-                {
-                    worker.active_bitcode_tasks.remove(&task_id);
-                    targets.push((task_id, worker.tx.clone()));
+                if let Some(task) = inner.bitcode_tasks.remove(&task_id) {
+                    dec_tenant_active(&mut inner, &task.namespace);
+                    if let Some(worker) = inner.workers.get_mut(&task.worker_id)
+                        && worker.session_id == task.session_id
+                    {
+                        worker.active_bitcode_tasks.remove(&task_id);
+                        targets.push((task_id, worker.tx.clone()));
+                    }
                 }
             }
             if removed_parent || had_tasks {
@@ -2358,6 +2678,7 @@ impl CoordinatorState {
                 return;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
+            dec_tenant_active(&mut inner, &job.namespace);
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
@@ -2378,6 +2699,7 @@ impl CoordinatorState {
             let Some(job) = inner.in_flight_jobs.remove(job_id) else {
                 return;
             };
+            dec_tenant_active(&mut inner, &job.namespace);
             let tx = if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
@@ -2710,6 +3032,8 @@ impl CoordinatorState {
                     .map(|v| v.namespace_stats(ns))
                     .unwrap_or((0, 0));
                 let action_cache_entries = self.action_cache.entry_count_in(ns).unwrap_or(0);
+                let (action_cache_hits, action_cache_misses) =
+                    self.usage.live_tenant_ac_counts(ns);
 
                 Ok(ClusterStatus {
                     workers,
@@ -2718,8 +3042,8 @@ impl CoordinatorState {
                     cas_blob_count,
                     cas_total_bytes,
                     action_cache_entries,
-                    action_cache_hits: 0,
-                    action_cache_misses: 0,
+                    action_cache_hits,
+                    action_cache_misses,
                     supports_crates_io_fetch: self.crates_io_fetcher.is_some(),
                 })
             }
@@ -3107,6 +3431,243 @@ impl CoordinatorState {
             .lock()
             .expect("session leases mutex poisoned")
             .total_pinned_bytes
+    }
+
+    pub fn session_lease_pinned_bytes_in(&self, namespace: &str) -> u64 {
+        if namespace.is_empty() {
+            return 0;
+        }
+        self.session_leases
+            .lock()
+            .expect("session leases mutex poisoned")
+            .ns_pinned_bytes
+            .get(namespace)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn tenant_active_job_count(&self, namespace: &str) -> u32 {
+        if namespace.is_empty() {
+            return 0;
+        }
+        let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        u32::try_from(inner.tenant_active_jobs.get(namespace).copied().unwrap_or(0))
+            .unwrap_or(u32::MAX)
+    }
+
+    pub fn register_tenant_cas_quota(&self, namespace: &str, max_private_cas_bytes: u64) {
+        if namespace.is_empty()
+            || namespace == PUBLIC_NAMESPACE
+            || namespace == LEGACY_NAMESPACE
+        {
+            return;
+        }
+        let mut quotas = self
+            .tenant_cas_quotas
+            .lock()
+            .expect("tenant cas quotas mutex poisoned");
+        if max_private_cas_bytes == 0 {
+            quotas.remove(namespace);
+        } else {
+            quotas.insert(namespace.to_string(), max_private_cas_bytes);
+        }
+    }
+
+    pub fn tenant_cas_quota(&self, namespace: &str) -> Option<u64> {
+        if namespace.is_empty()
+            || namespace == PUBLIC_NAMESPACE
+            || namespace == LEGACY_NAMESPACE
+        {
+            return None;
+        }
+        self.tenant_cas_quotas
+            .lock()
+            .expect("tenant cas quotas mutex poisoned")
+            .get(namespace)
+            .copied()
+    }
+
+    /// Enforces `max_private_cas_bytes` for `namespace` by evicting oldest unpinned private
+    /// visibility entries (scanning past pinned pages), unlinking physical CAS blobs only when
+    /// `pin_count == 0 && !vis.is_referenced(digest)` under `cas.inner`.
+    pub fn enforce_tenant_private_cas_quota(
+        &self,
+        namespace: &str,
+        max_private_cas_bytes: u64,
+        skip_digests: &[&str],
+    ) -> u64 {
+        if namespace.is_empty()
+            || namespace == PUBLIC_NAMESPACE
+            || namespace == LEGACY_NAMESPACE
+            || max_private_cas_bytes == 0
+        {
+            return 0;
+        }
+        let Some(vis) = self.cas_visibility.as_ref() else {
+            return 0;
+        };
+        if vis.namespace_stats(namespace).1 <= max_private_cas_bytes {
+            return 0;
+        }
+
+        const PAGE_SIZE: usize = 256;
+        let mut evicted_count = 0u64;
+        let mut offset = 0usize;
+
+        loop {
+            if vis.namespace_stats(namespace).1 <= max_private_cas_bytes {
+                break;
+            }
+            let candidates = match vis.lru_digests_for_namespace(namespace, PAGE_SIZE, offset) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(
+                        namespace,
+                        offset,
+                        error = %err,
+                        "failed to query tenant private CAS LRU candidates"
+                    );
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            let page_len = candidates.len();
+            let mut skipped_in_page = 0usize;
+            for (digest, _) in candidates {
+                if vis.namespace_stats(namespace).1 <= max_private_cas_bytes {
+                    return evicted_count;
+                }
+                if skip_digests.contains(&digest.as_str()) || self.cas.is_pinned(&digest) {
+                    skipped_in_page += 1;
+                    continue;
+                }
+                match vis.remove_namespace_digest(namespace, &digest) {
+                    Ok(Some((_, is_unref))) => {
+                        if is_unref
+                            && self
+                                .cas
+                                .delete_if_unpinned_if(&digest, || !vis.is_referenced(&digest))
+                        {
+                            self.hot_cache.remove(&digest);
+                        }
+                        evicted_count += 1;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            namespace,
+                            %digest,
+                            error = %err,
+                            "failed to remove tenant CAS visibility entry during soft-LRU eviction"
+                        );
+                        return evicted_count;
+                    }
+                }
+            }
+            if page_len < PAGE_SIZE {
+                break;
+            }
+            offset += skipped_in_page;
+        }
+
+        evicted_count
+    }
+
+    pub fn sweep_all_tenant_private_cas_quotas(&self) -> u64 {
+        let quotas: Vec<(String, u64)> = {
+            let map = self
+                .tenant_cas_quotas
+                .lock()
+                .expect("tenant cas quotas mutex poisoned");
+            map.iter().map(|(k, v)| (k.clone(), *v)).collect()
+        };
+        let mut total_evicted = 0u64;
+        for (ns, max_bytes) in quotas {
+            total_evicted = total_evicted.saturating_add(
+                self.enforce_tenant_private_cas_quota(&ns, max_bytes, &[]),
+            );
+        }
+        total_evicted
+    }
+
+    pub fn set_metrics_local_addr(&self, addr: std::net::SocketAddr) {
+        let _ = self.metrics_local_addr.set(addr);
+    }
+
+    pub fn metrics_local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.metrics_local_addr.get().copied()
+    }
+
+    /// Captures a point-in-time coordinator metrics snapshot using strictly sequential,
+    /// non-nested lock acquisitions across `inner`, `cas`, `session_leases`, `cas_visibility`,
+    /// and `usage`.
+    pub fn metrics_snapshot(&self) -> CoordinatorMetricsSnapshot {
+        let (
+            workers_connected,
+            cluster_cores,
+            active_jobs,
+            wait_queue_depth,
+            tenant_active_jobs,
+            tenant_queued_jobs,
+        ) = {
+            let inner = self.inner.lock().expect("coordinator state mutex poisoned");
+            let cluster_cores = inner
+                .workers
+                .values()
+                .map(|w| w.max_concurrent_jobs)
+                .fold(0u32, u32::saturating_add);
+            let active_jobs = inner.in_flight_jobs.len() + inner.bitcode_tasks.len();
+            (
+                inner.workers.len(),
+                cluster_cores,
+                active_jobs,
+                inner.wait_queue.len(),
+                inner.tenant_active_jobs.clone(),
+                inner.tenant_queued_waiters.clone(),
+            )
+        };
+
+        let cas_stats = self.cas.stats();
+
+        let tenant_session_pinned_bytes = {
+            self.session_leases
+                .lock()
+                .expect("session leases mutex poisoned")
+                .ns_pinned_bytes
+                .clone()
+        };
+
+        let tenant_private_cas_bytes: HashMap<String, u64> = self
+            .cas_visibility
+            .as_ref()
+            .map(|vis| {
+                vis.all_namespace_stats()
+                    .into_iter()
+                    .filter(|(ns, _)| {
+                        !ns.is_empty() && ns != PUBLIC_NAMESPACE && ns != LEGACY_NAMESPACE
+                    })
+                    .map(|(ns, (_count, bytes))| (ns, bytes))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let tenant_usage_totals = self.usage.snapshot_all_totals();
+
+        CoordinatorMetricsSnapshot {
+            workers_connected,
+            cluster_cores,
+            active_jobs,
+            wait_queue_depth,
+            cas_bytes: cas_stats.total_bytes,
+            cas_blobs: cas_stats.blob_count,
+            tenant_active_jobs,
+            tenant_queued_jobs,
+            tenant_private_cas_bytes,
+            tenant_session_pinned_bytes,
+            tenant_usage_totals,
+        }
     }
 }
 
@@ -3543,6 +4104,7 @@ fn drain_worker_orphans_locked(
             && existing.session_id == session_id
             && let Some(job) = inner.in_flight_jobs.remove(&job_id)
         {
+            dec_tenant_active(inner, &job.namespace);
             job_senders.push(job.event_tx);
         }
     }
@@ -3551,6 +4113,7 @@ fn drain_worker_orphans_locked(
             && existing.session_id == session_id
             && let Some(task) = inner.bitcode_tasks.remove(&task_id)
         {
+            dec_tenant_active(inner, &task.namespace);
             bitcode_orphans.push(OrphanedBitcodeTask {
                 task_id,
                 parent_job_id: task.parent_job_id,
@@ -3640,30 +4203,177 @@ fn waiter_matches_worker(waiter: &QueuedWaiter, worker: &WorkerSessionEntry) -> 
         )
 }
 
+fn tenant_active_for(inner: &RegistryInner, ns: &str) -> usize {
+    if ns.is_empty() {
+        0
+    } else {
+        inner.tenant_active_jobs.get(ns).copied().unwrap_or(0)
+    }
+}
+
+fn inc_tenant_active(inner: &mut RegistryInner, ns: &str) {
+    if ns.is_empty() {
+        return;
+    }
+    *inner.tenant_active_jobs.entry(ns.to_string()).or_insert(0) += 1;
+}
+
+fn dec_tenant_active(inner: &mut RegistryInner, ns: &str) {
+    if ns.is_empty() {
+        return;
+    }
+    if let Some(count) = inner.tenant_active_jobs.get_mut(ns) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            inner.tenant_active_jobs.remove(ns);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FairShareCandidateKey<'a> {
+    namespace: &'a str,
+    fair_share_weight: u32,
+    clamped_est_ms: u64,
+    seq: u64,
+}
+
+fn cmp_fair_share_candidate(
+    sim_active: &HashMap<String, usize>,
+    a: FairShareCandidateKey<'_>,
+    b: FairShareCandidateKey<'_>,
+) -> std::cmp::Ordering {
+    let a_act = sim_active.get(a.namespace).copied().unwrap_or(0) as u128;
+    let b_act = sim_active.get(b.namespace).copied().unwrap_or(0) as u128;
+    let a_w = a.fair_share_weight.max(1) as u128;
+    let b_w = b.fair_share_weight.max(1) as u128;
+    (a_act * b_w)
+        .cmp(&(b_act * a_w))
+        .then_with(|| b.clamped_est_ms.cmp(&a.clamped_est_ms))
+        .then_with(|| a.seq.cmp(&b.seq))
+}
+
+fn remove_waiter_locked(inner: &mut RegistryInner, key: u64) -> Option<QueuedWaiter> {
+    let removed = inner.wait_queue.remove(&key)?;
+    if !removed.access.namespace.is_empty()
+        && let Some(count) = inner
+            .tenant_queued_waiters
+            .get_mut(&removed.access.namespace)
+    {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            inner
+                .tenant_queued_waiters
+                .remove(&removed.access.namespace);
+        }
+    }
+    Some(removed)
+}
+
 fn wake_eligible_waiters_locked(inner: &mut RegistryInner) {
     if inner.wait_queue.is_empty() {
         return;
     }
+
+    // Pass 1: fast-fail disconnect wake — wake every waiter matching zero connected workers
+    // regardless of tenant concurrency cap.
+    let mut remaining_keys = Vec::with_capacity(inner.wait_queue.len());
+    {
+        let RegistryInner {
+            workers,
+            wait_queue,
+            ..
+        } = inner;
+        for (&key, waiter) in wait_queue.iter_mut() {
+            let any_matching_worker = workers.values().any(|w| waiter_matches_worker(waiter, w));
+            if !any_matching_worker {
+                if !waiter.woken {
+                    waiter.woken = true;
+                    waiter.notify.notify_one();
+                }
+            } else {
+                remaining_keys.push(key);
+            }
+        }
+    }
+
+    if remaining_keys.is_empty() {
+        return;
+    }
+
+    // Pass 2: weighted fair-share simulation (including already-woken waiters in slot/cap
+    // reservation so a second wake cannot double-book slots or tenant concurrency caps).
     let mut free_counts = free_worker_slot_counts(&inner.workers);
+    let mut sim_active = inner.tenant_active_jobs.clone();
     let RegistryInner {
         workers,
         wait_queue,
         ..
     } = inner;
-    for (k, waiter) in wait_queue.iter_mut() {
-        let any_matching_worker = workers.values().any(|w| waiter_matches_worker(waiter, w));
-        if !any_matching_worker {
+
+    loop {
+        if remaining_keys.is_empty() || free_counts.values().all(|&c| c == 0) {
+            break;
+        }
+
+        let mut best_pos: Option<usize> = None;
+        for (pos, &key) in remaining_keys.iter().enumerate() {
+            let w = &wait_queue[&key];
+            let ns = w.access.namespace.as_str();
+            let cap_ok = w
+                .access
+                .max_concurrent_jobs
+                .is_none_or(|cap| sim_active.get(ns).copied().unwrap_or(0) < cap as usize);
+            if !cap_ok {
+                continue;
+            }
+            let has_free = workers.values().any(|worker| {
+                free_counts.get(&worker.worker_id).copied().unwrap_or(0) > 0
+                    && waiter_matches_worker(w, worker)
+            });
+            if !has_free {
+                continue;
+            }
+            let replace = match best_pos {
+                None => true,
+                Some(bpos) => {
+                    let cur = &wait_queue[&remaining_keys[bpos]];
+                    cmp_fair_share_candidate(
+                        &sim_active,
+                        FairShareCandidateKey {
+                            namespace: ns,
+                            fair_share_weight: w.access.fair_share_weight,
+                            clamped_est_ms: w.clamped_est_ms,
+                            seq: w.seq,
+                        },
+                        FairShareCandidateKey {
+                            namespace: cur.access.namespace.as_str(),
+                            fair_share_weight: cur.access.fair_share_weight,
+                            clamped_est_ms: cur.clamped_est_ms,
+                            seq: cur.seq,
+                        },
+                    )
+                    .is_lt()
+                }
+            };
+            if replace {
+                best_pos = Some(pos);
+            }
+        }
+
+        let Some(pos) = best_pos else {
+            break;
+        };
+        let winner_key = remaining_keys.swap_remove(pos);
+        let waiter = wait_queue.get_mut(&winner_key).expect("key from wait_queue");
+        if reserve_waiter_slot(workers, &mut free_counts, waiter.clamped_est_ms, waiter).is_some() {
+            if !waiter.access.namespace.is_empty() {
+                *sim_active.entry(waiter.access.namespace.clone()).or_insert(0) += 1;
+            }
             if !waiter.woken {
                 waiter.woken = true;
                 waiter.notify.notify_one();
             }
-            continue;
-        }
-        if reserve_waiter_slot(workers, &mut free_counts, k.rev_est_ms.0, waiter).is_some()
-            && !waiter.woken
-        {
-            waiter.woken = true;
-            waiter.notify.notify_one();
         }
     }
 }
@@ -3673,7 +4383,7 @@ fn remove_waiter_and_maybe_wake(
     waiter_guard: Option<&QueueWaiterGuard>,
 ) {
     if let Some(g) = waiter_guard
-        && let Some(removed) = inner.wait_queue.remove(&g.key)
+        && let Some(removed) = remove_waiter_locked(inner, g.key)
         && removed.woken
         && !inner.wait_queue.is_empty()
     {
@@ -6486,5 +7196,527 @@ mod tests {
         let admin_status = state.cluster_status_for_principal(&admin, None).unwrap();
         assert_eq!(admin_status.workers.len(), 2);
         assert_eq!(admin_status.cluster_cores, 8);
+    }
+
+    #[tokio::test]
+    async fn weighted_fair_share_burst_cap_queue_cap_and_soft_lru_eviction() {
+        use crate::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
+
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: true,
+                max_queued_jobs_per_tenant: 2,
+                max_estimated_duration_ms: 10_000,
+                parallel_frontend_threads: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+        let store = state.auth_store.as_ref().unwrap();
+
+        let worker_tok_str = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let worker_principal = store
+            .authenticate(
+                worker_tok_str.as_str(),
+                crate::coordinator::auth::now_unix_secs(),
+            )
+            .unwrap();
+
+        let starter_principal = AuthPrincipal::Tenant {
+            tenant_id: "starter-co".to_string(),
+            token_id: "tok-s".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::starter(),
+        };
+        let pro_principal = AuthPrincipal::Tenant {
+            tenant_id: "pro-co".to_string(),
+            token_id: "tok-p".to_string(),
+            allowed_pools: vec!["default".to_string()],
+            quotas: TenantQuotas::pro(),
+        };
+        let starter_access = state.dispatch_access_for_principal(&starter_principal);
+        let pro_access = state.dispatch_access_for_principal(&pro_principal);
+
+        let mut tc = sharding_toolchain(true);
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["x86_64".to_string()];
+        tc.parallel_frontend_supported = true;
+
+        let reg_worker = |id: &str, max_jobs: u32| {
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let sid = state.alloc_session_id();
+            state
+                .register_worker_for_principal(
+                    &worker_principal,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: max_jobs,
+                        max_concurrent_jobs: max_jobs,
+                        toolchains: vec![tc.clone()],
+                        sandbox_mode: "linux-ns".to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            (sid, rx)
+        };
+
+        let (sid1, _rx1) = reg_worker("w-big-1", 128);
+        let (sid2, _rx2) = reg_worker("w-big-2", 64);
+
+        let mut req = sharding_request();
+        req.estimated_duration_ms = 500;
+        req.parallel_frontend_threads = 0;
+
+        // (a) Elastic burst up to Starter cap (32) and Pro cap (128).
+        let mut starter_jobs = Vec::new();
+        for _ in 0..32 {
+            match state.try_assign_job_for_waiter_with_access(
+                &req,
+                None,
+                None,
+                false,
+                &starter_access,
+            ) {
+                AssignDecision::Assigned(j) => starter_jobs.push(j),
+                other => panic!("expected Assigned up to starter cap, got {other:?}"),
+            }
+        }
+        assert_eq!(state.tenant_active_job_count("starter-co"), 32);
+        // 33rd starter job hits cap -> Busy (matching worker exists), NOT NoEligibleWorker!
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(&req, None, None, false, &starter_access),
+            AssignDecision::Busy
+        ));
+        // Even at cap, a request matching zero workers returns NoEligibleWorker!
+        let mut no_match_req = req.clone();
+        no_match_req.rustc_commit_hash = "nonexistent-commit".to_string();
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(
+                &no_match_req,
+                None,
+                None,
+                false,
+                &starter_access
+            ),
+            AssignDecision::NoEligibleWorker { .. }
+        ));
+        // Sharding/bitcode paths also respect tenant cap.
+        assert!(
+            state
+                .try_assign_sharded_job_with_access(&req, None, &starter_access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_client_shards_with_access(&req, None, 4, None, &starter_access)
+                .is_none()
+        );
+        assert!(
+            state
+                .try_assign_bitcode_shard0_with_access(&req, &starter_access)
+                .is_none()
+        );
+
+        // Pro can burst up to 128 on remaining capacity.
+        let mut pro_jobs = Vec::new();
+        for _ in 0..128 {
+            match state.try_assign_job_for_waiter_with_access(&req, None, None, false, &pro_access)
+            {
+                AssignDecision::Assigned(j) => pro_jobs.push(j),
+                other => panic!("expected Assigned up to pro cap, got {other:?}"),
+            }
+        }
+        assert_eq!(state.tenant_active_job_count("pro-co"), 128);
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(&req, None, None, false, &pro_access),
+            AssignDecision::Busy
+        ));
+
+        for j in starter_jobs {
+            state.finish_job(j.session_id, &j.job_id, JobEvent::Failed("done".to_string()));
+        }
+        for j in pro_jobs {
+            state.finish_job(j.session_id, &j.job_id, JobEvent::Failed("done".to_string()));
+        }
+        assert_eq!(state.tenant_active_job_count("starter-co"), 0);
+        assert_eq!(state.tenant_active_job_count("pro-co"), 0);
+
+        state.unregister_worker_session("w-big-1", sid1);
+        state.unregister_worker_session("w-big-2", sid2);
+
+        // (b) Weighted fair-share ~4:1 under contention even when Starter spoofs est_ms = u64::MAX.
+        let (sid_c, _rx_c) = reg_worker("w-contention", 5);
+        // Saturate w-contention with 5 background jobs on a tiny 3rd tenant, or use wait queue directly.
+        let mut spoofed_starter_req = req.clone();
+        spoofed_starter_req.estimated_duration_ms = u64::MAX;
+        let pro_req = req.clone();
+
+        // Fill 5 slots on w-contention with 5 initial jobs from an idle helper tenant ("filler").
+        let filler_access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "filler".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(32),
+        };
+        let mut filler_jobs = Vec::new();
+        for _ in 0..5 {
+            match state.try_assign_job_for_waiter_with_access(
+                &req,
+                None,
+                None,
+                false,
+                &filler_access,
+            ) {
+                AssignDecision::Assigned(j) => filler_jobs.push(j),
+                other => panic!("expected Assigned for filler, got {other:?}"),
+            }
+        }
+
+        // Queue 2 Starter waiters (max_queued_jobs_per_tenant = 2) and 2 Pro waiters.
+        let s_w1 = state
+            .try_register_queue_waiter_with_access(&spoofed_starter_req, None, starter_access.clone())
+            .expect("starter waiter 1");
+        let s_w2 = state
+            .try_register_queue_waiter_with_access(&spoofed_starter_req, None, starter_access.clone())
+            .expect("starter waiter 2");
+        // (d) 3rd queued waiter for Starter is rejected by max_queued_jobs_per_tenant = 2.
+        assert!(
+            state
+                .try_register_queue_waiter_with_access(
+                    &spoofed_starter_req,
+                    None,
+                    starter_access.clone()
+                )
+                .is_none()
+        );
+        let p_w1 = state
+            .try_register_queue_waiter_with_access(&pro_req, None, pro_access.clone())
+            .expect("pro waiter 1");
+        let p_w2 = state
+            .try_register_queue_waiter_with_access(&pro_req, None, pro_access.clone())
+            .expect("pro waiter 2");
+        {
+            let inner = state.inner.lock().unwrap();
+            assert_eq!(inner.tenant_queued_waiters.get("starter-co").copied(), Some(2));
+            assert_eq!(inner.tenant_queued_waiters.get("pro-co").copied(), Some(2));
+        }
+
+        // Release all 5 filler slots -> 5 slots available for 2 Starter + 2 Pro -> Pro gets both first (4:1),
+        // let's check step-by-step with 1 slot at a time across 5 releases with fresh waiters to see 4:1 ratio!
+        drop(s_w1);
+        drop(s_w2);
+        drop(p_w1);
+        drop(p_w2);
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(!inner.tenant_queued_waiters.contains_key("starter-co"));
+            assert!(!inner.tenant_queued_waiters.contains_key("pro-co"));
+        }
+
+        // Simulate 1-slot-per-round fair share contention with 10 rounds:
+        // First fill 4 slots permanently with filler, leaving 1 contending slot on w-contention.
+        for j in filler_jobs.drain(..1) {
+            state.finish_job(j.session_id, &j.job_id, JobEvent::Failed("free-1".to_string()));
+        }
+        // Now 1 free slot! Hold 1 Starter active + 0 Pro active -> Pro wins; hold until 4:1.
+        let mut starter_wins = 0usize;
+        let mut pro_wins = 0usize;
+        let mut held_s = Vec::new();
+        let mut held_p = Vec::new();
+        // Saturate the 1 free slot temporarily with a helper, queue 1 starter & 1 pro, free slot, see who gets woken!
+        for _round in 0..5 {
+            let blocker = match state.try_assign_job_for_waiter_with_access(
+                &req,
+                None,
+                None,
+                false,
+                &filler_access,
+            ) {
+                AssignDecision::Assigned(j) => j,
+                other => panic!("expected blocker Assigned, got {other:?}"),
+            };
+            let sw = state
+                .try_register_queue_waiter_with_access(
+                    &spoofed_starter_req,
+                    None,
+                    starter_access.clone(),
+                )
+                .unwrap();
+            let pw = state
+                .try_register_queue_waiter_with_access(&pro_req, None, pro_access.clone())
+                .unwrap();
+            state.finish_job(
+                blocker.session_id,
+                &blocker.job_id,
+                JobEvent::Failed("release".to_string()),
+            );
+            // Try Pro first, then Starter: only the fair-share winner can take the 1 free slot!
+            match state.try_assign_job_for_waiter_with_access(
+                &pro_req,
+                None,
+                Some(&pw),
+                false,
+                &pro_access,
+            ) {
+                AssignDecision::Assigned(j) => {
+                    pro_wins += 1;
+                    held_p.push(j);
+                    drop(sw);
+                }
+                AssignDecision::Busy => {
+                    drop(pw);
+                    match state.try_assign_job_for_waiter_with_access(
+                        &spoofed_starter_req,
+                        None,
+                        Some(&sw),
+                        false,
+                        &starter_access,
+                    ) {
+                        AssignDecision::Assigned(j) => {
+                            starter_wins += 1;
+                            held_s.push(j);
+                        }
+                        other => panic!("expected starter to win when pro was Busy, got {other:?}"),
+                    }
+                }
+                other => panic!("unexpected decision: {other:?}"),
+            }
+            // Free 1 slot so next round has 1 contending slot while keeping active counts intact:
+            // actually w-contention only has 5 slots total; if we finish 1 filler job? We have 4 filler jobs!
+            if let Some(fj) = filler_jobs.pop() {
+                state.finish_job(fj.session_id, &fj.job_id, JobEvent::Failed("free".to_string()));
+            }
+        }
+        // In 5 rounds starting from (starter=0, pro=0):
+        // R1: 0/1 == 0/4, Starter has spoofed est_ms = 10_000 > Pro 500 -> Starter wins! (S=1, P=0)
+        // R2: P=0/4 < S=1/1 -> Pro wins! (S=1, P=1)
+        // R3: P=1/4 < S=1/1 -> Pro wins! (S=1, P=2)
+        // R4: P=2/4 < S=1/1 -> Pro wins! (S=1, P=3)
+        // R5: P=3/4 < S=1/1 -> Pro wins! (S=1, P=4)
+        assert_eq!((pro_wins, starter_wins), (4, 1));
+
+        // (c) waiter_guard = None idle Pro preempts queued Starter; legacy LAN keeps longest-first preemption.
+        // Put 1 slot free, keep Starter at 1 active (ratio 1/1), Pro at 0 active after cleanup.
+        for j in held_s.drain(..).chain(held_p.drain(..)).chain(filler_jobs.drain(..)) {
+            state.finish_job(j.session_id, &j.job_id, JobEvent::Failed("cleanup".to_string()));
+        }
+        // Hold 4 slots on w-contention with Starter jobs, 1 slot blocked -> queue Starter, free blocker -> idle Pro preempts!
+        for _ in 0..4 {
+            match state.try_assign_job_for_waiter_with_access(&req, None, None, false, &starter_access) {
+                AssignDecision::Assigned(j) => held_s.push(j),
+                other => panic!("expected Assigned, got {other:?}"),
+            }
+        }
+        let blocker = match state.try_assign_job_for_waiter_with_access(&req, None, None, false, &filler_access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let queued_starter = state
+            .try_register_queue_waiter_with_access(&spoofed_starter_req, None, starter_access.clone())
+            .unwrap();
+        state.finish_job(blocker.session_id, &blocker.job_id, JobEvent::Failed("unblock".to_string()));
+        // Now 1 free slot, Starter is queued with active=4, Pro arrives with waiter_guard=None and active=0 -> preempts!
+        let preempted_pro = match state.try_assign_job_for_waiter_with_access(&pro_req, None, None, false, &pro_access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected idle Pro to preempt queued Starter, got {other:?}"),
+        };
+        state.finish_job(preempted_pro.session_id, &preempted_pro.job_id, JobEvent::Failed("done".to_string()));
+        drop(queued_starter);
+        for j in held_s.drain(..) {
+            state.finish_job(j.session_id, &j.job_id, JobEvent::Failed("done".to_string()));
+        }
+        state.unregister_worker_session("w-contention", sid_c);
+
+        // Legacy LAN longest-first preemption check.
+        let legacy_dir = TempDir::new().unwrap();
+        let legacy_state = CoordinatorState::open(&Config {
+            data_dir: Some(legacy_dir.path().to_path_buf()),
+            ..Config::default()
+        })
+        .unwrap();
+        let (sid_leg, _rx_leg) = register_test_worker(&legacy_state, "w-leg", 2, 2, 1.0, false);
+        let mut short_req = sharding_request();
+        short_req.estimated_duration_ms = 100;
+        let mut long_req = sharding_request();
+        long_req.estimated_duration_ms = 5_000;
+        let leg_j1 = match legacy_state.try_assign_job(&short_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let leg_j2 = match legacy_state.try_assign_job(&short_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let short_waiter = legacy_state.register_queue_waiter(&short_req, None);
+        legacy_state.finish_job(leg_j1.session_id, &leg_j1.job_id, JobEvent::Failed("done".to_string()));
+        // Arriving long_req (waiter_guard = None) preempts queued short_waiter!
+        let leg_long = match legacy_state.try_assign_job(&long_req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected legacy longest-first preemption, got {other:?}"),
+        };
+        drop(short_waiter);
+        legacy_state.finish_job(leg_j2.session_id, &leg_j2.job_id, JobEvent::Failed("done".to_string()));
+        legacy_state.finish_job(leg_long.session_id, &leg_long.job_id, JobEvent::Failed("done".to_string()));
+        legacy_state.unregister_worker_session("w-leg", sid_leg);
+
+        // (e) parallel_frontend_threads respects tenant remaining cap (cap - tenant_active).
+        let (sid_pf, _rx_pf) = reg_worker("w-pf-cap", 8);
+        let cap2_access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "cap2-tenant".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(3),
+        };
+        let mut pf_req = sharding_request();
+        pf_req.estimated_duration_ms = 5_000;
+        pf_req.is_workspace_crate = true;
+        pf_req.source_bytes = 128 * 1024;
+        pf_req.parallel_frontend_threads = 4;
+        // 1st job: tenant_active = 0, cap = 3 -> remaining = 3 -> parallel_frontend_threads capped at 3!
+        let pf1 = match state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(pf1.parallel_frontend_threads, 3);
+        // 2nd job: tenant_active = 1, cap = 3 -> remaining = 2 -> parallel_frontend_threads capped at 2!
+        let pf2 = match state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(pf2.parallel_frontend_threads, 2);
+        // 3rd job: tenant_active = 2, cap = 3 -> remaining = 1 < 2 -> parallel_frontend_threads = 0!
+        let pf3 = match state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(pf3.parallel_frontend_threads, 0);
+        // 4th job: tenant_active = 3 == cap -> Busy!
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access),
+            AssignDecision::Busy
+        ));
+
+        // (f) Worker disconnect fast-fails queued waiters even when tenant is at concurrency cap!
+        let cap_waiter = state
+            .try_register_queue_waiter_with_access(&req, None, cap2_access.clone())
+            .unwrap();
+        let cap_notified = cap_waiter.notified_owned();
+        state.unregister_worker_session("w-pf-cap", sid_pf);
+        tokio::time::timeout(Duration::from_secs(1), cap_notified)
+            .await
+            .expect("queued waiter at tenant cap must fast-fail wake on worker disconnect");
+        assert!(matches!(
+            state.try_assign_job_for_waiter_with_access(&req, None, Some(&cap_waiter), false, &cap2_access),
+            AssignDecision::NoEligibleWorker { .. }
+        ));
+        // Clean up remaining active count from pf1..pf3 (drained by unregister_worker_session!).
+        assert_eq!(state.tenant_active_job_count("cap2-tenant"), 0);
+
+        // (g) Paginated enforce_tenant_private_cas_quota skips >256 pinned blobs and evicts unpinned
+        // private blobs while preserving "public" and shared blobs!
+        let vis = state.cas_visibility.as_ref().unwrap();
+        let mut pin_guards = Vec::new();
+        for i in 0..300u32 {
+            let payload = format!("pinned-blob-{i}");
+            let (digest, guard) = state
+                .cas
+                .put_bytes_and_pin(None, false, payload.as_bytes(), Duration::from_secs(60))
+                .unwrap();
+            vis.record_blob("soft-lru-t", &digest, payload.len() as u64)
+                .unwrap();
+            pin_guards.push((digest, guard));
+        }
+        let mut unpinned_only_digests = Vec::new();
+        for i in 0..8u32 {
+            let payload = format!("unpinned-only-{i}-padding-bytes");
+            let digest = state
+                .cas
+                .put_bytes(None, false, payload.as_bytes(), Duration::from_secs(60))
+                .unwrap();
+            vis.record_blob("soft-lru-t", &digest, payload.len() as u64)
+                .unwrap();
+            unpinned_only_digests.push(digest);
+        }
+        // Shared blob referenced by both "soft-lru-t" and "other-t": visibility removed from soft-lru-t,
+        // physical CAS file preserved because other-t still references it!
+        let shared_payload = b"shared-between-tenants-padding";
+        let shared_digest = state
+            .cas
+            .put_bytes(None, false, shared_payload, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob("soft-lru-t", &shared_digest, shared_payload.len() as u64)
+            .unwrap();
+        vis.record_blob("other-t", &shared_digest, shared_payload.len() as u64)
+            .unwrap();
+
+        // Public blob: never touched by enforce_tenant_private_cas_quota.
+        let pub_payload = b"public-blob-must-survive";
+        let pub_digest = state
+            .cas
+            .put_bytes(None, false, pub_payload, Duration::from_secs(60))
+            .unwrap();
+        vis.record_blob(PUBLIC_NAMESPACE, &pub_digest, pub_payload.len() as u64)
+            .unwrap();
+
+        let pinned_total_bytes: u64 = pin_guards
+            .iter()
+            .map(|(d, _)| state.cas.read_bytes(&crate::cas::CasBlobKey::new(d, false)).unwrap().len() as u64)
+            .sum();
+
+        // Set cap equal to pinned_total_bytes: forces scanning past all 300 pinned blobs (>256 page size)
+        // and evicting all 8 unpinned-only blobs + soft-lru-t's reference to shared_digest!
+        let evicted = state.enforce_tenant_private_cas_quota("soft-lru-t", pinned_total_bytes, &[]);
+        assert_eq!(evicted, 9);
+        assert_eq!(vis.namespace_stats("soft-lru-t").1, pinned_total_bytes);
+        for d in &unpinned_only_digests {
+            assert!(!vis.is_visible("soft-lru-t", d));
+            assert!(
+                state
+                    .cas
+                    .read_bytes(&crate::cas::CasBlobKey::new(d, false))
+                    .is_err(),
+                "unreferenced unpinned blob {d} should be physically unlinked"
+            );
+        }
+        assert!(!vis.is_visible("soft-lru-t", &shared_digest));
+        assert!(vis.is_visible("other-t", &shared_digest));
+        assert!(
+            state
+                .cas
+                .read_bytes(&crate::cas::CasBlobKey::new(&shared_digest, false))
+                .is_ok(),
+            "shared blob still referenced by other-t must remain on disk"
+        );
+        assert!(vis.is_public(&pub_digest));
+        assert!(
+            state
+                .cas
+                .read_bytes(&crate::cas::CasBlobKey::new(&pub_digest, false))
+                .is_ok()
+        );
+        drop(pin_guards);
     }
 }

@@ -2,6 +2,7 @@ pub mod admin_cli;
 pub mod auth;
 pub mod cas_visibility;
 pub mod crates_io;
+pub mod metrics;
 pub mod service;
 pub mod state;
 pub mod usage;
