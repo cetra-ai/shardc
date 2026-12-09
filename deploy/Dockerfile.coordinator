@@ -1,0 +1,39 @@
+ARG RUST_BUILDER_IMAGE=rust:1-bookworm
+ARG RUNTIME_BASE_IMAGE=debian:bookworm-slim
+
+FROM ${RUST_BUILDER_IMAGE} AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /usr/src/many-rusts
+
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY proto ./proto
+COPY src ./src
+
+RUN cargo build --release --locked --bin many-rusts
+
+FROM ${RUNTIME_BASE_IMAGE} AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 coordinator \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/coordinator --shell /usr/sbin/nologin coordinator \
+    && install -d -m 0700 -o 1000 -g 1000 /var/lib/many-rusts
+
+COPY --from=builder --chown=0:0 --chmod=0755 /usr/src/many-rusts/target/release/many-rusts /usr/local/bin/many-rusts
+
+ENV MANY_RUSTS_DATA_DIR=/var/lib/many-rusts
+
+USER 1000:1000
+WORKDIR /var/lib/many-rusts
+VOLUME ["/var/lib/many-rusts"]
+
+EXPOSE 9876 9090
+
+ENTRYPOINT ["/usr/local/bin/many-rusts", "coordinator"]
+CMD ["--listen", "0.0.0.0:9876", "--data-dir", "/var/lib/many-rusts", "--multi-tenant"]
