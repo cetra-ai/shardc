@@ -70,8 +70,9 @@ const heroStats = [
 ---
 
 <section
+  id="top"
   data-animate-section
-  class="relative overflow-hidden border-b border-white/[0.08] bg-[#06070b] pt-14 pb-16 sm:pt-20 sm:pb-24"
+  class="relative overflow-hidden border-b border-white/[0.08] bg-[#06070b] pt-12 pb-16 sm:pt-16 sm:pb-20"
 >
   <!-- Subtle industrial grid & dual-accent radial ambient glow -->
   <div class="industrial-grid industrial-grid-fade pointer-events-none absolute inset-0"></div>
@@ -115,11 +116,12 @@ const heroStats = [
   </div>
 
   <div class="relative mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-    <div class="grid items-start gap-12 lg:grid-cols-12 lg:gap-10">
-      <!-- Left: Messaging & CTAs -->
+    <!-- Top 2-Column Hero Grid -->
+    <div class="grid items-center gap-10 lg:grid-cols-12 lg:gap-9">
+      <!-- Left 6 cols: Messaging & CTAs -->
       <div class="lg:col-span-6">
         <div
-          class="mb-6 inline-flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-[#0d0d10]/90 px-3.5 py-1.5 text-xs font-medium text-zinc-300 shadow-sm"
+          class="mb-5 inline-flex items-center gap-2.5 rounded-full border border-white/[0.08] bg-[#0d0d10]/90 px-3.5 py-1.5 text-xs font-medium text-zinc-300 shadow-sm"
         >
           <span class="relative flex h-2 w-2 shrink-0">
             <span
@@ -130,7 +132,7 @@ const heroStats = [
           <span>1,000+ cloud CPU fleet • Up to 128 CPUs per build • Linux x86_64 &amp; aarch64</span>
         </div>
 
-        <h1 class="text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-[3.25rem] lg:leading-[1.09]">
+        <h1 class="text-4xl font-bold tracking-tight text-white sm:text-5xl lg:text-[3.2rem] lg:leading-[1.08]">
           <span class="word-reveal" style="--word-delay: 0ms;">You</span>{" "}
           <span class="word-reveal" style="--word-delay: 50ms;">and</span>{" "}
           <span class="word-reveal" style="--word-delay: 100ms;">your</span>{" "}
@@ -147,14 +149,14 @@ const heroStats = [
           <span class="word-reveal" style="--word-delay: 455ms;">it.</span>
         </h1>
 
-        <p class="mt-6 max-w-xl text-base leading-relaxed text-zinc-400 sm:text-lg">
-          Cut <code class="font-mono text-sm text-orange-300">cargo build</code> from 10 minutes to
-          <strong class="font-semibold text-white">45 seconds</strong> — burst up to
+        <p class="mt-5 max-w-xl text-base leading-relaxed text-zinc-400 sm:text-lg">
+          Cut <code class="font-mono text-sm text-orange-300">cargo build</code> from 10 minutes to{" "}
+          <strong class="font-semibold text-white">45 seconds</strong> — burst up to{" "}
           <strong class="font-semibold text-zinc-100">128 cloud CPUs</strong> per build with a shared
           team cache and zero <code class="font-mono text-sm text-zinc-200">Cargo.toml</code> changes.
         </p>
 
-        <div class="mt-8 flex flex-wrap items-center gap-3.5">
+        <div class="mt-7 flex flex-wrap items-center gap-3.5">
           <a
             href="#pricing"
             class="inline-flex items-center justify-center rounded-md bg-orange-500 px-5 py-2.5 text-sm font-semibold text-zinc-950 shadow-sm shadow-orange-500/20 transition-all hover:-translate-y-0.5 hover:bg-orange-400"
@@ -192,122 +194,178 @@ const heroStats = [
         </div>
       </div>
 
-      <!-- Right: Interactive Quickstart Terminal Card -->
+      <!-- Right 6 cols: Live 1,000+ CPU Matrix Canvas -->
       <div class="lg:col-span-6">
         <div
-          class="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d0d10] shadow-2xl shadow-black/70"
+          class="overflow-hidden rounded-xl border border-white/[0.1] bg-[#0a0c12] shadow-2xl shadow-black/70"
         >
-          <!-- Terminal Top Bar + Tabs -->
+          <!-- Compact Top Bar -->
           <div
-            class="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-[#09090b]/80 px-3 py-2.5 sm:px-4"
+            class="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#07090e]/95 px-3.5 py-2.5"
           >
-            <div class="flex items-center gap-3">
-              <div class="hidden items-center gap-1.5 sm:flex" aria-hidden="true">
-                <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
-                <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
-                <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
-              </div>
-
-              <div
-                class="inline-flex rounded-md border border-white/[0.08] bg-[#06070b] p-0.5"
-                role="tablist"
-                aria-label="Quickstart environment"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected="true"
-                  aria-controls="panel-local"
-                  id="tab-local"
-                  data-tab-target="local"
-                  class="quickstart-tab rounded bg-zinc-800 px-2.5 py-1 font-mono text-xs font-medium text-zinc-100 transition-colors"
-                >
-                  Local Laptop
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected="false"
-                  aria-controls="panel-gha"
-                  id="tab-gha"
-                  data-tab-target="gha"
-                  class="quickstart-tab rounded px-2.5 py-1 font-mono text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
-                >
-                  GitHub Actions
-                </button>
-              </div>
+            <div class="flex items-center gap-2">
+              <span class="relative flex h-2 w-2 shrink-0">
+                <span
+                  class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75"
+                ></span>
+                <span class="relative inline-flex h-2 w-2 rounded-full bg-emerald-400"></span>
+              </span>
+              <span class="font-mono text-[11px] font-semibold tracking-wider text-zinc-200">
+                1,000+ CPU FLEET
+              </span>
             </div>
 
+            <div
+              id="hero-fleet-cpus"
+              class="font-mono text-[11px] font-medium tabular-nums text-[#5ef2c2]"
+            >
+              128 / 1,024 CPUs active
+            </div>
+          </div>
+
+          <!-- 60fps HiDPI 2D Canvas -->
+          <div class="relative bg-[#080a0f]">
+            <canvas
+              id="hero-fleet-canvas"
+              class="block aspect-[16/11] w-full cursor-pointer select-none"
+              aria-label="Live visualization of laptop agents and GitHub Actions hitting a shared cache and bursting across a 1,000+ CPU Rust compile matrix"
+            ></canvas>
+          </div>
+
+          <!-- Bottom Mini Legend Strip -->
+          <div
+            class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-white/[0.08] bg-[#07090e]/95 px-3.5 py-2 font-mono text-[10.5px] text-zinc-400"
+          >
+            <div class="flex flex-wrap items-center gap-x-3.5 gap-y-1">
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full bg-emerald-400"></span>
+                <span>Emerald = Team Cache Hit</span>
+              </span>
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full bg-[#2dd4bf]"></span>
+                <span>Teal/Cyan = 1,000+ CPU Burst</span>
+              </span>
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2 w-2 rounded-full bg-orange-500"></span>
+                <span>Orange = Heavy Crate Compile</span>
+              </span>
+            </div>
             <button
               type="button"
-              id="quickstart-copy"
-              class="inline-flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#06070b] px-2.5 py-1 font-mono text-[11px] font-medium text-zinc-300 transition-colors hover:border-zinc-700 hover:text-white"
-              aria-label="Copy quickstart snippet"
+              id="hero-burst-trigger"
+              class="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[10px] text-zinc-300 transition-colors hover:border-[#2dd4bf]/50 hover:text-[#5ef2c2]"
             >
-              <svg class="h-3.5 w-3.5 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-              </svg>
-              <span id="quickstart-copy-label">Copy</span>
+              <span>Click to burst</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Compact Quickstart Bar -->
+    <div
+      class="mt-10 overflow-hidden rounded-xl border border-white/[0.09] bg-[#0d0d10] shadow-xl shadow-black/50"
+    >
+      <!-- Header Bar -->
+      <div
+        class="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] bg-[#09090b]/85 px-3.5 py-2 sm:px-4"
+      >
+        <div class="flex flex-wrap items-center gap-2.5">
+          <div class="hidden items-center gap-1.5 sm:flex" aria-hidden="true">
+            <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
+            <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
+            <span class="h-2.5 w-2.5 rounded-full bg-zinc-700"></span>
+          </div>
+
+          <div
+            class="inline-flex rounded-md border border-white/[0.08] bg-[#06070b] p-0.5"
+            role="tablist"
+            aria-label="Quickstart environment"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-local"
+              id="tab-local"
+              data-tab-target="local"
+              class="quickstart-tab rounded bg-zinc-800 px-2.5 py-1 font-mono text-xs font-medium text-zinc-100 transition-colors"
+            >
+              Local Laptop
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-gha"
+              id="tab-gha"
+              data-tab-target="gha"
+              class="quickstart-tab rounded px-2.5 py-1 font-mono text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
+            >
+              GitHub Actions
             </button>
           </div>
 
-          <!-- Tab 1: Local Laptop -->
-          <div
-            id="panel-local"
-            role="tabpanel"
-            aria-labelledby="tab-local"
-            data-copy-text={localCommands}
-            class="quickstart-panel p-4 font-mono text-[12.5px] leading-relaxed sm:p-5 sm:text-[13px]"
+          <button
+            type="button"
+            id="quickstart-copy"
+            class="inline-flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#06070b] px-2.5 py-1 font-mono text-[11px] font-medium text-zinc-300 transition-colors hover:border-zinc-700 hover:text-white"
+            aria-label="Copy quickstart snippet"
           >
-            <div class="space-y-1.5 text-zinc-200">
-              <div>
-                <span class="select-none text-orange-400">$ </span>
-                <span>curl -fsSL https://{BRAND.domain}/install.sh | sh</span>
-              </div>
-              <div>
-                <span class="select-none text-orange-400">$ </span>
-                <span>{BRAND.cli} login</span>
-              </div>
-              <div>
-                <span class="select-none text-orange-400">$ </span>
-                <span class="font-medium text-white">{BRAND.cli} cargo build --release</span>
-              </div>
-            </div>
+            <svg class="h-3.5 w-3.5 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            <span id="quickstart-copy-label">Copy</span>
+          </button>
+        </div>
 
-            <div class="mt-4 space-y-1 border-t border-white/[0.08] pt-4 text-[12px] leading-relaxed text-zinc-400">
-              <div>
-                <span class="text-zinc-500">[{BRAND.cli}]</span>
-                <span> connected to </span>
-                <span class="text-zinc-200">us-east.cluster.{BRAND.domain}</span>
-                <span class="text-zinc-500"> (TLS 1.3 • 42ms latency)</span>
-              </div>
-              <div>
-                <span class="font-semibold text-emerald-400">   Reusing</span>
-                <span> 596/601 cached crates from your team cache</span>
-              </div>
-              <div>
-                <span class="font-semibold text-cyan-400">   Compiling</span>
-                <span> 5 changed crates across 48 cloud cores + linking remotely</span>
-              </div>
-              <div class="mt-2 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-emerald-300">
-                <span class="font-semibold text-emerald-400">✓ 596/601 cache hits</span>
-                <span class="text-emerald-500/80"> • </span>
-                <span class="font-semibold text-white">Finished in 45.1s</span>
-                <span class="text-emerald-300"> (was 9m 38s locally)</span>
-              </div>
-            </div>
+        <div
+          class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-3 py-1 font-mono text-[11px] text-emerald-300"
+        >
+          <span class="font-semibold text-emerald-400">✓ 596/601 cache hits</span>
+          <span class="text-emerald-500/70">•</span>
+          <span class="font-semibold text-white">45.1s</span>
+          <span class="hidden text-emerald-300/90 sm:inline">(was 9m 38s locally)</span>
+        </div>
+      </div>
+
+      <!-- Tab 1: Local Laptop (compact horizontal 3-command strip) -->
+      <div
+        id="panel-local"
+        role="tabpanel"
+        aria-labelledby="tab-local"
+        data-copy-text={localCommands}
+        class="quickstart-panel font-mono text-[12.5px] leading-relaxed"
+      >
+        <div class="grid grid-cols-1 divide-y divide-white/[0.06] md:grid-cols-12 md:divide-x md:divide-y-0">
+          <div class="flex items-center gap-2.5 overflow-x-auto px-4 py-3 md:col-span-6">
+            <span class="shrink-0 rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-zinc-500">1</span>
+            <span class="select-none text-orange-400">$</span>
+            <span class="whitespace-nowrap text-zinc-200">curl -fsSL https://{BRAND.domain}/install.sh | sh</span>
           </div>
+          <div class="flex items-center gap-2.5 overflow-x-auto px-4 py-3 md:col-span-2">
+            <span class="shrink-0 rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-zinc-500">2</span>
+            <span class="select-none text-orange-400">$</span>
+            <span class="whitespace-nowrap text-zinc-200">{BRAND.cli} login</span>
+          </div>
+          <div class="flex items-center gap-2.5 overflow-x-auto px-4 py-3 md:col-span-4">
+            <span class="shrink-0 rounded bg-white/[0.05] px-1.5 py-0.5 text-[10px] text-zinc-500">3</span>
+            <span class="select-none text-orange-400">$</span>
+            <span class="whitespace-nowrap font-medium text-white">{BRAND.cli} cargo build --release</span>
+          </div>
+        </div>
+      </div>
 
-          <!-- Tab 2: GitHub Actions -->
-          <div
-            id="panel-gha"
-            role="tabpanel"
-            aria-labelledby="tab-gha"
-            data-copy-text={ghActionsYaml}
-            class="quickstart-panel hidden p-4 font-mono text-[12.5px] leading-relaxed sm:p-5 sm:text-[13px]"
-          >
-            <pre class="overflow-x-auto text-zinc-200"><code><span class="text-zinc-400">name:</span> <span class="text-zinc-100">CI</span>
+      <!-- Tab 2: GitHub Actions -->
+      <div
+        id="panel-gha"
+        role="tabpanel"
+        aria-labelledby="tab-gha"
+        data-copy-text={ghActionsYaml}
+        class="quickstart-panel hidden p-4 font-mono text-[12px] leading-relaxed sm:px-5 sm:py-4"
+      >
+        <pre class="overflow-x-auto text-zinc-200"><code><span class="text-zinc-400">name:</span> <span class="text-zinc-100">CI</span>
 <span class="text-zinc-400">on:</span> <span class="text-zinc-100">[push, pull_request]</span>
 
 <span class="text-zinc-400">jobs:</span>
@@ -321,17 +379,11 @@ const heroStats = [
           <span class="text-zinc-400">coordinator-url:</span> <span class="text-cyan-300">{coordinatorUrl}</span>
           <span class="text-zinc-400">token:</span> <span class="text-emerald-400">${"{{ secrets." + tokenEnvVar + " }}"}</span>
       - <span class="text-zinc-400">run:</span> <span class="font-medium text-white">{BRAND.cli} cargo test --release</span></code></pre>
-            <div class="mt-4 border-t border-white/[0.08] pt-3 text-[12px] text-zinc-400">
-              <span class="font-medium text-emerald-400">Shared Team Cache:</span>
-              <span> Every GitHub runner shares the same cloud cache with developer laptops — zero redundant rebuilds.</span>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
 
     <!-- Bottom 4 Animated Count-Up Stat Tiles -->
-    <div class="mt-12 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
+    <div class="mt-8 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
       {
         heroStats.map((stat, idx) => (
           <div
@@ -357,6 +409,7 @@ const heroStats = [
 
 <script is:inline>
   (() => {
+    // 1. Quickstart tabs & copy logic
     const tabs = document.querySelectorAll(".quickstart-tab");
     const panels = document.querySelectorAll(".quickstart-panel");
     const copyBtn = document.getElementById("quickstart-copy");
@@ -408,5 +461,873 @@ const heroStats = [
         }, 1800);
       });
     }
+
+    // 2. Hero 1,000+ CPU Matrix Canvas
+    const canvas = document.getElementById("hero-fleet-canvas");
+    const section = document.getElementById("top") || canvas?.closest("section");
+    const cpuReadout = document.getElementById("hero-fleet-cpus");
+    const burstBtn = document.getElementById("hero-burst-trigger");
+    if (!canvas || !section) return;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const COLS = 28;
+    const ROWS = 10;
+
+    // Color palette matching Image 2's cascading teal/emerald LED equalizer + cyan/orange accents
+    const TEAL_PEAK = [94, 242, 194];   // #5ef2c2
+    const TEAL_HIGH = [45, 212, 191];   // #2dd4bf
+    const TEAL_MID = [20, 184, 166];    // #14b8a6
+    const TEAL_BASE = [13, 148, 136];   // #0d9488
+    const TEAL_DEEP = [17, 94, 89];     // #115e59
+    const TEAL_DIM = [15, 61, 62];      // #0f3d3e
+    const CYAN_PEAK = [125, 211, 252];  // #7dd3fc
+    const CYAN_MID = [56, 189, 248];    // #38bdf8
+    const CYAN_DEEP = [12, 74, 110];    // #0c4a6e
+    const ORANGE_PEAK = [253, 186, 116];// #fdba74
+    const ORANGE_MID = [249, 115, 22];  // #f97316
+    const ORANGE_DEEP = [124, 45, 18];  // #7c2d12
+    const IDLE_DARK = [17, 24, 32];     // #111820
+    const IDLE_ALT = [20, 29, 38];      // #141d26
+
+    const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let width = 540;
+    let height = 371;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let inViewport = true;
+    let rafId = null;
+    let lastTime = performance.now();
+    let lastReadoutAt = 0;
+    let lastPacketAt = 0;
+    let lastWaveAt = 0;
+    let nextSourceIdx = 0;
+    let burstBoostUntil = 0;
+
+    // Matrix state: 28 columns x 10 rows
+    const cells = Array.from({ length: COLS }, () =>
+      Array.from({ length: ROWS }, () => ({
+        heat: 0,
+        tint: "teal",
+        sparkleSeed: Math.random() * Math.PI * 2,
+      }))
+    );
+
+    const waves = [];
+    const packets = [];
+    const ripples = [];
+    const cardFlashes = { laptop: 0, gha: 0, cache: 0 };
+
+    function shouldAnimate() {
+      return (
+        !reducedMotionQuery.matches &&
+        !document.hidden &&
+        !section.classList.contains("off") &&
+        inViewport
+      );
+    }
+
+    function lerp(a, b, t) {
+      return a + (b - a) * t;
+    }
+
+    function lerpColor(c1, c2, t) {
+      const k = Math.max(0, Math.min(1, t));
+      return (
+        "rgb(" +
+        Math.round(lerp(c1[0], c2[0], k)) +
+        "," +
+        Math.round(lerp(c1[1], c2[1], k)) +
+        "," +
+        Math.round(lerp(c1[2], c2[2], k)) +
+        ")"
+      );
+    }
+
+    function cellColor(heat, tint, col, row) {
+      const baseIdle = (col + row) % 2 === 0 ? IDLE_DARK : IDLE_ALT;
+      if (heat <= 0.03) {
+        return "rgb(" + baseIdle[0] + "," + baseIdle[1] + "," + baseIdle[2] + ")";
+      }
+      if (tint === "orange") {
+        if (heat > 0.78) return lerpColor(ORANGE_MID, ORANGE_PEAK, (heat - 0.78) / 0.22);
+        if (heat > 0.35) return lerpColor(ORANGE_DEEP, ORANGE_MID, (heat - 0.35) / 0.43);
+        return lerpColor(baseIdle, ORANGE_DEEP, heat / 0.35);
+      }
+      if (tint === "cyan") {
+        if (heat > 0.78) return lerpColor(CYAN_MID, CYAN_PEAK, (heat - 0.78) / 0.22);
+        if (heat > 0.35) return lerpColor(CYAN_DEEP, CYAN_MID, (heat - 0.35) / 0.43);
+        return lerpColor(baseIdle, CYAN_DEEP, heat / 0.35);
+      }
+      // Signature teal/mint equalizer gradient
+      if (heat > 0.86) return lerpColor(TEAL_HIGH, TEAL_PEAK, (heat - 0.86) / 0.14);
+      if (heat > 0.64) return lerpColor(TEAL_MID, TEAL_HIGH, (heat - 0.64) / 0.22);
+      if (heat > 0.42) return lerpColor(TEAL_BASE, TEAL_MID, (heat - 0.42) / 0.22);
+      if (heat > 0.22) return lerpColor(TEAL_DEEP, TEAL_BASE, (heat - 0.22) / 0.2);
+      if (heat > 0.09) return lerpColor(TEAL_DIM, TEAL_DEEP, (heat - 0.09) / 0.13);
+      return lerpColor(baseIdle, TEAL_DIM, heat / 0.09);
+    }
+
+    function computeLayout() {
+      const s = Math.max(0.7, Math.min(1.08, width / 540));
+
+      const cardW = Math.max(92, Math.min(126, width * 0.215));
+      const cardH = Math.max(46, Math.min(68, height * 0.172));
+      const cardX = Math.max(10, width * 0.028);
+
+      const laptop = {
+        id: "laptop",
+        x: cardX,
+        y: height * 0.28 - cardH / 2,
+        w: cardW,
+        h: cardH,
+        cx: cardX + cardW / 2,
+        cy: height * 0.28,
+        rx: cardX + cardW,
+      };
+
+      const gha = {
+        id: "gha",
+        x: cardX,
+        y: height * 0.72 - cardH / 2,
+        w: cardW,
+        h: cardH,
+        cx: cardX + cardW / 2,
+        cy: height * 0.72,
+        rx: cardX + cardW,
+      };
+
+      const cache = {
+        x: width * 0.34,
+        y: height * 0.5,
+        r: Math.max(21, Math.min(33, width * 0.057)),
+      };
+
+      const matX = width * 0.435;
+      const matW = width * 0.974 - matX;
+      const padX = Math.round(9 * s);
+      const padY = Math.round(10 * s);
+      const headerH = Math.round(16 * s);
+      const innerW = matW - padX * 2;
+      const gapX = Math.max(1.5, Math.round(2 * s * 10) / 10);
+      const cellW = (innerW - (COLS - 1) * gapX) / COLS;
+      const gapY = Math.max(2, Math.round(2.5 * s * 10) / 10);
+      const maxGridH = height * 0.78 - padY * 2 - headerH;
+      const cellH = Math.min(cellW * 2.25, (maxGridH - (ROWS - 1) * gapY) / ROWS);
+      const gridH = ROWS * cellH + (ROWS - 1) * gapY;
+      const matH = gridH + padY * 2 + headerH;
+      const matY = (height - matH) / 2;
+
+      return {
+        s,
+        laptop,
+        gha,
+        cache,
+        matrix: {
+          x: matX,
+          y: matY,
+          w: matW,
+          h: matH,
+          gridX: matX + padX,
+          gridY: matY + padY + headerH,
+          cellW,
+          cellH,
+          gapX,
+          gapY,
+          gridH,
+          innerW,
+          padX,
+          padY,
+        },
+      };
+    }
+
+    function triggerMatrixWave(centerCol, span, maxDepth, tint, now) {
+      waves.push({
+        startCol: Math.max(0, centerCol - Math.floor(span / 2)),
+        endCol: Math.min(COLS - 1, centerCol + Math.ceil(span / 2)),
+        centerCol,
+        span,
+        maxDepth,
+        tint: tint || "teal",
+        bornAt: now,
+        duration: 720 + span * 26,
+      });
+    }
+
+    function triggerBurst() {
+      const now = performance.now();
+      burstBoostUntil = now + 2400;
+      cardFlashes.laptop = 1;
+      cardFlashes.gha = 1;
+      cardFlashes.cache = 1;
+      ripples.push({ bornAt: now, color: "rgba(94, 242, 194, 0.85)", maxScale: 2.1 });
+      ripples.push({ bornAt: now + 110, color: "rgba(56, 189, 248, 0.7)", maxScale: 2.4 });
+
+      // Full-matrix 128-CPU wave cascade across all 28 columns
+      triggerMatrixWave(6, 13, 9.6, "teal", now);
+      triggerMatrixWave(15, 12, 9.8, "cyan", now + 90);
+      triggerMatrixWave(22, 11, 9.2, "orange", now + 170);
+
+      // Fire visual packet volley from both Laptop + Agents and GitHub Actions
+      for (let i = 0; i < 6; i++) {
+        packets.push({
+          kind: "toCache",
+          source: i % 2 === 0 ? "laptop" : "gha",
+          t: -i * 0.08,
+          speed: 1.55,
+          isHit: false,
+          tint: i === 4 ? "orange" : i === 2 ? "cyan" : "teal",
+          size: 3.1,
+          targetRowFrac: 0.18 + (i / 6) * 0.64,
+        });
+      }
+
+      if (!shouldAnimate()) {
+        applyStaticSnapshot(true);
+        drawFrame(performance.now());
+      }
+    }
+
+    function spawnTrafficPacket(now) {
+      const source = nextSourceIdx % 2 === 0 ? "laptop" : "gha";
+      nextSourceIdx += 1;
+      const isHit = Math.random() < 0.6; // ~60% bounce back from Shared Cache
+      const roll = Math.random();
+      const tint = roll < 0.14 ? "orange" : roll < 0.32 ? "cyan" : "teal";
+      packets.push({
+        kind: "toCache",
+        source,
+        t: 0,
+        speed: 1.15 + Math.random() * 0.35,
+        isHit,
+        tint,
+        size: isHit ? 2.8 : 2.6,
+        targetRowFrac: 0.15 + Math.random() * 0.7,
+      });
+      if (now - lastWaveAt > 950) {
+        lastWaveAt = now;
+        const col = Math.floor(Math.random() * COLS);
+        const wTint = Math.random() < 0.14 ? "orange" : Math.random() < 0.28 ? "cyan" : "teal";
+        triggerMatrixWave(col, 5 + Math.floor(Math.random() * 5), 5.5 + Math.random() * 3.8, wTint, now);
+      }
+    }
+
+    function applyStaticSnapshot(isBurst) {
+      for (let c = 0; c < COLS; c++) {
+        const wave1 = Math.sin(c * 0.32) * 0.5 + 0.5;
+        const wave2 = Math.cos(c * 0.19 + 1.2) * 0.5 + 0.5;
+        const depth = isBurst ? 7.5 + wave1 * 2.5 : 3.2 + wave1 * 4.4 + wave2 * 1.8;
+        const colTint =
+          c >= 20 && c <= 23 ? "orange" : c >= 10 && c <= 14 ? "cyan" : "teal";
+        for (let r = 0; r < ROWS; r++) {
+          const cell = cells[c][r];
+          cell.tint = colTint;
+          if (r < depth) {
+            const norm = 1 - r / Math.max(1, depth);
+            cell.heat = Math.min(1, 0.25 + norm * 0.75);
+          } else if (r === ROWS - 1 || (c + r) % 7 === 0) {
+            cell.heat = 0.16;
+          } else {
+            cell.heat = 0.02;
+          }
+        }
+      }
+      packets.length = 0;
+      packets.push(
+        { kind: "toCache", source: "laptop", t: 0.48, speed: 0, isHit: true, tint: "teal", size: 2.9, targetRowFrac: 0.3 },
+        { kind: "cacheHitReturn", source: "gha", t: 0.56, speed: 0, isHit: true, tint: "teal", size: 3.1, targetRowFrac: 0.7 },
+        { kind: "toMatrix", source: "laptop", t: 0.42, speed: 0, isHit: false, tint: "cyan", size: 2.8, targetRowFrac: 0.35 },
+        { kind: "toMatrix", source: "gha", t: 0.72, speed: 0, isHit: false, tint: "orange", size: 2.8, targetRowFrac: 0.65 },
+        { kind: "finalBinary", source: "laptop", t: 0.38, speed: 0, isHit: false, tint: "teal", size: 3.6, targetRowFrac: 0.28 }
+      );
+      if (cpuReadout) {
+        cpuReadout.textContent = (isBurst ? "512" : "128") + " / 1,024 CPUs active";
+      }
+    }
+
+    function updateSimulation(dt, now) {
+      // Periodic packet spawning
+      if (now - lastPacketAt > 210) {
+        lastPacketAt = now;
+        spawnTrafficPacket(now);
+      }
+
+      // Update flashes
+      cardFlashes.laptop = Math.max(0, cardFlashes.laptop - dt * 1.9);
+      cardFlashes.gha = Math.max(0, cardFlashes.gha - dt * 1.9);
+      cardFlashes.cache = Math.max(0, cardFlashes.cache - dt * 2.1);
+
+      // Advance waves & inject energy into matrix columns
+      for (let i = waves.length - 1; i >= 0; i--) {
+        const w = waves[i];
+        const age = now - w.bornAt;
+        if (age < 0) continue;
+        const progress = age / w.duration;
+        if (progress >= 1) {
+          waves.splice(i, 1);
+          continue;
+        }
+        const env = Math.sin(progress * Math.PI);
+        for (let c = w.startCol; c <= w.endCol; c++) {
+          const dist = Math.abs(c - w.centerCol) / Math.max(1, w.span * 0.55);
+          const colFactor = Math.max(0, 1 - dist * 0.72);
+          // Sweep columns left-to-right slightly
+          const sweepLag = Math.max(0, 1 - Math.abs(progress - (c - w.startCol) / Math.max(1, w.endCol - w.startCol + 1)) * 1.4);
+          const colDepth = w.maxDepth * colFactor * (0.55 + 0.45 * sweepLag) * env;
+          const rowsLit = Math.ceil(colDepth);
+          for (let r = 0; r < ROWS; r++) {
+            const cell = cells[c][r];
+            if (r < rowsLit) {
+              const rowFade = 1 - r / Math.max(1.2, colDepth + 0.6);
+              const target = Math.min(1, (0.38 + 0.62 * rowFade) * (0.7 + 0.3 * env));
+              if (target > cell.heat) {
+                cell.heat = lerp(cell.heat, target, Math.min(1, dt * 16));
+                cell.tint = w.tint;
+              }
+            } else if (Math.random() < dt * 1.1 * colFactor) {
+              // Scattered sparkling lower-row cores
+              cell.heat = Math.max(cell.heat, 0.22 + Math.random() * 0.28);
+              cell.tint = w.tint;
+            }
+          }
+        }
+      }
+
+      // Gentle ambient equalizer shimmer + downward thermal decay
+      for (let c = 0; c < COLS; c++) {
+        const ambientDepth = 1.6 + 2.4 * (0.5 + 0.5 * Math.sin(now * 0.0018 + c * 0.35));
+        for (let r = ROWS - 1; r >= 0; r--) {
+          const cell = cells[c][r];
+          // Thermal decay
+          cell.heat *= Math.pow(0.24, dt);
+          // Subtle downward inertia trickle from cell above
+          if (r > 0 && cells[c][r - 1].heat > cell.heat + 0.15) {
+            cell.heat = Math.min(1, cell.heat + cells[c][r - 1].heat * dt * 0.65);
+          }
+          // Keep top few rows faintly breathing so matrix never goes completely dead
+          if (r < ambientDepth) {
+            const base = (1 - r / ambientDepth) * 0.26 * (0.65 + 0.35 * Math.sin(now * 0.004 + cell.sparkleSeed));
+            if (base > cell.heat) {
+              cell.heat = base;
+              cell.tint = "teal";
+            }
+          }
+        }
+      }
+
+      // Advance packets
+      for (let i = packets.length - 1; i >= 0; i--) {
+        const p = packets[i];
+        p.t += p.speed * dt;
+        if (p.t < 0) continue;
+
+        if (p.t >= 1) {
+          if (p.kind === "toCache") {
+            cardFlashes.cache = Math.min(1, cardFlashes.cache + 0.55);
+            if (p.isHit) {
+              // Bounce emerald cache hit straight back to the requester!
+              ripples.push({ bornAt: now, color: "rgba(52, 211, 153, 0.72)", maxScale: 1.75 });
+              packets.push({
+                kind: "cacheHitReturn",
+                source: p.source,
+                t: 0,
+                speed: 1.45,
+                isHit: true,
+                tint: "teal",
+                size: 3.1,
+                targetRowFrac: p.targetRowFrac,
+              });
+            } else {
+              // Pass through Shared Cache into 1,000+ CPU Matrix
+              packets.push({
+                kind: "toMatrix",
+                source: p.source,
+                t: 0,
+                speed: 1.3 + Math.random() * 0.25,
+                isHit: false,
+                tint: p.tint,
+                size: 2.7,
+                targetRowFrac: p.targetRowFrac,
+              });
+            }
+          } else if (p.kind === "cacheHitReturn") {
+            cardFlashes[p.source] = Math.min(1, cardFlashes[p.source] + 0.7);
+          } else if (p.kind === "toMatrix") {
+            // Ignite a column cascade inside the matrix!
+            const targetCol = Math.floor(Math.random() * (COLS - 4)) + 2;
+            triggerMatrixWave(targetCol, 6 + Math.floor(Math.random() * 5), 6.2 + Math.random() * 3.4, p.tint, now);
+            // Periodically send a crisp emerald final binary beam back to requester
+            if (Math.random() < 0.45) {
+              packets.push({
+                kind: "finalBinary",
+                source: p.source,
+                t: 0,
+                speed: 1.15,
+                isHit: false,
+                tint: "teal",
+                size: 3.6,
+                targetRowFrac: p.targetRowFrac,
+              });
+            }
+          } else if (p.kind === "finalBinary") {
+            cardFlashes[p.source] = 1;
+          }
+          packets.splice(i, 1);
+        }
+      }
+
+      // Prune old ripples
+      for (let i = ripples.length - 1; i >= 0; i--) {
+        if (now - ripples[i].bornAt > 750) {
+          ripples.splice(i, 1);
+        }
+      }
+
+      // Throttled live utilization readout
+      if (cpuReadout && now - lastReadoutAt > 190) {
+        lastReadoutAt = now;
+        let activeCount = 0;
+        for (let c = 0; c < COLS; c++) {
+          for (let r = 0; r < ROWS; r++) {
+            if (cells[c][r].heat > 0.2) activeCount += 1;
+          }
+        }
+        const burstExtra = now < burstBoostUntil ? 220 : 0;
+        const activeCpus = Math.min(
+          1024,
+          Math.max(48, Math.round((activeCount / (COLS * ROWS)) * 520 + 64 + burstExtra))
+        );
+        cpuReadout.textContent = activeCpus + " / 1,024 CPUs active";
+      }
+    }
+
+    function quadPoint(p0, p1, p2, t) {
+      const u = 1 - t;
+      return {
+        x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+        y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+      };
+    }
+
+    function getPacketPoints(p, layout) {
+      const { laptop, gha, cache, matrix } = layout;
+      const src = p.source === "laptop" ? laptop : gha;
+      const ySign = p.source === "laptop" ? -1 : 1;
+
+      if (p.kind === "toCache") {
+        const p0 = { x: src.rx, y: src.cy - 4 * ySign };
+        const p2 = { x: cache.x - cache.r, y: cache.y + 5 * ySign };
+        const p1 = { x: (p0.x + p2.x) * 0.5, y: p0.y + 8 * ySign };
+        return { p0, p1, p2 };
+      }
+      if (p.kind === "cacheHitReturn") {
+        const p0 = { x: cache.x - cache.r, y: cache.y + 10 * ySign };
+        const p2 = { x: src.rx, y: src.cy + 8 * ySign };
+        const p1 = { x: (p0.x + p2.x) * 0.5, y: p2.y + 16 * ySign };
+        return { p0, p1, p2 };
+      }
+      if (p.kind === "toMatrix") {
+        const targetY = matrix.gridY + matrix.gridH * p.targetRowFrac;
+        const p0 = { x: cache.x + cache.r, y: cache.y };
+        const p2 = { x: matrix.x, y: targetY };
+        const p1 = { x: (p0.x + p2.x) * 0.5, y: (p0.y + p2.y) * 0.5 - 6 * ySign };
+        return { p0, p1, p2 };
+      }
+      // finalBinary: Matrix -> Cache -> Source
+      const p0 = { x: matrix.x, y: matrix.gridY + matrix.gridH * 0.5 };
+      const p2 = { x: src.rx, y: src.cy };
+      const p1 = { x: cache.x, y: cache.y + 24 * ySign };
+      return { p0, p1, p2 };
+    }
+
+    function drawSourceIcon(type, x, y, s, color) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 1.3;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      if (type === "laptop") {
+        // Tiny terminal/cursor icon
+        const size = 12 * s;
+        ctx.beginPath();
+        ctx.roundRect(x, y, size, size * 0.85, 2.5 * s);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x + 3 * s, y + 3.5 * s);
+        ctx.lineTo(x + 5.5 * s, y + 5.2 * s);
+        ctx.lineTo(x + 3 * s, y + 7 * s);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x + 6.5 * s, y + 7.2 * s);
+        ctx.lineTo(x + 9 * s, y + 7.2 * s);
+        ctx.stroke();
+      } else {
+        // Tiny GitHub Actions workflow/branch icon
+        const r = 1.7 * s;
+        const x1 = x + 3 * s;
+        const x2 = x + 9 * s;
+        const y1 = y + 2.5 * s;
+        const y2 = y + 8.5 * s;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1 + r);
+        ctx.lineTo(x1, y2 - r);
+        ctx.moveTo(x1, y1 + 2.5 * s);
+        ctx.quadraticCurveTo(x1, y1 + 5.5 * s, x2, y1 + 5.5 * s);
+        ctx.lineTo(x2, y1 + r);
+        ctx.stroke();
+        [
+          [x1, y1],
+          [x1, y2],
+          [x2, y1],
+        ].forEach(([cx, cy]) => {
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+      ctx.restore();
+    }
+
+    function drawFrame(now) {
+      const layout = computeLayout();
+      const { s, laptop, gha, cache, matrix } = layout;
+
+      ctx.clearRect(0, 0, width, height);
+
+      // Subtle blueprint dot grid
+      ctx.fillStyle = "rgba(255, 255, 255, 0.032)";
+      const dotStep = 24;
+      for (let gx = 12; gx < width; gx += dotStep) {
+        for (let gy = 12; gy < height; gy += dotStep) {
+          ctx.fillRect(gx, gy, 1, 1);
+        }
+      }
+
+      // Soft ambient glow behind the CPU matrix
+      const matGlow = ctx.createRadialGradient(
+        matrix.x + matrix.w * 0.5,
+        matrix.y + matrix.h * 0.45,
+        10,
+        matrix.x + matrix.w * 0.5,
+        matrix.y + matrix.h * 0.5,
+        matrix.w * 0.72
+      );
+      matGlow.addColorStop(0, "rgba(20, 184, 166, 0.12)");
+      matGlow.addColorStop(0.6, "rgba(56, 189, 248, 0.04)");
+      matGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = matGlow;
+      ctx.fillRect(matrix.x - 24, matrix.y - 24, matrix.w + 48, matrix.h + 48);
+
+      // 1. Curved bezier guide traces
+      ctx.lineWidth = 1.1;
+      [laptop, gha].forEach((src) => {
+        const ySign = src.id === "laptop" ? -1 : 1;
+        // Source -> Cache
+        ctx.strokeStyle = "rgba(63, 63, 70, 0.55)";
+        ctx.beginPath();
+        ctx.moveTo(src.rx, src.cy - 4 * ySign);
+        ctx.quadraticCurveTo(
+          (src.rx + cache.x - cache.r) * 0.5,
+          src.cy + 4 * ySign,
+          cache.x - cache.r,
+          cache.y + 5 * ySign
+        );
+        ctx.stroke();
+
+        // Cache hit bounce return trace (subtle emerald arc)
+        ctx.strokeStyle = "rgba(52, 211, 153, 0.22)";
+        ctx.beginPath();
+        ctx.moveTo(cache.x - cache.r, cache.y + 10 * ySign);
+        ctx.quadraticCurveTo(
+          (src.rx + cache.x - cache.r) * 0.5,
+          src.cy + 20 * ySign,
+          src.rx,
+          src.cy + 8 * ySign
+        );
+        ctx.stroke();
+      });
+
+      // Cache -> Matrix fan-out traces (5 crisp curves to left edge of matrix)
+      [0.16, 0.33, 0.5, 0.67, 0.84].forEach((frac, idx) => {
+        const ty = matrix.gridY + matrix.gridH * frac;
+        ctx.strokeStyle = idx === 2 ? "rgba(45, 212, 191, 0.32)" : "rgba(63, 63, 70, 0.45)";
+        ctx.beginPath();
+        ctx.moveTo(cache.x + cache.r, cache.y);
+        ctx.quadraticCurveTo(
+          (cache.x + cache.r + matrix.x) * 0.5,
+          (cache.y + ty) * 0.5,
+          matrix.x,
+          ty
+        );
+        ctx.stroke();
+      });
+
+      // 2. Draw moving packets with soft additive glow trails
+      packets.forEach((p) => {
+        if (p.t < 0 || p.t > 1) return;
+        const { p0, p1, p2 } = getPacketPoints(p, layout);
+        const color =
+          p.kind === "cacheHitReturn" || p.kind === "finalBinary"
+            ? "#34d399"
+            : p.tint === "orange"
+            ? "#f97316"
+            : p.tint === "cyan"
+            ? "#38bdf8"
+            : "#5ef2c2";
+
+        // Soft trail
+        for (let k = 3; k >= 1; k--) {
+          const tt = Math.max(0, p.t - k * 0.045);
+          const tpt = quadPoint(p0, p1, p2, tt);
+          ctx.beginPath();
+          ctx.arc(tpt.x, tpt.y, p.size * (1 - k * 0.22), 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.globalAlpha = 0.26 - k * 0.06;
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+
+        const pt = quadPoint(p0, p1, p2, p.t);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, p.size * 1.9, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.22;
+        ctx.fill();
+
+        ctx.globalAlpha = 1;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, p.size, 0, Math.PI * 2);
+        ctx.fillStyle = p.kind === "finalBinary" ? "#a7f3d0" : color;
+        ctx.fill();
+      });
+
+      // 3. Draw Left Source Cards
+      [laptop, gha].forEach((card) => {
+        const flash = cardFlashes[card.id] || 0;
+        const isLaptop = card.id === "laptop";
+
+        ctx.beginPath();
+        ctx.roundRect(card.x, card.y, card.w, card.h, 8 * s);
+        ctx.fillStyle = "#0d1017";
+        ctx.fill();
+
+        ctx.lineWidth = flash > 0.1 ? 1.5 : 1;
+        ctx.strokeStyle =
+          flash > 0.1
+            ? "rgba(52, 211, 153, " + (0.35 + flash * 0.65).toFixed(2) + ")"
+            : "rgba(255, 255, 255, 0.1)";
+        ctx.stroke();
+
+        const iconColor = isLaptop ? "#5ef2c2" : "#38bdf8";
+        drawSourceIcon(card.id, card.x + 10 * s, card.y + 10 * s, s, iconColor);
+
+        ctx.fillStyle = "#f4f4f5";
+        ctx.font = "600 " + (10.5 * s).toFixed(1) + "px Inter, sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText(
+          isLaptop ? "Laptop + Agents" : "GitHub Actions",
+          card.x + 26 * s,
+          card.y + 18 * s
+        );
+
+        ctx.fillStyle = flash > 0.25 ? "#34d399" : "#9ca3af";
+        ctx.font = "500 " + (9.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
+        ctx.fillText(
+          flash > 0.35 ? "✓ binary ready" : isLaptop ? "$ cargo build" : "CI release",
+          card.x + 10 * s,
+          card.y + card.h - 12 * s
+        );
+      });
+
+      // 4. Draw Center-Left Shared Cache Ring
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.004);
+      const outerHaloR = cache.r + 9 * s + pulse * 3 * s;
+
+      // Ambient emerald radial glow
+      const cacheGlow = ctx.createRadialGradient(
+        cache.x,
+        cache.y,
+        cache.r * 0.3,
+        cache.x,
+        cache.y,
+        cache.r + 22 * s
+      );
+      cacheGlow.addColorStop(0, "rgba(52, 211, 153, " + (0.22 + cardFlashes.cache * 0.22).toFixed(2) + ")");
+      cacheGlow.addColorStop(1, "rgba(52, 211, 153, 0)");
+      ctx.fillStyle = cacheGlow;
+      ctx.beginPath();
+      ctx.arc(cache.x, cache.y, cache.r + 22 * s, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Cache-hit ripple rings
+      ripples.forEach((rp) => {
+        const age = (now - rp.bornAt) / 750;
+        if (age < 0 || age > 1) return;
+        ctx.beginPath();
+        ctx.arc(cache.x, cache.y, cache.r * (1 + age * (rp.maxScale - 1)), 0, Math.PI * 2);
+        ctx.strokeStyle = rp.color;
+        ctx.globalAlpha = (1 - age) * 0.7;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      });
+
+      // Outer emerald halo ring
+      ctx.beginPath();
+      ctx.arc(cache.x, cache.y, outerHaloR, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(52, 211, 153, " + (0.25 + pulse * 0.22 + cardFlashes.cache * 0.3).toFixed(2) + ")";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      // Core circle
+      ctx.beginPath();
+      ctx.arc(cache.x, cache.y, cache.r, 0, Math.PI * 2);
+      ctx.fillStyle = "#0b1412";
+      ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = cardFlashes.cache > 0.3 ? "#5ef2c2" : "#34d399";
+      ctx.stroke();
+
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#f4f4f5";
+      ctx.font = "700 " + (9.5 * s).toFixed(1) + "px Inter, sans-serif";
+      ctx.fillText("Shared", cache.x, cache.y - 4 * s);
+      ctx.fillText("Cache", cache.x, cache.y + 7 * s);
+      ctx.fillStyle = "#34d399";
+      ctx.font = "600 " + (7.8 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
+      ctx.fillText("~60% HIT", cache.x, cache.y + 18 * s);
+
+      // 5. Draw Right Signature 1,000+ CPU Core Matrix (28x10 vertical rounded-pill LED bars)
+      ctx.beginPath();
+      ctx.roundRect(matrix.x, matrix.y, matrix.w, matrix.h, 10 * s);
+      ctx.fillStyle = "#0c1014";
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.085)";
+      ctx.stroke();
+
+      // Matrix header inside recess
+      ctx.textAlign = "left";
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "600 " + (8.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
+      ctx.fillText("1,000+ CPU MATRIX", matrix.x + matrix.padX, matrix.y + matrix.padY + 7 * s);
+
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#2dd4bf";
+      ctx.font = "500 " + (8.5 * s).toFixed(1) + "px 'JetBrains Mono', monospace";
+      ctx.fillText("280 CORE CLUSTERS", matrix.x + matrix.w - matrix.padX, matrix.y + matrix.padY + 7 * s);
+
+      const cellRadius = Math.max(1.8, Math.min(3, matrix.cellW * 0.34));
+
+      for (let c = 0; c < COLS; c++) {
+        const cx = matrix.gridX + c * (matrix.cellW + matrix.gapX);
+        for (let r = 0; r < ROWS; r++) {
+          const cy = matrix.gridY + r * (matrix.cellH + matrix.gapY);
+          const cell = cells[c][r];
+
+          // Subtle soft bloom behind peak LED cells
+          if (cell.heat > 0.68) {
+            ctx.fillStyle =
+              cell.tint === "orange"
+                ? "rgba(249, 115, 22, 0.24)"
+                : cell.tint === "cyan"
+                ? "rgba(56, 189, 248, 0.24)"
+                : "rgba(94, 242, 194, 0.22)";
+            ctx.beginPath();
+            ctx.roundRect(
+              cx - 1.2,
+              cy - 1.2,
+              matrix.cellW + 2.4,
+              matrix.cellH + 2.4,
+              cellRadius + 1
+            );
+            ctx.fill();
+          }
+
+          ctx.fillStyle = cellColor(cell.heat, cell.tint, c, r);
+          ctx.beginPath();
+          ctx.roundRect(cx, cy, matrix.cellW, matrix.cellH, cellRadius);
+          ctx.fill();
+        }
+      }
+    }
+
+    function resizeCanvas() {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = rect.width;
+      height = rect.height;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (!shouldAnimate()) {
+        applyStaticSnapshot(false);
+        drawFrame(performance.now());
+      }
+    }
+
+    function tick(now) {
+      rafId = null;
+      if (!shouldAnimate()) return;
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      updateSimulation(dt, now);
+      drawFrame(now);
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function syncAnimationState() {
+      if (shouldAnimate()) {
+        if (!rafId) {
+          lastTime = performance.now();
+          rafId = requestAnimationFrame(tick);
+        }
+      } else {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        applyStaticSnapshot(false);
+        drawFrame(performance.now());
+      }
+    }
+
+    canvas.addEventListener("click", triggerBurst);
+    if (burstBtn) {
+      burstBtn.addEventListener("click", triggerBurst);
+    }
+
+    const resizeObserver = new ResizeObserver(resizeCanvas);
+    resizeObserver.observe(canvas);
+
+    const io = new IntersectionObserver(
+      (entries) => {
+        inViewport = entries[0] ? entries[0].isIntersecting : true;
+        syncAnimationState();
+      },
+      { threshold: 0.05 }
+    );
+    io.observe(section);
+
+    const mo = new MutationObserver(syncAnimationState);
+    mo.observe(section, { attributes: true, attributeFilter: ["class"] });
+
+    document.addEventListener("visibilitychange", syncAnimationState);
+    reducedMotionQuery.addEventListener("change", syncAnimationState);
+
+    // Seed initial waves so first paint immediately shows active equalizer bars
+    const initNow = performance.now();
+    triggerMatrixWave(7, 8, 8.2, "teal", initNow - 180);
+    triggerMatrixWave(17, 7, 7.6, "cyan", initNow - 90);
+    triggerMatrixWave(23, 5, 6.4, "orange", initNow - 40);
+    spawnTrafficPacket(initNow);
+
+    resizeCanvas();
+    syncAnimationState();
   })();
 </script>
