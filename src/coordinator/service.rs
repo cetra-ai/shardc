@@ -914,13 +914,13 @@ impl CasService for CasServiceImpl {
                     [resp.digest.as_str()],
                 );
                 self.state.usage.record_cas_upload(ns, resp.committed_bytes);
-                drop(_pin_guard);
                 post_record_visibility_quota_check(
                     &self.state,
                     ns,
                     vec![resp.digest.clone()],
                 )
                 .await;
+                drop(_pin_guard);
             }
             AuthPrincipal::Worker { token_id, .. } => {
                 self.state
@@ -1313,9 +1313,9 @@ impl CasService for CasServiceImpl {
         if total_uploaded_bytes > 0 {
             self.state.usage.record_cas_upload(ns, total_uploaded_bytes);
         }
-        drop(_pin_guards);
         let skip_digests: Vec<String> = uploaded.iter().map(|r| r.digest.clone()).collect();
         post_record_visibility_quota_check(&self.state, ns, skip_digests).await;
+        drop(_pin_guards);
         Ok(Response::new(BatchUploadBlobsResponse { uploaded }))
     }
 
@@ -2793,11 +2793,11 @@ impl ExecutionService for ExecutionServiceImpl {
             );
         }
 
-        drop(pin_guard);
-        drop(_inline_pin);
         if uploaded_inline {
             post_record_visibility_quota_check(&self.state, ns, vec![obj.digest.clone()]).await;
         }
+        drop(pin_guard);
+        drop(_inline_pin);
         Ok(Response::new(PutCObjectResultResponse { stored: true }))
     }
 
@@ -3142,6 +3142,14 @@ async fn run_execute_shards_task(
         tokio::select! {
             () = tx.closed() => {
                 cancel_remaining_shards(&state, None, &mut pending_remote_shards, "client disconnected").await;
+                if total_cpu_ms > 0 {
+                    state.usage.record_job(
+                        &caller_namespace,
+                        true,
+                        total_cpu_ms,
+                        shards_started.elapsed().as_millis() as u64,
+                    );
+                }
                 return;
             }
             Some(joined) = remote_events.join_next() => {
@@ -6288,6 +6296,7 @@ impl UsageService for UsageServiceImpl {
                 let target_tenant = req
                     .tenant_id
                     .as_deref()
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         Status::invalid_argument("admin GetUsage requires a non-empty tenant_id")
@@ -17392,6 +17401,17 @@ mod tests {
         assert_eq!(
             admin_usage
                 .get_usage(GetUsageRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            admin_usage
+                .get_usage(GetUsageRequest {
+                    tenant_id: Some("   \t\n ".to_string()),
+                    ..Default::default()
+                })
                 .await
                 .unwrap_err()
                 .code(),

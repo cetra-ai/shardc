@@ -340,6 +340,12 @@ async fn write_http_response(
     .await;
 }
 
+enum HeaderRead {
+    Complete(usize),
+    TooLarge,
+    Incomplete,
+}
+
 async fn handle_metrics_connection(
     mut stream: TcpStream,
     state: Arc<CoordinatorState>,
@@ -350,15 +356,15 @@ async fn handle_metrics_connection(
     let read_res = tokio::time::timeout(METRICS_IO_TIMEOUT, async {
         loop {
             if let Some(end) = find_header_end(&buf) {
-                return Ok::<Option<usize>, std::io::Error>(Some(end));
+                return Ok::<HeaderRead, std::io::Error>(HeaderRead::Complete(end));
             }
             if buf.len() >= MAX_METRICS_HEADER_BYTES {
-                return Ok(None);
+                return Ok(HeaderRead::TooLarge);
             }
             let max_read = (MAX_METRICS_HEADER_BYTES - buf.len()).min(tmp.len());
             let n = stream.read(&mut tmp[..max_read]).await?;
             if n == 0 {
-                return Ok(None);
+                return Ok(HeaderRead::Incomplete);
             }
             buf.extend_from_slice(&tmp[..n]);
         }
@@ -366,8 +372,19 @@ async fn handle_metrics_connection(
     .await;
 
     let header_end = match read_res {
-        Ok(Ok(Some(end))) => end,
-        Ok(Ok(None)) => {
+        Ok(Ok(HeaderRead::Complete(end))) => end,
+        Ok(Ok(HeaderRead::TooLarge)) => {
+            write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "",
+                None,
+                "",
+            )
+            .await;
+            return;
+        }
+        Ok(Ok(HeaderRead::Incomplete)) => {
             if !buf.is_empty() {
                 write_http_response(&mut stream, "400 Bad Request", "", None, "").await;
             }
@@ -641,6 +658,15 @@ mod tests {
                 "missing line `{required}` in Prometheus output:\n{body}"
             );
         }
+        // Oversized headers (>= MAX_METRICS_HEADER_BYTES without header terminator) return 431.
+        let prefix = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Big: ";
+        let oversized = format!(
+            "{prefix}{}",
+            "a".repeat(MAX_METRICS_HEADER_BYTES - prefix.len())
+        );
+        let (code, _, _) = send_raw_http(mt_addr, &oversized).await;
+        assert_eq!(code, 431);
+
         mt_task.abort();
 
         // 3. Legacy single-token mode: 401 wrong, 200 right.
