@@ -532,40 +532,11 @@ fn is_linker_only_codegen_val(val: &str) -> bool {
 }
 
 fn is_unsafe_link_arg_token(tok: &str) -> bool {
-    tok.is_empty()
-        || tok.contains('/')
-        || tok.contains('@')
-        || tok.contains(".so.")
-        || tok.ends_with(".o")
-        || tok.ends_with(".a")
-        || tok.ends_with(".so")
-        || tok.ends_with(".ld")
-        || tok.ends_with(".lds")
-        || matches!(
-            tok,
-            "-static"
-                | "--static"
-                | "-Bstatic"
-                | "-dn"
-                | "-non_shared"
-                | "-static-pie"
-                | "-static-libgcc"
-        )
-        || tok.starts_with("-T")
-        || tok.starts_with("--script")
-        || tok.starts_with("--version-script")
-        || tok.starts_with("--dynamic-list")
-        || tok.starts_with("-fuse-ld")
-        || tok.starts_with("-L")
-        || tok.starts_with("-l")
+    tok == "-static-libgcc" || !crate::coordinator::validate::is_allowed_link_arg_token(tok)
 }
 
 fn check_link_arg_token(tok: &str) -> bool {
-    if let Some(wl) = tok.strip_prefix("-Wl,") {
-        wl.split(',').all(|sub| !is_unsafe_link_arg_token(sub))
-    } else {
-        !is_unsafe_link_arg_token(tok)
-    }
+    !is_unsafe_link_arg_token(tok)
 }
 
 fn update_remote_link_codegen_guard(val: &str, remote_link_disqualified: &mut bool) {
@@ -2946,6 +2917,9 @@ mod tests {
             &["-C", "link-arg=-Wl,-z,relro,-lssl"],
             &["-C", "link-arg=-Wl,-soname,libfoo.so.1"],
             &["-C", "link-arg=-Tscript.ld"],
+            &["-C", "link-arg=--prefix=x"],
+            &["-C", "link-arg=--for-linker=-plugin"],
+            &["-C", "link-arg=-Wl,-dT=evil"],
             &["-C", "link-arg"],
             &["-C", "link_args"],
             &["-C", "link-args=-Wl,-z,relro -lssl"],

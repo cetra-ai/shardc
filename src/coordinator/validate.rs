@@ -32,6 +32,10 @@ const FORBIDDEN_ENV_KEYS_UPPER: &[&str] = &[
     "SUNPRO_DEPENDENCIES",
     "COLLECT_GCC",
     "COLLECT_GCC_OPTIONS",
+    "CCC_OVERRIDE_OPTIONS",
+    "COLLECT_LTO_WRAPPER",
+    "GNUTARGET",
+    "LDEMULATION",
     "LLVM_PROFILE_FILE",
     "GCONV_PATH",
     "GLIBC_TUNABLES",
@@ -59,88 +63,6 @@ const FORBIDDEN_CODEGEN_KEYS: &[&str] = &[
     "passes",
     "remark-dir",
     "help",
-];
-
-const UNSAFE_TOP_LEVEL_LINK_PREFIXES: &[&str] = &[
-    "-T",
-    "-script",
-    "--script",
-    "-version-script",
-    "--version-script",
-    "-dynamic-list",
-    "--dynamic-list",
-    "-fuse-ld",
-    "--ld-path",
-    "--plugin",
-    "-plugin",
-    "-fplugin",
-    "-dynamic-linker",
-    "--dynamic-linker",
-    "-dependency-file",
-    "--dependency-file",
-    "-L",
-    "-l",
-    "-I",
-    "-B",
-    "-specs",
-    "--specs",
-    "-wrapper",
-    "-o",
-    "--output",
-    "-sysroot",
-    "--sysroot",
-    "-Map",
-    "--Map",
-    "-Xlinker",
-    "-Wa,",
-    "-Wp,",
-    "-Xassembler",
-    "-Xpreprocessor",
-    "-save-temps",
-    "--save-temps",
-    "-MF",
-    "-MD",
-    "-MMD",
-    "--reproduce",
-    "-mllvm",
-    "--mllvm",
-    "-x",
-    "--chroot",
-];
-
-const UNSAFE_WL_SUBTOKEN_PREFIXES: &[&str] = &[
-    "-T",
-    "-script",
-    "--script",
-    "-version-script",
-    "--version-script",
-    "-dynamic-list",
-    "--dynamic-list",
-    "-fuse-ld",
-    "--ld-path",
-    "--plugin",
-    "-plugin",
-    "-fplugin",
-    "-dynamic-linker",
-    "--dynamic-linker",
-    "-dependency-file",
-    "--dependency-file",
-    "-L",
-    "-l",
-    "-I",
-    "-specs",
-    "--specs",
-    "-wrapper",
-    "-o",
-    "--output",
-    "-sysroot",
-    "--sysroot",
-    "-Map",
-    "--Map",
-    "--reproduce",
-    "-mllvm",
-    "--mllvm",
-    "--chroot",
 ];
 
 /// Validates untrusted `ExecuteRequest` fields before Coordinator queuing/dispatch
@@ -213,77 +135,199 @@ fn is_bool_flag_value(val: &str) -> bool {
     )
 }
 
-fn has_unsafe_link_token_chars_or_ext(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    tok.is_empty()
+fn is_valid_linker_symbol_ident(sym: &str) -> bool {
+    !sym.is_empty()
+        && !sym.starts_with('-')
+        && sym
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'))
+}
+
+fn is_allowed_wl_z_keyword(sub: &str) -> bool {
+    if matches!(
+        sub,
+        "relro"
+            | "now"
+            | "norelro"
+            | "lazy"
+            | "noexecstack"
+            | "execstack"
+            | "defs"
+            | "nodefs"
+            | "origin"
+            | "nodelete"
+            | "nodlopen"
+            | "initfirst"
+            | "interpose"
+            | "combreloc"
+            | "nocombreloc"
+            | "nocopyreloc"
+            | "text"
+            | "notext"
+            | "separate-code"
+            | "noseparate-code"
+            | "pack-relative-relocs"
+            | "nopack-relative-relocs"
+            | "cet-report=none"
+            | "cet-report=warning"
+            | "cet-report=error"
+            | "ibt"
+            | "shstk"
+            | "gnu-property"
+    ) {
+        return true;
+    }
+    if let Some(digits) = sub
+        .strip_prefix("max-page-size=")
+        .or_else(|| sub.strip_prefix("common-page-size="))
+        .or_else(|| sub.strip_prefix("stack-size="))
+    {
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_allowed_wl_subtoken(sub: &str) -> bool {
+    if matches!(
+        sub,
+        "--as-needed"
+            | "--no-as-needed"
+            | "--gc-sections"
+            | "--no-gc-sections"
+            | "--eh-frame-hdr"
+            | "--export-dynamic"
+            | "--no-export-dynamic"
+            | "--no-undefined"
+            | "--allow-shlib-undefined"
+            | "--allow-multiple-definition"
+            | "--whole-archive"
+            | "--no-whole-archive"
+            | "--start-group"
+            | "--end-group"
+            | "-Bsymbolic"
+            | "-Bsymbolic-functions"
+            | "-Bdynamic"
+            | "-s"
+            | "-S"
+            | "--strip-debug"
+            | "--strip-all"
+            | "--rosegment"
+            | "--no-rosegment"
+            | "--fatal-warnings"
+            | "--no-fatal-warnings"
+            | "--build-id"
+            | "--threads"
+            | "--no-threads"
+            | "--icf=none"
+            | "--icf=safe"
+            | "--icf=all"
+            | "--hash-style=sysv"
+            | "--hash-style=gnu"
+            | "--hash-style=both"
+            | "--sort-section=name"
+            | "--sort-section=alignment"
+            | "--compress-debug-sections=none"
+            | "--compress-debug-sections=zlib"
+            | "--compress-debug-sections=zstd"
+            | "--pack-dyn-relocs=none"
+            | "--pack-dyn-relocs=relr"
+            | "--pack-dyn-relocs=android"
+            | "--pack-dyn-relocs=android+relr"
+            | "--pack-dyn-relocs=relr+android"
+    ) {
+        return true;
+    }
+    if sub.len() == 3 && sub.starts_with("-O") && sub.as_bytes()[2].is_ascii_digit() {
+        return true;
+    }
+    if let Some(val) = sub.strip_prefix("--build-id=") {
+        if matches!(val, "none" | "fast" | "md5" | "sha1" | "uuid" | "tree") {
+            return true;
+        }
+        if let Some(hex) = val.strip_prefix("0x") {
+            return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+        return false;
+    }
+    if let Some(digits) = sub.strip_prefix("--threads=") {
+        return !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.bytes().any(|b| b != b'0');
+    }
+    if let Some(sym) = sub.strip_prefix("--undefined=") {
+        return is_valid_linker_symbol_ident(sym);
+    }
+    if let Some(sym) = sub.strip_prefix("-u")
+        && !sym.is_empty()
+    {
+        return is_valid_linker_symbol_ident(sym);
+    }
+    false
+}
+
+/// Returns `true` iff `tok` is in the strict allowlist of safe `-C link-arg` / `-C link-args` tokens.
+pub fn is_allowed_link_arg_token(tok: &str) -> bool {
+    if tok.is_empty()
+        || tok.chars().any(|c| c.is_whitespace() || c.is_control())
         || tok.contains('/')
         || tok.contains('\\')
         || tok.contains('@')
         || tok.contains("..")
-        || lower.contains(".so.")
-        || lower.ends_with(".so")
-        || lower.ends_with(".o")
-        || lower.ends_with(".a")
-        || lower.ends_with(".ld")
-        || lower.ends_with(".lds")
-}
+    {
+        return false;
+    }
 
-fn validate_wl_subtokens(rest: &str) -> Result<(), String> {
-    let mut expect_safe_val = false;
-    let mut saw_any = false;
-    for sub in rest.split(',') {
-        saw_any = true;
-        if has_unsafe_link_token_chars_or_ext(sub) {
-            return Err(format!("unsafe -Wl, sub-token: {sub:?}"));
+    if let Some(rest) = tok.strip_prefix("-Wl,") {
+        if rest.is_empty() {
+            return false;
         }
-        if expect_safe_val {
-            if sub.starts_with('-') {
-                return Err(format!(
-                    "expected non-flag value after -Wl,-z/-u/--undefined, got {sub:?}"
-                ));
+        let mut expect_z_val = false;
+        let mut expect_u_val = false;
+        for sub in rest.split(',') {
+            if sub.is_empty() {
+                return false;
             }
-            expect_safe_val = false;
-            continue;
-        }
-        if !sub.starts_with('-') {
-            return Err(format!(
-                "bare positional sub-token not allowed in -Wl,: {sub:?}"
-            ));
-        }
-        if sub.starts_with("-B") {
-            if !matches!(sub, "-Bsymbolic" | "-Bsymbolic-functions" | "-Bdynamic") {
-                return Err(format!("unsafe -B sub-token in -Wl,: {sub:?}"));
+            if expect_z_val {
+                if !is_allowed_wl_z_keyword(sub) {
+                    return false;
+                }
+                expect_z_val = false;
+                continue;
             }
-            continue;
+            if expect_u_val {
+                if !is_valid_linker_symbol_ident(sub) {
+                    return false;
+                }
+                expect_u_val = false;
+                continue;
+            }
+            if sub == "-z" {
+                expect_z_val = true;
+            } else if sub == "-u" || sub == "--undefined" {
+                expect_u_val = true;
+            } else if !is_allowed_wl_subtoken(sub) {
+                return false;
+            }
         }
-        if UNSAFE_WL_SUBTOKEN_PREFIXES
-            .iter()
-            .any(|prefix| sub.starts_with(prefix))
-        {
-            return Err(format!("forbidden -Wl, sub-token: {sub:?}"));
-        }
-        if matches!(sub, "-z" | "-u" | "--undefined") {
-            expect_safe_val = true;
-        }
+        return !expect_z_val && !expect_u_val;
     }
-    if !saw_any || expect_safe_val {
-        return Err(format!("incomplete -Wl, linker argument: {rest:?}"));
-    }
-    Ok(())
+
+    matches!(
+        tok,
+        "-rdynamic"
+            | "-pthread"
+            | "-pie"
+            | "-no-pie"
+            | "-shared"
+            | "-s"
+            | "-S"
+            | "-static-libgcc"
+    )
 }
 
 fn validate_link_arg_token(tok: &str) -> Result<(), String> {
-    if !tok.starts_with('-') || has_unsafe_link_token_chars_or_ext(tok) {
-        return Err(format!("unsafe link-arg token: {tok:?}"));
-    }
-    if UNSAFE_TOP_LEVEL_LINK_PREFIXES
-        .iter()
-        .any(|prefix| tok.starts_with(prefix))
-    {
-        return Err(format!("forbidden link-arg flag: {tok:?}"));
-    }
-    if let Some(wl_rest) = tok.strip_prefix("-Wl,") {
-        validate_wl_subtokens(wl_rest)?;
+    if !is_allowed_link_arg_token(tok) {
+        return Err(format!("disallowed link-arg token: {tok:?}"));
     }
     Ok(())
 }
@@ -415,7 +459,7 @@ fn validate_link_lib_name_part(name_rename: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_link_lib(val: &str) -> Result<(), String> {
+fn validate_link_lib(val: &str, link_mode: LinkMode) -> Result<(), String> {
     if val.is_empty() {
         return Err("empty -l value".to_string());
     }
@@ -433,7 +477,9 @@ fn validate_link_lib(val: &str) -> Result<(), String> {
             Some((k, m)) => (k, Some(m)),
             None => (kind_mods, None),
         };
-        if !matches!(kind, "static" | "dylib") {
+        let kind_allowed = matches!(kind, "static" | "dylib")
+            || (kind == "framework" && link_mode == LinkMode::None);
+        if !kind_allowed {
             return Err(format!("unsupported -l library kind: {kind:?}"));
         }
         if let Some(mods) = mods_opt {
@@ -580,7 +626,7 @@ fn validate_normalized_args(args: &[String], link_mode: LinkMode) -> Result<(), 
         // -l
         if let Some(res) = take_short_flag_val(args, i, "-l") {
             let (val, step) = res?;
-            validate_link_lib(val)?;
+            validate_link_lib(val, link_mode)?;
             i += step;
             continue;
         }
@@ -817,7 +863,19 @@ mod tests {
             (&["-l", "dylib:+verbatim=-specs=evil.spec", "src/lib.rs"], LinkMode::WorkerNativeLibc),
             (&["-ldylib:+verbatim=-specs=evil.spec", "src/lib.rs"], LinkMode::WorkerNativeLibc),
             (&["-l", "framework=Security", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-l", "framework=CoreFoundation", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-l", "framework=CoreFoundation", "src/lib.rs"], LinkMode::ClientVirtualSysroot),
+            (&["-l", "framework=-evil", "src/lib.rs"], LinkMode::None),
+            (&["-l", "framework=../evil", "src/lib.rs"], LinkMode::None),
             (&["-C", "link-arg=evil.c", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=--prefix=x", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=--for-linker=-plugin", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=-Wl,-dT=evil.lds", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=-Wl,-dT=evil", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=-Wl,-z,stack-size=evil", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=-Wl,--threads=0", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=-Wl,-u", "src/lib.rs"], LinkMode::WorkerNativeLibc),
+            (&["-C", "link-arg=-Wl,--undefined=-bad", "src/lib.rs"], LinkMode::WorkerNativeLibc),
             (&["-C", "link-arg=-Wl,evil_script", "src/lib.rs"], LinkMode::WorkerNativeLibc),
             (&["-C", "link-arg=-Wl,--as-needed,evil_script", "src/lib.rs"], LinkMode::WorkerNativeLibc),
             (&["-C", "link-arg=-Wl,--plugin,evil.so", "src/lib.rs"], LinkMode::WorkerNativeLibc),
@@ -874,6 +932,10 @@ mod tests {
             "CPATH",
             "TMPDIR",
             "PATH",
+            "CCC_OVERRIDE_OPTIONS",
+            "COLLECT_LTO_WRAPPER",
+            "GNUTARGET",
+            "LDEMULATION",
             "many_rusts_auth_token",
             "BAD=KEY",
             "",
@@ -944,6 +1006,8 @@ mod tests {
                     "extra-filename=-1234abcd",
                     "-C",
                     "linker-plugin-lto",
+                    "-l",
+                    "framework=CoreFoundation",
                     "/__many_rusts__/src/lib.rs",
                 ],
                 LinkMode::None,
@@ -983,7 +1047,7 @@ mod tests {
                     "--out-dir",
                     "/__many_rusts__/emit",
                     "-C",
-                    "link-args=-Wl,-z,now -Wl,-Bsymbolic-functions -Wl,-Bdynamic",
+                    "link-args=-Wl,-z,now -Wl,-Bsymbolic-functions -Wl,-Bdynamic -Wl,-O2 -Wl,--threads=4 -Wl,--build-id=sha1 -Wl,-z,max-page-size=65536 -Wl,-u,main_sym -Wl,--undefined=other$sym -rdynamic",
                     "-l",
                     "dylib:+verbatim=libcustom.so.1",
                     "--",

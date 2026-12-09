@@ -2705,8 +2705,8 @@ exclude = ["crates"]
             format!("native={}", out_dir.display()),
             "-L".to_string(),
             format!("native={}", out_dir.join("build").display()),
-            "-C".to_string(),
-            format!("link-arg={}", out_dir.join("extra.o").display()),
+            "--cfg".to_string(),
+            format!("extra_obj={}", out_dir.join("extra.o").display()),
             format!("--remap-path-prefix={}=/r", out_dir.join("remapped.o").display()),
             "src/lib.rs".to_string(),
         ];

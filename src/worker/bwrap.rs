@@ -27,6 +27,7 @@ pub struct BwrapMountSpec<'a> {
 mod imp {
     use std::ffi::OsString;
     use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use anyhow::Context;
@@ -43,15 +44,25 @@ mod imp {
         "/etc/alternatives",
     ];
 
-    fn find_executable_in_path(name: &Path) -> Option<PathBuf> {
-        let path_env = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path_env) {
+    pub(super) fn find_executable_in_path_env(
+        name: &Path,
+        path_env: &std::ffi::OsStr,
+    ) -> Option<PathBuf> {
+        for dir in std::env::split_paths(path_env) {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if let Ok(meta) = std::fs::metadata(&candidate)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111) != 0
+            {
                 return Some(candidate);
             }
         }
         None
+    }
+
+    fn find_executable_in_path(name: &Path) -> Option<PathBuf> {
+        let path_env = std::env::var_os("PATH")?;
+        find_executable_in_path_env(name, &path_env)
     }
 
     fn resolve_bwrap_bin(bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf> {
@@ -167,12 +178,18 @@ mod imp {
 
         let mut args = vec![
             OsString::from("--unshare-all"),
+            OsString::from("--cap-drop"),
+            OsString::from("ALL"),
+            OsString::from("--hostname"),
+            OsString::from("many-rusts"),
             OsString::from("--die-with-parent"),
             OsString::from("--new-session"),
             OsString::from("--clearenv"),
         ];
         append_base_system_ro_mounts(&mut args)?;
         args.extend([
+            OsString::from("--size"),
+            OsString::from("67108864"),
             OsString::from("--tmpfs"),
             OsString::from("/tmp"),
             OsString::from("--proc"),
@@ -211,6 +228,10 @@ mod imp {
     ) -> anyhow::Result<tokio::process::Command> {
         let mut args = vec![
             OsString::from("--unshare-all"),
+            OsString::from("--cap-drop"),
+            OsString::from("ALL"),
+            OsString::from("--hostname"),
+            OsString::from("many-rusts"),
             OsString::from("--die-with-parent"),
             OsString::from("--new-session"),
             OsString::from("--clearenv"),
@@ -219,7 +240,14 @@ mod imp {
 
         // Mount /tmp, /proc, /dev before toolchain mounts so any /tmp-resident test toolchain
         // directory mounted afterwards is not shadowed by the fresh tmpfs.
+        let tmpfs_cap = if spec.max_job_fsize_bytes > 0 {
+            spec.max_job_fsize_bytes.min(512 * 1024 * 1024)
+        } else {
+            512 * 1024 * 1024
+        };
         args.extend([
+            OsString::from("--size"),
+            OsString::from(tmpfs_cap.to_string()),
             OsString::from("--tmpfs"),
             OsString::from("/tmp"),
             OsString::from("--proc"),
@@ -708,5 +736,24 @@ exit 0
         let cas_key = crate::cas::CasBlobKey::new(&src_ro_digest, false);
         let cas_blob_path = mgr.cas.blob_path(&cas_key).unwrap();
         assert_eq!(std::fs::read(&cas_blob_path).unwrap(), b"immutable_cas_payload\n");
+    }
+
+    #[test]
+    fn resolve_bwrap_skips_non_executable_shadow_file_in_path() {
+        let dir = TempDir::new().unwrap();
+        let bad_dir = dir.path().join("bad");
+        let good_dir = dir.path().join("good");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::create_dir_all(&good_dir).unwrap();
+        let non_exec = bad_dir.join("dummy_bwrap");
+        std::fs::write(&non_exec, b"not executable").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let exec = good_dir.join("dummy_bwrap");
+        std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let joined = std::env::join_paths([&bad_dir, &good_dir]).unwrap();
+        let found = imp::find_executable_in_path_env(Path::new("dummy_bwrap"), &joined);
+        assert_eq!(found, Some(exec));
     }
 }

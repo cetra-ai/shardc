@@ -2405,6 +2405,14 @@ impl CoordinatorState {
     }
 
     pub fn cluster_status(&self, host_triple: Option<&str>) -> anyhow::Result<ClusterStatus> {
+        self.cluster_status_filtered(host_triple, false)
+    }
+
+    fn cluster_status_filtered(
+        &self,
+        host_triple: Option<&str>,
+        require_sandboxed: bool,
+    ) -> anyhow::Result<ClusterStatus> {
         let (workers, cluster_cores, total_active_jobs) = {
             let inner = self.inner.lock().expect("coordinator state mutex poisoned");
             let mut workers = Vec::with_capacity(inner.workers.len());
@@ -2412,6 +2420,9 @@ impl CoordinatorState {
             let mut total_active_jobs = 0u32;
 
             for w in inner.workers.values() {
+                if require_sandboxed && w.sandbox_mode != SANDBOX_MODE_LINUX_NS {
+                    continue;
+                }
                 let active = u32::try_from(worker_active_load(w)).unwrap_or(u32::MAX);
                 total_active_jobs = total_active_jobs.saturating_add(active);
 
@@ -2467,7 +2478,11 @@ impl CoordinatorState {
         host_triple: Option<&str>,
     ) -> anyhow::Result<ClusterStatus> {
         match principal {
-            AuthPrincipal::Legacy | AuthPrincipal::Admin { .. } => self.cluster_status(host_triple),
+            AuthPrincipal::Admin { .. } => self.cluster_status(host_triple),
+            AuthPrincipal::Legacy => self.cluster_status_filtered(
+                host_triple,
+                self.config.resolved_require_sandboxed_workers(),
+            ),
             AuthPrincipal::Worker { .. } => {
                 anyhow::bail!("worker principals are not permitted to query cluster status")
             }
@@ -6403,5 +6418,73 @@ mod tests {
             }
             other => panic!("expected NoEligibleWorker, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cluster_status_for_principal_legacy_filters_unsandboxed_when_required() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                multi_tenant: false,
+                require_sandboxed_workers: Some(true),
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "c-main".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "21.1".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+        };
+
+        let register = |id: &str, sandbox_mode: &str| {
+            let (tx, rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &AuthPrincipal::Legacy,
+                    state.alloc_session_id(),
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc.clone()],
+                        sandbox_mode: sandbox_mode.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+            rx
+        };
+
+        let _rx_none = register("w-none", "none");
+        let _rx_ns = register("w-ns", "linux-ns");
+
+        let legacy_status = state
+            .cluster_status_for_principal(&AuthPrincipal::Legacy, None)
+            .unwrap();
+        assert_eq!(legacy_status.workers.len(), 1);
+        assert_eq!(legacy_status.workers[0].worker_id, "w-ns");
+        assert_eq!(legacy_status.cluster_cores, 4);
+
+        let admin = AuthPrincipal::Admin {
+            token_id: "tok_admin".to_string(),
+        };
+        let admin_status = state.cluster_status_for_principal(&admin, None).unwrap();
+        assert_eq!(admin_status.workers.len(), 2);
+        assert_eq!(admin_status.cluster_cores, 8);
     }
 }

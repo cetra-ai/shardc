@@ -29,6 +29,7 @@ const MAX_MISSING_NATIVE_LIBS: usize = 64;
 const MAX_MISSING_NATIVE_LIB_NAME_BYTES: usize = 128;
 const MAX_DEPFILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIPELINED_RMETA_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PIPELINED_METADATA_EVENTS: usize = 32;
 const MAX_SENTINEL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -1778,6 +1779,8 @@ impl Executor for LocalProcessExecutor {
                 let mut reader = BufReader::new(stderr_pipe);
                 let mut stderr_raw = Vec::new();
                 let mut line_buf = Vec::new();
+                let mut seen_rel_paths: HashSet<PathBuf> = HashSet::new();
+                let mut pipelined_events: usize = 0;
                 loop {
                     line_buf.clear();
                     let n = reader.read_until(b'\n', &mut line_buf).await?;
@@ -1785,6 +1788,9 @@ impl Executor for LocalProcessExecutor {
                         break;
                     }
                     stderr_raw.extend_from_slice(&line_buf);
+                    if pipelined_events >= MAX_PIPELINED_METADATA_EVENTS {
+                        continue;
+                    }
                     let trimmed = line_buf.trim_ascii();
                     if !trimmed.starts_with(b"{") {
                         continue;
@@ -1813,6 +1819,10 @@ impl Executor for LocalProcessExecutor {
                     let Some(rel_path) = rel_buf.to_str().map(str::to_string) else {
                         continue;
                     };
+                    if !seen_rel_paths.insert(rel_buf.clone()) {
+                        continue;
+                    }
+                    pipelined_events += 1;
                     let emit_dir_c = emit_dir.clone();
                     let rel_buf_c = rel_buf.clone();
                     let read_res = tokio::task::spawn_blocking(move || {
