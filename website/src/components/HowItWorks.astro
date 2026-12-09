@@ -70,12 +70,12 @@ const pillToneClasses: Record<PipelineStage["pillTone"], string> = {
 const architectureFeatures = [
   {
     index: "01",
-    title: "Fast even on home Wi-Fi",
-    badge: "Zero intermediate download",
+    title: "Cloud-only artifacts, ~0 GB local bloat",
+    badge: "Shared across worktrees",
     revealDelay: "reveal-d1",
     description:
-      "Keeps intermediate build files in the cloud using lightweight local stubs — only your final binary downloads over the internet.",
-    proof: "Binary-only artifact streaming",
+      "Intermediate build artifacts stay in the cloud and are shared across your laptops, agent worktrees, and CI. Only your final binary downloads locally.",
+    proof: "No 50 GB target/ folders",
   },
   {
     index: "02",
@@ -152,12 +152,41 @@ const architectureFeatures = [
       >
         <span class="text-zinc-100">cargo</span>
         <span class="text-zinc-600">→</span>
-        <span class="text-orange-400">RUSTC_WRAPPER</span>
+        <span class="text-orange-400">Official rustc</span>
         <span class="text-zinc-600">→</span>
         <span class="text-zinc-100">TLS 1.3 Stream</span>
         <span class="text-zinc-600">→</span>
         <span class="text-emerald-400">Cloud Sandboxes</span>
       </div>
+    </div>
+
+    <!-- Real rustc / Not a Custom Compiler Guarantee Banner -->
+    <div
+      class="reveal reveal-d1 mt-8 flex flex-col gap-4 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] p-5 sm:flex-row sm:items-center sm:justify-between sm:px-6"
+    >
+      <div class="flex items-start gap-3.5">
+        <span
+          class="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 font-mono text-xs font-bold text-[#5ef2c2]"
+          aria-hidden="true"
+        >
+          rs
+        </span>
+        <div>
+          <h3 class="text-sm font-semibold tracking-tight text-white sm:text-base">
+            Real <code class="font-mono text-[#5ef2c2]">rustc</code> &amp; LLVM — never a custom compiler or alternate backend.
+          </h3>
+          <p class="mt-1 text-sm leading-relaxed text-zinc-400">
+            Cloud workers execute the exact official <code class="font-mono text-zinc-200">rustc</code>{" "}
+            version from your toolchain with your exact <code class="font-mono text-zinc-200">Cargo.toml</code>,
+            feature flags, LTO settings, and target ABI — producing the same optimized machine code as compiling locally.
+          </p>
+        </div>
+      </div>
+      <span
+        class="shrink-0 self-start rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-[11px] font-medium text-[#5ef2c2] sm:self-center"
+      >
+        Same binary as local
+      </span>
     </div>
 
     <!-- 6-Stage Animated Vertical Pipeline Comparison -->
