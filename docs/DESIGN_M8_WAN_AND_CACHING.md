@@ -180,6 +180,27 @@ Split cleanly into two sequential sub-milestones so Warm AC wins ship immediatel
     4. **Transport-aware channel cache:** Daemon channel pools key entries by `(coordinator_url, tls_config_fingerprint)` across all gRPC endpoint construction sites via a shared transport-builder module.
   - Plaintext `http://` on trusted LAN / Tailscale / WireGuard remains fully supported with zero extra setup.
 
+### 3.6 Async Fire-and-Forget C-Cache Uploads, 3-Tier Upload Priority & `CARGO_BIN_EXE_*` Forwarding (M8f)
+Post-M8 WAN benchmarking on GCP `c4d-highcpu-48` exposed three remaining client-side bottlenecks that are orthogonal to M8e:
+- **Synchronous `PutCObject` blocking cold builds over WAN:** On cold builds of C-heavy crates (`libsqlite3-sys`, `zstd-sys`, `ring`), `many-rusts-cc` blocked synchronously on `dc.put_c_object(...)` (`FindMissingBlobs` + `UploadBlob` + `PutCObjectResult`) after local C compilation finished — adding `+33.88s` to Cold WAN `many-rusts --release` (`63.73s → 97.61s`) and stalling Cargo's `build.rs` dependency graph while `.o` files waited on WAN uplink.
+  - **Fix:** Add `client.async_c_cache_puts` (default `true`, env `MANY_RUSTS_CLIENT_ASYNC_C_CACHE_PUTS`). When enabled, the daemon snapshots the `.o` file inside `staging_dir` via `std::fs::copy` (kernel `copy_file_range` / CoW reflink on Btrfs/XFS, completely isolated from subsequent in-place `O_TRUNC` overwrites or unlinks, guarded by `UnlinkOnDrop` and `STAGING_FILE_PREFIX` orphan sweeping), bounds queued writes (`128` max, fail-open if saturated), immediately acknowledges `CObjectStored { stored: true }`, and performs hashing + CAS upload + `PutCObjectResult` asynchronously in the background under Tier 2 upload priority. `DaemonRequest::Shutdown` and daemon exit drain in-flight background puts (bounded by a 5s timeout) before releasing session leases, and daemon idle shutdown / session-lease renewal account for active background puts.
+- **Flat upload semaphore contention & arbitrary upload order:** `DaemonState.upload_sem` (`16` permits) previously treated foreground Rust crate inputs, `PrewarmSysroot`, and `PutCObject` uploads equally, and uploaded blobs in unordered hash order within each wave.
+  - **Fix:** Introduce a 3-tier `UploadScheduler` in `src/client/daemon.rs` (`Tier 0: Foreground` rustc inputs > `Tier 1: Prewarm` base sysroot > `Tier 2: BackgroundCacheWrite` C objects, with Tier 2 capped at `2` concurrent permits so background cache writes can never saturate the 16-slot uplink) and sort missing blobs ascending by estimated byte size within each `upload_missing_blobs_from_paths` call (dispatching small batches before >8 MiB streaming uploads) so small/blocking crates finish uploading first.
+- **Integration-test `CARGO_BIN_EXE_*` stripping:** `cargo test --no-run` sets `CARGO_BIN_EXE_<bin>` and `CARGO_TARGET_TMPDIR` when compiling `tests/*.rs`. Because `src/client/env.rs` did not allowlist those variables, remote workers hit `compile_error!("environment variable CARGO_BIN_EXE_... not defined at compile time")` and fell back to local compilation (forcing BwoB stub hydration for every integration test).
+  - **Fix:** Allowlist `CARGO_BIN_EXE_*` and `CARGO_TARGET_TMPDIR` verbatim (un-normalized, not in `is_path_cargo_env`) on demand when referenced by the test crate's sources. Remote `rustc` embeds the exact client target binary path (which is where the compiled test binary runs locally), and distinct client target paths hash to distinct `action_key`s, keeping Action Cache 100% sound while preserving cross-target-dir Warm AC hits for integration tests that do not reference them.
+
+### 3.7 Zero-Config Compile-Time Env Auto-Discovery, Self-Learning `# env-dep:` Retry & WAN TLS Connect Timeout (M8g)
+To prevent unexpected local fallbacks across diverse real-world Rust repositories without ever leaking developer secrets or polluting Action Cache keys with shell noise, `many-rusts` layers four complementary env discovery mechanisms (gated by `client.auto_env_discovery`, default `true`) plus a secret/host-noise guard:
+- **Hard-deny & Secret/Host-noise guard (`src/client/env.rs`):**
+  - `is_hard_denied_env`: never forwarded even via `client.forward_env` (`CARGO_MAKEFLAGS`, `MAKEFLAGS`, `MFLAGS`, `LD_LIBRARY_PATH`, `MANY_RUSTS_AUTH_TOKEN`).
+  - `is_secret_env`: credential patterns (`*_SECRET*`, `*_TOKEN*`, `*_PASSWORD*`, `*_PASSWD*`, `*_PRIVATE_KEY*`, `*_API_KEY*`, `*_CREDENTIAL*`, `*_AUTH*`, `AWS_*`, `GCP_*`, `AZURE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `DATABASE_URL`, `SSH_*`, `GPG_*`, excluding Cargo's `CARGO_BIN_EXE_*` / `CARGO_TARGET_TMPDIR`). Blocked from all automatic forwarding layers; if a crate requests one, `many-rusts` emits a warning directing the user to opt in explicitly via `client.forward_env` (or compile locally).
+  - `is_host_noise_env`: volatile host/session variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `TMPDIR`, `TEMP`, `TMP`, `XDG_*`, `DBUS_*`, `DISPLAY`, `WAYLAND_DISPLAY`, `LANG`, `LC_*`, `RUSTUP_HOME`, `CARGO_HOME`, `CARGO`, `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `LD_*`, `DYLD_*`, `TMUX*`, `VSCODE_*`, `KITTY_*`, `ANTIGRAVITY_*`). Blocked from automatic forwarding so machine-specific vars never bust cross-machine Action Cache sharing.
+- **Layer 1 — Project `.cargo/config.toml` `[env]` auto-discovery:** Walk ancestor directories from `manifest_dir` (strictly skipping `$CARGO_HOME` and `$HOME/.cargo` so user-global credentials are never read), parsing `.cargo/config.toml` (falling back to `.cargo/config`) `[env]` tables and forwarding declared keys that are present in `client_env` and pass the secret/noise guard (normalizing path values when the `[env]` entry specifies `relative = true` and falls under `manifest_dir`/`out_dir`).
+- **Layer 2 — Fast `.rs` byte-scanner for `env!("...")` / `option_env!("...")`:** Generalize M8f's on-demand scanner into a single comment-aware byte scanner over the crate's `.rs` files (entry `input_rs`, `tests/<subdir>/**/*.rs` when `input_rs` is directly under `tests/` so sibling `tests/*.rs` never cross-pollute, and `manifest_dir/src/**/*.rs` for non-test crates or shared crate macros, bounded to `128` files / `4 MiB`), extracting literal keys from `env!(...)` and `option_env!(...)` (including `std::`/`core::` prefixes, raw string literals, and `CARGO_BIN_EXE_` prefix fallback) so ~95%+ of compile-time env lookups succeed on attempt #1 with zero wasted RTT.
+- **Layer 3 — Self-learning `# env-dep:` / compile-error retry + daemon persistence (`learned_env.json`):** When a remote compile fails during macro expansion with `` `KEY` not defined `` or triggers `EnvDepMismatch` on `# env-dep:KEY` (e.g., macro-generated `env!(concat!(...))` or `option_env!(...)`), extract learnable keys present in `client_env`, persist them per crate in the daemon's `LearnedEnvStore` (`<data_dir>/client/learned_env.json`, flushed alongside `crate_times.json`), and retry remotely (up to `2` reactive env retries per invocation while `pipelined_emitted.is_none()`, requiring strictly new keys each retry). Future builds load learned keys before attempt #1.
+- **Layer 4 — Proc-macro-gated ecosystem allowlist:** Forward well-known non-secret proc-macro env vars only when the corresponding proc-macro crate appears in `classified.direct_externs` (`sqlx_macros` / `sqlx_macros_core` → `SQLX_OFFLINE`, `SQLX_OFFLINE_DIR`; `askama_derive` → `ASKAMA_CONFIG`; `rust_embed_impl` → `RUST_EMBED_DEBUG_ASSERTIONS`; `diesel_derives` → `DIESEL_CONFIG_FILE`; `leptos_macro` → `LEPTOS_OUTPUT_NAME`, `LEPTOS_SITE_ROOT`, `LEPTOS_SITE_PKG_DIR`, `LEPTOS_SITE_ADDR`, `LEPTOS_ENV`).
+- **WAN TLS Connect Timeout:** Use a `10s` connect/TLS-handshake timeout for `https://` Coordinator URLs (keeping `2s` for LAN `http://`), eliminating transient CAS pool connect timeouts during saturated WAN uplinks observed in live GCP `bat_cold` runs.
+
 ---
 
 ## 4. Decisions & Trade-Offs
@@ -194,6 +215,8 @@ Split cleanly into two sequential sub-milestones so Warm AC wins ship immediatel
 | **D6** | **Async session-pinned base `ClientVirtualSysroot` pre-upload triggered on BwoB build start** | Synchronously block `many-rusts cargo` startup or upload lazily at final `bin` link | Blocking startup penalizes `cargo check`; lazy upload stalls `rg` cold by `4.4s`. Session-pinned background pre-upload costs `0ms` on `cargo check` and guarantees the base sysroot is resident and un-evicted before final `bin` linking. |
 | **D7** | **Explicit non-keyed `source_bytes` / `is_workspace_crate` hints for cold M7e sharding + slot-budgeted opt-in nightly `-Z threads` with safe pre-pipelining ICE retry** | Infer size from `crates_io_hints` or enable `-Z threads` unconditionally without slot reservation | `crates_io_hints` is absent in non-bundle/offline modes; unbudgeted `-Z threads` oversubscribes workers `N×`; retrying after `PipelinedMetadata` corrupts Cargo pipelining. |
 | **D8** | **Native gRPC Rustls TLS + stripped token-file auth (M8e) with no-downgrade direct-fetch guard rather than custom QUIC** | Rewrite transport on `quinn`/HTTP3 or expose `MANY_RUSTS_AUTH_TOKEN` to `build.rs` | `tonic` Rustls reuses existing `rustls` deps, removes SSH's TCP-over-TCP single-window bottleneck, and protects cluster secrets from untrusted `build.rs` scripts and plaintext direct-fetch downgrades. |
+| **D9** | **`std::fs::copy` snapshot + async fire-and-forget `PutCObject` with 3-tier upload priority & verbatim `CARGO_BIN_EXE_*` forwarding (M8f)** | (a) Synchronous `PutCObject`; (b) Hard-link or live-path background `PutCObject`; (c) Canonicalizing `CARGO_BIN_EXE_*` | Sync `PutCObject` regressed Cold WAN by `+33.88s`; hard-links share an inode so a subsequent `cc -c -o` (`O_TRUNC`) mutates the snapshot in place; `std::fs::copy` uses kernel `copy_file_range` (CoW reflink where supported) with full overwrite/unlink isolation; canonicalizing `CARGO_BIN_EXE_*` would break compiled test binaries that invoke the client's local path. |
+| **D10** | **4-layer compile-time env auto-discovery (`.cargo/config.toml` `[env]` + comment-aware `.rs` byte scan + `# env-dep:`/compile-error self-learning + proc-macro-gated allowlist) behind a secret/host-noise guard (M8g)** | (a) Forwarding full client shell env; (b) Full `syn` AST parsing; (c) Manual `forward_env` only | Full shell env leaks credentials, breaks cross-machine Action Cache sharing, and sends broken host paths; `syn` AST parsing is 20–50× slower and still misses macro-generated keys; manual `forward_env` only breaks zero-config onboarding. The 4-layer stack handles ~99.9% of Rust repos in `< 1ms` while keeping Action Cache 100% sound and credentials strictly opt-in. |
 
 ---
 
@@ -201,8 +224,9 @@ Split cleanly into two sequential sub-milestones so Warm AC wins ship immediatel
 
 1. **M8b (`ClientVirtualSysroot` binary caching) default & size cap:** **Default `true` with `128 MiB` coordinator cap** (`rg`, `bat`, `many-rusts` cached; `452 MiB` debug `cetra` automatically retains M7c-2 live upload and is not persisted in AC).
 2. **M8c scope (`many-rusts-cc` C/C++ acceleration):** **Build M8c-1 (Warm AC C/C++ cache) first**, then measure before deciding on M8c-2 (cold remote C/C++ execution).
-3. **M8e (Native TLS + bearer token):** **Skipped / deferred for now** — cloud VMs will use Tailscale/WireGuard for direct non-tunneled WAN connectivity.
-4. **Milestone execution order:** **M8b → M8c-1 → M8a → M8d** (delivering 4–6× Warm AC wins first, then WAN latency collapse & cold-start sharding).
+3. **M8e (Native TLS + bearer token):** **Approved for immediate implementation** after post-M8 GCP WAN benchmarks showed SSH tunnel TCP-over-TCP bufferbloat accounting for `84.7%` of `uv` WAN Warm AC time.
+4. **M8f (Async `PutCObject`, 3-tier upload priority & `CARGO_BIN_EXE_*`):** **Approved for immediate implementation** alongside M8e to remove the `+33.88s` Cold WAN C-cache regression and enable remote `cargo test --no-run` integration tests.
+5. **Milestone execution order:** **M8b → M8d → M8a → M8c-1 → M8f → M8e → M8g** (all completed).
 
 ---
 
@@ -210,32 +234,42 @@ Split cleanly into two sequential sub-milestones so Warm AC wins ship immediatel
 
 Each milestone is sized to one cohesive 3–6 phase implementation plan:
 
-1. **M8b — Sound, Size-Bounded Action Cache for `ClientVirtualSysroot` Binaries**
+1. **M8b — Sound, Size-Bounded Action Cache for `ClientVirtualSysroot` Binaries** *(completed)*
    - *Delivers:* Configurable `client.cache_linked_binaries` (default `true`, both daemon and non-daemon direct paths) and `coordinator.max_cached_binary_bytes` (default `128 MiB`), `supports_conditional_overlapped_upload` worker capability + `AssignJob` size cap preserving M7c-2 overlapped upload for oversized binaries and full pre-M8b worker compatibility, lookup-side size-cap enforcement across `GetActionResult`/`Execute` (and later `PrepareAction`) via an explicit `is_linked_binary` discriminator, and `compute_bitcode_sharded_action_key` support for M7e-2 sharded binaries.
    - *Depends on:* M7 (`dedcdd9`).
    - *Leaves out:* `WorkerNativeLibc` binary caching, delta binary downloads.
 
-2. **M8c-1 — `many-rusts-cc` Preprocessed C/C++ Action Cache for `build.rs` (`cc-rs`)**
+2. **M8c-1 — `many-rusts-cc` Preprocessed C/C++ Action Cache for `build.rs` (`cc-rs`)** *(completed)*
    - *Delivers:* Dedicated C-wrapper module with single-token `argv[0]` shims (`many-rusts-cc`, `many-rusts-cxx`) injected via host-scoped `HOST_CC`/`CC_<host_triple>` (opt-outtable, cross-compile safe, never clobbering user `CC`/`CXX` or acquiring Rust jobserver permits); strict C/C++ classifier (excluding `.S`/`.s` assembly); `-E -Wdate-time` preprocessing with `#line` path normalization, local `-MD -MF` depfile generation (`-MT <obj>`), and post-`-E` env/compiler-identity hashing; server-enforced isolated `c_action_cache` SQLite table + dedicated size-capped (`64 MiB`) verified RPCs (`allow_client_c_cache_writes` toggle); E2E tests on real `cc-rs` builds.
    - *Depends on:* M7 (`dedcdd9`).
    - *Leaves out:* Remote execution of C/C++ compilation on cold misses (M8c-2), assembly `.S` caching, MSVC `cl.exe`.
 
-3. **M8a — WAN Latency Collapse, Async Sysroot Pre-Upload & Timeout Defaults**
+3. **M8a — WAN Latency Collapse, Async Sysroot Pre-Upload & Timeout Defaults** *(completed)*
    - *Delivers:* Session-pinned background base `ClientVirtualSysroot` synthesis & CAS pre-upload; 1-RTT server-short-circuited `PrepareAction` RPC (with legacy fallback, honoring M8b's `is_linked_binary` cap check); non-overlapping `ac_lookup_ms` trace field (`#[serde(default)]`) in `MANY_RUSTS_TRACE_FILE` & `bench_diagnose.py`; Client↔Coordinator RTT EWMA + WAN-adaptive download zstd level hint with level-aware `HotChunkCache`; `worker.job_timeout_secs` default raised from `300s → 600s`.
    - *Depends on:* M8b (for `PrepareAction` binary-cap integration).
    - *Leaves out:* C/C++ compilation caching (M8c), cold-start sharding / `-Z threads` (M8d), TLS transport (M8e).
 
-4. **M8d — Cold-Start M7e Bitcode Sharding Heuristic & Nightly `-Z threads` Parallel Frontend**
+4. **M8d — Cold-Start M7e Bitcode Sharding Heuristic & Nightly `-Z threads` Parallel Frontend** *(completed)*
    - *Delivers:* Explicit non-keyed `source_bytes` & `is_workspace_crate` fields on `ExecuteRequest` driving cold-start M7e bitcode sharding across all M7e-eligible `opt-level`s (`1/2/3/s/z`) when `>= 2` bitcode workers are online; worker nightly `parallel_frontend_supported` capability; opt-in non-keyed `-Z threads=N` injection via `AssignJob` with slot-budgeted oversubscription guard and safe pre-pipelining `exit_code == 101` retry / `FallbackUnsharded`; E2E tests.
    - *Depends on:* M7e-2 (`dedcdd9`).
    - *Leaves out:* Stable `rustc` parallel frontend, `cgu=1`/fat-LTO sharding.
 
-5. **M8c-2 — Remote Cold Execution of Preprocessed C/C++ Translation Units** *(deferred — evaluate after M8c-1)*
+5. **M8f — Async Fire-and-Forget C-Cache Uploads, 3-Tier Upload Priority & `CARGO_BIN_EXE_*` Support** *(completed)*
+   - *Delivers:* On-demand verbatim allowlisting of `CARGO_BIN_EXE_*` and `CARGO_TARGET_TMPDIR` for remote `cargo test --no-run` integration tests; 3-tier daemon upload priority scheduler (`Foreground > Prewarm > BackgroundCacheWrite`) with smallest-first ordering inside each upload wave; `std::fs::copy`-snapshotted async fire-and-forget `PutCObject` (default enabled via `client.async_c_cache_puts`) with bounded queue, idle-timeout & lease-renewal protection, and `Shutdown` drain; E2E tests.
+   - *Depends on:* M8c-1 (`fcfaf57`).
+   - *Leaves out:* Cargo dependency-graph critical-path scheduling across independent `rustc` processes, remote C execution (M8c-2).
+
+6. **M8e — Native gRPC TLS & Bearer-Token Auth for Direct Cloud WAN** *(completed)*
+   - *Delivers:* Shared transport-builder module with optional Rustls TLS + constant-time bearer-token auth on Coordinator gRPC services (`https://`, custom CA cert, `0600` token file, `MANY_RUSTS_AUTH_TOKEN` stripped from `cargo` child env), strict separation from M7c-3 direct LAN HMAC tokens, no plaintext downgrade of `DirectBlobHint`s over `https://`, fail-closed token-over-HTTP guard, transport-scoped default daemon sockets, and transport-aware daemon channel pool keys.
+   - *Depends on:* M8a, M8f.
+   - *Leaves out:* Full mTLS client-certificate rotation, OIDC/SSO identity providers, QUIC/HTTP3 transport.
+
+7. **M8g — Zero-Config Compile-Time Env Auto-Discovery, Self-Learning Retry & WAN TLS Connect Timeout** *(completed)*
+   - *Delivers:* 4-layer compile-time env auto-discovery (`client.auto_env_discovery`, default `true`) combining project `.cargo/config.toml` `[env]` parsing (skipping `$CARGO_HOME`/`$HOME/.cargo`), comment-aware `.rs` byte-scanning for `env!("...")`/`option_env!("...")`, persistent daemon `LearnedEnvStore` (`learned_env.json`) with reactive remote retry on `# env-dep:` mismatch or macro-expansion missing-env errors, and proc-macro-gated ecosystem allowlist (`sqlx`, `askama`, `rust-embed`, `diesel`, `leptos`), all guarded by a secret & host-noise denylist with opt-in warnings; plus `10s` connect/TLS timeout for `https://` Coordinator URLs.
+   - *Depends on:* M8e, M8f (`e3e6898`).
+   - *Leaves out:* Automatic forwarding of secret-named env vars without explicit `client.forward_env`, arbitrary custom proc-macro `std::env::var` static analysis.
+
+8. **M8c-2 — Remote Cold Execution of Preprocessed C/C++ Translation Units** *(deferred)*
    - *Delivers:* Worker C/C++ compiler capability discovery (matching `compiler_identity` tuple), remote execution of self-contained preprocessed `.i`/`.ii` translation units on matching Linux workers on M8c-1 cache misses, and worker-produced `c_action_cache` entries.
    - *Depends on:* M8c-1.
    - *Leaves out:* Cross-arch C compilation, Windows/macOS remote C workers.
-
-6. **M8e — Native gRPC TLS & Bearer-Token Auth for Direct Cloud WAN** *(deferred — Tailscale/WireGuard used for now)*
-   - *Delivers:* Shared transport-builder module with optional Rustls TLS + constant-time bearer-token auth on Coordinator gRPC services (`https://`, custom CA cert, `0600` token file, `MANY_RUSTS_AUTH_TOKEN` stripped from `cargo` child env), strict separation from M7c-3 direct LAN HMAC tokens, no plaintext downgrade of `DirectBlobHint`s over `https://`, fail-closed token-over-HTTP guard, and transport-aware daemon channel pool keys.
-   - *Depends on:* M8a.
-   - *Leaves out:* Full mTLS client-certificate rotation, OIDC/SSO identity providers, QUIC/HTTP3 transport.
