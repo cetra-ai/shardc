@@ -5,6 +5,9 @@ use many_rusts::cli::{Cli, Command, Invocation, parse_invocation};
 use many_rusts::client::cargo_cmd::run_cargo;
 use many_rusts::client::daemon::run_daemon;
 use many_rusts::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
+use many_rusts::client::onboard::{
+    DoctorOptions, InitOptions, LoginOptions, run_doctor, run_init, run_login,
+};
 use many_rusts::client::wrap::{run_status, run_wrap};
 use many_rusts::config::Config;
 use many_rusts::coordinator::run_coordinator;
@@ -50,7 +53,14 @@ fn run() -> anyhow::Result<i32> {
             | Invocation::Rustdoc { .. }
             | Invocation::CcWrapper { .. }
             | Invocation::Command(Cli {
-                command: Command::Wrap { .. } | Command::Cargo { .. },
+                command:
+                    Command::Wrap { .. }
+                    | Command::Cargo { .. }
+                    | Command::Login { .. }
+                    | Command::Init { .. }
+                    | Command::Doctor { .. }
+                    | Command::Whoami { .. }
+                    | Command::Token { .. },
                 ..
             })
     );
@@ -81,6 +91,68 @@ fn run() -> anyhow::Result<i32> {
             unreachable!("handled synchronously before Tokio runtime")
         }
         Invocation::Command(cli) => {
+            if matches!(
+                cli.command,
+                Command::Login { .. } | Command::Init { .. } | Command::Doctor { .. }
+            ) {
+                return match cli.command {
+                    Command::Login {
+                        coordinator,
+                        tls_ca_cert,
+                        allow_insecure_http_token,
+                        token_stdin,
+                        token_file_in,
+                        token_file_out,
+                        json,
+                    } => {
+                        rt.block_on(run_login(
+                            cli.config.as_deref(),
+                            LoginOptions {
+                                coordinator_url: coordinator,
+                                tls_ca_cert: tls_ca_cert.or(cli.tls_ca_cert),
+                                allow_insecure_http_token,
+                                token_stdin,
+                                token_file_in: token_file_in.or(cli.auth_token_file),
+                                token_file_out,
+                                json,
+                            },
+                        ))?;
+                        Ok(0)
+                    }
+                    Command::Init {
+                        dir,
+                        write_cargo_config,
+                        force,
+                        json,
+                    } => {
+                        rt.block_on(run_init(
+                            cli.config.as_deref(),
+                            InitOptions {
+                                dir,
+                                write_cargo_config,
+                                force,
+                                json,
+                            },
+                        ))?;
+                        Ok(0)
+                    }
+                    Command::Doctor {
+                        coordinator,
+                        tls_ca_cert,
+                        auth_token_file,
+                        json,
+                    } => rt.block_on(run_doctor(
+                        cli.config.as_deref(),
+                        DoctorOptions {
+                            coordinator_override: coordinator,
+                            tls_ca_cert_override: tls_ca_cert.or(cli.tls_ca_cert),
+                            auth_token_file_override: auth_token_file.or(cli.auth_token_file),
+                            json,
+                        },
+                    )),
+                    _ => unreachable!(),
+                };
+            }
             let mut config = Config::load(cli.config.as_deref())?;
             if cli.no_cache {
                 config.client.no_cache = true;
@@ -283,6 +355,9 @@ fn run() -> anyhow::Result<i32> {
                         &config, action,
                     ))?;
                     Ok(0)
+                }
+                Command::Login { .. } | Command::Init { .. } | Command::Doctor { .. } => {
+                    unreachable!("handled before Config::load")
                 }
             }
         }

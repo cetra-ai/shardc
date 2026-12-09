@@ -130,6 +130,45 @@ pub enum Command {
         #[arg(long)]
         auth_token_file: Option<PathBuf>,
     },
+    /// Authenticate with a Coordinator, store token in a 0600 file, and update client config.
+    Login {
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        allow_insecure_http_token: bool,
+        #[arg(long, conflicts_with = "token_file_in")]
+        token_stdin: bool,
+        #[arg(long = "token-file")]
+        token_file_in: Option<PathBuf>,
+        #[arg(long = "token-out")]
+        token_file_out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a Cargo workspace and optionally configure .cargo/config.toml.
+    Init {
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        write_cargo_config: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run end-to-end diagnostics for config, auth, local toolchain, cluster, and CAS.
+    Doctor {
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     Token {
         #[command(subcommand)]
         action: TokenCommand,
@@ -228,6 +267,9 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "cargo",
     "daemon",
     "hydrate",
+    "login",
+    "init",
+    "doctor",
     "token",
     "whoami",
     "help",
@@ -1165,5 +1207,153 @@ mod tests {
             !help.contains("__internal-bitcode-compile"),
             "hidden internal subcommand must not appear in --help"
         );
+    }
+
+    #[test]
+    fn cli_parses_login_init_and_doctor_and_blocks_raw_token_arg() {
+        let login_stdin_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "login",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--allow-insecure-http-token",
+                "--token-stdin",
+                "--token-out",
+                "/tmp/mr-token",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match login_stdin_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Login {
+                    coordinator,
+                    tls_ca_cert,
+                    allow_insecure_http_token,
+                    token_stdin,
+                    token_file_in,
+                    token_file_out,
+                    json,
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert!(allow_insecure_http_token);
+                    assert!(token_stdin);
+                    assert!(token_file_in.is_none());
+                    assert_eq!(token_file_out, Some(PathBuf::from("/tmp/mr-token")));
+                    assert!(json);
+                }
+                other => panic!("expected Login, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let login_file_inv = parse_invocation(
+            &args(&["many-rusts", "login", "--token-file", "/tmp/in-token"]),
+            false,
+        )
+        .unwrap();
+        match login_file_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Login {
+                    token_stdin,
+                    token_file_in,
+                    ..
+                } => {
+                    assert!(!token_stdin);
+                    assert_eq!(token_file_in, Some(PathBuf::from("/tmp/in-token")));
+                }
+                other => panic!("expected Login, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let conflict_err = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "login",
+                "--token-stdin",
+                "--token-file",
+                "/tmp/in-token",
+            ]),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(conflict_err.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        let raw_token_err = parse_invocation(
+            &args(&["many-rusts", "login", "--token", "secret-value"]),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(raw_token_err.kind(), clap::error::ErrorKind::UnknownArgument);
+
+        let init_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "init",
+                "--dir",
+                "/tmp/my-workspace",
+                "--write-cargo-config",
+                "--force",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match init_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Init {
+                    dir,
+                    write_cargo_config,
+                    force,
+                    json,
+                } => {
+                    assert_eq!(dir, Some(PathBuf::from("/tmp/my-workspace")));
+                    assert!(write_cargo_config);
+                    assert!(force);
+                    assert!(json);
+                }
+                other => panic!("expected Init, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let doctor_inv = parse_invocation(
+            &args(&[
+                "many-rusts",
+                "doctor",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/tok",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match doctor_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Doctor {
+                    coordinator,
+                    tls_ca_cert,
+                    auth_token_file,
+                    json,
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/tok")));
+                    assert!(json);
+                }
+                other => panic!("expected Doctor, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
     }
 }
