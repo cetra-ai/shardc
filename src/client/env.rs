@@ -43,12 +43,18 @@ pub fn is_secret_env(key: &str) -> bool {
         "SSH_",
         "GPG_",
         "SECRET_",
+        "SECRETS_",
         "TOKEN_",
+        "TOKENS_",
         "PASSWORD_",
+        "PASSWORDS_",
         "PASSWD_",
         "PRIVATE_KEY_",
+        "PRIVATE_KEYS_",
         "API_KEY_",
+        "API_KEYS_",
         "CREDENTIAL_",
+        "CREDENTIALS_",
         "AUTH_",
     ];
     if PREFIXES.iter().any(|p| upper.starts_with(p)) {
@@ -85,6 +91,7 @@ pub fn is_secret_env(key: &str) -> bool {
         "_API_KEY",
         "_CREDENTIAL",
         "_AUTH",
+        "_DATABASE_URL",
     ];
     SUBSTRINGS.iter().any(|s| upper.contains(s))
 }
@@ -452,18 +459,85 @@ fn match_env_macro_delimiter(bytes: &[u8], idx: usize) -> Option<usize> {
     }
 }
 
+/// Attempts to skip a Rust comment, character literal, raw string literal, or
+/// normal string literal starting at `i`, returning `Some(next_i)`. For a `'`
+/// that begins a lifetime rather than a char literal, returns `Some(i + 1)`.
+fn try_skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    // 1. Line comments
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        let mut next_i = i + 2;
+        while next_i < bytes.len() && bytes[next_i] != b'\n' {
+            next_i += 1;
+        }
+        return Some(next_i);
+    }
+
+    // 2. Nested block comments
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        let mut depth: usize = 1;
+        let mut next_i = i + 2;
+        while next_i < bytes.len() && depth > 0 {
+            if bytes[next_i] == b'/' && bytes.get(next_i + 1) == Some(&b'*') {
+                depth += 1;
+                next_i += 2;
+            } else if bytes[next_i] == b'*' && bytes.get(next_i + 1) == Some(&b'/') {
+                depth -= 1;
+                next_i += 2;
+            } else {
+                next_i += 1;
+            }
+        }
+        return Some(next_i);
+    }
+
+    // 3. Character and byte-character literals (preserving lifetimes like 'a / 'static)
+    if bytes[i] == b'b'
+        && bytes.get(i + 1) == Some(&b'\'')
+        && is_ident_boundary(bytes, i)
+        && let Some(next_i) = try_skip_char_literal(bytes, i + 1)
+    {
+        return Some(next_i);
+    }
+    if bytes[i] == b'\'' {
+        return Some(try_skip_char_literal(bytes, i).unwrap_or(i + 1));
+    }
+
+    // 4. Raw string literals vs raw identifiers (r#type)
+    if matches!(bytes[i], b'r' | b'b' | b'c')
+        && is_ident_boundary(bytes, i)
+        && let Some(next_i) = try_skip_raw_string_literal(bytes, i)
+    {
+        return Some(next_i);
+    }
+
+    // 5. Normal string literals ("...", b"...", c"...")
+    if matches!(bytes[i], b'b' | b'c')
+        && bytes.get(i + 1) == Some(&b'"')
+        && is_ident_boundary(bytes, i)
+    {
+        return Some(skip_normal_string_literal(bytes, i + 1));
+    }
+    if bytes[i] == b'"' {
+        return Some(skip_normal_string_literal(bytes, i));
+    }
+
+    None
+}
+
 /// Scans a bounded non-literal macro argument span (e.g. `concat!("CARGO_BIN_EXE_", "foo")`)
 /// up to `MAX_NON_LITERAL_MACRO_SPAN_BYTES`, returning `Some(after_close_idx)` if balanced
 /// delimiters close within the span.
 fn scan_balanced_macro_span(bytes: &[u8], delim_idx: usize) -> Option<usize> {
     let limit = (delim_idx + 1 + MAX_NON_LITERAL_MACRO_SPAN_BYTES).min(bytes.len());
+    let bounded = &bytes[..limit];
     let mut pos = delim_idx + 1;
     let mut depth: usize = 1;
     while pos < limit {
-        match bytes[pos] {
-            b'"' => {
-                pos = skip_normal_string_literal(&bytes[..limit], pos);
-            }
+        if let Some(next_pos) = try_skip_rust_non_code(bounded, pos) {
+            pos = next_pos;
+            continue;
+        }
+        match bounded[pos] {
             b'(' | b'[' | b'{' => {
                 depth += 1;
                 pos += 1;
@@ -494,70 +568,8 @@ fn scan_rs_bytes_for_env_macros(
 ) {
     let mut i = 0;
     while i < bytes.len() {
-        // 1. Line comments
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // 2. Nested block comments
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let mut depth: usize = 1;
-            i += 2;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-
-        // 3. Character and byte-character literals (preserving lifetimes like 'a / 'static)
-        if bytes[i] == b'b'
-            && bytes.get(i + 1) == Some(&b'\'')
-            && is_ident_boundary(bytes, i)
-            && let Some(next_i) = try_skip_char_literal(bytes, i + 1)
-        {
+        if let Some(next_i) = try_skip_rust_non_code(bytes, i) {
             i = next_i;
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            if let Some(next_i) = try_skip_char_literal(bytes, i) {
-                i = next_i;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // 4. Raw string literals vs raw identifiers (r#type)
-        if matches!(bytes[i], b'r' | b'b' | b'c')
-            && is_ident_boundary(bytes, i)
-            && let Some(next_i) = try_skip_raw_string_literal(bytes, i)
-        {
-            i = next_i;
-            continue;
-        }
-
-        // 5. Normal string literals ("...", b"...", c"...")
-        if matches!(bytes[i], b'b' | b'c')
-            && bytes.get(i + 1) == Some(&b'"')
-            && is_ident_boundary(bytes, i)
-        {
-            i = skip_normal_string_literal(bytes, i + 1);
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i = skip_normal_string_literal(bytes, i);
             continue;
         }
 
@@ -1452,6 +1464,9 @@ mod tests {
             "AUTH_HEADER",
             "CREDENTIAL_PATH",
             "DATABASE_URL",
+            "TEST_DATABASE_URL",
+            "CREDENTIALS_FILE",
+            "SECRETS_DIR",
             "GITHUB_TOKEN",
             "APP_PASSWORD",
         ] {
@@ -1589,6 +1604,8 @@ fn main() {
     let _s: &'static str = "x";
     let _ = env!("AFTER_TRAPS");
     let _ = env!(concat!("CARGO_BIN_EXE_", "foo"));
+    let _ = env!(my_macro!(r#"a"b)"#, /* ) */ ')'));
+    let _ = env!("AFTER_NON_LITERAL_TRAPS");
     let _ = (q, sq, uq, bq);
 }
 "##;
@@ -1598,7 +1615,7 @@ fn main() {
         let mut found_tmpdir = false;
         scan_rs_bytes_for_env_macros(src, &mut keys, &mut found_bin_exe, &mut found_tmpdir);
 
-        for expected in ["A", "B", "C", "D", "AFTER_TRAPS"] {
+        for expected in ["A", "B", "C", "D", "AFTER_TRAPS", "AFTER_NON_LITERAL_TRAPS"] {
             assert!(keys.contains(expected), "missing key {expected}");
         }
         for ignored in ["COMMENTED", "BLOCK", "IN_STR", "WRONG"] {
