@@ -61,7 +61,8 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Doctor { .. }
                     | Command::Usage { .. }
                     | Command::Whoami { .. }
-                    | Command::Token { .. },
+                    | Command::Token { .. }
+                    | Command::Tenant { .. },
                 ..
             })
     );
@@ -388,6 +389,12 @@ fn run() -> anyhow::Result<i32> {
                 }
                 Command::Token { action } => {
                     rt.block_on(shardc::coordinator::admin_cli::run_token_command(
+                        &config, action,
+                    ))?;
+                    Ok(0)
+                }
+                Command::Tenant { action } => {
+                    rt.block_on(shardc::coordinator::admin_cli::run_tenant_command(
                         &config, action,
                     ))?;
                     Ok(0)

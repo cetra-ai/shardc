@@ -189,6 +189,10 @@ pub enum Command {
         #[command(subcommand)]
         action: TokenCommand,
     },
+    Tenant {
+        #[command(subcommand)]
+        action: TenantCommand,
+    },
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -275,6 +279,62 @@ pub enum TokenCommand {
     },
 }
 
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum TenantCommand {
+    SetQuotas {
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long)]
+        fair_share_weight: Option<u32>,
+        #[arg(long)]
+        max_concurrent_jobs: Option<u32>,
+        #[arg(long)]
+        max_private_cas_bytes: Option<u64>,
+        #[arg(long)]
+        max_session_pin_bytes: Option<u64>,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Suspend {
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Resume {
+        #[arg(long)]
+        tenant_id: String,
+        #[arg(long)]
+        auth_db: Option<PathBuf>,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "coordinator",
     "worker",
@@ -287,6 +347,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "init",
     "doctor",
     "token",
+    "tenant",
     "whoami",
     "usage",
     "help",
@@ -1458,6 +1519,139 @@ mod tests {
                     assert!(json);
                 }
                 other => panic!("expected Doctor, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_tenant_set_quotas_suspend_and_resume() {
+        let set_quotas_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "tenant",
+                "set-quotas",
+                "--tenant-id",
+                "acme",
+                "--plan",
+                "pro",
+                "--fair-share-weight",
+                "8",
+                "--max-concurrent-jobs",
+                "64",
+                "--max-private-cas-bytes",
+                "1048576",
+                "--max-session-pin-bytes",
+                "524288",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/admin.tok",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match set_quotas_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Tenant {
+                    action:
+                        TenantCommand::SetQuotas {
+                            tenant_id,
+                            plan,
+                            fair_share_weight,
+                            max_concurrent_jobs,
+                            max_private_cas_bytes,
+                            max_session_pin_bytes,
+                            coordinator,
+                            tls_ca_cert,
+                            auth_token_file,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert_eq!(tenant_id, "acme");
+                    assert_eq!(plan.as_deref(), Some("pro"));
+                    assert_eq!(fair_share_weight, Some(8));
+                    assert_eq!(max_concurrent_jobs, Some(64));
+                    assert_eq!(max_private_cas_bytes, Some(1_048_576));
+                    assert_eq!(max_session_pin_bytes, Some(524_288));
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(auth_token_file, Some(PathBuf::from("/etc/mr/admin.tok")));
+                    assert!(json);
+                }
+                other => panic!("expected Tenant SetQuotas, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let suspend_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "tenant",
+                "suspend",
+                "--tenant-id",
+                "acme",
+                "--auth-db",
+                "/tmp/auth.db",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match suspend_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Tenant {
+                    action:
+                        TenantCommand::Suspend {
+                            tenant_id,
+                            auth_db,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert_eq!(tenant_id, "acme");
+                    assert_eq!(auth_db, Some(PathBuf::from("/tmp/auth.db")));
+                    assert!(json);
+                }
+                other => panic!("expected Tenant Suspend, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let resume_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "tenant",
+                "resume",
+                "--tenant-id",
+                "acme",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match resume_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Tenant {
+                    action:
+                        TenantCommand::Resume {
+                            tenant_id,
+                            coordinator,
+                            json,
+                            ..
+                        },
+                } => {
+                    assert_eq!(tenant_id, "acme");
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert!(json);
+                }
+                other => panic!("expected Tenant Resume, got {other:?}"),
             },
             other => panic!("expected Command, got {other:?}"),
         }

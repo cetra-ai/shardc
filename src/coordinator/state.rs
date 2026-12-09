@@ -454,6 +454,7 @@ pub struct AssignedShard {
     pub worker_id: String,
     pub session_id: u64,
     pub owner_token_id: Option<String>,
+    pub speed_score: f64,
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
 }
@@ -2152,6 +2153,7 @@ impl CoordinatorState {
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
             let owner_token_id = worker.owner_token_id.clone();
+            let speed_score = effective_worker_speed(worker.last_speed_score);
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
                 job_id.clone(),
@@ -2170,6 +2172,7 @@ impl CoordinatorState {
                 worker_id,
                 session_id,
                 owner_token_id,
+                speed_score,
                 worker_tx,
                 event_rx,
             });
@@ -2283,6 +2286,7 @@ impl CoordinatorState {
             let worker_id = worker.worker_id.clone();
             let session_id = worker.session_id;
             let owner_token_id = worker.owner_token_id.clone();
+            let speed_score = effective_worker_speed(worker.last_speed_score);
             let worker_tx = worker.tx.clone();
             inner.in_flight_jobs.insert(
                 job_id.clone(),
@@ -2301,6 +2305,7 @@ impl CoordinatorState {
                 worker_id,
                 session_id,
                 owner_token_id,
+                speed_score,
                 worker_tx,
                 event_rx,
             });
