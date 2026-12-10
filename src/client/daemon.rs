@@ -36,19 +36,20 @@ use crate::client::trace::RemoteTraceStats;
 use crate::config::{Config, MAX_C_OBJECT_STDIO_BYTES};
 use crate::direct_fetch::{current_unix_secs, validate_direct_cas_url};
 use crate::jobserver::{EpochJobserver, JobserverLease};
+use crate::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BatchDownloadBlobsRequest, BlobChunk, CHUNK_SIZE_BYTES, CObjectResult,
-    ClusterStatus, CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteRequest,
-    ExecuteShardsRequest, FindMissingBlobsRequest, GetActionResultRequest,
-    GetCObjectResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
-    PrepareActionRequest, PutCObjectResultRequest, ReleaseSessionLeaseRequest, RemapOverride,
-    RenewSessionLeaseRequest, ShardObjectsEvent, batch_download_blob_event, execute_event,
-    execute_shards_event,
+    ActionResult, BatchDownloadBlobsRequest, BlobChunk, BuildSourceProto, BuildStatusProto,
+    CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, CrateOutcomeProto, CrateSpanProto,
+    CratesIoHint, DirectBlobHint, DownloadBlobRequest, ExecuteRequest, ExecuteShardsRequest,
+    FindMissingBlobsRequest, GetActionResultRequest, GetCObjectResultRequest,
+    GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
+    InlineBlob, InputKind, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PrepareActionRequest, PutCObjectResultRequest,
+    ReleaseSessionLeaseRequest, RemapOverride, RenewSessionLeaseRequest, ReportBuildRequest,
+    ShardObjectsEvent, batch_download_blob_event, execute_event, execute_shards_event,
 };
 use crate::stub::{StubMetadata, hydrate_stub_from_file, is_stub_eligible_output};
 use crate::transport::{CoordinatorChannel, CoordinatorClientTransport};
@@ -86,6 +87,12 @@ const MAX_CLIENT_C_OBJECT_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONCURRENT_BG_C_PUTS: usize = 2;
 const MAX_QUEUED_BG_C_PUTS: usize = 128;
 const BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const BUILD_TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+const BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const EXPLICIT_BUILD_STALE_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_BUILD_STDERR_BYTES: usize = 64 * 1024;
+const MAX_IN_MEMORY_SPANS_PER_BUILD: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UploadPriority {
@@ -456,7 +463,46 @@ pub enum DaemonRequest {
         #[serde(default)]
         async_mode: bool,
     },
+    StartBuild {
+        build_id: String,
+        coordinator_url: String,
+        workspace_dir: PathBuf,
+        repo: String,
+        branch: String,
+        commit_sha: String,
+        command: String,
+        source: i32,
+        started_at_unix_ms: u64,
+        local_cores: u32,
+    },
+    RecordCrateSpan {
+        build_id: Option<String>,
+        coordinator_url: String,
+        workspace_dir: PathBuf,
+        source: i32,
+        span: CrateSpanWire,
+    },
+    FinishBuild {
+        build_id: String,
+        exit_code: i32,
+        wall_ms: u64,
+    },
     Shutdown,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CrateSpanWire {
+    pub crate_name: String,
+    pub kind: i32,
+    pub outcome: i32,
+    pub start_unix_ms: u64,
+    pub duration_ms: u64,
+    pub orig_compile_ms: u64,
+    pub orig_worker_speed_score: f64,
+    pub bwob_bytes_avoided: u64,
+    pub fallback_reason: String,
+    pub stderr_snippet: String,
+    pub local_cores: u32,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -626,6 +672,7 @@ pub enum DaemonResponse {
     CObjectStored {
         stored: bool,
     },
+    Ack,
     ShutdownAck,
     Error { message: String },
 }
@@ -1618,6 +1665,588 @@ impl Drop for StagedFilesGuard {
 }
 
 #[derive(Debug)]
+struct ActiveExplicitBuild {
+    coordinator_url: String,
+    repo: String,
+    branch: String,
+    commit_sha: String,
+    command: String,
+    source: i32,
+    started_at_unix_ms: u64,
+    last_span_at: Instant,
+    local_cores: u32,
+    spans: Vec<CrateSpanWire>,
+}
+
+#[derive(Debug)]
+struct ActiveImplicitBuild {
+    coordinator_url: String,
+    workspace_dir: PathBuf,
+    source: i32,
+    last_span_at: Instant,
+    spans: Vec<CrateSpanWire>,
+}
+
+#[derive(Debug, Default)]
+struct BuildTelemetryAggregator {
+    explicit_builds: HashMap<String, ActiveExplicitBuild>,
+    implicit_builds: HashMap<PathBuf, ActiveImplicitBuild>,
+}
+
+fn default_local_cores() -> u32 {
+    u32::try_from(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+fn push_bounded_span(spans: &mut Vec<CrateSpanWire>, span: CrateSpanWire) {
+    if spans.len() < MAX_IN_MEMORY_SPANS_PER_BUILD {
+        spans.push(span);
+    } else if span.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32
+        && let Some(pos) = spans
+            .iter()
+            .position(|s| s.outcome != CrateOutcomeProto::CrateOutcomeCompileError as i32)
+    {
+        spans.remove(pos);
+        spans.push(span);
+    }
+}
+
+fn retain_bounded_spans(spans: &[CrateSpanWire]) -> Vec<&CrateSpanWire> {
+    if spans.len() <= crate::telemetry::MAX_BUILD_SPANS {
+        return spans.iter().collect();
+    }
+    let error_count = spans
+        .iter()
+        .filter(|s| s.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32)
+        .count()
+        .min(crate::telemetry::MAX_BUILD_SPANS);
+    let mut remaining_non_errors = crate::telemetry::MAX_BUILD_SPANS - error_count;
+    let mut remaining_errors = crate::telemetry::MAX_BUILD_SPANS;
+    let mut kept = Vec::with_capacity(crate::telemetry::MAX_BUILD_SPANS);
+    for span in spans {
+        if span.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32 {
+            if remaining_errors > 0 {
+                remaining_errors -= 1;
+                kept.push(span);
+            }
+        } else if remaining_non_errors > 0 {
+            remaining_non_errors -= 1;
+            kept.push(span);
+        }
+    }
+    kept
+}
+
+fn compute_peak_cores_for_spans(
+    spans: &[CrateSpanWire],
+    started_at_unix_ms: u64,
+    wall_ms: u64,
+) -> u32 {
+    let mut events: Vec<(u64, i32)> = Vec::with_capacity(spans.len() * 2);
+    for span in spans {
+        if matches!(
+            CrateOutcomeProto::try_from(span.outcome),
+            Ok(CrateOutcomeProto::CrateOutcomeRemoteHit
+                | CrateOutcomeProto::CrateOutcomeRemoteMiss
+                | CrateOutcomeProto::CrateOutcomeSharded)
+        ) {
+            let start = span
+                .start_unix_ms
+                .saturating_sub(started_at_unix_ms)
+                .min(wall_ms);
+            let end = start.saturating_add(span.duration_ms.max(1));
+            events.push((start, 1));
+            events.push((end, -1));
+        }
+    }
+    events.sort_unstable();
+    let mut running = 0i32;
+    let mut peak = 0i32;
+    for (_, delta) in events {
+        running += delta;
+        if running > peak {
+            peak = running;
+        }
+    }
+    u32::try_from(peak.max(0)).unwrap_or(u32::MAX)
+}
+
+struct BuildReportHeader {
+    repo: String,
+    branch: String,
+    commit_sha: String,
+    command: String,
+    source: i32,
+    status: i32,
+    started_at_unix_ms: u64,
+    wall_ms: u64,
+    local_cores: u32,
+}
+
+fn build_report_request_from_spans(
+    header: BuildReportHeader,
+    spans: Vec<CrateSpanWire>,
+    local_speed_score: f64,
+) -> ReportBuildRequest {
+    let wall_ms = header.wall_ms.max(1);
+    let total_crates = u32::try_from(spans.len()).unwrap_or(u32::MAX);
+    let mut cache_hits = 0u32;
+    let mut bwob_bytes_skipped = 0u64;
+    let mut crate_estimates = Vec::with_capacity(spans.len());
+
+    for span in &spans {
+        if span.outcome == CrateOutcomeProto::CrateOutcomeRemoteHit as i32 {
+            cache_hits = cache_hits.saturating_add(1);
+        }
+        bwob_bytes_skipped = bwob_bytes_skipped.saturating_add(span.bwob_bytes_avoided);
+        crate_estimates.push(crate::telemetry::compute_crate_estimated_local_ms(
+            span.orig_compile_ms,
+            span.orig_worker_speed_score,
+            local_speed_score,
+            span.duration_ms,
+        ));
+    }
+
+    let estimated_local_ms = crate::telemetry::compute_build_estimated_local_ms(
+        &crate_estimates,
+        header.local_cores,
+        wall_ms,
+    );
+    let peak_cores = compute_peak_cores_for_spans(&spans, header.started_at_unix_ms, wall_ms);
+
+    let retained = retain_bounded_spans(&spans);
+    let mut remaining_stderr_bytes = MAX_BUILD_STDERR_BYTES;
+    let mut proto_spans = Vec::with_capacity(retained.len());
+
+    for span in retained {
+        let span_est_local_ms = crate::telemetry::compute_crate_estimated_local_ms(
+            span.orig_compile_ms,
+            span.orig_worker_speed_score,
+            local_speed_score,
+            span.duration_ms,
+        );
+        let stderr_snippet = if remaining_stderr_bytes == 0 || span.stderr_snippet.is_empty() {
+            String::new()
+        } else {
+            let max_allowed = crate::telemetry::MAX_STDERR_SNIPPET_BYTES.min(remaining_stderr_bytes);
+            let bounded = crate::telemetry::scrub_secrets_and_paths(
+                &span.stderr_snippet,
+                &[],
+                max_allowed,
+            );
+            remaining_stderr_bytes = remaining_stderr_bytes.saturating_sub(bounded.len());
+            bounded
+        };
+
+        proto_spans.push(CrateSpanProto {
+            crate_name: crate::telemetry::scrub_secrets_and_paths(
+                &span.crate_name,
+                &[],
+                crate::telemetry::MAX_METADATA_STR_BYTES,
+            ),
+            kind: span.kind,
+            outcome: span.outcome,
+            start_ms: span
+                .start_unix_ms
+                .saturating_sub(header.started_at_unix_ms)
+                .min(wall_ms),
+            duration_ms: span.duration_ms,
+            estimated_local_ms: span_est_local_ms,
+            fallback_reason: crate::telemetry::scrub_secrets_and_paths(
+                &span.fallback_reason,
+                &[],
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            ),
+            stderr_snippet,
+            fix_hint: String::new(),
+        });
+    }
+
+    ReportBuildRequest {
+        repo: crate::telemetry::scrub_secrets_and_paths(
+            &header.repo,
+            &[],
+            crate::telemetry::MAX_METADATA_STR_BYTES,
+        ),
+        branch: crate::telemetry::scrub_secrets_and_paths(
+            &header.branch,
+            &[],
+            crate::telemetry::MAX_METADATA_STR_BYTES,
+        ),
+        commit_sha: crate::telemetry::scrub_secrets_and_paths(
+            &header.commit_sha,
+            &[],
+            crate::telemetry::MAX_METADATA_STR_BYTES,
+        ),
+        command: crate::telemetry::scrub_secrets_and_paths(
+            &header.command,
+            &[],
+            crate::telemetry::MAX_COMMAND_STR_BYTES,
+        ),
+        source: header.source,
+        status: header.status,
+        started_at_unix_ms: header.started_at_unix_ms,
+        wall_ms,
+        estimated_local_ms,
+        cache_hits,
+        total_crates,
+        bwob_bytes_skipped,
+        peak_cores,
+        spans: proto_spans,
+    }
+}
+
+fn finalize_explicit_build(
+    build: ActiveExplicitBuild,
+    exit_code: i32,
+    wall_ms: u64,
+    local_speed_score: f64,
+) -> (String, ReportBuildRequest) {
+    let status = if exit_code == 0 {
+        BuildStatusProto::BuildStatusPassed as i32
+    } else {
+        BuildStatusProto::BuildStatusFailed as i32
+    };
+    let req = build_report_request_from_spans(
+        BuildReportHeader {
+            repo: build.repo,
+            branch: build.branch,
+            commit_sha: build.commit_sha,
+            command: build.command,
+            source: build.source,
+            status,
+            started_at_unix_ms: build.started_at_unix_ms,
+            wall_ms,
+            local_cores: build.local_cores,
+        },
+        build.spans,
+        local_speed_score,
+    );
+    (build.coordinator_url, req)
+}
+
+fn finalize_unfinished_explicit_build(
+    build: ActiveExplicitBuild,
+    local_speed_score: f64,
+) -> (String, ReportBuildRequest) {
+    let end_unix_ms = build
+        .spans
+        .iter()
+        .map(|s| s.start_unix_ms.saturating_add(s.duration_ms))
+        .max()
+        .unwrap_or(build.started_at_unix_ms);
+    let wall_ms = end_unix_ms.saturating_sub(build.started_at_unix_ms).max(1);
+    finalize_explicit_build(build, 1, wall_ms, local_speed_score)
+}
+
+fn finalize_implicit_build(
+    build: ActiveImplicitBuild,
+    repo: String,
+    branch: String,
+    commit_sha: String,
+    local_speed_score: f64,
+) -> (String, ReportBuildRequest) {
+    let started_at_unix_ms = build
+        .spans
+        .iter()
+        .map(|s| s.start_unix_ms)
+        .min()
+        .unwrap_or(0);
+    let end_unix_ms = build
+        .spans
+        .iter()
+        .map(|s| s.start_unix_ms.saturating_add(s.duration_ms))
+        .max()
+        .unwrap_or(started_at_unix_ms);
+    let wall_ms = end_unix_ms.saturating_sub(started_at_unix_ms).max(1);
+    let has_compile_error = build
+        .spans
+        .iter()
+        .any(|s| s.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32);
+    let status = if has_compile_error {
+        BuildStatusProto::BuildStatusFailed as i32
+    } else {
+        BuildStatusProto::BuildStatusPassed as i32
+    };
+    let local_cores = build
+        .spans
+        .iter()
+        .filter_map(|s| (s.local_cores > 0).then_some(s.local_cores))
+        .max()
+        .unwrap_or_else(default_local_cores);
+    let req = build_report_request_from_spans(
+        BuildReportHeader {
+            repo,
+            branch,
+            commit_sha,
+            command: "cargo (RUSTC_WRAPPER)".to_string(),
+            source: build.source,
+            status,
+            started_at_unix_ms,
+            wall_ms,
+            local_cores,
+        },
+        build.spans,
+        local_speed_score,
+    );
+    (build.coordinator_url, req)
+}
+
+impl BuildTelemetryAggregator {
+    #[allow(clippy::too_many_arguments)]
+    fn start_build(
+        &mut self,
+        build_id: String,
+        coordinator_url: String,
+        _workspace_dir: PathBuf,
+        repo: String,
+        branch: String,
+        commit_sha: String,
+        command: String,
+        source: i32,
+        started_at_unix_ms: u64,
+        local_cores: u32,
+    ) {
+        let now = Instant::now();
+        self.explicit_builds.insert(
+            build_id,
+            ActiveExplicitBuild {
+                coordinator_url,
+                repo,
+                branch,
+                commit_sha,
+                command,
+                source,
+                started_at_unix_ms,
+                last_span_at: now,
+                local_cores,
+                spans: Vec::new(),
+            },
+        );
+    }
+
+    fn record_crate_span(
+        &mut self,
+        build_id: Option<String>,
+        coordinator_url: String,
+        workspace_dir: PathBuf,
+        source: i32,
+        span: CrateSpanWire,
+    ) {
+        if let Some(id) = build_id
+            && let Some(build) = self.explicit_builds.get_mut(&id)
+        {
+            build.last_span_at = Instant::now();
+            push_bounded_span(&mut build.spans, span);
+            return;
+        }
+        let now = Instant::now();
+        let entry = self
+            .implicit_builds
+            .entry(workspace_dir.clone())
+            .or_insert_with(|| ActiveImplicitBuild {
+                coordinator_url: coordinator_url.clone(),
+                workspace_dir,
+                source,
+                last_span_at: now,
+                spans: Vec::new(),
+            });
+        entry.last_span_at = now;
+        if entry.coordinator_url.is_empty() && !coordinator_url.is_empty() {
+            entry.coordinator_url = coordinator_url;
+        }
+        if source == BuildSourceProto::BuildSourceGithubActions as i32 {
+            entry.source = source;
+        }
+        push_bounded_span(&mut entry.spans, span);
+    }
+
+    fn finish_build(
+        &mut self,
+        build_id: &str,
+        exit_code: i32,
+        wall_ms: u64,
+        local_speed_score: f64,
+    ) -> Option<(String, ReportBuildRequest)> {
+        let build = self.explicit_builds.remove(build_id)?;
+        Some(finalize_explicit_build(
+            build,
+            exit_code,
+            wall_ms,
+            local_speed_score,
+        ))
+    }
+
+    fn drain_idle_implicit_builds(&mut self, idle_window: Duration) -> Vec<ActiveImplicitBuild> {
+        let keys: Vec<PathBuf> = self
+            .implicit_builds
+            .iter()
+            .filter_map(|(k, b)| (b.last_span_at.elapsed() >= idle_window).then_some(k.clone()))
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| self.implicit_builds.remove(&k))
+            .collect()
+    }
+
+    fn reap_stale_explicit_builds(&mut self, stale_after: Duration) {
+        self.explicit_builds
+            .retain(|_, b| b.last_span_at.elapsed() < stale_after);
+    }
+
+    fn drain_all_pending(&mut self) -> (Vec<ActiveExplicitBuild>, Vec<ActiveImplicitBuild>) {
+        let explicit = self
+            .explicit_builds
+            .drain()
+            .map(|(_, b)| b)
+            .collect();
+        let implicit = self
+            .implicit_builds
+            .drain()
+            .map(|(_, b)| b)
+            .collect();
+        (explicit, implicit)
+    }
+}
+
+async fn probe_git_rev_parse(workspace_dir: &Path, args: &[&str]) -> String {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(workspace_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+async fn lookup_git_metadata_for_workspace(workspace_dir: PathBuf) -> (String, String, String) {
+    let fallback_repo = workspace_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let (toplevel, branch, commit_sha) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(
+            probe_git_rev_parse(&workspace_dir, &["rev-parse", "--show-toplevel"]),
+            probe_git_rev_parse(&workspace_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            probe_git_rev_parse(&workspace_dir, &["rev-parse", "HEAD"]),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    let repo = Path::new(toplevel.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(fallback_repo);
+    (repo, branch, commit_sha)
+}
+
+struct BgTelemetryInFlightGuard {
+    state: Arc<DaemonState>,
+}
+
+impl Drop for BgTelemetryInFlightGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .state
+            .bg_telemetry_in_flight
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.state.bg_telemetry_notify.notify_waiters();
+        }
+    }
+}
+
+async fn upload_build_report(state: &DaemonState, coordinator_url: &str, req: ReportBuildRequest) {
+    if !state.transport.has_auth_token()
+        || req.total_crates == 0
+        || coordinator_url.trim().is_empty()
+    {
+        return;
+    }
+    let outcome = tokio::time::timeout(BUILD_TELEMETRY_RPC_TIMEOUT, async {
+        let Ok((channel_gen, channel)) =
+            state.get_or_connect_control_channel(coordinator_url).await
+        else {
+            return;
+        };
+        if state.is_build_telemetry_unsupported(coordinator_url, channel_gen) {
+            return;
+        }
+        let mut client = BuildTelemetryServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        match client.report_build(req).await {
+            Ok(_) => {}
+            Err(status) => {
+                if status.code() == Code::Unimplemented {
+                    state.mark_build_telemetry_unsupported(coordinator_url, channel_gen);
+                } else if is_transport_status(&status) {
+                    state
+                        .evict_control_channel(coordinator_url, channel_gen)
+                        .await;
+                }
+                tracing::debug!(%coordinator_url, code = ?status.code(), "ReportBuild RPC failed");
+            }
+        }
+    })
+    .await;
+    if outcome.is_err() {
+        tracing::debug!(%coordinator_url, "ReportBuild RPC timed out");
+    }
+}
+
+async fn flush_implicit_build(state: &DaemonState, build: ActiveImplicitBuild) {
+    if !state.transport.has_auth_token()
+        || build.spans.is_empty()
+        || build.coordinator_url.trim().is_empty()
+    {
+        return;
+    }
+    let (repo, branch, commit_sha) =
+        lookup_git_metadata_for_workspace(build.workspace_dir.clone()).await;
+    let (coordinator_url, req) =
+        finalize_implicit_build(build, repo, branch, commit_sha, state.local_speed_score);
+    upload_build_report(state, &coordinator_url, req).await;
+}
+
+async fn flush_all_pending_telemetry_and_drain(state: &Arc<DaemonState>, timeout: Duration) {
+    let _ = tokio::time::timeout(timeout, async {
+        let (explicit, implicit) = {
+            let mut guard = state.build_telemetry.lock().await;
+            guard.drain_all_pending()
+        };
+        let mut join_set = JoinSet::new();
+        for build in explicit {
+            let (coordinator_url, req) =
+                finalize_unfinished_explicit_build(build, state.local_speed_score);
+            let st = Arc::clone(state);
+            join_set.spawn(async move {
+                upload_build_report(&st, &coordinator_url, req).await;
+            });
+        }
+        for build in implicit {
+            let st = Arc::clone(state);
+            join_set.spawn(async move {
+                flush_implicit_build(&st, build).await;
+            });
+        }
+        while join_set.join_next().await.is_some() {}
+        state.drain_background_telemetry(timeout).await;
+    })
+    .await;
+}
+
+#[derive(Debug)]
 pub struct UdsClaimGuard {
     _stream: UnixStream,
 }
@@ -1665,6 +2294,10 @@ struct DaemonState {
     swept_staging_dirs: std::sync::Mutex<HashSet<PathBuf>>,
     prepare_action_unsupported: std::sync::Mutex<HashMap<String, u64>>,
     c_object_cache_unsupported: std::sync::Mutex<HashMap<String, u64>>,
+    build_telemetry: Mutex<BuildTelemetryAggregator>,
+    build_telemetry_unsupported: std::sync::Mutex<HashMap<String, u64>>,
+    bg_telemetry_in_flight: AtomicUsize,
+    bg_telemetry_notify: Notify,
     coordinator_rtt_ms: std::sync::Mutex<HashMap<String, f64>>,
     sysroot_prewarm_started: std::sync::Mutex<HashSet<(String, String)>>,
     wan_rtt_threshold_ms: u64,
@@ -1686,6 +2319,21 @@ impl DaemonState {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if self.bg_c_puts_in_flight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    async fn drain_background_telemetry(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.bg_telemetry_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.bg_telemetry_in_flight.load(Ordering::Acquire) == 0 {
                     return;
                 }
                 notified.await;
@@ -1912,6 +2560,11 @@ impl DaemonState {
                 guard.remove(coordinator_url);
             }
             if let Ok(mut guard) = self.coordinator_rtt_ms.lock() {
+                guard.remove(coordinator_url);
+            }
+            if let Ok(mut guard) = self.build_telemetry_unsupported.lock()
+                && guard.get(coordinator_url).copied() == Some(expected_gen)
+            {
                 guard.remove(coordinator_url);
             }
         }
@@ -2484,6 +3137,22 @@ impl DaemonState {
             .insert(coordinator_url.to_string(), channel_gen);
     }
 
+    fn is_build_telemetry_unsupported(&self, coordinator_url: &str, channel_gen: u64) -> bool {
+        self.build_telemetry_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(coordinator_url)
+            .copied()
+            == Some(channel_gen)
+    }
+
+    fn mark_build_telemetry_unsupported(&self, coordinator_url: &str, channel_gen: u64) {
+        self.build_telemetry_unsupported
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(coordinator_url.to_string(), channel_gen);
+    }
+
     fn record_coordinator_rtt(&self, coordinator_url: &str, sample_ms: f64) {
         if !sample_ms.is_finite() || sample_ms < 0.0 || coordinator_url.is_empty() {
             return;
@@ -2883,6 +3552,10 @@ pub async fn run_daemon_with_shutdown(
         swept_staging_dirs: std::sync::Mutex::new(HashSet::from([staging_dir])),
         prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
         c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+        build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+        build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+        bg_telemetry_in_flight: AtomicUsize::new(0),
+        bg_telemetry_notify: Notify::new(),
         coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
         sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
         wan_rtt_threshold_ms: config.client.wan_rtt_threshold_ms,
@@ -2935,17 +3608,34 @@ pub async fn run_daemon_with_shutdown(
                 }
             }
             _ = idle_tick.tick() => {
-                if state.active_conns.load(Ordering::SeqCst) == 0
-                    && state.bg_c_puts_in_flight.load(Ordering::Acquire) == 0
-                {
-                    let elapsed = state
-                        .last_activity
-                        .lock()
-                        .expect("daemon last_activity mutex poisoned")
-                        .elapsed();
-                    if elapsed >= idle_timeout {
-                        tracing::info!(?idle_timeout, "daemon idle timeout reached; shutting down");
-                        break;
+                if state.active_conns.load(Ordering::SeqCst) == 0 {
+                    let due_implicit = {
+                        let mut guard = state.build_telemetry.lock().await;
+                        guard.reap_stale_explicit_builds(EXPLICIT_BUILD_STALE_TIMEOUT);
+                        guard.drain_idle_implicit_builds(IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT)
+                    };
+                    for build in due_implicit {
+                        state.bg_telemetry_in_flight.fetch_add(1, Ordering::AcqRel);
+                        let bg_state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _guard = BgTelemetryInFlightGuard {
+                                state: Arc::clone(&bg_state),
+                            };
+                            flush_implicit_build(&bg_state, build).await;
+                        });
+                    }
+                    if state.bg_c_puts_in_flight.load(Ordering::Acquire) == 0
+                        && state.bg_telemetry_in_flight.load(Ordering::Acquire) == 0
+                    {
+                        let elapsed = state
+                            .last_activity
+                            .lock()
+                            .expect("daemon last_activity mutex poisoned")
+                            .elapsed();
+                        if elapsed >= idle_timeout {
+                            tracing::info!(?idle_timeout, "daemon idle timeout reached; shutting down");
+                            break;
+                        }
                     }
                 }
             }
@@ -2991,6 +3681,8 @@ pub async fn run_daemon_with_shutdown(
     state
         .drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT)
         .await;
+
+    flush_all_pending_telemetry_and_drain(&state, BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT).await;
 
     state.release_all_session_leases().await;
 
@@ -3987,10 +4679,74 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
             write_json_frame(&mut write_half, &resp).await?;
         }
 
+        DaemonRequest::StartBuild {
+            build_id,
+            coordinator_url,
+            workspace_dir,
+            repo,
+            branch,
+            commit_sha,
+            command,
+            source,
+            started_at_unix_ms,
+            local_cores,
+        } => {
+            {
+                let mut guard = state.build_telemetry.lock().await;
+                guard.start_build(
+                    build_id,
+                    coordinator_url,
+                    workspace_dir,
+                    repo,
+                    branch,
+                    commit_sha,
+                    command,
+                    source,
+                    started_at_unix_ms,
+                    local_cores,
+                );
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::RecordCrateSpan {
+            build_id,
+            coordinator_url,
+            workspace_dir,
+            source,
+            span,
+        } => {
+            {
+                let mut guard = state.build_telemetry.lock().await;
+                guard.record_crate_span(build_id, coordinator_url, workspace_dir, source, span);
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::FinishBuild {
+            build_id,
+            exit_code,
+            wall_ms,
+        } => {
+            let finalized = {
+                let mut guard = state.build_telemetry.lock().await;
+                guard.finish_build(&build_id, exit_code, wall_ms, state.local_speed_score)
+            };
+            if let Some((coordinator_url, req)) = finalized {
+                upload_build_report(&state, &coordinator_url, req).await;
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
         DaemonRequest::Shutdown => {
             state
                 .drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT)
                 .await;
+            flush_all_pending_telemetry_and_drain(
+                &state,
+                BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT,
+            )
+            .await;
             let ct = Arc::clone(&state.crate_times);
             let le = Arc::clone(&state.learned_env);
             let _ = tokio::task::spawn_blocking(move || {
@@ -4848,6 +5604,8 @@ async fn try_complete_from_ac_hit(
             stats.bwob_bytes_avoided = dl.bwob_bytes_avoided;
             stats.output_files = result.outputs.len() as u32;
             stats.from_action_cache = true;
+            stats.orig_compile_ms = result.orig_compile_ms;
+            stats.orig_worker_speed_score = result.orig_worker_speed_score;
             state.mark_remote_digests_known(
                 coordinator_url,
                 result.outputs.iter().map(|o| o.digest.clone()),
@@ -5600,6 +6358,17 @@ async fn execute_remote_pipeline(
                                 stats.bytes_downloaded = dl.bytes_downloaded;
                                 stats.bwob_bytes_avoided = dl.bwob_bytes_avoided;
                                 stats.output_files = result.outputs.len() as u32;
+                                stats.orig_compile_ms = if result.orig_compile_ms > 0 {
+                                    result.orig_compile_ms
+                                } else {
+                                    ev.remote_duration_ms
+                                };
+                                stats.orig_worker_speed_score =
+                                    if result.orig_worker_speed_score > 0.0 {
+                                        result.orig_worker_speed_score
+                                    } else {
+                                        ev.executed_speed_score
+                                    };
                                 state.mark_remote_digests_known(
                                     coordinator_url,
                                     result.outputs.iter().map(|o| o.digest.clone()),
@@ -5650,6 +6419,16 @@ async fn execute_remote_pipeline(
                             }
                         }
                     } else {
+                        stats.orig_compile_ms = if result.orig_compile_ms > 0 {
+                            result.orig_compile_ms
+                        } else {
+                            ev.remote_duration_ms
+                        };
+                        stats.orig_worker_speed_score = if result.orig_worker_speed_score > 0.0 {
+                            result.orig_worker_speed_score
+                        } else {
+                            ev.executed_speed_score
+                        };
                         return RemotePipelineOutcome::Completed {
                             result,
                             output_blobs: HashMap::new(),
@@ -8112,7 +8891,8 @@ impl DaemonClient {
                 .stderr(Stdio::null())
                 .env_remove("SHARDC_WRAPPER_MODE")
                 .env_remove("SHARDC_DISABLE")
-                .env_remove("SHARDC_CONFIG");
+                .env_remove("SHARDC_CONFIG")
+                .env_remove("SHARDC_BUILD_ID");
             if let Some(ref dd) = data_dir {
                 cmd.env("SHARDC_DATA_DIR", dd);
             } else {
@@ -8891,6 +9671,115 @@ impl DaemonClient {
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
             DaemonResponse::PrewarmSysrootAck => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_build(
+        &self,
+        build_id: String,
+        coordinator_url: String,
+        workspace_dir: PathBuf,
+        repo: String,
+        branch: String,
+        commit_sha: String,
+        command: String,
+        source: i32,
+        started_at_unix_ms: u64,
+        local_cores: u32,
+    ) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::StartBuild {
+                build_id,
+                coordinator_url,
+                workspace_dir,
+                repo,
+                branch,
+                commit_sha,
+                command,
+                source,
+                started_at_unix_ms,
+                local_cores,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn record_crate_span(
+        &self,
+        build_id: Option<String>,
+        coordinator_url: String,
+        workspace_dir: PathBuf,
+        source: i32,
+        span: CrateSpanWire,
+    ) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::RecordCrateSpan {
+                build_id,
+                coordinator_url,
+                workspace_dir,
+                source,
+                span,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn finish_build(
+        &self,
+        build_id: String,
+        exit_code: i32,
+        wall_ms: u64,
+    ) -> anyhow::Result<()> {
+        let mut stream = UnixStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::FinishBuild {
+                build_id,
+                exit_code,
+                wall_ms,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -9797,6 +10686,10 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+            build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+            bg_telemetry_in_flight: AtomicUsize::new(0),
+            bg_telemetry_notify: Notify::new(),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -9903,6 +10796,10 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+            build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+            bg_telemetry_in_flight: AtomicUsize::new(0),
+            bg_telemetry_notify: Notify::new(),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -10083,6 +10980,10 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+            build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+            bg_telemetry_in_flight: AtomicUsize::new(0),
+            bg_telemetry_notify: Notify::new(),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -10942,6 +11843,10 @@ esac
             swept_staging_dirs: std::sync::Mutex::new(HashSet::new()),
             prepare_action_unsupported: std::sync::Mutex::new(HashMap::new()),
             c_object_cache_unsupported: std::sync::Mutex::new(HashMap::new()),
+            build_telemetry: Mutex::new(BuildTelemetryAggregator::default()),
+            build_telemetry_unsupported: std::sync::Mutex::new(HashMap::new()),
+            bg_telemetry_in_flight: AtomicUsize::new(0),
+            bg_telemetry_notify: Notify::new(),
             coordinator_rtt_ms: std::sync::Mutex::new(HashMap::new()),
             sysroot_prewarm_started: std::sync::Mutex::new(HashSet::new()),
             wan_rtt_threshold_ms: 10,
@@ -21656,5 +22561,333 @@ esac
             reloaded.get_keys(key),
             vec!["M8G_A".to_string(), "M8G_B".to_string()]
         );
+    }
+
+    #[test]
+    fn telemetry_aggregator_computes_peak_cores_and_estimated_local_ms() {
+        use crate::proto::CrateKindProto;
+
+        let mut agg = BuildTelemetryAggregator::default();
+        let ws = PathBuf::from("/tmp/ws-telemetry");
+
+        // 1. Explicit build: sweep-line peak_cores handles equal-timestamp -1 before +1,
+        //    excludes LocalFallback, calibrates estimated_local_ms, and clamps start_ms.
+        agg.start_build(
+            "bld-1".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "abc123".to_string(),
+            "cargo build".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            1_000,
+            4,
+        );
+
+        let make_span = |name: &str,
+                         kind: CrateKindProto,
+                         outcome: CrateOutcomeProto,
+                         start_unix_ms: u64,
+                         duration_ms: u64,
+                         orig_compile_ms: u64,
+                         orig_worker_speed_score: f64,
+                         bwob_bytes_avoided: u64,
+                         stderr_snippet: String| CrateSpanWire {
+            crate_name: name.to_string(),
+            kind: kind as i32,
+            outcome: outcome as i32,
+            start_unix_ms,
+            duration_ms,
+            orig_compile_ms,
+            orig_worker_speed_score,
+            bwob_bytes_avoided,
+            fallback_reason: String::new(),
+            stderr_snippet,
+            local_cores: 4,
+        };
+
+        // [0..100] and [100..200] back-to-back => peak 1 at t=100 (-1 before +1).
+        // [50..150] and [50..250] overlap => peak 3 during [100..150).
+        // LocalFallback [0..300] must NOT count toward remote peak_cores.
+        agg.record_crate_span(
+            Some("bld-1".to_string()),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            make_span(
+                "dep_a",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteHit,
+                1_000,
+                100,
+                1_000,
+                2.0,
+                4096,
+                String::new(),
+            ),
+        );
+        agg.record_crate_span(
+            Some("bld-1".to_string()),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            make_span(
+                "dep_b",
+                CrateKindProto::CrateKindProcMacro,
+                CrateOutcomeProto::CrateOutcomeRemoteMiss,
+                1_100,
+                100,
+                2_000,
+                2.0,
+                0,
+                String::new(),
+            ),
+        );
+        agg.record_crate_span(
+            Some("bld-1".to_string()),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            make_span(
+                "app",
+                CrateKindProto::CrateKindBin,
+                CrateOutcomeProto::CrateOutcomeSharded,
+                1_050,
+                100,
+                4_000,
+                2.0,
+                1024,
+                String::new(),
+            ),
+        );
+        agg.record_crate_span(
+            Some("bld-1".to_string()),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            make_span(
+                "helper",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteMiss,
+                1_050,
+                200,
+                3_000,
+                2.0,
+                0,
+                String::new(),
+            ),
+        );
+        agg.record_crate_span(
+            Some("bld-1".to_string()),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            make_span(
+                "local_only_crate",
+                CrateKindProto::CrateKindTest,
+                CrateOutcomeProto::CrateOutcomeLocalFallback,
+                1_000,
+                500,
+                0,
+                0.0,
+                0,
+                String::new(),
+            ),
+        );
+
+        // local_speed_score = 1.0 => ratio 2.0/1.0 = 2.0 for remote crates, 500ms unscaled for local.
+        // Estimates: [2000, 4000, 8000, 6000, 500] => sum=20500, sum/4=5125, max=8000 => 8000.
+        let (url, req) = agg.finish_build("bld-1", 0, 300, 1.0).unwrap();
+        assert_eq!(url, "https://coord.example:9876");
+        assert_eq!(req.status, BuildStatusProto::BuildStatusPassed as i32);
+        assert_eq!(req.total_crates, 5);
+        assert_eq!(req.cache_hits, 1);
+        assert_eq!(req.bwob_bytes_skipped, 5120);
+        assert_eq!(req.peak_cores, 3);
+        assert_eq!(req.estimated_local_ms, 8_000);
+        // start_ms is clamped to wall_ms = 300
+        assert!(req.spans.iter().all(|s| s.start_ms <= 300));
+        assert_eq!(req.spans[0].estimated_local_ms, 2_000);
+        assert_eq!(req.spans[4].estimated_local_ms, 500);
+
+        // 2. Span cap (MAX_BUILD_SPANS) and 64 KiB cumulative stderr_snippet budget.
+        agg.start_build(
+            "bld-big".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "def456".to_string(),
+            "cargo test".to_string(),
+            BuildSourceProto::BuildSourceGithubActions as i32,
+            2_000,
+            8,
+        );
+        let big_err = "e".repeat(4096);
+        for idx in 0..600u64 {
+            let is_last = idx == 599;
+            agg.record_crate_span(
+                Some("bld-big".to_string()),
+                "https://coord.example:9876".to_string(),
+                ws.clone(),
+                BuildSourceProto::BuildSourceGithubActions as i32,
+                make_span(
+                    &format!("c_{idx}"),
+                    CrateKindProto::CrateKindLib,
+                    if is_last || idx < 20 {
+                        CrateOutcomeProto::CrateOutcomeCompileError
+                    } else {
+                        CrateOutcomeProto::CrateOutcomeRemoteMiss
+                    },
+                    2_000 + idx,
+                    10,
+                    10,
+                    1.0,
+                    0,
+                    if idx < 20 || is_last {
+                        big_err.clone()
+                    } else {
+                        String::new()
+                    },
+                ),
+            );
+        }
+        let (_, big_req) = agg.finish_build("bld-big", 1, 1000, 1.0).unwrap();
+        assert_eq!(big_req.total_crates, 600);
+        assert_eq!(big_req.spans.len(), crate::telemetry::MAX_BUILD_SPANS);
+        assert!(
+            big_req
+                .spans
+                .iter()
+                .any(|s| s.crate_name == "c_599"
+                    && s.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32),
+            "late compile-error span must be preserved when capping to MAX_BUILD_SPANS"
+        );
+        let total_stderr_bytes: usize = big_req.spans.iter().map(|s| s.stderr_snippet.len()).sum();
+        assert_eq!(total_stderr_bytes, MAX_BUILD_STDERR_BYTES);
+
+        // 3. Implicit bare RUSTC_WRAPPER build aggregation and idle drain.
+        agg.record_crate_span(
+            None,
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceGithubActions as i32,
+            make_span(
+                "imp_a",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteHit,
+                5_000,
+                50,
+                500,
+                1.0,
+                0,
+                String::new(),
+            ),
+        );
+        agg.record_crate_span(
+            None,
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceGithubActions as i32,
+            make_span(
+                "imp_b",
+                CrateKindProto::CrateKindBin,
+                CrateOutcomeProto::CrateOutcomeCompileError,
+                5_020,
+                80,
+                0,
+                0.0,
+                0,
+                "error[E0425]: nope\n".to_string(),
+            ),
+        );
+        assert!(
+            agg.drain_idle_implicit_builds(Duration::from_secs(5))
+                .is_empty()
+        );
+        let drained = agg.drain_idle_implicit_builds(Duration::ZERO);
+        assert_eq!(drained.len(), 1);
+        let (_, imp_req) = finalize_implicit_build(
+            drained.into_iter().next().unwrap(),
+            "ws-telemetry".to_string(),
+            "main".to_string(),
+            "deadbeef".to_string(),
+            1.0,
+        );
+        assert_eq!(imp_req.command, "cargo (RUSTC_WRAPPER)");
+        assert_eq!(imp_req.started_at_unix_ms, 5_000);
+        assert_eq!(imp_req.wall_ms, 100);
+        assert_eq!(imp_req.status, BuildStatusProto::BuildStatusFailed as i32);
+        assert_eq!(
+            imp_req.source,
+            BuildSourceProto::BuildSourceGithubActions as i32
+        );
+        assert_eq!(imp_req.cache_hits, 1);
+        assert_eq!(imp_req.total_crates, 2);
+        assert_eq!(imp_req.spans[0].start_ms, 0);
+        assert_eq!(imp_req.spans[1].start_ms, 20);
+
+        // 4. Stale explicit build reaping and unfinished explicit build shutdown finalization.
+        agg.start_build(
+            "bld-stale".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "deadbeef".to_string(),
+            "cargo check".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            10_000,
+            4,
+        );
+        agg.record_crate_span(
+            Some("bld-stale".to_string()),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            make_span(
+                "ok_crate",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteHit,
+                10_050,
+                250,
+                1_000,
+                1.0,
+                0,
+                String::new(),
+            ),
+        );
+        // Non-stale explicit build is retained.
+        agg.reap_stale_explicit_builds(Duration::from_secs(600));
+        assert!(agg.explicit_builds.contains_key("bld-stale"));
+
+        // Unfinished explicit build drained at shutdown computes wall_ms from span timestamps
+        // and always reports BuildStatusFailed even with no CompileError spans.
+        let (pending_explicit, _) = agg.drain_all_pending();
+        assert_eq!(pending_explicit.len(), 1);
+        let (_, unfinished_req) =
+            finalize_unfinished_explicit_build(pending_explicit.into_iter().next().unwrap(), 1.0);
+        assert_eq!(
+            unfinished_req.status,
+            BuildStatusProto::BuildStatusFailed as i32
+        );
+        assert_eq!(unfinished_req.wall_ms, 300);
+
+        // Stale explicit build is dropped when last_span_at elapsed exceeds stale_after.
+        agg.start_build(
+            "bld-abandoned".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "deadbeef".to_string(),
+            "cargo build".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            20_000,
+            4,
+        );
+        agg.reap_stale_explicit_builds(Duration::ZERO);
+        assert!(!agg.explicit_builds.contains_key("bld-abandoned"));
     }
 }

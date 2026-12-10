@@ -38,6 +38,9 @@ use crate::coordinator::state::{
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
+use crate::proto::build_telemetry_service_server::{
+    BuildTelemetryService, BuildTelemetryServiceServer,
+};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::identity_service_server::{IdentityService, IdentityServiceServer};
@@ -46,18 +49,20 @@ use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
-    CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
-    CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest, ExecuteEvent,
-    ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GetActionResultRequest, GetActionResultResponse,
-    GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest, GetUsageRequest,
-    GetUsageResponse, GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES,
-    HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain, LinkFallbackEvent, LinkMode,
-    ListTokensRequest, ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
-    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
-    PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
-    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
-    RenewSessionLeaseRequest, RenewSessionLeaseResponse, RevokeTokenRequest, RevokeTokenResponse,
+    BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker,
+    CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects, DirectBlobHint,
+    DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
+    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
+    GetActionResultResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
+    GetCObjectResultResponse, GetClusterStatusRequest, GetUsageRequest, GetUsageResponse,
+    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob,
+    InputFile, InputKind, InstallToolchain, LinkFallbackEvent, LinkMode, ListBuildsRequest,
+    ListBuildsResponse, ListTokensRequest, ListTokensResponse, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
+    PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
+    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
+    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
+    ReportBuildRequest, ReportBuildResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
     SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec,
     ShardsAccepted, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
@@ -105,6 +110,11 @@ struct AdminServiceImpl {
 
 #[derive(Clone)]
 struct UsageServiceImpl {
+    state: Arc<CoordinatorState>,
+}
+
+#[derive(Clone)]
+struct BuildTelemetryServiceImpl {
     state: Arc<CoordinatorState>,
 }
 
@@ -6512,6 +6522,170 @@ impl UsageService for UsageServiceImpl {
     }
 }
 
+fn resolve_build_telemetry_target_tenant(
+    principal: &AuthPrincipal,
+    requested_tenant_id: Option<&str>,
+    rpc: &str,
+) -> Result<String, Status> {
+    match principal {
+        AuthPrincipal::Legacy => Ok(LEGACY_NAMESPACE.to_string()),
+        AuthPrincipal::Tenant { tenant_id, .. } => {
+            if let Some(requested) = requested_tenant_id.map(str::trim).filter(|s| !s.is_empty())
+                && requested != tenant_id
+            {
+                return Err(Status::permission_denied(
+                    "tenant tokens may only query their own build telemetry",
+                ));
+            }
+            Ok(tenant_id.clone())
+        }
+        AuthPrincipal::Admin { .. } => requested_tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Status::invalid_argument(format!("admin {rpc} requires a non-empty tenant_id"))
+            }),
+        AuthPrincipal::Prewarmer { .. } | AuthPrincipal::Worker { .. } => {
+            unreachable!("rejected by require_roles")
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl BuildTelemetryService for BuildTelemetryServiceImpl {
+    async fn report_build(
+        &self,
+        request: Request<ReportBuildRequest>,
+    ) -> Result<Response<ReportBuildResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant],
+            "BuildTelemetryService/ReportBuild",
+        )?;
+        require_not_suspended(&principal)?;
+
+        let tenant_id = principal_namespace(&principal).to_string();
+        if !self.state.builds.try_consume_report_permit(&tenant_id) {
+            return Err(Status::resource_exhausted(
+                "build telemetry rate limit exceeded",
+            ));
+        }
+
+        let req = request.into_inner();
+        let builds = Arc::clone(&self.state.builds);
+        let build_id = tokio::task::spawn_blocking(move || builds.record_build(&tenant_id, req))
+            .await
+            .map_err(|e| Status::internal(format!("report_build task failed: {e}")))?
+            .map_err(|e| Status::internal(format!("failed to record build telemetry: {e}")))?;
+
+        Ok(Response::new(ReportBuildResponse { build_id }))
+    }
+
+    async fn list_builds(
+        &self,
+        request: Request<ListBuildsRequest>,
+    ) -> Result<Response<ListBuildsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Admin],
+            "BuildTelemetryService/ListBuilds",
+        )?;
+
+        let req = request.into_inner();
+        if req.from_unix_ms.is_some_and(|v| v > i64::MAX as u64) {
+            return Err(Status::invalid_argument(
+                "from_unix_ms must be <= i64::MAX",
+            ));
+        }
+        let status = match req.status {
+            None | Some(0) => None,
+            Some(raw) => {
+                BuildStatusProto::try_from(raw)
+                    .map_err(|_| Status::invalid_argument(format!("unknown build status {raw}")))?;
+                Some(raw)
+            }
+        };
+        let source = match req.source {
+            None | Some(0) => None,
+            Some(raw) => {
+                BuildSourceProto::try_from(raw)
+                    .map_err(|_| Status::invalid_argument(format!("unknown build source {raw}")))?;
+                Some(raw)
+            }
+        };
+        let target_tenant = resolve_build_telemetry_target_tenant(
+            &principal,
+            req.tenant_id.as_deref(),
+            "ListBuilds",
+        )?;
+
+        let builds = Arc::clone(&self.state.builds);
+        let limit = req.limit;
+        let from_unix_ms = req.from_unix_ms;
+        let query = req.query;
+        let (summaries, aggregates) = tokio::task::spawn_blocking(move || {
+            builds.list_builds(
+                &target_tenant,
+                limit,
+                from_unix_ms,
+                status,
+                source,
+                query.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(format!("list_builds task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to list build telemetry: {e}")))?;
+
+        Ok(Response::new(ListBuildsResponse {
+            builds: summaries,
+            aggregates: Some(aggregates),
+        }))
+    }
+
+    async fn get_build(
+        &self,
+        request: Request<GetBuildRequest>,
+    ) -> Result<Response<GetBuildResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Admin],
+            "BuildTelemetryService/GetBuild",
+        )?;
+
+        let req = request.into_inner();
+        let target_tenant = resolve_build_telemetry_target_tenant(
+            &principal,
+            req.tenant_id.as_deref(),
+            "GetBuild",
+        )?;
+        let build_id = req.build_id.trim().to_string();
+        if build_id.is_empty() {
+            return Err(Status::invalid_argument("build_id must not be empty"));
+        }
+
+        let builds = Arc::clone(&self.state.builds);
+        let found =
+            tokio::task::spawn_blocking(move || builds.get_build(&target_tenant, &build_id))
+                .await
+                .map_err(|e| Status::internal(format!("get_build task failed: {e}")))?
+                .map_err(|e| Status::internal(format!("failed to get build telemetry: {e}")))?;
+
+        let Some((summary, spans)) = found else {
+            return Err(Status::not_found("build not found"));
+        };
+
+        Ok(Response::new(GetBuildResponse {
+            summary: Some(summary),
+            spans,
+        }))
+    }
+}
+
 pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
     let state = CoordinatorState::open(config)?;
     let listener = TcpListener::bind(&config.coordinator.listen_addr)
@@ -6578,6 +6752,7 @@ pub async fn serve_coordinator_on_listener(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
         let mut last_maintenance = Instant::now();
+        let mut last_builds_prune = Instant::now();
         loop {
             interval.tick().await;
             let now = Instant::now();
@@ -6590,6 +6765,7 @@ pub async fn serve_coordinator_on_listener(
                 tracing::debug!(expired_leases, "expired stale client CAS session leases");
             }
             if last_maintenance.elapsed() >= Duration::from_secs(5) {
+                let should_prune_builds = last_builds_prune.elapsed() >= Duration::from_secs(60);
                 let maintenance_state = Arc::clone(&reaper_state);
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Err(err) = maintenance_state.usage.flush() {
@@ -6610,8 +6786,19 @@ pub async fn serve_coordinator_on_listener(
                             "periodic tenant private CAS soft-LRU sweep evicted blobs"
                         );
                     }
+                    if should_prune_builds
+                        && let Err(err) = maintenance_state.builds.prune_expired(now_unix_secs())
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "periodic build telemetry retention pruning failed"
+                        );
+                    }
                 })
                 .await;
+                if should_prune_builds {
+                    last_builds_prune = Instant::now();
+                }
                 last_maintenance = Instant::now();
             }
         }
@@ -6663,8 +6850,17 @@ pub async fn serve_coordinator_on_listener(
     );
 
     let usage_svc = tonic::service::interceptor::InterceptedService::new(
-        UsageServiceServer::new(UsageServiceImpl { state })
-            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        UsageServiceServer::new(UsageServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let build_telemetry_svc = tonic::service::interceptor::InterceptedService::new(
+        BuildTelemetryServiceServer::new(BuildTelemetryServiceImpl { state })
+            .max_decoding_message_size(crate::telemetry::MAX_TELEMETRY_GRPC_DECODE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
     );
@@ -6685,6 +6881,7 @@ pub async fn serve_coordinator_on_listener(
         .add_service(identity_svc)
         .add_service(admin_svc)
         .add_service(usage_svc)
+        .add_service(build_telemetry_svc)
         .serve_with_incoming(incoming)
         .await?;
 
@@ -18272,5 +18469,468 @@ mod tests {
             .get_cluster_status(GetClusterStatusRequest { host_triple: None })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn build_telemetry_service_role_suspension_isolation_and_rate_limit() {
+        use crate::action_cache::ActionCache;
+        use crate::cas::{CasKeyMode, CasStore};
+        use crate::config::CoordinatorConfig;
+        use crate::coordinator::builds::BuildStore;
+        use crate::coordinator::cas_visibility::CasVisibilityStore;
+        use crate::coordinator::usage::UsageStore;
+        use crate::proto::admin_service_client::AdminServiceClient;
+        use crate::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
+        use crate::proto::{CrateKindProto, CrateOutcomeProto, CrateSpanProto};
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_tok = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: if role == AuthRole::Tenant || role == AuthRole::Worker {
+                        vec!["default".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    worker_id_prefix: (role == AuthRole::Worker).then(|| "wrk-".to_string()),
+                    quotas: None,
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap()
+        };
+
+        let admin_tok = make_tok(AuthRole::Admin, None, "admin");
+        let acme_tok = make_tok(AuthRole::Tenant, Some("acme"), "acme");
+        let globex_tok = make_tok(AuthRole::Tenant, Some("globex"), "globex");
+        let worker_tok = make_tok(AuthRole::Worker, None, "worker");
+        let prewarmer_tok = make_tok(AuthRole::Prewarmer, None, "prewarmer");
+
+        let client_for = |secret: &crate::transport::AuthTokenSecret| {
+            let ic = BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap();
+            BuildTelemetryServiceClient::new(InterceptedService::new(coord.channel.clone(), ic))
+        };
+
+        let mut admin_bt = client_for(&admin_tok.plaintext_token);
+        let mut acme_bt = client_for(&acme_tok.plaintext_token);
+        let mut globex_bt = client_for(&globex_tok.plaintext_token);
+        let mut worker_bt = client_for(&worker_tok.plaintext_token);
+        let mut prewarmer_bt = client_for(&prewarmer_tok.plaintext_token);
+        let mut admin_cli = AdminServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&admin_tok.plaintext_token)).unwrap(),
+        ));
+
+        let sample_report = |repo: &str, status: BuildStatusProto| ReportBuildRequest {
+            repo: repo.to_string(),
+            branch: "feat/sc_live_secret999".to_string(),
+            commit_sha: "abc1234".to_string(),
+            command: "cargo build --release".to_string(),
+            source: BuildSourceProto::BuildSourceLaptop as i32,
+            status: status as i32,
+            started_at_unix_ms: 1_700_000_000_000,
+            wall_ms: 1500,
+            estimated_local_ms: 6000,
+            cache_hits: 2,
+            total_crates: 4,
+            bwob_bytes_skipped: 4096,
+            peak_cores: 8,
+            spans: vec![CrateSpanProto {
+                crate_name: "my_crate".to_string(),
+                kind: CrateKindProto::CrateKindLib as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                start_ms: 0,
+                duration_ms: 400,
+                estimated_local_ms: 1200,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+            }],
+        };
+
+        // 1. Role checks: Worker & Prewarmer denied on all 3 RPCs; Admin denied on ReportBuild.
+        for (name, mut cli) in [("worker", worker_bt.clone()), ("prewarmer", prewarmer_bt.clone())] {
+            assert_eq!(
+                cli.report_build(sample_report("r", BuildStatusProto::BuildStatusPassed))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied,
+                "{name} ReportBuild must be denied"
+            );
+            assert_eq!(
+                cli.list_builds(ListBuildsRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied,
+                "{name} ListBuilds must be denied"
+            );
+            assert_eq!(
+                cli.get_build(GetBuildRequest {
+                    tenant_id: None,
+                    build_id: "bld_1".to_string(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+                Code::PermissionDenied,
+                "{name} GetBuild must be denied"
+            );
+        }
+        assert_eq!(
+            admin_bt
+                .report_build(sample_report("r", BuildStatusProto::BuildStatusPassed))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        // Keep worker_bt & prewarmer_bt mut bindings cleanly used above without warnings.
+        let _ = (&mut worker_bt, &mut prewarmer_bt);
+
+        // 2. Admin requires non-empty trimmed tenant_id on ListBuilds & GetBuild.
+        for bad_tid in [None, Some(String::new()), Some("   ".to_string())] {
+            assert_eq!(
+                admin_bt
+                    .list_builds(ListBuildsRequest {
+                        tenant_id: bad_tid.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+            assert_eq!(
+                admin_bt
+                    .get_build(GetBuildRequest {
+                        tenant_id: bad_tid,
+                        build_id: "bld_1".to_string(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+        }
+
+        // 3. Input validation: from_unix_ms > i64::MAX, unknown status/source, empty build_id.
+        assert_eq!(
+            acme_bt
+                .list_builds(ListBuildsRequest {
+                    from_unix_ms: Some((i64::MAX as u64) + 1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            acme_bt
+                .list_builds(ListBuildsRequest {
+                    status: Some(99),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            acme_bt
+                .list_builds(ListBuildsRequest {
+                    source: Some(-1),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            acme_bt
+                .get_build(GetBuildRequest {
+                    tenant_id: None,
+                    build_id: "   ".to_string(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+
+        // 4. Happy path: acme & globex report builds, list (with Some(0) treated as None), get.
+        let acme_build_id = acme_bt
+            .report_build(sample_report("acme/app", BuildStatusProto::BuildStatusPassed))
+            .await
+            .unwrap()
+            .into_inner()
+            .build_id;
+        assert!(acme_build_id.starts_with("bld_"));
+
+        let globex_build_id = globex_bt
+            .report_build(sample_report("globex/app", BuildStatusProto::BuildStatusFailed))
+            .await
+            .unwrap()
+            .into_inner()
+            .build_id;
+
+        let acme_list = acme_bt
+            .list_builds(ListBuildsRequest {
+                tenant_id: Some("   ".to_string()),
+                status: Some(0),
+                source: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(acme_list.builds.len(), 1);
+        assert_eq!(acme_list.builds[0].build_id, acme_build_id);
+        assert_eq!(acme_list.builds[0].branch, "feat/[REDACTED]");
+        assert_eq!(acme_list.aggregates.as_ref().unwrap().total_builds, 1);
+
+        let acme_get = acme_bt
+            .get_build(GetBuildRequest {
+                tenant_id: Some("acme".to_string()),
+                build_id: acme_build_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(acme_get.summary.as_ref().unwrap().tenant_id, "acme");
+        assert_eq!(acme_get.spans.len(), 1);
+
+        // 5. Tenant isolation & Admin IDOR protection.
+        assert_eq!(
+            acme_bt
+                .list_builds(ListBuildsRequest {
+                    tenant_id: Some("globex".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            acme_bt
+                .get_build(GetBuildRequest {
+                    tenant_id: Some("globex".to_string()),
+                    build_id: globex_build_id.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            globex_bt
+                .get_build(GetBuildRequest {
+                    tenant_id: None,
+                    build_id: acme_build_id.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        assert_eq!(
+            admin_bt
+                .get_build(GetBuildRequest {
+                    tenant_id: Some("globex".to_string()),
+                    build_id: acme_build_id.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        let admin_get_acme = admin_bt
+            .get_build(GetBuildRequest {
+                tenant_id: Some("acme".to_string()),
+                build_id: acme_build_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(admin_get_acme.summary.unwrap().build_id, acme_build_id);
+
+        // 6. Suspension: ReportBuild blocked with PermissionDenied, ListBuilds/GetBuild succeed!
+        admin_cli
+            .set_tenant_suspended(SetTenantSuspendedRequest {
+                tenant_id: "acme".to_string(),
+                suspended: true,
+            })
+            .await
+            .unwrap();
+        let susp_err = acme_bt
+            .report_build(sample_report("acme/app", BuildStatusProto::BuildStatusPassed))
+            .await
+            .unwrap_err();
+        assert_eq!(susp_err.code(), Code::PermissionDenied);
+        assert!(susp_err.message().contains("suspended"));
+
+        assert_eq!(
+            acme_bt
+                .list_builds(ListBuildsRequest::default())
+                .await
+                .unwrap()
+                .into_inner()
+                .builds
+                .len(),
+            1
+        );
+        assert_eq!(
+            acme_bt
+                .get_build(GetBuildRequest {
+                    tenant_id: None,
+                    build_id: acme_build_id.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .summary
+                .unwrap()
+                .build_id,
+            acme_build_id
+        );
+
+        // 7. 512 KiB max_decoding_message_size enforcement.
+        let mut oversized = sample_report("acme/big", BuildStatusProto::BuildStatusFailed);
+        oversized.spans[0].stderr_snippet = "x".repeat(600 * 1024);
+        let oversized_err = globex_bt.report_build(oversized).await.unwrap_err();
+        assert_eq!(oversized_err.code(), Code::OutOfRange);
+
+        // 8. Per-tenant rate limit via CoordinatorState::with_auth_visibility_usage_and_builds.
+        let rl_dir = TempDir::new().unwrap();
+        let rl_cfg = CoordinatorConfig {
+            multi_tenant: true,
+            ..CoordinatorConfig::default()
+        };
+        let rl_tokens = TokenStore::open(&rl_dir.path().join("auth.db")).unwrap();
+        let rl_acme = rl_tokens
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let rl_globex = rl_tokens
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("globex".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "globex".to_string(),
+            })
+            .unwrap();
+        let rl_cas = CasStore::open(
+            rl_dir.path().join("cas"),
+            CasKeyMode::DigestOnly,
+            rl_cfg.cas_max_bytes,
+        )
+        .unwrap();
+        let rl_ac = Arc::new(
+            ActionCache::open(
+                &rl_dir.path().join("ac.db"),
+                rl_cfg.action_cache_max_entries,
+                rl_cfg.action_cache_max_bytes,
+            )
+            .unwrap(),
+        );
+        let rl_vis = CasVisibilityStore::open(&rl_dir.path().join("vis.db")).unwrap();
+        let rl_state = CoordinatorState::with_auth_visibility_usage_and_builds(
+            rl_cas,
+            rl_ac,
+            rl_cfg,
+            None,
+            Some(rl_tokens),
+            Some(rl_vis),
+            UsageStore::in_memory(),
+            BuildStore::in_memory_with_rate_limit(2.0, 0.0),
+        );
+        let rl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rl_addr = rl_listener.local_addr().unwrap();
+        let _rl_guard = TaskAbortGuard(tokio::spawn(async move {
+            let _ = serve_coordinator_on_listener(rl_listener, rl_state).await;
+        }));
+        let rl_ch = Endpoint::from_shared(format!("http://{rl_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut rl_acme_bt = BuildTelemetryServiceClient::new(InterceptedService::new(
+            rl_ch.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&rl_acme.plaintext_token)).unwrap(),
+        ));
+        let mut rl_globex_bt = BuildTelemetryServiceClient::new(InterceptedService::new(
+            rl_ch,
+            BearerAuthInterceptor::from_optional_token(Some(&rl_globex.plaintext_token)).unwrap(),
+        ));
+
+        rl_acme_bt
+            .report_build(sample_report("acme/1", BuildStatusProto::BuildStatusPassed))
+            .await
+            .unwrap();
+        rl_acme_bt
+            .report_build(sample_report("acme/2", BuildStatusProto::BuildStatusPassed))
+            .await
+            .unwrap();
+        assert_eq!(
+            rl_acme_bt
+                .report_build(sample_report("acme/3", BuildStatusProto::BuildStatusPassed))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::ResourceExhausted
+        );
+        // Independent tenant bucket for globex still succeeds.
+        rl_globex_bt
+            .report_build(sample_report("globex/1", BuildStatusProto::BuildStatusPassed))
+            .await
+            .unwrap();
+
+        // 9. Legacy single-tenant mode works under LEGACY_NAMESPACE.
+        let legacy = spawn_test_coordinator().await;
+        let mut legacy_bt = BuildTelemetryServiceClient::new(legacy.channel.clone());
+        let leg_id = legacy_bt
+            .report_build(sample_report("lan/app", BuildStatusProto::BuildStatusPassed))
+            .await
+            .unwrap()
+            .into_inner()
+            .build_id;
+        let leg_list = legacy_bt
+            .list_builds(ListBuildsRequest::default())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(leg_list.builds.len(), 1);
+        assert_eq!(leg_list.builds[0].tenant_id, LEGACY_NAMESPACE);
+        let leg_get = legacy_bt
+            .get_build(GetBuildRequest {
+                tenant_id: None,
+                build_id: leg_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(leg_get.summary.unwrap().build_id, leg_id);
     }
 }
