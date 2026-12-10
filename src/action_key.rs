@@ -184,14 +184,18 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
     if req.link_mode != crate::proto::LinkMode::None as i32 {
         write_i32(&mut h, req.link_mode);
         if req.link_mode == crate::proto::LinkMode::WorkerNativeLibc as i32 {
-            match &req.max_worker_glibc {
-                Some(g) => {
-                    write_bool(&mut h, true);
-                    write_u32(&mut h, g.major);
-                    write_u32(&mut h, g.minor);
-                }
-                None => {
-                    write_bool(&mut h, false);
+            if request_is_proc_macro(req) {
+                write_str(&mut h, "proc-macro-cross-glibc");
+            } else {
+                match &req.max_worker_glibc {
+                    Some(g) => {
+                        write_bool(&mut h, true);
+                        write_u32(&mut h, g.major);
+                        write_u32(&mut h, g.minor);
+                    }
+                    None => {
+                        write_bool(&mut h, false);
+                    }
                 }
             }
         }
@@ -1771,5 +1775,92 @@ mod tests {
         let bc1 = compute_bitcode_sharded_action_key(&req1).expect("bitcode eligible");
         let bc2 = compute_bitcode_sharded_action_key(&req2).expect("bitcode eligible");
         assert_eq!(bc1, bc2);
+    }
+
+    #[test]
+    fn proc_macro_worker_native_libc_key_is_cross_glibc_and_non_pm_still_keys_glibc() {
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let g239 = GlibcVersion {
+            major: 2,
+            minor: 39,
+        };
+        let g243 = GlibcVersion {
+            major: 2,
+            minor: 43,
+        };
+
+        let mut pm_base = sample_request();
+        pm_base.normalized_args = vec![
+            "--crate-type".to_string(),
+            "proc-macro".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        pm_base.link_mode = crate::proto::LinkMode::None as i32;
+        let pm_none_key = compute_action_key(&pm_base);
+
+        let mut pm_sysroot = pm_base.clone();
+        pm_sysroot.link_mode = crate::proto::LinkMode::ClientVirtualSysroot as i32;
+        let pm_sysroot_key = compute_action_key(&pm_sysroot);
+
+        let mut pm_235 = pm_base.clone();
+        pm_235.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+        pm_235.max_worker_glibc = Some(g235);
+        let pm_key_235 = compute_action_key(&pm_235);
+
+        let mut pm_239 = pm_235.clone();
+        pm_239.max_worker_glibc = Some(g239);
+        let mut pm_243 = pm_235.clone();
+        pm_243.max_worker_glibc = Some(g243);
+        let mut pm_none_glibc = pm_235.clone();
+        pm_none_glibc.max_worker_glibc = None;
+
+        assert_eq!(compute_action_key(&pm_239), pm_key_235);
+        assert_eq!(compute_action_key(&pm_243), pm_key_235);
+        assert_eq!(compute_action_key(&pm_none_glibc), pm_key_235);
+        assert_ne!(pm_key_235, pm_none_key);
+        assert_ne!(pm_key_235, pm_sysroot_key);
+        assert!(should_skip_action_cache(&pm_none_glibc));
+        assert!(!should_skip_action_cache(&pm_235));
+
+        // Non-proc-macro invocations (including --crate-type proc-macro --test and mixed crate types)
+        // under WorkerNativeLibc still include max_worker_glibc in compute_action_key.
+        for args in [
+            vec![
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            vec![
+                "--crate-type".to_string(),
+                "proc-macro".to_string(),
+                "--test".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            vec![
+                "--crate-type=bin,proc-macro".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+        ] {
+            let mut req_235 = sample_request();
+            req_235.normalized_args = args;
+            req_235.link_mode = crate::proto::LinkMode::WorkerNativeLibc as i32;
+            req_235.max_worker_glibc = Some(g235);
+
+            let mut req_239 = req_235.clone();
+            req_239.max_worker_glibc = Some(g239);
+
+            let mut req_none = req_235.clone();
+            req_none.max_worker_glibc = None;
+
+            let k235 = compute_action_key(&req_235);
+            let k239 = compute_action_key(&req_239);
+            let knone = compute_action_key(&req_none);
+            assert_ne!(k235, k239);
+            assert_ne!(k235, knone);
+            assert_ne!(k239, knone);
+        }
     }
 }
