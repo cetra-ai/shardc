@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use shardc::cli::{Cli, Command, Invocation, parse_invocation};
+use shardc::cli::{Cli, Command, Invocation, PrewarmCommand, parse_invocation};
 use shardc::client::cargo_cmd::run_cargo;
 use shardc::client::daemon::run_daemon;
 use shardc::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
@@ -62,7 +62,10 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Usage { .. }
                     | Command::Whoami { .. }
                     | Command::Token { .. }
-                    | Command::Tenant { .. },
+                    | Command::Tenant { .. }
+                    | Command::Prewarm {
+                        action: PrewarmCommand::Stats { .. } | PrewarmCommand::GenerateSeed { .. },
+                    },
                 ..
             })
     );
@@ -399,6 +402,73 @@ fn run() -> anyhow::Result<i32> {
                     ))?;
                     Ok(0)
                 }
+                Command::Prewarm { action } => match action {
+                    PrewarmCommand::GenerateSeed {
+                        dump,
+                        out,
+                        limit,
+                        max_deps,
+                        versions_per_crate,
+                    } => {
+                        shardc::prewarm::generate_seed_from_dump(
+                            &dump,
+                            &out,
+                            limit,
+                            max_deps,
+                            versions_per_crate,
+                        )?;
+                        Ok(0)
+                    }
+                    PrewarmCommand::Seed {
+                        manifest,
+                        profiles,
+                        toolchain,
+                        batch_size,
+                        coordinator,
+                        tls_ca_cert,
+                        auth_token_file,
+                        dry_run,
+                    } => {
+                        if let Some(c) = coordinator {
+                            config.client.coordinator_url = c;
+                        }
+                        if let Some(ca) = tls_ca_cert {
+                            config.client.tls_ca_cert = Some(ca);
+                        }
+                        if let Some(tf) = auth_token_file {
+                            config.client.auth_token_file = Some(tf);
+                            config.client.auth_token_env = None;
+                        }
+                        rt.block_on(shardc::prewarm::run_seed(
+                            &config.client,
+                            &manifest,
+                            &profiles,
+                            toolchain.as_deref(),
+                            batch_size,
+                            dry_run,
+                        ))?;
+                        Ok(0)
+                    }
+                    PrewarmCommand::Stats {
+                        coordinator,
+                        tls_ca_cert,
+                        auth_token_file,
+                        json,
+                    } => {
+                        if let Some(c) = coordinator {
+                            config.client.coordinator_url = c;
+                        }
+                        if let Some(ca) = tls_ca_cert {
+                            config.client.tls_ca_cert = Some(ca);
+                        }
+                        if let Some(tf) = auth_token_file {
+                            config.client.auth_token_file = Some(tf);
+                            config.client.auth_token_env = None;
+                        }
+                        rt.block_on(shardc::prewarm::run_prewarm_stats(&config.client, json))?;
+                        Ok(0)
+                    }
+                },
                 Command::Login { .. } | Command::Init { .. } | Command::Doctor { .. } => {
                     unreachable!("handled before Config::load")
                 }

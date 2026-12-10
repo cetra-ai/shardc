@@ -193,6 +193,54 @@ pub enum Command {
         #[command(subcommand)]
         action: TenantCommand,
     },
+    Prewarm {
+        #[command(subcommand)]
+        action: PrewarmCommand,
+    },
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum PrewarmCommand {
+    GenerateSeed {
+        #[arg(long)]
+        dump: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        #[arg(long, default_value_t = 5)]
+        max_deps: u32,
+        #[arg(long, default_value_t = 1)]
+        versions_per_crate: usize,
+    },
+    Seed {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value = "dev,release-unwind,release-abort")]
+        profiles: String,
+        #[arg(long)]
+        toolchain: Option<String>,
+        #[arg(long, default_value_t = 25)]
+        batch_size: usize,
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Stats {
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -348,6 +396,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "doctor",
     "token",
     "tenant",
+    "prewarm",
     "whoami",
     "usage",
     "help",
@@ -1652,6 +1701,147 @@ mod tests {
                     assert!(json);
                 }
                 other => panic!("expected Tenant Resume, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_prewarm_generate_seed_seed_and_stats() {
+        let gen_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "prewarm",
+                "generate-seed",
+                "--dump",
+                "/tmp/db-dump.tar.gz",
+                "--out",
+                "/tmp/seed.json",
+                "--limit",
+                "250",
+                "--max-deps",
+                "3",
+                "--versions-per-crate",
+                "2",
+            ]),
+            false,
+        )
+        .unwrap();
+        match gen_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action:
+                        PrewarmCommand::GenerateSeed {
+                            dump,
+                            out,
+                            limit,
+                            max_deps,
+                            versions_per_crate,
+                        },
+                } => {
+                    assert_eq!(dump, PathBuf::from("/tmp/db-dump.tar.gz"));
+                    assert_eq!(out, PathBuf::from("/tmp/seed.json"));
+                    assert_eq!(limit, 250);
+                    assert_eq!(max_deps, 3);
+                    assert_eq!(versions_per_crate, 2);
+                }
+                other => panic!("expected Prewarm GenerateSeed, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let seed_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "prewarm",
+                "seed",
+                "--manifest",
+                "/tmp/seed.json",
+                "--profiles",
+                "dev,release-abort",
+                "--toolchain",
+                "1.99.1",
+                "--batch-size",
+                "10",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/prewarmer.tok",
+                "--dry-run",
+            ]),
+            false,
+        )
+        .unwrap();
+        match seed_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action:
+                        PrewarmCommand::Seed {
+                            manifest,
+                            profiles,
+                            toolchain,
+                            batch_size,
+                            coordinator,
+                            tls_ca_cert,
+                            auth_token_file,
+                            dry_run,
+                        },
+                } => {
+                    assert_eq!(manifest, PathBuf::from("/tmp/seed.json"));
+                    assert_eq!(profiles, "dev,release-abort");
+                    assert_eq!(toolchain.as_deref(), Some("1.99.1"));
+                    assert_eq!(batch_size, 10);
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(
+                        auth_token_file,
+                        Some(PathBuf::from("/etc/mr/prewarmer.tok"))
+                    );
+                    assert!(dry_run);
+                }
+                other => panic!("expected Prewarm Seed, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let stats_inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "prewarm",
+                "stats",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/prewarmer.tok",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match stats_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action:
+                        PrewarmCommand::Stats {
+                            coordinator,
+                            tls_ca_cert,
+                            auth_token_file,
+                            json,
+                        },
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(
+                        auth_token_file,
+                        Some(PathBuf::from("/etc/mr/prewarmer.tok"))
+                    );
+                    assert!(json);
+                }
+                other => panic!("expected Prewarm Stats, got {other:?}"),
             },
             other => panic!("expected Command, got {other:?}"),
         }
