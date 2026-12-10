@@ -3,14 +3,14 @@ use std::ffi::OsStr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
 use crate::client::daemon::DaemonClient;
 use crate::config::Config;
-use crate::proto::ClusterStatus;
+use crate::proto::{BuildSourceProto, ClusterStatus};
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
@@ -478,6 +478,31 @@ fn resolve_trace_file_for_cargo(trace_file: Option<&Path>, cwd: &Path) -> Option
     }
 }
 
+async fn probe_git_rev_parse(cwd: &Path, args: &[&str]) -> String {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+async fn collect_git_branch_and_sha(cwd: &Path) -> (String, String) {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(
+            probe_git_rev_parse(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            probe_git_rev_parse(cwd, &["rev-parse", "HEAD"]),
+        )
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Launches `cargo <cargo_args...>` with `RUSTC_WRAPPER`, propagated CLI flags,
 /// and cluster-amplified `CARGO_BUILD_JOBS`.
 pub async fn run_cargo(
@@ -492,6 +517,7 @@ pub async fn run_cargo(
             .args(cargo_args)
             .current_dir(cwd)
             .env_remove("SHARDC_AUTH_TOKEN")
+            .env_remove("SHARDC_BUILD_ID")
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -505,6 +531,7 @@ pub async fn run_cargo(
     cmd.args(cargo_args)
         .current_dir(cwd)
         .env_remove("SHARDC_AUTH_TOKEN")
+        .env_remove("SHARDC_BUILD_ID")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -619,7 +646,8 @@ pub async fn run_cargo(
         && !config.client.coordinator_url.trim().is_empty()
         && !is_non_project_cargo_invocation(cargo_args);
 
-    let mut host_triple = if let Ok(dc) = DaemonClient::connect_or_spawn(config).await {
+    let daemon = DaemonClient::connect_or_spawn(config).await.ok();
+    let mut host_triple = if let Some(ref dc) = daemon {
         let host_triple = if should_amplify_jobs {
             let (probe_res, status_res) = tokio::join!(
                 dc.probe_driver(Path::new(&rustc_bin), cwd, &client_env),
@@ -715,11 +743,75 @@ pub async fn run_cargo(
         }
     }
 
+    let mut active_build_id: Option<String> = None;
+    let mut build_started: Option<Instant> = None;
+    if config.client.upload_build_telemetry
+        && !is_non_project_cargo_invocation(cargo_args)
+        && let Some(ref dc) = daemon
+    {
+        let workspace_dir = lexical_normalize(cwd);
+        let repo = workspace_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let (branch, commit_sha) = collect_git_branch_and_sha(cwd).await;
+        let command = crate::telemetry::sanitize_cargo_command(cargo_args);
+        let source = if std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true") {
+            BuildSourceProto::BuildSourceGithubActions as i32
+        } else {
+            BuildSourceProto::BuildSourceLaptop as i32
+        };
+        let started_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let local_cores = u32::try_from(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+        .unwrap_or(u32::MAX);
+        let build_id = uuid::Uuid::new_v4().to_string();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            dc.start_build(
+                build_id.clone(),
+                config.client.coordinator_url.clone(),
+                workspace_dir,
+                repo,
+                branch,
+                commit_sha,
+                command,
+                source,
+                started_at_unix_ms,
+                local_cores,
+            ),
+        )
+        .await;
+        cmd.env("SHARDC_BUILD_ID", &build_id);
+        active_build_id = Some(build_id);
+        build_started = Some(Instant::now());
+    }
+
     let status = cmd
         .status()
         .await
         .context("failed to execute cargo")?;
-    Ok(exit_code_from_status(status))
+    let exit_code = exit_code_from_status(status);
+    if let (Some(dc), Some(build_id), Some(started)) =
+        (daemon.as_ref(), active_build_id, build_started)
+    {
+        let wall_ms = u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(2500),
+            dc.finish_build(build_id, exit_code, wall_ms),
+        )
+        .await;
+    }
+    Ok(exit_code)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Per-invocation remote pipeline timings and byte counters returned by the client daemon.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RemoteTraceStats {
     pub ac_lookup_ms: u64,
@@ -19,6 +19,8 @@ pub struct RemoteTraceStats {
     pub output_files: u32,
     pub from_action_cache: bool,
     pub was_sharded: bool,
+    pub orig_compile_ms: u64,
+    pub orig_worker_speed_score: f64,
 }
 
 impl RemoteTraceStats {
@@ -38,6 +40,12 @@ impl RemoteTraceStats {
         self.output_files = other.output_files;
         self.from_action_cache = other.from_action_cache;
         self.was_sharded = self.was_sharded || other.was_sharded;
+        if other.orig_compile_ms > 0 {
+            self.orig_compile_ms = other.orig_compile_ms;
+        }
+        if other.orig_worker_speed_score > 0.0 {
+            self.orig_worker_speed_score = other.orig_worker_speed_score;
+        }
     }
 }
 
@@ -50,6 +58,7 @@ pub struct TraceCrateMeta {
     pub target_triple: Option<String>,
     pub is_build_script: bool,
     pub is_proc_macro: bool,
+    pub is_test: bool,
 }
 
 /// One JSONL diagnostic record emitted per `rustc` wrapper invocation.
@@ -211,6 +220,7 @@ pub fn extract_trace_crate_meta(args: &[String]) -> TraceCrateMeta {
         target_triple,
         is_build_script,
         is_proc_macro,
+        is_test: has_test,
     }
 }
 
@@ -229,14 +239,18 @@ pub fn write_trace_record(path: &Path, record: &TraceRecord) -> std::io::Result<
 
 /// Tracks per-invocation phase timings, byte counters, and outcome before writing a `TraceRecord`.
 pub struct TraceSession {
-    path: PathBuf,
+    path: Option<PathBuf>,
     started: Instant,
     record: TraceRecord,
+    is_test: bool,
+    orig_compile_ms: u64,
+    orig_worker_speed_score: f64,
+    telemetry_stderr: Vec<u8>,
 }
 
 impl TraceSession {
     /// Starts a new trace session from `rustc` arguments without performing filesystem I/O.
-    pub fn start(path: PathBuf, args: &[String]) -> Self {
+    pub fn start(path: Option<PathBuf>, args: &[String]) -> Self {
         let meta = extract_trace_crate_meta(args);
         let start_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -245,6 +259,10 @@ impl TraceSession {
         Self {
             path,
             started: Instant::now(),
+            is_test: meta.is_test,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            telemetry_stderr: Vec::new(),
             record: TraceRecord {
                 crate_name: meta.crate_name,
                 crate_type: meta.crate_type,
@@ -279,12 +297,52 @@ impl TraceSession {
         }
     }
 
+    pub fn crate_meta(&self) -> TraceCrateMeta {
+        TraceCrateMeta {
+            crate_name: self.record.crate_name.clone(),
+            crate_type: self.record.crate_type.clone(),
+            opt_level: self.record.opt_level.clone(),
+            target_triple: self.record.target_triple.clone(),
+            is_build_script: self.record.is_build_script,
+            is_proc_macro: self.record.is_proc_macro,
+            is_test: self.is_test,
+        }
+    }
+
+    pub fn start_unix_ms(&self) -> u64 {
+        self.record.start_unix_ms
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
     pub fn outcome(&self) -> &str {
         &self.record.outcome
     }
 
     pub fn fallback_reason(&self) -> Option<&str> {
         self.record.fallback_reason.as_deref()
+    }
+
+    pub fn bwob_bytes_avoided(&self) -> u64 {
+        self.record.bwob_bytes_avoided
+    }
+
+    pub fn orig_compile_ms(&self) -> u64 {
+        self.orig_compile_ms
+    }
+
+    pub fn orig_worker_speed_score(&self) -> f64 {
+        self.orig_worker_speed_score
+    }
+
+    pub fn telemetry_stderr(&self) -> &[u8] {
+        &self.telemetry_stderr
+    }
+
+    pub fn set_telemetry_stderr(&mut self, stderr: Vec<u8>) {
+        self.telemetry_stderr = stderr;
     }
 
     pub fn set_target_triple_if_missing(&mut self, triple: &str) {
@@ -347,16 +405,28 @@ impl TraceSession {
         self.record.output_files = stats.output_files;
         self.record.cgu_sharded |= stats.was_sharded;
         self.record.from_action_cache = stats.from_action_cache;
+        if stats.orig_compile_ms > 0 {
+            self.orig_compile_ms = stats.orig_compile_ms;
+        }
+        if stats.orig_worker_speed_score > 0.0 {
+            self.orig_worker_speed_score = stats.orig_worker_speed_score;
+        }
     }
 
     pub fn set_outcome(&mut self, outcome: &str, fallback_reason: Option<String>) {
         self.record.outcome = outcome.to_string();
         self.record.fallback_reason = fallback_reason;
+        if !matches!(outcome, "remote_hit" | "remote_miss" | "sharded") {
+            self.orig_compile_ms = 0;
+            self.orig_worker_speed_score = 0.0;
+        }
     }
 
     pub fn set_fallback(&mut self, reason: impl Into<String>) {
         self.record.outcome = "local_fallback".to_string();
         self.record.fallback_reason = Some(reason.into());
+        self.orig_compile_ms = 0;
+        self.orig_worker_speed_score = 0.0;
     }
 
     pub fn set_cgu_sharded(&mut self, sharded: bool) {
@@ -377,7 +447,9 @@ impl TraceSession {
     }
 
     pub fn finish_and_write(self, exit_code: i32) {
-        let path = self.path.clone();
+        let Some(path) = self.path.clone() else {
+            return;
+        };
         let record = self.into_record(exit_code);
         if let Err(err) = write_trace_record(&path, &record) {
             tracing::warn!(
@@ -419,6 +491,7 @@ mod tests {
                 target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
                 is_build_script: false,
                 is_proc_macro: false,
+                is_test: false,
             }
         );
 
@@ -438,6 +511,7 @@ mod tests {
                 target_triple: Some("aarch64-unknown-linux-gnu".to_string()),
                 is_build_script: false,
                 is_proc_macro: true,
+                is_test: false,
             }
         );
 
@@ -463,6 +537,7 @@ mod tests {
                 target_triple: None,
                 is_build_script: false,
                 is_proc_macro: false,
+                is_test: true,
             }
         );
 
@@ -482,6 +557,7 @@ mod tests {
                 target_triple: None,
                 is_build_script: true,
                 is_proc_macro: false,
+                is_test: false,
             }
         );
 
@@ -580,6 +656,8 @@ mod tests {
             output_files: 2,
             from_action_cache: true,
             was_sharded: false,
+            orig_compile_ms: 1200,
+            orig_worker_speed_score: 2.5,
         };
         let next = RemoteTraceStats {
             ac_lookup_ms: 2,
@@ -594,6 +672,8 @@ mod tests {
             output_files: 5,
             from_action_cache: false,
             was_sharded: true,
+            orig_compile_ms: 900,
+            orig_worker_speed_score: 1.75,
         };
         acc.merge_from(&next);
         assert_eq!(
@@ -611,6 +691,8 @@ mod tests {
                 output_files: 5,
                 from_action_cache: false,
                 was_sharded: true,
+                orig_compile_ms: 900,
+                orig_worker_speed_score: 1.75,
             }
         );
     }
@@ -627,16 +709,40 @@ mod tests {
     fn trace_session_merges_ac_lookup_ms() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("trace.jsonl");
-        let mut session = TraceSession::start(path, &vec_args(&["--crate-name", "demo"]));
+        let mut session = TraceSession::start(Some(path), &vec_args(&["--crate-name", "demo"]));
         session.merge_remote_stats(&RemoteTraceStats {
             ac_lookup_ms: 42,
             find_missing_ms: 15,
+            orig_compile_ms: 850,
+            orig_worker_speed_score: 2.0,
             ..Default::default()
         });
+        assert_eq!(session.orig_compile_ms(), 850);
+        assert_eq!(session.orig_worker_speed_score(), 2.0);
         session.set_outcome("remote_miss", None);
         let record = session.into_record(0);
         let json = serde_json::to_string(&record).unwrap();
         assert!(json.contains("\"ac_lookup_ms\":42"), "json={json}");
         assert!(json.contains("\"find_missing_ms\":15"), "json={json}");
+
+        // None path skips disk write, and set_fallback clears stale remote calibration fields.
+        let mut telemetry_only =
+            TraceSession::start(None, &vec_args(&["--crate-name", "unit", "--test"]));
+        telemetry_only.merge_remote_stats(&RemoteTraceStats {
+            orig_compile_ms: 1200,
+            orig_worker_speed_score: 3.0,
+            bwob_bytes_avoided: 512,
+            ..Default::default()
+        });
+        assert!(telemetry_only.crate_meta().is_test);
+        assert_eq!(telemetry_only.bwob_bytes_avoided(), 512);
+        assert_eq!(telemetry_only.orig_compile_ms(), 1200);
+        telemetry_only.set_fallback("materialize_failed");
+        assert_eq!(telemetry_only.orig_compile_ms(), 0);
+        assert_eq!(telemetry_only.orig_worker_speed_score(), 0.0);
+        telemetry_only.set_telemetry_stderr(b"error[E0425]".to_vec());
+        assert_eq!(telemetry_only.telemetry_stderr(), b"error[E0425]");
+        let _ = telemetry_only.elapsed_ms();
+        telemetry_only.finish_and_write(1);
     }
 }

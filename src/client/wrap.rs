@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
@@ -26,7 +26,7 @@ use crate::client::collect::{
     collect_cargo_inputs_with_options, detect_crates_io_hint, detect_is_workspace_crate,
 };
 use crate::client::daemon::{
-    ClientShardsEvent, ClusterCapabilities, DaemonClient, ExecuteRemoteStreamEvent,
+    ClientShardsEvent, ClusterCapabilities, CrateSpanWire, DaemonClient, ExecuteRemoteStreamEvent,
     LocalPermitHandle, PipelinedMetadataDelivery, RemoteDaemonOutcome, WireRemapOverride,
 };
 use crate::client::dag::{
@@ -54,11 +54,11 @@ use crate::config::Config;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::execution_service_client::ExecutionServiceClient;
 use crate::proto::{
-    ActionResult, BlobChunk, CANONICAL_PREFIX, ClusterStatus, CratesIoHint, DownloadBlobRequest,
-    ExecuteRequest, FindMissingBlobsRequest, GetActionResultRequest, GetClusterStatusRequest,
-    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
-    InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile,
-    PROTOCOL_VERSION, execute_event,
+    ActionResult, BlobChunk, BuildSourceProto, CANONICAL_PREFIX, ClusterStatus, CrateKindProto,
+    CrateOutcomeProto, CratesIoHint, DownloadBlobRequest, ExecuteRequest, FindMissingBlobsRequest,
+    GetActionResultRequest, GetClusterStatusRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PROTOCOL_VERSION, execute_event,
 };
 use crate::stub::{
     StubArtifactKind, StubMetadata, is_stub_eligible_output, read_stub_file, write_stub_atomic,
@@ -210,13 +210,150 @@ pub fn is_fast_probe(args: &[String]) -> bool {
     false
 }
 
-fn start_trace_session(config: &Config, args: &[String]) -> Option<TraceSession> {
-    config
+fn start_trace_session(
+    config: &Config,
+    args: &[String],
+    daemon: Option<&DaemonClient>,
+) -> Option<TraceSession> {
+    let trace_path = config
         .client
         .trace_file
         .as_ref()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| TraceSession::start(p.clone(), args))
+        .cloned();
+    let want_telemetry = config.client.upload_build_telemetry
+        && daemon.is_some()
+        && !config.client.disable
+        && !is_fast_probe(args);
+    if trace_path.is_some() || want_telemetry {
+        Some(TraceSession::start(trace_path, args))
+    } else {
+        None
+    }
+}
+
+fn args_specify_explicit_color(args: &[String]) -> bool {
+    let mut explicit = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--color=always" | "--color=never") {
+            explicit = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--color=auto" {
+            explicit = false;
+            i += 1;
+            continue;
+        }
+        if arg == "--color"
+            && let Some(val) = args.get(i + 1).map(String::as_str)
+        {
+            if val == "--" {
+                break;
+            }
+            explicit = matches!(val, "always" | "never");
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    explicit
+}
+
+fn is_artifact_json_line(line: &[u8]) -> bool {
+    let trimmed = line
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|start| &line[start..])
+        .unwrap_or(&[]);
+    if !trimmed.starts_with(b"{") {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(trimmed).is_ok_and(|val| {
+        val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact")
+    })
+}
+
+fn build_crate_span_wire(
+    trace: &TraceSession,
+    out: &WrapOutput,
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) -> CrateSpanWire {
+    let meta = trace.crate_meta();
+    let kind = if meta.is_proc_macro {
+        CrateKindProto::CrateKindProcMacro
+    } else if meta.is_test {
+        CrateKindProto::CrateKindTest
+    } else if meta.crate_type.as_deref() == Some("bin") {
+        CrateKindProto::CrateKindBin
+    } else {
+        CrateKindProto::CrateKindLib
+    } as i32;
+    let outcome = if out.exit_code != 0 {
+        CrateOutcomeProto::CrateOutcomeCompileError
+    } else {
+        match trace.outcome() {
+            "remote_hit" => CrateOutcomeProto::CrateOutcomeRemoteHit,
+            "remote_miss" => CrateOutcomeProto::CrateOutcomeRemoteMiss,
+            "sharded" => CrateOutcomeProto::CrateOutcomeSharded,
+            _ => CrateOutcomeProto::CrateOutcomeLocalFallback,
+        }
+    } as i32;
+    let cwd_norm = lexical_normalize(cwd);
+    let cwd_str = cwd_norm.to_string_lossy();
+    let home_str = client_env.get("HOME").map(String::as_str).unwrap_or("");
+    let prefixes = [(cwd_str.as_ref(), "<workspace>"), (home_str, "<home>")];
+    let fallback_reason = trace
+        .fallback_reason()
+        .map(|r| {
+            crate::telemetry::scrub_secrets_and_paths(
+                r,
+                &prefixes,
+                crate::telemetry::MAX_REASON_STR_BYTES,
+            )
+        })
+        .unwrap_or_default();
+    let stderr_snippet = if out.exit_code != 0 {
+        let raw = if !trace.telemetry_stderr().is_empty() {
+            trace.telemetry_stderr()
+        } else {
+            &out.stderr
+        };
+        let diag = crate::telemetry::extract_diagnostic_stderr(raw);
+        crate::telemetry::scrub_secrets_and_paths(
+            &diag,
+            &prefixes,
+            crate::telemetry::MAX_STDERR_SNIPPET_BYTES,
+        )
+    } else {
+        String::new()
+    };
+    let local_cores = u32::try_from(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    )
+    .unwrap_or(u32::MAX);
+
+    CrateSpanWire {
+        crate_name: meta.crate_name.unwrap_or_else(|| "unknown".to_string()),
+        kind,
+        outcome,
+        start_unix_ms: trace.start_unix_ms(),
+        duration_ms: trace.elapsed_ms().max(1),
+        orig_compile_ms: trace.orig_compile_ms(),
+        orig_worker_speed_score: trace.orig_worker_speed_score(),
+        bwob_bytes_avoided: trace.bwob_bytes_avoided(),
+        fallback_reason,
+        stderr_snippet,
+        local_cores,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,7 +367,7 @@ async fn run_local_early_traced(
     outcome: &str,
     reason: &str,
 ) -> anyhow::Result<WrapOutput> {
-    let mut trace = start_trace_session(config, args);
+    let mut trace = start_trace_session(config, args, None);
     let dag_store = DagStore::new(config.client_dag_dir());
     let exec_started = trace.is_some().then(Instant::now);
     match run_local_with_dag(
@@ -244,6 +381,7 @@ async fn run_local_early_traced(
         &dag_store,
         None,
         daemon,
+        None,
         None,
         None,
     )
@@ -730,6 +868,7 @@ async fn run_local_fallback_traced(
     trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let exec_started = trace.is_some().then(Instant::now);
+    let mut captured_telemetry_stderr = Vec::new();
     let res = run_local_with_dag(
         config,
         rustc_path,
@@ -743,6 +882,7 @@ async fn run_local_fallback_traced(
         daemon,
         suppress_emitted_metadata_path,
         crate_time_key,
+        trace.as_ref().map(|_| &mut captured_telemetry_stderr),
     )
     .await;
     if let Some(t) = trace {
@@ -755,6 +895,9 @@ async fn run_local_fallback_traced(
                 .unwrap_or("local_fallback")
                 .to_string();
             t.set_fallback(reason);
+        }
+        if matches!(&res, Ok(out) if out.exit_code != 0) && !captured_telemetry_stderr.is_empty() {
+            t.set_telemetry_stderr(captured_telemetry_stderr);
         }
     }
     res
@@ -952,7 +1095,7 @@ async fn run_wrap_inner(
     stream_stdio: bool,
     daemon: Option<&DaemonClient>,
 ) -> anyhow::Result<WrapOutput> {
-    let mut trace = start_trace_session(config, args);
+    let mut trace = start_trace_session(config, args, daemon);
     let res = run_wrap_traced(
         config,
         rustc_path,
@@ -968,6 +1111,35 @@ async fn run_wrap_inner(
     match res {
         Ok(out) => {
             if let Some(t) = trace.take() {
+                if config.client.upload_build_telemetry
+                    && !config.client.disable
+                    && !is_fast_probe(args)
+                    && let Some(dc) = daemon
+                {
+                    let span = build_crate_span_wire(&t, &out, cwd, client_env);
+                    let build_id = client_env
+                        .get("SHARDC_BUILD_ID")
+                        .filter(|s| !s.is_empty())
+                        .cloned();
+                    let source = if client_env.get("GITHUB_ACTIONS").map(String::as_str)
+                        == Some("true")
+                    {
+                        BuildSourceProto::BuildSourceGithubActions as i32
+                    } else {
+                        BuildSourceProto::BuildSourceLaptop as i32
+                    };
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        dc.record_crate_span(
+                            build_id,
+                            config.client.coordinator_url.clone(),
+                            lexical_normalize(cwd),
+                            source,
+                            span,
+                        ),
+                    )
+                    .await;
+                }
                 t.finish_and_write(out.exit_code);
             }
             Ok(out)
@@ -1014,6 +1186,7 @@ async fn run_wrap_traced(
             inherit_os_env,
             stream_stdio,
             &dag_store,
+            None,
             None,
             None,
             None,
@@ -3795,6 +3968,9 @@ fn try_finalize_remote(
                             "remote_miss"
                         };
                         t.set_outcome(outcome, None);
+                        if !stderr.is_empty() {
+                            t.set_telemetry_stderr(stderr.clone());
+                        }
                     }
                     return FinalizeRemoteOutcome::Completed(WrapOutput {
                         exit_code: result.exit_code,
@@ -3872,7 +4048,9 @@ async fn run_local_with_dag(
     daemon: Option<&DaemonClient>,
     suppress_emitted_metadata_path: Option<&str>,
     crate_time_key: Option<&str>,
+    telemetry_stderr_out: Option<&mut Vec<u8>>,
 ) -> anyhow::Result<WrapOutput> {
+    const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
     if !config.client.disable && !is_fast_probe(args) {
         let kind = if rustc_path.file_name().and_then(|n| n.to_str()) == Some("clippy-driver") {
             LocalInvocationKind::ClippyDriver
@@ -3930,11 +4108,61 @@ async fn run_local_with_dag(
             );
     }
 
+    let capture_streamed_stderr = stream_stdio
+        && telemetry_stderr_out.is_some()
+        && (!std::io::stderr().is_terminal() || args_specify_explicit_color(args));
+
     if !intercept_json {
         if stream_stdio {
+            if !capture_streamed_stderr {
+                cmd.stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                let compile_started = Instant::now();
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if let Some(p) = permit {
+                            p.release(false).await;
+                        }
+                        return Err(err).with_context(|| {
+                            format!("failed to execute local rustc {}", program.display())
+                        });
+                    }
+                };
+                return match child.wait().await {
+                    Ok(status) => {
+                        let compile_ms =
+                            u64::try_from(compile_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        if let Some(p) = permit {
+                            p.release(status.signal().is_some()).await;
+                        }
+                        let exit_code = exit_code_from_status(status);
+                        if exit_code == 0
+                            && let (Some(dc), Some(key)) = (daemon, crate_time_key)
+                        {
+                            let _ = dc.record_crate_time(key, compile_ms).await;
+                        }
+                        Ok(WrapOutput {
+                            exit_code,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        })
+                    }
+                    Err(err) => {
+                        if let Some(p) = permit {
+                            p.release(true).await;
+                        }
+                        Err(err).with_context(|| {
+                            format!("failed to execute local rustc {}", program.display())
+                        })
+                    }
+                };
+            }
+
             cmd.stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
+                .stderr(Stdio::piped());
             let compile_started = Instant::now();
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
@@ -3947,6 +4175,33 @@ async fn run_local_with_dag(
                     });
                 }
             };
+            let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+            let mut captured_telemetry = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stderr_pipe.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        {
+                            let mut stderr = std::io::stderr().lock();
+                            stderr.write_all(chunk)?;
+                            stderr.flush()?;
+                        }
+                        let remaining =
+                            MAX_LOCAL_TELEMETRY_STDERR_BYTES.saturating_sub(captured_telemetry.len());
+                        if remaining > 0 {
+                            captured_telemetry.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(p) = permit {
+                            p.release(true).await;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
             return match child.wait().await {
                 Ok(status) => {
                     let compile_ms =
@@ -3955,10 +4210,12 @@ async fn run_local_with_dag(
                         p.release(status.signal().is_some()).await;
                     }
                     let exit_code = exit_code_from_status(status);
-                    if exit_code == 0
-                        && let (Some(dc), Some(key)) = (daemon, crate_time_key)
-                    {
-                        let _ = dc.record_crate_time(key, compile_ms).await;
+                    if exit_code == 0 {
+                        if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
+                            let _ = dc.record_crate_time(key, compile_ms).await;
+                        }
+                    } else if let Some(out_buf) = telemetry_stderr_out {
+                        *out_buf = captured_telemetry;
                     }
                     Ok(WrapOutput {
                         exit_code,
@@ -4057,6 +4314,7 @@ async fn run_local_with_dag(
     let mut reader = BufReader::new(stderr_pipe);
     let mut line_buf = Vec::new();
     let mut captured_stderr = Vec::new();
+    let mut captured_telemetry = Vec::new();
     let mut emitted = Vec::new();
 
     loop {
@@ -4084,9 +4342,18 @@ async fn run_local_with_dag(
             {
                 continue;
             }
-            let mut stderr = std::io::stderr().lock();
-            stderr.write_all(&line_buf)?;
-            stderr.flush()?;
+            {
+                let mut stderr = std::io::stderr().lock();
+                stderr.write_all(&line_buf)?;
+                stderr.flush()?;
+            }
+            if telemetry_stderr_out.is_some() && !is_artifact_json_line(&line_buf) {
+                let remaining =
+                    MAX_LOCAL_TELEMETRY_STDERR_BYTES.saturating_sub(captured_telemetry.len());
+                if remaining > 0 {
+                    captured_telemetry.extend_from_slice(&line_buf[..line_buf.len().min(remaining)]);
+                }
+            }
         } else {
             captured_stderr.extend_from_slice(&line_buf);
         }
@@ -4120,6 +4387,8 @@ async fn run_local_with_dag(
         if let (Some(dc), Some(key)) = (daemon, crate_time_key) {
             let _ = dc.record_crate_time(key, compile_ms).await;
         }
+    } else if let Some(out_buf) = telemetry_stderr_out {
+        *out_buf = captured_telemetry;
     }
 
     Ok(WrapOutput {
@@ -6893,6 +7162,7 @@ mod tests {
             false,
             &dag_store,
             Some(&dag_ctx),
+            None,
             None,
             None,
             None,
@@ -9869,5 +10139,190 @@ mod tests {
             }
             _ => panic!("expected Fallback with missing_env_keys on CompileError"),
         }
+    }
+
+    #[tokio::test]
+    async fn local_stderr_tee_captures_bounded_error_without_double_printing() {
+        // 1. args_specify_explicit_color checks before `--` and excludes `--color=auto`.
+        assert!(args_specify_explicit_color(&["--color=always".to_string()]));
+        assert!(args_specify_explicit_color(&["--color=never".to_string()]));
+        assert!(args_specify_explicit_color(&[
+            "--color".to_string(),
+            "always".to_string(),
+        ]));
+        assert!(args_specify_explicit_color(&[
+            "--color".to_string(),
+            "never".to_string(),
+        ]));
+        assert!(!args_specify_explicit_color(&["--color=auto".to_string()]));
+        assert!(!args_specify_explicit_color(&[
+            "--color".to_string(),
+            "auto".to_string(),
+        ]));
+        assert!(!args_specify_explicit_color(&[
+            "--".to_string(),
+            "--color=always".to_string(),
+        ]));
+
+        let tmp = TempDir::new().unwrap();
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let bad_rs = tmp.path().join("bad.rs");
+        fs::write(&bad_rs, "pub fn broken() -> i32 { undefined_ident }\n").unwrap();
+        let ok_rs = tmp.path().join("ok.rs");
+        fs::write(&ok_rs, "pub fn ok() -> i32 { 42 }\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.client.disable = true;
+        cfg.data_dir = Some(tmp.path().join("data"));
+        let dag_store = DagStore::new(cfg.client_dag_dir());
+        let client_env = HashMap::new();
+
+        // 2. Non-JSON streamed compile error: captured in telemetry_stderr_out while WrapOutput.stderr stays empty.
+        let bad_args = vec![
+            "--crate-name".to_string(),
+            "bad".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--color=never".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            bad_rs.to_string_lossy().into_owned(),
+        ];
+        let mut captured_err = Vec::new();
+        let out_err = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &bad_args,
+            tmp.path(),
+            &client_env,
+            true,
+            true,
+            &dag_store,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut captured_err),
+        )
+        .await
+        .unwrap();
+        assert_ne!(out_err.exit_code, 0);
+        assert!(
+            out_err.stderr.is_empty(),
+            "stream_stdio=true must leave WrapOutput.stderr empty to avoid double-printing"
+        );
+        let err_str = String::from_utf8_lossy(&captured_err);
+        assert!(
+            err_str.contains("undefined_ident"),
+            "expected diagnostic in captured_err, got: {err_str}"
+        );
+
+        // 3. Successful compile discards telemetry_stderr_out even with --color=never.
+        let ok_args = vec![
+            "--crate-name".to_string(),
+            "ok".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--color=never".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            ok_rs.to_string_lossy().into_owned(),
+        ];
+        let mut captured_ok = Vec::new();
+        let out_ok = run_local_with_dag(
+            &cfg,
+            Path::new("rustc"),
+            &ok_args,
+            tmp.path(),
+            &client_env,
+            true,
+            true,
+            &dag_store,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut captured_ok),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_ok.exit_code, 0);
+        assert!(out_ok.stderr.is_empty());
+        assert!(captured_ok.is_empty());
+
+        // 4. JSON-intercepted compile error skips `$message_type == "artifact"` lines and does not double-print.
+        let json_args = vec![
+            "--crate-name".to_string(),
+            "badjson".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().into_owned(),
+            bad_rs.to_string_lossy().into_owned(),
+        ];
+        let mut cfg_enabled = cfg.clone();
+        cfg_enabled.client.disable = false;
+        let Classification::RemoteEligible(classified) =
+            classify_rustc_args(&json_args, tmp.path(), None, None, None, &[])
+        else {
+            panic!("expected RemoteEligible");
+        };
+        let dag_ctx = dag_context_from_classified(&classified);
+        let mut captured_json = Vec::new();
+        let out_json = run_local_with_dag(
+            &cfg_enabled,
+            Path::new("rustc"),
+            &json_args,
+            tmp.path(),
+            &client_env,
+            true,
+            true,
+            &dag_store,
+            Some(&dag_ctx),
+            None,
+            None,
+            None,
+            Some(&mut captured_json),
+        )
+        .await
+        .unwrap();
+        assert_ne!(out_json.exit_code, 0);
+        assert!(out_json.stderr.is_empty());
+        let json_str = String::from_utf8_lossy(&captured_json);
+        assert!(json_str.contains("undefined_ident"), "got: {json_str}");
+        assert!(!json_str.contains("\"$message_type\":\"artifact\""));
+
+        // 5. Capture buffer is strictly bounded to 16 KiB.
+        let noisy_script = tmp.path().join("noisy-rustc.sh");
+        fs::write(
+            &noisy_script,
+            "#!/bin/sh\nhead -c 32768 /dev/zero | tr '\\0' 'E' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut captured_big = Vec::new();
+        let out_big = run_local_with_dag(
+            &cfg,
+            &noisy_script,
+            &["--color=never".to_string()],
+            tmp.path(),
+            &client_env,
+            true,
+            true,
+            &dag_store,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut captured_big),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_big.exit_code, 1);
+        assert!(out_big.stderr.is_empty());
+        assert_eq!(captured_big.len(), 16 * 1024);
     }
 }

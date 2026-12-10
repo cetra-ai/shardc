@@ -22,6 +22,7 @@ pub fn is_hard_denied_env(key: &str) -> bool {
             | "MFLAGS"
             | "LD_LIBRARY_PATH"
             | "SHARDC_AUTH_TOKEN"
+            | "SHARDC_BUILD_ID"
     )
 }
 
@@ -1824,5 +1825,33 @@ fn main() {
             res_with_opt_in.blocked_secret_keys,
             vec!["MY_SECRET_TOKEN".to_string()]
         );
+    }
+
+    #[test]
+    fn hard_denies_shardc_build_id() {
+        assert!(is_hard_denied_env("SHARDC_BUILD_ID"));
+
+        let mut client_env = HashMap::new();
+        client_env.insert("SHARDC_BUILD_ID".into(), "build-123".into());
+        client_env.insert("CARGO_PKG_NAME".into(), "demo".into());
+
+        let forward = vec!["SHARDC_BUILD_ID".to_string()];
+        let res = collect_normalized_env_with_options(
+            &client_env,
+            None,
+            None,
+            &forward,
+            &EnvDiscoveryOptions {
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        let forwarded: HashMap<String, String> = res
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert!(!forwarded.contains_key("SHARDC_BUILD_ID"));
+        assert!(res.blocked_secret_keys.is_empty());
     }
 }
