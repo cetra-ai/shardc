@@ -1,0 +1,844 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::proto::{
+    BuildAggregatesProto, BuildSourceProto, BuildStatusProto, BuildSummaryProto, CrateKindProto,
+    CrateOutcomeProto, CrateSpanProto, ReportBuildRequest,
+};
+use crate::telemetry::{
+    BUILD_RETENTION_SECS, MAX_BUILD_SPANS, MAX_BUILDS_PER_TENANT, MAX_COMMAND_STR_BYTES,
+    MAX_METADATA_STR_BYTES, MAX_REASON_STR_BYTES, MAX_STDERR_SNIPPET_BYTES,
+    scrub_secrets_and_paths,
+};
+
+const DEFAULT_REPORT_RATE_LIMIT_BURST: f64 = 30.0;
+const DEFAULT_REPORT_RATE_LIMIT_REFILL_PER_SEC: f64 = 0.5;
+const DEFAULT_LIST_LIMIT: u32 = 50;
+const MAX_LIST_LIMIT: u32 = 200;
+const MAX_BUILD_WALL_MS: u64 = 86_400_000;
+const MAX_BUILD_ESTIMATED_LOCAL_MS: u64 = 86_400_000 * 1024;
+const MAX_BWOB_BYTES_SKIPPED: u64 = 100 * 1024 * 1024 * 1024;
+
+const BUILDS_SCHEMA_SQL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS builds (
+    tenant_id TEXT NOT NULL,
+    build_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    command TEXT NOT NULL,
+    source INTEGER NOT NULL,
+    status INTEGER NOT NULL,
+    started_at_unix_ms INTEGER NOT NULL,
+    wall_ms INTEGER NOT NULL,
+    estimated_local_ms INTEGER NOT NULL,
+    cache_hits INTEGER NOT NULL,
+    total_crates INTEGER NOT NULL,
+    bwob_bytes_skipped INTEGER NOT NULL,
+    peak_cores INTEGER NOT NULL,
+    crate_names_index TEXT NOT NULL,
+    spans_json TEXT NOT NULL,
+    created_at_unix_secs INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, build_id)
+);
+CREATE INDEX IF NOT EXISTS idx_builds_tenant_started
+    ON builds(tenant_id, started_at_unix_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_builds_created_at
+    ON builds(created_at_unix_secs);
+";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct StoredCrateSpan {
+    crate_name: String,
+    kind: i32,
+    outcome: i32,
+    start_ms: u64,
+    duration_ms: u64,
+    estimated_local_ms: u64,
+    fallback_reason: String,
+    stderr_snippet: String,
+    fix_hint: String,
+}
+
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Durable SQLite build telemetry store (`builds.db`) with per-tenant `ReportBuild` rate limiting.
+pub struct BuildStore {
+    db: Mutex<Connection>,
+    rate_limiters: Mutex<HashMap<String, TokenBucket>>,
+    rate_limit_burst: f64,
+    rate_limit_refill_per_sec: f64,
+}
+
+impl fmt::Debug for BuildStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tracked_tenants = self.rate_limiters.lock().map(|m| m.len()).unwrap_or(0);
+        f.debug_struct("BuildStore")
+            .field("tracked_tenants", &tracked_tenants)
+            .field("rate_limit_burst", &self.rate_limit_burst)
+            .field("rate_limit_refill_per_sec", &self.rate_limit_refill_per_sec)
+            .finish()
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn clamp_u64_to_i64(val: u64) -> i64 {
+    val.min(i64::MAX as u64) as i64
+}
+
+fn nonneg_i64_to_u64(val: i64, field: &str) -> anyhow::Result<u64> {
+    u64::try_from(val).with_context(|| format!("negative {field} ({val}) in builds"))
+}
+
+fn nonneg_i64_to_u32(val: i64, field: &str) -> anyhow::Result<u32> {
+    let as_u64 = nonneg_i64_to_u64(val, field)?;
+    Ok(u32::try_from(as_u64).unwrap_or(u32::MAX))
+}
+
+fn normalize_build_source(raw: i32) -> i32 {
+    if BuildSourceProto::try_from(raw).is_ok() {
+        raw
+    } else {
+        BuildSourceProto::BuildSourceUnspecified as i32
+    }
+}
+
+fn normalize_build_status(raw: i32) -> i32 {
+    if BuildStatusProto::try_from(raw).is_ok() {
+        raw
+    } else {
+        BuildStatusProto::BuildStatusUnspecified as i32
+    }
+}
+
+fn normalize_crate_kind(raw: i32) -> i32 {
+    if CrateKindProto::try_from(raw).is_ok() {
+        raw
+    } else {
+        CrateKindProto::CrateKindUnspecified as i32
+    }
+}
+
+fn normalize_crate_outcome(raw: i32) -> i32 {
+    if CrateOutcomeProto::try_from(raw).is_ok() {
+        raw
+    } else {
+        CrateOutcomeProto::CrateOutcomeUnspecified as i32
+    }
+}
+
+fn escape_like_pattern(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len() + 4);
+    escaped.push('%');
+    for ch in query.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('%');
+    escaped
+}
+
+fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSummaryProto> {
+    let build_id: String = row.get(0)?;
+    let tenant_id: String = row.get(1)?;
+    let repo: String = row.get(2)?;
+    let branch: String = row.get(3)?;
+    let commit_sha: String = row.get(4)?;
+    let command: String = row.get(5)?;
+    let source: i32 = row.get(6)?;
+    let status: i32 = row.get(7)?;
+    let started_at_unix_ms: i64 = row.get(8)?;
+    let wall_ms: i64 = row.get(9)?;
+    let estimated_local_ms: i64 = row.get(10)?;
+    let cache_hits: i64 = row.get(11)?;
+    let total_crates: i64 = row.get(12)?;
+    let bwob_bytes_skipped: i64 = row.get(13)?;
+    let peak_cores: i64 = row.get(14)?;
+
+    Ok(BuildSummaryProto {
+        build_id,
+        tenant_id,
+        repo,
+        branch,
+        commit_sha,
+        command,
+        source: normalize_build_source(source),
+        status: normalize_build_status(status),
+        started_at_unix_ms: u64::try_from(started_at_unix_ms.max(0)).unwrap_or(0),
+        wall_ms: u64::try_from(wall_ms.max(0)).unwrap_or(0),
+        estimated_local_ms: u64::try_from(estimated_local_ms.max(0)).unwrap_or(0),
+        cache_hits: u32::try_from(cache_hits.max(0)).unwrap_or(u32::MAX),
+        total_crates: u32::try_from(total_crates.max(0)).unwrap_or(u32::MAX),
+        bwob_bytes_skipped: u64::try_from(bwob_bytes_skipped.max(0)).unwrap_or(0),
+        peak_cores: u32::try_from(peak_cores.max(0)).unwrap_or(u32::MAX),
+    })
+}
+
+impl BuildStore {
+    /// Opens (or initializes) the file-backed SQLite build telemetry store at `path`
+    /// with `0o600` permissions on Unix and WAL mode enabled.
+    pub fn open(path: &Path) -> anyhow::Result<Arc<Self>> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create builds db directory {}", parent.display())
+            })?;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let _ = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| {
+                    format!(
+                        "failed to create builds db file {} with mode 0600",
+                        path.display()
+                    )
+                })?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
+                format!("failed to enforce 0600 permissions on {}", path.display())
+            })?;
+        }
+
+        let conn = Connection::open(path)
+            .with_context(|| format!("failed to open builds db {}", path.display()))?;
+        conn.execute_batch(BUILDS_SCHEMA_SQL).with_context(|| {
+            format!("failed to initialize builds schema in {}", path.display())
+        })?;
+
+        Ok(Arc::new(Self {
+            db: Mutex::new(conn),
+            rate_limiters: Mutex::new(HashMap::new()),
+            rate_limit_burst: DEFAULT_REPORT_RATE_LIMIT_BURST,
+            rate_limit_refill_per_sec: DEFAULT_REPORT_RATE_LIMIT_REFILL_PER_SEC,
+        }))
+    }
+
+    /// Creates an in-memory SQLite-backed build store with the default per-tenant rate limit.
+    pub fn in_memory() -> Arc<Self> {
+        Self::in_memory_with_rate_limit(
+            DEFAULT_REPORT_RATE_LIMIT_BURST,
+            DEFAULT_REPORT_RATE_LIMIT_REFILL_PER_SEC,
+        )
+    }
+
+    /// Creates an in-memory SQLite-backed build store with custom token-bucket rate limit
+    /// parameters for unit and E2E tests.
+    pub fn in_memory_with_rate_limit(burst: f64, refill_per_sec: f64) -> Arc<Self> {
+        let conn = Connection::open_in_memory().expect("failed to open in-memory builds sqlite db");
+        conn.execute_batch(BUILDS_SCHEMA_SQL)
+            .expect("failed to initialize in-memory builds schema");
+        let safe_burst = if burst.is_finite() {
+            burst.max(0.0)
+        } else {
+            0.0
+        };
+        let safe_refill = if refill_per_sec.is_finite() {
+            refill_per_sec.max(0.0)
+        } else {
+            0.0
+        };
+        Arc::new(Self {
+            db: Mutex::new(conn),
+            rate_limiters: Mutex::new(HashMap::new()),
+            rate_limit_burst: safe_burst,
+            rate_limit_refill_per_sec: safe_refill,
+        })
+    }
+
+    /// Consumes one `ReportBuild` token from `tenant_id`'s token bucket.
+    /// Returns `false` if the tenant's rate cap is exhausted.
+    pub fn try_consume_report_permit(&self, tenant_id: &str) -> bool {
+        if self.rate_limit_burst < 1.0 {
+            return false;
+        }
+        let Ok(mut limiters) = self.rate_limiters.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let bucket = limiters
+            .entry(tenant_id.to_string())
+            .or_insert_with(|| TokenBucket {
+                tokens: self.rate_limit_burst,
+                last_refill: now,
+            });
+        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens =
+            (bucket.tokens + elapsed * self.rate_limit_refill_per_sec).min(self.rate_limit_burst);
+        bucket.last_refill = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sanitizes, validates, persists, and enforces rolling per-tenant high-watermark
+    /// retention for a single reported build, returning the server-generated `build_id`.
+    pub fn record_build(&self, tenant_id: &str, req: ReportBuildRequest) -> anyhow::Result<String> {
+        anyhow::ensure!(!tenant_id.is_empty(), "tenant_id must not be empty");
+
+        let build_id = format!("bld_{}", uuid::Uuid::new_v4().simple());
+        let repo = scrub_secrets_and_paths(&req.repo, &[], MAX_METADATA_STR_BYTES);
+        let branch = scrub_secrets_and_paths(&req.branch, &[], MAX_METADATA_STR_BYTES);
+        let commit_sha = scrub_secrets_and_paths(&req.commit_sha, &[], MAX_METADATA_STR_BYTES);
+        let command = scrub_secrets_and_paths(&req.command, &[], MAX_COMMAND_STR_BYTES);
+        let source = normalize_build_source(req.source);
+        let status = normalize_build_status(req.status);
+
+        let started_at_unix_ms = clamp_u64_to_i64(req.started_at_unix_ms);
+        let wall_ms = clamp_u64_to_i64(req.wall_ms.clamp(1, MAX_BUILD_WALL_MS));
+        let estimated_local_ms = clamp_u64_to_i64(
+            req.estimated_local_ms
+                .clamp(1, MAX_BUILD_ESTIMATED_LOCAL_MS),
+        );
+        let bwob_bytes_skipped =
+            clamp_u64_to_i64(req.bwob_bytes_skipped.min(MAX_BWOB_BYTES_SKIPPED));
+        let cache_hits = i64::from(req.cache_hits);
+        let total_crates = i64::from(req.total_crates);
+        let peak_cores = i64::from(req.peak_cores);
+        let created_at_unix_secs = clamp_u64_to_i64(now_unix_secs());
+
+        let mut crate_names = BTreeSet::new();
+        let mut stored_spans = Vec::with_capacity(req.spans.len().min(MAX_BUILD_SPANS));
+        for span in req.spans.into_iter().take(MAX_BUILD_SPANS) {
+            let crate_name = scrub_secrets_and_paths(&span.crate_name, &[], MAX_METADATA_STR_BYTES);
+            let normalized_name = crate_name.trim().to_ascii_lowercase();
+            if !normalized_name.is_empty() {
+                crate_names.insert(normalized_name);
+            }
+            stored_spans.push(StoredCrateSpan {
+                crate_name,
+                kind: normalize_crate_kind(span.kind),
+                outcome: normalize_crate_outcome(span.outcome),
+                start_ms: span.start_ms.min(MAX_BUILD_WALL_MS),
+                duration_ms: span.duration_ms.min(MAX_BUILD_WALL_MS),
+                estimated_local_ms: span.estimated_local_ms.min(MAX_BUILD_WALL_MS),
+                fallback_reason: scrub_secrets_and_paths(
+                    &span.fallback_reason,
+                    &[],
+                    MAX_REASON_STR_BYTES,
+                ),
+                stderr_snippet: scrub_secrets_and_paths(
+                    &span.stderr_snippet,
+                    &[],
+                    MAX_STDERR_SNIPPET_BYTES,
+                ),
+                fix_hint: scrub_secrets_and_paths(&span.fix_hint, &[], MAX_REASON_STR_BYTES),
+            });
+        }
+        let crate_names_index = crate_names.into_iter().collect::<Vec<_>>().join(" ");
+        let spans_json =
+            serde_json::to_string(&stored_spans).context("failed to serialize build spans")?;
+
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("builds db mutex poisoned"))?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO builds (
+                tenant_id,
+                build_id,
+                repo,
+                branch,
+                commit_sha,
+                command,
+                source,
+                status,
+                started_at_unix_ms,
+                wall_ms,
+                estimated_local_ms,
+                cache_hits,
+                total_crates,
+                bwob_bytes_skipped,
+                peak_cores,
+                crate_names_index,
+                spans_json,
+                created_at_unix_secs
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                tenant_id,
+                build_id,
+                repo,
+                branch,
+                commit_sha,
+                command,
+                source,
+                status,
+                started_at_unix_ms,
+                wall_ms,
+                estimated_local_ms,
+                cache_hits,
+                total_crates,
+                bwob_bytes_skipped,
+                peak_cores,
+                crate_names_index,
+                spans_json,
+                created_at_unix_secs,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM builds
+             WHERE tenant_id = ?1
+               AND build_id IN (
+                 SELECT build_id FROM builds
+                 WHERE tenant_id = ?1
+                 ORDER BY started_at_unix_ms DESC, rowid DESC
+                 LIMIT -1 OFFSET ?2
+               )",
+            params![tenant_id, MAX_BUILDS_PER_TENANT as i64],
+        )?;
+        tx.commit()?;
+
+        Ok(build_id)
+    }
+
+    /// Queries paginated/filtered build summaries and rolling `(tenant_id, from_unix_ms)`
+    /// aggregates for `tenant_id`.
+    pub fn list_builds(
+        &self,
+        tenant_id: &str,
+        limit: u32,
+        from_unix_ms: Option<u64>,
+        status: Option<i32>,
+        source: Option<i32>,
+        query: Option<&str>,
+    ) -> anyhow::Result<(Vec<BuildSummaryProto>, BuildAggregatesProto)> {
+        let from_i64 = from_unix_ms
+            .map(|v| {
+                i64::try_from(v)
+                    .map_err(|_| anyhow::anyhow!("from_unix_ms ({v}) exceeds i64::MAX"))
+            })
+            .transpose()?;
+
+        let status_filter = status.filter(|&s| s != 0);
+        let source_filter = source.filter(|&s| s != 0);
+        let query_pattern = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(escape_like_pattern);
+
+        let effective_limit = i64::from(if limit == 0 {
+            DEFAULT_LIST_LIMIT
+        } else {
+            limit.min(MAX_LIST_LIMIT)
+        });
+
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("builds db mutex poisoned"))?;
+
+        let (total_builds_i64, total_wall_i64, total_est_i64, total_bwob_i64, peak_burst_i64) =
+            conn.query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(wall_ms), 0),
+                    COALESCE(SUM(estimated_local_ms), 0),
+                    COALESCE(SUM(bwob_bytes_skipped), 0),
+                    COALESCE(MAX(peak_cores), 0)
+                 FROM builds
+                 WHERE tenant_id = ?1
+                   AND (?2 IS NULL OR started_at_unix_ms >= ?2)",
+                params![tenant_id, from_i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )?;
+
+        let aggregates = BuildAggregatesProto {
+            total_builds: nonneg_i64_to_u64(total_builds_i64, "total_builds")?,
+            total_wall_ms: nonneg_i64_to_u64(total_wall_i64, "total_wall_ms")?,
+            total_estimated_local_ms: nonneg_i64_to_u64(
+                total_est_i64,
+                "total_estimated_local_ms",
+            )?,
+            total_bwob_bytes_skipped: nonneg_i64_to_u64(
+                total_bwob_i64,
+                "total_bwob_bytes_skipped",
+            )?,
+            peak_burst_cores: nonneg_i64_to_u32(peak_burst_i64, "peak_burst_cores")?,
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT
+                build_id,
+                tenant_id,
+                repo,
+                branch,
+                commit_sha,
+                command,
+                source,
+                status,
+                started_at_unix_ms,
+                wall_ms,
+                estimated_local_ms,
+                cache_hits,
+                total_crates,
+                bwob_bytes_skipped,
+                peak_cores
+             FROM builds
+             WHERE tenant_id = ?1
+               AND (?2 IS NULL OR started_at_unix_ms >= ?2)
+               AND (?3 IS NULL OR status = ?3)
+               AND (?4 IS NULL OR source = ?4)
+               AND (?5 IS NULL OR (
+                   repo LIKE ?5 ESCAPE '\\'
+                   OR branch LIKE ?5 ESCAPE '\\'
+                   OR commit_sha LIKE ?5 ESCAPE '\\'
+                   OR command LIKE ?5 ESCAPE '\\'
+                   OR crate_names_index LIKE ?5 ESCAPE '\\'
+               ))
+             ORDER BY started_at_unix_ms DESC, rowid DESC
+             LIMIT ?6",
+        )?;
+
+        let rows = stmt.query_map(
+            params![
+                tenant_id,
+                from_i64,
+                status_filter,
+                source_filter,
+                query_pattern,
+                effective_limit
+            ],
+            summary_from_row,
+        )?;
+
+        let mut builds = Vec::new();
+        for row in rows {
+            builds.push(row?);
+        }
+
+        Ok((builds, aggregates))
+    }
+
+    /// Returns the full build summary and waterfall spans strictly scoped to `(tenant_id, build_id)`.
+    pub fn get_build(
+        &self,
+        tenant_id: &str,
+        build_id: &str,
+    ) -> anyhow::Result<Option<(BuildSummaryProto, Vec<CrateSpanProto>)>> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("builds db mutex poisoned"))?;
+
+        let row = conn
+            .query_row(
+                "SELECT
+                    build_id,
+                    tenant_id,
+                    repo,
+                    branch,
+                    commit_sha,
+                    command,
+                    source,
+                    status,
+                    started_at_unix_ms,
+                    wall_ms,
+                    estimated_local_ms,
+                    cache_hits,
+                    total_crates,
+                    bwob_bytes_skipped,
+                    peak_cores,
+                    spans_json
+                 FROM builds
+                 WHERE tenant_id = ?1 AND build_id = ?2",
+                params![tenant_id, build_id],
+                |row| Ok((summary_from_row(row)?, row.get::<_, String>(15)?)),
+            )
+            .optional()?;
+
+        let Some((summary, spans_json)) = row else {
+            return Ok(None);
+        };
+
+        let stored_spans: Vec<StoredCrateSpan> =
+            serde_json::from_str(&spans_json).context("failed to deserialize build spans_json")?;
+        let spans = stored_spans
+            .into_iter()
+            .map(|s| CrateSpanProto {
+                crate_name: s.crate_name,
+                kind: normalize_crate_kind(s.kind),
+                outcome: normalize_crate_outcome(s.outcome),
+                start_ms: s.start_ms,
+                duration_ms: s.duration_ms,
+                estimated_local_ms: s.estimated_local_ms,
+                fallback_reason: s.fallback_reason,
+                stderr_snippet: s.stderr_snippet,
+                fix_hint: s.fix_hint,
+            })
+            .collect();
+
+        Ok(Some((summary, spans)))
+    }
+
+    /// Deletes build records older than `BUILD_RETENTION_SECS` relative to `now_unix_secs`.
+    pub fn prune_expired(&self, now_unix_secs: u64) -> anyhow::Result<usize> {
+        let cutoff = clamp_u64_to_i64(now_unix_secs.saturating_sub(BUILD_RETENTION_SECS));
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("builds db mutex poisoned"))?;
+        let deleted = conn.execute(
+            "DELETE FROM builds WHERE created_at_unix_secs < ?1",
+            params![cutoff],
+        )?;
+        Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req(repo: &str, started_at_unix_ms: u64) -> ReportBuildRequest {
+        ReportBuildRequest {
+            repo: repo.to_string(),
+            branch: "main".to_string(),
+            commit_sha: "deadbeef".to_string(),
+            command: "cargo build --release".to_string(),
+            source: BuildSourceProto::BuildSourceLaptop as i32,
+            status: BuildStatusProto::BuildStatusPassed as i32,
+            started_at_unix_ms,
+            wall_ms: 1200,
+            estimated_local_ms: 4800,
+            cache_hits: 3,
+            total_crates: 5,
+            bwob_bytes_skipped: 2048,
+            peak_cores: 8,
+            spans: vec![CrateSpanProto {
+                crate_name: "alpha_crate".to_string(),
+                kind: CrateKindProto::CrateKindLib as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                start_ms: 10,
+                duration_ms: 200,
+                estimated_local_ms: 900,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn build_store_record_list_search_get_tenant_isolation_retention_and_rate_limit() {
+        // Empty store returns zero aggregates safely.
+        let mem = BuildStore::in_memory();
+        let (empty_list, empty_agg) = mem.list_builds("nobody", 0, None, None, None, None).unwrap();
+        assert!(empty_list.is_empty());
+        assert_eq!(empty_agg.total_builds, 0);
+        assert_eq!(empty_agg.total_wall_ms, 0);
+        assert_eq!(empty_agg.total_estimated_local_ms, 0);
+        assert_eq!(empty_agg.total_bwob_bytes_skipped, 0);
+        assert_eq!(empty_agg.peak_burst_cores, 0);
+
+        // File-backed store checks 0o600 permissions, WAL, reload, sanitization, and search.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("coordinator").join("builds.db");
+        let store = BuildStore::open(&db_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Defense-in-depth scrubbing, unknown enum normalization, and numeric clamping.
+        let mut req1 = sample_req("org/repo_one", 1_700_000_001_000);
+        req1.branch = "feat/sc_live_secret123".to_string();
+        req1.source = 999; // unknown -> normalized to 0
+        req1.status = -7; // unknown -> normalized to 0
+        req1.wall_ms = 0; // clamped to 1
+        req1.bwob_bytes_skipped = u64::MAX; // clamped to 100 GiB
+        req1.spans[0].kind = 42; // unknown -> normalized to 0
+        req1.spans[0].outcome = 77; // unknown -> normalized to 0
+        req1.spans[0].stderr_snippet = "Authorization: Bearer tok_999".to_string();
+
+        let id1 = store.record_build("acme", req1).unwrap();
+        assert!(id1.starts_with("bld_"));
+
+        let mut req2 = sample_req("org/repo_two", 1_700_000_002_000);
+        req2.source = BuildSourceProto::BuildSourceGithubActions as i32;
+        req2.status = BuildStatusProto::BuildStatusFailed as i32;
+        req2.peak_cores = 16;
+        req2.spans = vec![
+            CrateSpanProto {
+                crate_name: "Special_Crate%Name".to_string(),
+                kind: CrateKindProto::CrateKindBin as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeCompileError as i32,
+                start_ms: 0,
+                duration_ms: 500,
+                estimated_local_ms: 500,
+                fallback_reason: String::new(),
+                stderr_snippet: "error: ghp_abc123".to_string(),
+                fix_hint: String::new(),
+            },
+            CrateSpanProto {
+                crate_name: "Special_Crate%Name".to_string(),
+                kind: CrateKindProto::CrateKindTest as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeLocalFallback as i32,
+                start_ms: 500,
+                duration_ms: 100,
+                estimated_local_ms: 100,
+                fallback_reason: "local".to_string(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+            },
+        ];
+        let id2 = store.record_build("acme", req2).unwrap();
+
+        // Tenant isolation: globex cannot list or get acme's builds.
+        let id_globex = store
+            .record_build("globex", sample_req("globex/app", 1_700_000_003_000))
+            .unwrap();
+        assert!(store.get_build("globex", &id1).unwrap().is_none());
+        assert!(store.get_build("acme", &id_globex).unwrap().is_none());
+
+        // GetBuild returns scrubbed & normalized fields.
+        let (sum1, spans1) = store.get_build("acme", &id1).unwrap().unwrap();
+        assert_eq!(sum1.tenant_id, "acme");
+        assert_eq!(sum1.branch, "feat/[REDACTED]");
+        assert_eq!(sum1.source, 0);
+        assert_eq!(sum1.status, 0);
+        assert_eq!(sum1.wall_ms, 1);
+        assert_eq!(sum1.bwob_bytes_skipped, MAX_BWOB_BYTES_SKIPPED);
+        assert_eq!(spans1.len(), 1);
+        assert_eq!(spans1[0].kind, 0);
+        assert_eq!(spans1[0].outcome, 0);
+        assert_eq!(spans1[0].stderr_snippet, "Authorization: Bearer [REDACTED]");
+
+        let (_, spans2) = store.get_build("acme", &id2).unwrap().unwrap();
+        assert_eq!(spans2[0].stderr_snippet, "error: [REDACTED]");
+
+        // ListBuilds ordering (newest first), aggregates, filters, and ESCAPE '\' LIKE search.
+        let (all_acme, agg_acme) = store.list_builds("acme", 0, None, None, None, None).unwrap();
+        assert_eq!(all_acme.len(), 2);
+        assert_eq!(all_acme[0].build_id, id2);
+        assert_eq!(all_acme[1].build_id, id1);
+        assert_eq!(agg_acme.total_builds, 2);
+        assert_eq!(agg_acme.peak_burst_cores, 16);
+
+        // from_unix_ms filters both list and aggregates; > i64::MAX rejected.
+        assert!(
+            store
+                .list_builds("acme", 0, Some((i64::MAX as u64) + 1), None, None, None)
+                .is_err()
+        );
+        let (recent_acme, recent_agg) = store
+            .list_builds("acme", 0, Some(1_700_000_002_000), None, None, None)
+            .unwrap();
+        assert_eq!(recent_acme.len(), 1);
+        assert_eq!(recent_acme[0].build_id, id2);
+        assert_eq!(recent_agg.total_builds, 1);
+
+        // Status & source filtering.
+        let (failed_gh, _) = store
+            .list_builds(
+                "acme",
+                0,
+                None,
+                Some(BuildStatusProto::BuildStatusFailed as i32),
+                Some(BuildSourceProto::BuildSourceGithubActions as i32),
+                None,
+            )
+            .unwrap();
+        assert_eq!(failed_gh.len(), 1);
+        assert_eq!(failed_gh[0].build_id, id2);
+
+        // Substring query with SQL LIKE wildcards (`%` and `_`) escaped properly.
+        let (wildcard_hits, _) = store
+            .list_builds("acme", 0, None, None, None, Some("crate%name"))
+            .unwrap();
+        assert_eq!(wildcard_hits.len(), 1);
+        assert_eq!(wildcard_hits[0].build_id, id2);
+        // Literal `%` must NOT match `alpha_crate`!
+        let (no_wildcard_leak, _) = store
+            .list_builds("acme", 0, None, None, None, Some("alpha%crate"))
+            .unwrap();
+        assert!(no_wildcard_leak.is_empty());
+
+        // Reopen file-backed DB verifies persistence.
+        drop(store);
+        let reopened = BuildStore::open(&db_path).unwrap();
+        let (reloaded_acme, _) = reopened
+            .list_builds("acme", 0, None, None, None, None)
+            .unwrap();
+        assert_eq!(reloaded_acme.len(), 2);
+
+        // High-watermark pruning at MAX_BUILDS_PER_TENANT (500) keeps newest 500 only.
+        for i in 0..505u64 {
+            reopened
+                .record_build("cap_tenant", sample_req(&format!("r/{i}"), 1_000 + i))
+                .unwrap();
+        }
+        let (cap_page, cap_agg) = reopened
+            .list_builds("cap_tenant", 200, None, None, None, None)
+            .unwrap();
+        assert_eq!(cap_agg.total_builds, MAX_BUILDS_PER_TENANT as u64);
+        assert_eq!(cap_page.len(), 200);
+        assert_eq!(cap_page[0].started_at_unix_ms, 1_000 + 504);
+
+        // Time-based expiration pruning (30 days).
+        assert_eq!(reopened.prune_expired(now_unix_secs()).unwrap(), 0);
+        let expired_count = reopened
+            .prune_expired(now_unix_secs() + BUILD_RETENTION_SECS + 10)
+            .unwrap();
+        assert_eq!(expired_count, 503); // 2 acme + 1 globex + 500 cap_tenant
+        let (after_prune, after_agg) = reopened
+            .list_builds("acme", 0, None, None, None, None)
+            .unwrap();
+        assert!(after_prune.is_empty());
+        assert_eq!(after_agg.total_builds, 0);
+
+        // Per-tenant token-bucket rate limiter.
+        let rl_store = BuildStore::in_memory_with_rate_limit(2.0, 0.0);
+        assert!(rl_store.try_consume_report_permit("tenant_a"));
+        assert!(rl_store.try_consume_report_permit("tenant_a"));
+        assert!(!rl_store.try_consume_report_permit("tenant_a"));
+        // Independent per tenant.
+        assert!(rl_store.try_consume_report_permit("tenant_b"));
+    }
+}

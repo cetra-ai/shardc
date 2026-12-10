@@ -794,3 +794,127 @@ message GetUsageResponse {
 service UsageService {
   rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
 }
+
+// --- Build Telemetry Service (M10b) ---
+
+enum BuildSourceProto {
+  BUILD_SOURCE_UNSPECIFIED = 0;
+  BUILD_SOURCE_LAPTOP = 1;
+  BUILD_SOURCE_GITHUB_ACTIONS = 2;
+}
+
+enum BuildStatusProto {
+  BUILD_STATUS_UNSPECIFIED = 0;
+  BUILD_STATUS_PASSED = 1;
+  BUILD_STATUS_FAILED = 2;
+}
+
+enum CrateKindProto {
+  CRATE_KIND_UNSPECIFIED = 0;
+  CRATE_KIND_LIB = 1;
+  CRATE_KIND_BIN = 2;
+  CRATE_KIND_TEST = 3;
+  CRATE_KIND_PROC_MACRO = 4;
+}
+
+enum CrateOutcomeProto {
+  CRATE_OUTCOME_UNSPECIFIED = 0;
+  CRATE_OUTCOME_REMOTE_HIT = 1;
+  CRATE_OUTCOME_REMOTE_MISS = 2;
+  CRATE_OUTCOME_SHARDED = 3;
+  CRATE_OUTCOME_LOCAL_FALLBACK = 4;
+  CRATE_OUTCOME_COMPILE_ERROR = 5;
+}
+
+message CrateSpanProto {
+  string crate_name = 1;
+  CrateKindProto kind = 2;
+  CrateOutcomeProto outcome = 3;
+  uint64 start_ms = 4;
+  uint64 duration_ms = 5;
+  uint64 estimated_local_ms = 6;
+  string fallback_reason = 7;
+  string stderr_snippet = 8;
+  string fix_hint = 9;
+}
+
+message ReportBuildRequest {
+  string repo = 1;
+  string branch = 2;
+  string commit_sha = 3;
+  string command = 4;
+  BuildSourceProto source = 5;
+  BuildStatusProto status = 6;
+  uint64 started_at_unix_ms = 7;
+  uint64 wall_ms = 8;
+  uint64 estimated_local_ms = 9;
+  uint32 cache_hits = 10;
+  uint32 total_crates = 11;
+  uint64 bwob_bytes_skipped = 12;
+  uint32 peak_cores = 13;
+  repeated CrateSpanProto spans = 14;
+}
+
+message ReportBuildResponse {
+  string build_id = 1;
+}
+
+message BuildSummaryProto {
+  string build_id = 1;
+  string tenant_id = 2;
+  string repo = 3;
+  string branch = 4;
+  string commit_sha = 5;
+  string command = 6;
+  BuildSourceProto source = 7;
+  BuildStatusProto status = 8;
+  uint64 started_at_unix_ms = 9;
+  uint64 wall_ms = 10;
+  uint64 estimated_local_ms = 11;
+  uint32 cache_hits = 12;
+  uint32 total_crates = 13;
+  uint64 bwob_bytes_skipped = 14;
+  uint32 peak_cores = 15;
+}
+
+message BuildAggregatesProto {
+  uint64 total_builds = 1;
+  uint64 total_wall_ms = 2;
+  uint64 total_estimated_local_ms = 3;
+  uint64 total_bwob_bytes_skipped = 4;
+  uint32 peak_burst_cores = 5;
+}
+
+message ListBuildsRequest {
+  // Admin must supply non-empty tenant_id; Tenant omits or must match own tenant_id.
+  optional string tenant_id = 1;
+  // Max builds to return (0 = default 50, capped at 200).
+  uint32 limit = 2;
+  // Optional inclusive UTC epoch ms filter for both builds list and rolling aggregates.
+  optional uint64 from_unix_ms = 3;
+  optional BuildStatusProto status = 4;
+  optional BuildSourceProto source = 5;
+  optional string query = 6;
+}
+
+message ListBuildsResponse {
+  repeated BuildSummaryProto builds = 1;
+  BuildAggregatesProto aggregates = 2;
+}
+
+message GetBuildRequest {
+  // Admin must supply non-empty tenant_id; Tenant omits or must match own tenant_id.
+  optional string tenant_id = 1;
+  string build_id = 2;
+}
+
+message GetBuildResponse {
+  BuildSummaryProto summary = 1;
+  repeated CrateSpanProto spans = 2;
+}
+
+service BuildTelemetryService {
+  rpc ReportBuild(ReportBuildRequest) returns (ReportBuildResponse);
+  rpc ListBuilds(ListBuildsRequest) returns (ListBuildsResponse);
+  rpc GetBuild(GetBuildRequest) returns (GetBuildResponse);
+}

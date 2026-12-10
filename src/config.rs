@@ -63,6 +63,7 @@ pub struct ClientConfig {
     pub auth_token_env: Option<crate::transport::AuthTokenSecret>,
     pub allow_insecure_http_token: bool,
     pub auto_env_discovery: bool,
+    pub upload_build_telemetry: bool,
 }
 
 impl Default for ClientConfig {
@@ -103,6 +104,7 @@ impl Default for ClientConfig {
             auth_token_env: None,
             allow_insecure_http_token: false,
             auto_env_discovery: true,
+            upload_build_telemetry: true,
         }
     }
 }
@@ -522,6 +524,9 @@ impl Config {
             config.client.auto_env_discovery =
                 parse_env_bool("SHARDC_CLIENT_AUTO_ENV_DISCOVERY", &val)?;
         }
+        if let Some(val) = env("SHARDC_TELEMETRY") {
+            config.client.upload_build_telemetry = parse_env_bool("SHARDC_TELEMETRY", &val)?;
+        }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
         }
@@ -819,6 +824,12 @@ impl Config {
         self.resolved_data_dir()
             .join("coordinator")
             .join("usage.db")
+    }
+
+    pub fn coordinator_builds_db_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("coordinator")
+            .join("builds.db")
     }
 
     pub fn worker_cas_dir(&self) -> PathBuf {
@@ -3137,6 +3148,47 @@ async_c_cache_puts = false
             toml_err
                 .to_string()
                 .contains("max_estimated_duration_ms must be >= 1000")
+        );
+    }
+
+    #[test]
+    fn upload_build_telemetry_default_and_env_override() {
+        assert!(Config::default().client.upload_build_telemetry);
+        let mut default_loaded = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_loaded.client.upload_build_telemetry);
+
+        default_loaded.data_dir = Some(PathBuf::from("/var/lib/shardc"));
+        assert_eq!(
+            default_loaded.coordinator_builds_db_path(),
+            PathBuf::from("/var/lib/shardc/coordinator/builds.db")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "[client]\nupload_build_telemetry = false\n").unwrap();
+
+        let toml_false = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert!(!toml_false.client.upload_build_telemetry);
+
+        let env_one = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_TELEMETRY").then(|| "1".to_string())
+        })
+        .unwrap();
+        assert!(env_one.client.upload_build_telemetry);
+
+        let env_zero = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_TELEMETRY").then(|| "0".to_string())
+        })
+        .unwrap();
+        assert!(!env_zero.client.upload_build_telemetry);
+
+        let err = Config::load_with_env(None, &|k| {
+            (k == "SHARDC_TELEMETRY").then(|| "maybe".to_string())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_TELEMETRY"),
+            "unexpected error: {err:#}"
         );
     }
 }
