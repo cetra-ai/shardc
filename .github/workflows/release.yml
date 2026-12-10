@@ -3,6 +3,10 @@ name: Release
 env:
   GIT_DEFAULT_HASH: sha256
 
+defaults:
+  run:
+    shell: bash
+
 permissions:
   contents: read
 
