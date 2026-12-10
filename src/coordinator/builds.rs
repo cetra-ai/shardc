@@ -326,9 +326,9 @@ impl BuildStore {
         );
         let bwob_bytes_skipped =
             clamp_u64_to_i64(req.bwob_bytes_skipped.min(MAX_BWOB_BYTES_SKIPPED));
-        let cache_hits = i64::from(req.cache_hits);
+        let cache_hits = i64::from(req.cache_hits.min(req.total_crates));
         let total_crates = i64::from(req.total_crates);
-        let peak_cores = i64::from(req.peak_cores);
+        let peak_cores = i64::from(req.peak_cores.min(65_536));
         let created_at_unix_secs = clamp_u64_to_i64(now_unix_secs());
 
         let mut crate_names = BTreeSet::new();
@@ -687,11 +687,20 @@ mod tests {
         }
 
         // Defense-in-depth scrubbing, unknown enum normalization, and numeric clamping.
+        let mut clamp_req = sample_req("org/clamped", 1_700_000_000_500);
+        clamp_req.cache_hits = 999; // clamped to total_crates (5)
+        clamp_req.peak_cores = 100_000; // clamped to 65_536
+        let clamp_id = mem.record_build("clamp_tenant", clamp_req).unwrap();
+        let (clamp_sum, _) = mem.get_build("clamp_tenant", &clamp_id).unwrap().unwrap();
+        assert_eq!(clamp_sum.cache_hits, 5);
+        assert_eq!(clamp_sum.peak_cores, 65_536);
+
         let mut req1 = sample_req("org/repo_one", 1_700_000_001_000);
         req1.branch = "feat/sc_live_secret123".to_string();
         req1.source = 999; // unknown -> normalized to 0
         req1.status = -7; // unknown -> normalized to 0
         req1.wall_ms = 0; // clamped to 1
+        req1.cache_hits = 99; // clamped to total_crates (5)
         req1.bwob_bytes_skipped = u64::MAX; // clamped to 100 GiB
         req1.spans[0].kind = 42; // unknown -> normalized to 0
         req1.spans[0].outcome = 77; // unknown -> normalized to 0
@@ -744,6 +753,7 @@ mod tests {
         assert_eq!(sum1.source, 0);
         assert_eq!(sum1.status, 0);
         assert_eq!(sum1.wall_ms, 1);
+        assert_eq!(sum1.cache_hits, 5);
         assert_eq!(sum1.bwob_bytes_skipped, MAX_BWOB_BYTES_SKIPPED);
         assert_eq!(spans1.len(), 1);
         assert_eq!(spans1[0].kind, 0);

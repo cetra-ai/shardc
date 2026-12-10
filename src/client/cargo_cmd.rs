@@ -492,15 +492,23 @@ async fn probe_git_rev_parse(cwd: &Path, args: &[&str]) -> String {
     }
 }
 
-async fn collect_git_branch_and_sha(cwd: &Path) -> (String, String) {
-    tokio::time::timeout(Duration::from_millis(500), async {
+async fn collect_git_metadata(cwd: &Path, fallback_repo: &str) -> (String, String, String) {
+    let (toplevel, branch, commit_sha) = tokio::time::timeout(Duration::from_millis(500), async {
         tokio::join!(
+            probe_git_rev_parse(cwd, &["rev-parse", "--show-toplevel"]),
             probe_git_rev_parse(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
             probe_git_rev_parse(cwd, &["rev-parse", "HEAD"]),
         )
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+    let repo = Path::new(toplevel.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| fallback_repo.to_string());
+    (repo, branch, commit_sha)
 }
 
 /// Launches `cargo <cargo_args...>` with `RUSTC_WRAPPER`, propagated CLI flags,
@@ -750,12 +758,12 @@ pub async fn run_cargo(
         && let Some(ref dc) = daemon
     {
         let workspace_dir = lexical_normalize(cwd);
-        let repo = workspace_dir
+        let fallback_repo = workspace_dir
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        let (branch, commit_sha) = collect_git_branch_and_sha(cwd).await;
+        let (repo, branch, commit_sha) = collect_git_metadata(cwd, &fallback_repo).await;
         let command = crate::telemetry::sanitize_cargo_command(cargo_args);
         let source = if std::env::var("GITHUB_ACTIONS").ok().as_deref() == Some("true") {
             BuildSourceProto::BuildSourceGithubActions as i32
@@ -1364,6 +1372,31 @@ mod tests {
                 should_inject_cc_wrapper_for_family(false, host, &|k| env.get(k).cloned()),
                 "CXX spelling {key} should not block CC injection"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_git_metadata_prefers_toplevel_and_falls_back_to_dir_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let non_git = tmp.path().join("plain-ws");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let (repo, branch, sha) = collect_git_metadata(&non_git, "plain-ws").await;
+        assert_eq!(repo, "plain-ws");
+        assert!(branch.is_empty());
+        assert!(sha.is_empty());
+
+        let git_root = tmp.path().join("my-git-repo");
+        let sub_dir = git_root.join("crates").join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let init_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&git_root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if init_ok {
+            let (repo, _, _) = collect_git_metadata(&sub_dir, "sub").await;
+            assert_eq!(repo, "my-git-repo");
         }
     }
 }

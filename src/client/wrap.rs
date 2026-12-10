@@ -4350,7 +4350,7 @@ async fn run_local_with_dag(
             if telemetry_stderr_out.is_some() && !is_artifact_json_line(&line_buf) {
                 let remaining =
                     MAX_LOCAL_TELEMETRY_STDERR_BYTES.saturating_sub(captured_telemetry.len());
-                if remaining > 0 {
+                if remaining > 0 && !(line_buf.len() > remaining && line_buf.starts_with(b"{")) {
                     captured_telemetry.extend_from_slice(&line_buf[..line_buf.len().min(remaining)]);
                 }
             }

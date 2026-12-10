@@ -90,6 +90,7 @@ const BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const BUILD_TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const EXPLICIT_BUILD_STALE_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_BUILD_STDERR_BYTES: usize = 64 * 1024;
 const MAX_IN_MEMORY_SPANS_PER_BUILD: usize = 4096;
 
@@ -1672,7 +1673,7 @@ struct ActiveExplicitBuild {
     command: String,
     source: i32,
     started_at_unix_ms: u64,
-    started_instant: Instant,
+    last_span_at: Instant,
     local_cores: u32,
     spans: Vec<CrateSpanWire>,
 }
@@ -1928,6 +1929,20 @@ fn finalize_explicit_build(
     (build.coordinator_url, req)
 }
 
+fn finalize_unfinished_explicit_build(
+    build: ActiveExplicitBuild,
+    local_speed_score: f64,
+) -> (String, ReportBuildRequest) {
+    let end_unix_ms = build
+        .spans
+        .iter()
+        .map(|s| s.start_unix_ms.saturating_add(s.duration_ms))
+        .max()
+        .unwrap_or(build.started_at_unix_ms);
+    let wall_ms = end_unix_ms.saturating_sub(build.started_at_unix_ms).max(1);
+    finalize_explicit_build(build, 1, wall_ms, local_speed_score)
+}
+
 fn finalize_implicit_build(
     build: ActiveImplicitBuild,
     repo: String,
@@ -1996,6 +2011,7 @@ impl BuildTelemetryAggregator {
         started_at_unix_ms: u64,
         local_cores: u32,
     ) {
+        let now = Instant::now();
         self.explicit_builds.insert(
             build_id,
             ActiveExplicitBuild {
@@ -2006,7 +2022,7 @@ impl BuildTelemetryAggregator {
                 command,
                 source,
                 started_at_unix_ms,
-                started_instant: Instant::now(),
+                last_span_at: now,
                 local_cores,
                 spans: Vec::new(),
             },
@@ -2024,6 +2040,7 @@ impl BuildTelemetryAggregator {
         if let Some(id) = build_id
             && let Some(build) = self.explicit_builds.get_mut(&id)
         {
+            build.last_span_at = Instant::now();
             push_bounded_span(&mut build.spans, span);
             return;
         }
@@ -2075,6 +2092,11 @@ impl BuildTelemetryAggregator {
             .collect()
     }
 
+    fn reap_stale_explicit_builds(&mut self, stale_after: Duration) {
+        self.explicit_builds
+            .retain(|_, b| b.last_span_at.elapsed() < stale_after);
+    }
+
     fn drain_all_pending(&mut self) -> (Vec<ActiveExplicitBuild>, Vec<ActiveImplicitBuild>) {
         let explicit = self
             .explicit_builds
@@ -2090,39 +2112,18 @@ impl BuildTelemetryAggregator {
     }
 }
 
-fn lookup_git_metadata_blocking(workspace_dir: &Path) -> (String, String, String) {
-    let default_repo = workspace_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_string();
-    let run_git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(workspace_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    let repo = run_git(&["rev-parse", "--show-toplevel"])
-        .and_then(|p| {
-            Path::new(&p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(ToString::to_string)
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_repo);
-    let branch = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
-    let commit_sha = run_git(&["rev-parse", "HEAD"]).unwrap_or_default();
-    (repo, branch, commit_sha)
+async fn probe_git_rev_parse(workspace_dir: &Path, args: &[&str]) -> String {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(workspace_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match cmd.output().await {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => String::new(),
+    }
 }
 
 async fn lookup_git_metadata_for_workspace(workspace_dir: PathBuf) -> (String, String, String) {
@@ -2131,11 +2132,22 @@ async fn lookup_git_metadata_for_workspace(workspace_dir: PathBuf) -> (String, S
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string();
-    let handle = tokio::task::spawn_blocking(move || lookup_git_metadata_blocking(&workspace_dir));
-    match tokio::time::timeout(Duration::from_millis(500), handle).await {
-        Ok(Ok(meta)) => meta,
-        _ => (fallback_repo, String::new(), String::new()),
-    }
+    let (toplevel, branch, commit_sha) = tokio::time::timeout(Duration::from_millis(500), async {
+        tokio::join!(
+            probe_git_rev_parse(&workspace_dir, &["rev-parse", "--show-toplevel"]),
+            probe_git_rev_parse(&workspace_dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            probe_git_rev_parse(&workspace_dir, &["rev-parse", "HEAD"]),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    let repo = Path::new(toplevel.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(fallback_repo);
+    (repo, branch, commit_sha)
 }
 
 struct BgTelemetryInFlightGuard {
@@ -2161,31 +2173,35 @@ async fn upload_build_report(state: &DaemonState, coordinator_url: &str, req: Re
     {
         return;
     }
-    let Ok((channel_gen, channel)) = state.get_or_connect_control_channel(coordinator_url).await
-    else {
-        return;
-    };
-    if state.is_build_telemetry_unsupported(coordinator_url, channel_gen) {
-        return;
-    }
-    let mut client = BuildTelemetryServiceClient::new(channel)
-        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
-    match tokio::time::timeout(BUILD_TELEMETRY_RPC_TIMEOUT, client.report_build(req)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(status)) => {
-            if status.code() == Code::Unimplemented {
-                state.mark_build_telemetry_unsupported(coordinator_url, channel_gen);
-            } else if is_transport_status(&status) {
-                state
-                    .evict_control_channel(coordinator_url, channel_gen)
-                    .await;
+    let outcome = tokio::time::timeout(BUILD_TELEMETRY_RPC_TIMEOUT, async {
+        let Ok((channel_gen, channel)) =
+            state.get_or_connect_control_channel(coordinator_url).await
+        else {
+            return;
+        };
+        if state.is_build_telemetry_unsupported(coordinator_url, channel_gen) {
+            return;
+        }
+        let mut client = BuildTelemetryServiceClient::new(channel)
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        match client.report_build(req).await {
+            Ok(_) => {}
+            Err(status) => {
+                if status.code() == Code::Unimplemented {
+                    state.mark_build_telemetry_unsupported(coordinator_url, channel_gen);
+                } else if is_transport_status(&status) {
+                    state
+                        .evict_control_channel(coordinator_url, channel_gen)
+                        .await;
+                }
+                tracing::debug!(%coordinator_url, code = ?status.code(), "ReportBuild RPC failed");
             }
-            tracing::debug!(%coordinator_url, code = ?status.code(), "ReportBuild RPC failed");
         }
-        Err(_) => {
-            tracing::debug!(%coordinator_url, "ReportBuild RPC timed out");
-        }
+    })
+    .await;
+    if outcome.is_err() {
+        tracing::debug!(%coordinator_url, "ReportBuild RPC timed out");
     }
 }
 
@@ -2211,19 +2227,8 @@ async fn flush_all_pending_telemetry_and_drain(state: &Arc<DaemonState>, timeout
         };
         let mut join_set = JoinSet::new();
         for build in explicit {
-            let wall_ms =
-                u64::try_from(build.started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let exit_code = if build
-                .spans
-                .iter()
-                .any(|s| s.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32)
-            {
-                1
-            } else {
-                0
-            };
             let (coordinator_url, req) =
-                finalize_explicit_build(build, exit_code, wall_ms, state.local_speed_score);
+                finalize_unfinished_explicit_build(build, state.local_speed_score);
             let st = Arc::clone(state);
             join_set.spawn(async move {
                 upload_build_report(&st, &coordinator_url, req).await;
@@ -3606,6 +3611,7 @@ pub async fn run_daemon_with_shutdown(
                 if state.active_conns.load(Ordering::SeqCst) == 0 {
                     let due_implicit = {
                         let mut guard = state.build_telemetry.lock().await;
+                        guard.reap_stale_explicit_builds(EXPLICIT_BUILD_STALE_TIMEOUT);
                         guard.drain_idle_implicit_builds(IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT)
                     };
                     for build in due_implicit {
@@ -22821,5 +22827,67 @@ esac
         assert_eq!(imp_req.total_crates, 2);
         assert_eq!(imp_req.spans[0].start_ms, 0);
         assert_eq!(imp_req.spans[1].start_ms, 20);
+
+        // 4. Stale explicit build reaping and unfinished explicit build shutdown finalization.
+        agg.start_build(
+            "bld-stale".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "deadbeef".to_string(),
+            "cargo check".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            10_000,
+            4,
+        );
+        agg.record_crate_span(
+            Some("bld-stale".to_string()),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            make_span(
+                "ok_crate",
+                CrateKindProto::CrateKindLib,
+                CrateOutcomeProto::CrateOutcomeRemoteHit,
+                10_050,
+                250,
+                1_000,
+                1.0,
+                0,
+                String::new(),
+            ),
+        );
+        // Non-stale explicit build is retained.
+        agg.reap_stale_explicit_builds(Duration::from_secs(600));
+        assert!(agg.explicit_builds.contains_key("bld-stale"));
+
+        // Unfinished explicit build drained at shutdown computes wall_ms from span timestamps
+        // and always reports BuildStatusFailed even with no CompileError spans.
+        let (pending_explicit, _) = agg.drain_all_pending();
+        assert_eq!(pending_explicit.len(), 1);
+        let (_, unfinished_req) =
+            finalize_unfinished_explicit_build(pending_explicit.into_iter().next().unwrap(), 1.0);
+        assert_eq!(
+            unfinished_req.status,
+            BuildStatusProto::BuildStatusFailed as i32
+        );
+        assert_eq!(unfinished_req.wall_ms, 300);
+
+        // Stale explicit build is dropped when last_span_at elapsed exceeds stale_after.
+        agg.start_build(
+            "bld-abandoned".to_string(),
+            "https://coord.example:9876".to_string(),
+            ws.clone(),
+            "my-repo".to_string(),
+            "main".to_string(),
+            "deadbeef".to_string(),
+            "cargo build".to_string(),
+            BuildSourceProto::BuildSourceLaptop as i32,
+            20_000,
+            4,
+        );
+        agg.reap_stale_explicit_builds(Duration::ZERO);
+        assert!(!agg.explicit_builds.contains_key("bld-abandoned"));
     }
 }

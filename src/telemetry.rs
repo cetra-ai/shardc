@@ -142,22 +142,28 @@ pub fn extract_diagnostic_stderr(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let mut out = String::new();
     for line in text.lines() {
-        if line.starts_with('{')
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
-        {
-            if val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact") {
-                continue;
-            }
-            if let Some(rendered) = val.get("rendered").and_then(|v| v.as_str()) {
-                out.push_str(rendered);
-                if !rendered.ends_with('\n') {
+        if line.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                if val.get("$message_type").and_then(|v| v.as_str()) == Some("artifact") {
+                    continue;
+                }
+                if let Some(rendered) = val.get("rendered").and_then(|v| v.as_str()) {
+                    out.push_str(rendered);
+                    if !rendered.ends_with('\n') {
+                        out.push('\n');
+                    }
+                } else if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
+                    out.push_str(msg);
                     out.push('\n');
                 }
-            } else if let Some(msg) = val.get("message").and_then(|v| v.as_str()) {
-                out.push_str(msg);
-                out.push('\n');
+                continue;
             }
-            continue;
+            if line.starts_with("{\"$message_type\":")
+                || line.starts_with("{\"rendered\":")
+                || line.starts_with("{\"message\":")
+            {
+                continue;
+            }
         }
         out.push_str(line);
         out.push('\n');
@@ -259,7 +265,7 @@ pub fn scrub_secrets_and_paths(
 
     let mut prefixes: Vec<(&str, &str)> = strip_prefixes
         .iter()
-        .copied()
+        .map(|&(p, ph)| (p.trim_end_matches('/'), ph))
         .filter(|(p, _)| p.len() > 1)
         .collect();
     prefixes.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
@@ -452,12 +458,13 @@ mod tests {
 
     #[test]
     fn scrub_secrets_paths_ansi_and_sanitize_cargo_command() {
-        // Longest-prefix-first replacement and trivial single-char "/" prefix skipping.
+        // Longest-prefix-first replacement, trailing `/` trimming, and trivial single-char "/" prefix skipping.
         let prefixes = [
             ("/", "<root>"),
+            ("///", "<root>"),
             ("", "<empty>"),
-            ("/home/alice", "<home>"),
-            ("/home/alice/repo", "<workspace>"),
+            ("/home/alice/", "<home>"),
+            ("/home/alice/repo/", "<workspace>"),
         ];
         let path_input = "error in /home/alice/repo/src/lib.rs and /home/alice/.cargo/config";
         let scrubbed_paths = scrub_secrets_and_paths(path_input, &prefixes, 1024);
@@ -536,18 +543,24 @@ mod tests {
         assert_eq!(trunc, "ab");
         assert!(trunc.len() <= 4);
 
-        // extract_diagnostic_stderr skips artifact JSON, ensures trailing \n, unescapes rendered.
+        // extract_diagnostic_stderr skips artifact JSON, ensures trailing \n, unescapes rendered,
+        // and drops truncated rustc JSON objects while preserving plain lines starting with `{`.
         let raw_stderr = concat!(
             "{\"$message_type\":\"artifact\",\"artifact\":\"/tmp/libfoo.rlib\",\"emit\":\"link\"}\n",
             "{\"$message_type\":\"diagnostic\",\"rendered\":\"\\u001b[31merror[E0425]\\u001b[0m: nope\"}\n",
             "{\"$message_type\":\"diagnostic\",\"message\":\"fallback msg\"}\n",
+            "{\"$message_type\":\"diagnostic\",\"rendered\":\"truncated\n",
+            "{\"rendered\":\"truncated\n",
+            "{\"message\":\"truncated\n",
+            "{ plain brace line\n",
             "plain compiler note\n"
         );
         let extracted = extract_diagnostic_stderr(raw_stderr.as_bytes());
         assert!(!extracted.contains("artifact"));
+        assert!(!extracted.contains("truncated"));
         assert_eq!(
             scrub_secrets_and_paths(&extracted, &[], 1024),
-            "error[E0425]: nope\nfallback msg\nplain compiler note\n"
+            "error[E0425]: nope\nfallback msg\n{ plain brace line\nplain compiler note\n"
         );
 
         // sanitize_cargo_command allowlist, sensitive flags, `--` cutoff, and 256-byte cap.
