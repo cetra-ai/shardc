@@ -18,7 +18,7 @@ use crate::action_cache::{LEGACY_NAMESPACE, PUBLIC_NAMESPACE};
 use crate::action_key::{
     BitcodeShardingAnalysis, analyze_bitcode_sharding, analyze_cgu_sharding,
     compute_bitcode_sharded_action_key, compute_sharded_action_key, request_is_linked_binary,
-    should_allow_overlapped_upload, should_skip_action_cache,
+    request_is_proc_macro, should_allow_overlapped_upload, should_skip_action_cache,
 };
 use crate::cas::{
     CasBlobKey, CasError, CasStore, CasWriter, HotChunkCache, PinGuard, ZSTD_LEVEL_DEFAULT,
@@ -49,7 +49,8 @@ use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
     ActionResult, AssignJob, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
     BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
-    BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, ClusterStatus, CoordinatorToWorker,
+    BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus,
+    CoordinatorToWorker,
     CratesIoHint, CreateTokenRequest, CreateTokenResponse, DeliverShardObjects, DirectBlobHint,
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
@@ -217,6 +218,31 @@ fn is_digest_visible_to(state: &CoordinatorState, namespace: &str, digest: &str)
         Some(vis) => vis.is_visible(namespace, digest),
         None => !state.is_multi_tenant(),
     }
+}
+
+fn existing_action_outputs_present_in_cas(
+    state: &CoordinatorState,
+    namespace: &str,
+    existing: &ActionResult,
+) -> bool {
+    if existing.exit_code != 0 {
+        return false;
+    }
+    for o in &existing.outputs {
+        if CasStore::validate_digest(&o.digest).is_err()
+            || !is_digest_visible_to(state, namespace, &o.digest)
+        {
+            return false;
+        }
+        match state
+            .cas
+            .pin_with_size(&CasBlobKey::new(o.digest.clone(), false), CAS_PIN_GRACE)
+        {
+            Ok((_guard, actual_size)) if actual_size == o.size_bytes => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn record_visibility_blob_status(
@@ -666,6 +692,94 @@ async fn try_lookup_single_key(
         return Ok(Some((result, inline_blobs, true)));
     }
     Ok(None)
+}
+
+async fn try_lookup_c_object_in(
+    state: &CoordinatorState,
+    hit_ns: &str,
+    caller_ns: &str,
+    session_id: &str,
+    max_pin_bytes: Option<u64>,
+    cache_key: &str,
+) -> Result<Option<(CObjectResult, Option<InlineBlob>)>, Status> {
+    let Some(result) = state
+        .action_cache
+        .get_c_object_in(hit_ns, cache_key)
+        .map_err(|e| Status::internal(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+
+    let Some(obj) = result.object_file.as_ref() else {
+        let _ = state.action_cache.delete_c_object_in(hit_ns, cache_key);
+        return Ok(None);
+    };
+
+    if result.exit_code != 0
+        || result.stdout.len() > MAX_C_OBJECT_STDIO_BYTES
+        || result.stderr.len() > MAX_C_OBJECT_STDIO_BYTES
+        || obj.is_executable
+        || !is_safe_filename(&obj.rel_path)
+        || CasStore::validate_digest(&obj.digest).is_err()
+    {
+        let _ = state.action_cache.delete_c_object_in(hit_ns, cache_key);
+        return Ok(None);
+    }
+
+    if obj.size_bytes > state.config.max_cached_c_object_bytes {
+        return Ok(None);
+    }
+
+    if !is_digest_visible_to(state, hit_ns, &obj.digest) {
+        let _ = state.action_cache.delete_c_object_in(hit_ns, cache_key);
+        return Ok(None);
+    }
+
+    let pin_guard = match state
+        .cas
+        .pin_with_size(&CasBlobKey::new(obj.digest.clone(), false), CAS_PIN_GRACE)
+    {
+        Ok((guard, actual_size)) if actual_size == obj.size_bytes => guard,
+        Ok(_) | Err(CasError::NotFound(_)) => {
+            let _ = state.action_cache.delete_c_object_in(hit_ns, cache_key);
+            return Ok(None);
+        }
+        Err(err) => return Err(cas_err_to_status(err)),
+    };
+
+    if !session_id.is_empty() {
+        state.pin_digests_for_session_in(
+            caller_ns,
+            session_id,
+            max_pin_bytes,
+            std::iter::once(obj.digest.as_str()),
+        );
+    }
+
+    let inline_object = if obj.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+        let cas = Arc::clone(&state.cas);
+        let hot_cache = Arc::clone(&state.hot_cache);
+        let obj_clone = obj.clone();
+        tokio::task::spawn_blocking(move || {
+            collect_inline_outputs_blocking(
+                cas,
+                hot_cache,
+                std::slice::from_ref(&obj_clone),
+                HashMap::new(),
+                &HashSet::new(),
+                false,
+            )
+            .into_iter()
+            .next()
+        })
+        .await
+        .unwrap_or(None)
+    } else {
+        None
+    };
+
+    drop(pin_guard);
+    Ok(Some((result, inline_object)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2545,7 +2659,7 @@ impl ExecutionService for ExecutionServiceImpl {
         let principal = extract_principal(&request)?;
         require_roles(
             &principal,
-            &[AuthRole::Legacy, AuthRole::Tenant],
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "ExecutionService/GetCObjectResult",
         )?;
         require_not_suspended(&principal)?;
@@ -2567,97 +2681,35 @@ impl ExecutionService for ExecutionServiceImpl {
             return Ok(miss());
         }
 
-        let Some(result) = self
-            .state
-            .action_cache
-            .get_c_object_in(ns, &req.cache_key)
-            .map_err(|e| Status::internal(e.to_string()))?
-        else {
-            return Ok(miss());
-        };
-
-        let Some(obj) = result.object_file.as_ref() else {
-            let _ = self
-                .state
-                .action_cache
-                .delete_c_object_in(ns, &req.cache_key);
-            return Ok(miss());
-        };
-
-        if result.exit_code != 0
-            || result.stdout.len() > MAX_C_OBJECT_STDIO_BYTES
-            || result.stderr.len() > MAX_C_OBJECT_STDIO_BYTES
-            || obj.is_executable
-            || !is_safe_filename(&obj.rel_path)
-            || CasStore::validate_digest(&obj.digest).is_err()
+        let found = match try_lookup_c_object_in(
+            &self.state,
+            ns,
+            ns,
+            &req.session_id,
+            max_pin_bytes,
+            &req.cache_key,
+        )
+        .await?
         {
-            let _ = self
-                .state
-                .action_cache
-                .delete_c_object_in(ns, &req.cache_key);
-            return Ok(miss());
-        }
-
-        if obj.size_bytes > self.state.config.max_cached_c_object_bytes {
-            return Ok(miss());
-        }
-
-        if !is_digest_visible_to(&self.state, ns, &obj.digest) {
-            let _ = self
-                .state
-                .action_cache
-                .delete_c_object_in(ns, &req.cache_key);
-            return Ok(miss());
-        }
-
-        let pin_guard = match self
-            .state
-            .cas
-            .pin_with_size(&CasBlobKey::new(obj.digest.clone(), false), CAS_PIN_GRACE)
-        {
-            Ok((guard, actual_size)) if actual_size == obj.size_bytes => guard,
-            Ok(_) | Err(CasError::NotFound(_)) => {
-                let _ = self
-                    .state
-                    .action_cache
-                    .delete_c_object_in(ns, &req.cache_key);
-                return Ok(miss());
-            }
-            Err(err) => return Err(cas_err_to_status(err)),
-        };
-
-        if !req.session_id.is_empty() {
-            self.state.pin_digests_for_session_in(
-                ns,
-                &req.session_id,
-                max_pin_bytes,
-                std::iter::once(obj.digest.as_str()),
-            );
-        }
-
-        let inline_object = if obj.size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
-            let cas = Arc::clone(&self.state.cas);
-            let hot_cache = Arc::clone(&self.state.hot_cache);
-            let obj_clone = obj.clone();
-            tokio::task::spawn_blocking(move || {
-                collect_inline_outputs_blocking(
-                    cas,
-                    hot_cache,
-                    std::slice::from_ref(&obj_clone),
-                    HashMap::new(),
-                    &HashSet::new(),
-                    false,
+            Some(hit) => Some(hit),
+            None if self.state.is_multi_tenant() && ns != PUBLIC_NAMESPACE => {
+                try_lookup_c_object_in(
+                    &self.state,
+                    PUBLIC_NAMESPACE,
+                    ns,
+                    &req.session_id,
+                    max_pin_bytes,
+                    &req.cache_key,
                 )
-                .into_iter()
-                .next()
-            })
-            .await
-            .unwrap_or(None)
-        } else {
-            None
+                .await?
+            }
+            None => None,
         };
 
-        drop(pin_guard);
+        let Some((result, inline_object)) = found else {
+            return Ok(miss());
+        };
+
         self.state.usage.record_c_ac_hit(ns);
         Ok(Response::new(GetCObjectResultResponse {
             hit: true,
@@ -2673,7 +2725,7 @@ impl ExecutionService for ExecutionServiceImpl {
         let principal = extract_principal(&request)?;
         require_roles(
             &principal,
-            &[AuthRole::Legacy, AuthRole::Tenant],
+            &[AuthRole::Legacy, AuthRole::Tenant, AuthRole::Prewarmer],
             "ExecutionService/PutCObjectResult",
         )?;
         require_not_suspended(&principal)?;
@@ -5822,14 +5874,38 @@ async fn run_execute_task(
                                 ));
                                 result.orig_compile_ms = cpu_ms;
                                 result.orig_worker_speed_score = exec_speed;
-                                if should_write_ac
-                                    && let Err(e) = state.action_cache.put_in(
+                                if should_write_ac {
+                                    if req.link_mode == LinkMode::WorkerNativeLibc as i32
+                                        && request_is_proc_macro(&req)
+                                    {
+                                        if result.linked_glibc.is_none() {
+                                            tracing::warn!(
+                                                %action_key,
+                                                "skipping action cache write for WorkerNativeLibc proc-macro without linked_glibc"
+                                            );
+                                        } else if let Err(e) =
+                                            state.action_cache.put_in_preserving_lower_glibc(
+                                                &caller_namespace,
+                                                &action_key,
+                                                &result,
+                                                |existing| {
+                                                    existing_action_outputs_present_in_cas(
+                                                        &state,
+                                                        &caller_namespace,
+                                                        existing,
+                                                    )
+                                                },
+                                            )
+                                        {
+                                            tracing::warn!(%action_key, error = %e, "failed to store cross-glibc proc-macro action cache entry");
+                                        }
+                                    } else if let Err(e) = state.action_cache.put_in(
                                         &caller_namespace,
                                         &action_key,
                                         &result,
-                                    )
-                                {
-                                    tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
+                                    ) {
+                                        tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
+                                    }
                                 }
                                 let cas = Arc::clone(&state.cas);
                                 let hot_cache = Arc::clone(&state.hot_cache);
@@ -16464,7 +16540,7 @@ mod tests {
                 })
                 .await
                 .map(|_| ());
-            if matches!(role, AuthRole::Tenant) {
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
                 assert_allowed(gco, "GetCObjectResult");
             } else {
                 assert_denied(gco, "GetCObjectResult");
@@ -16479,7 +16555,7 @@ mod tests {
                 })
                 .await
                 .map(|_| ());
-            if matches!(role, AuthRole::Tenant) {
+            if matches!(role, AuthRole::Tenant | AuthRole::Prewarmer) {
                 assert_allowed(pco, "PutCObjectResult");
             } else {
                 assert_denied(pco, "PutCObjectResult");
@@ -18932,5 +19008,548 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(leg_get.summary.unwrap().build_id, leg_id);
+    }
+
+    #[tokio::test]
+    async fn proc_macro_cross_glibc_public_hit_and_fail_closed_newer_glibc() {
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.queue_wait_ms = 500;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let pw_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw".to_string(),
+            })
+            .unwrap();
+        let w1_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: Some("w1-".to_string()),
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w1".to_string(),
+            })
+            .unwrap();
+        let w2_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: Some("w2-".to_string()),
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w2".to_string(),
+            })
+            .unwrap();
+
+        let mk_exec = |tok: &crate::transport::AuthTokenSecret| {
+            ExecutionServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap(),
+            ))
+        };
+        let mk_cas = |tok: &crate::transport::AuthTokenSecret| {
+            CasServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap(),
+            ))
+        };
+        let mk_wrk = |tok: &crate::transport::AuthTokenSecret| {
+            WorkerServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap(),
+            ))
+        };
+
+        let mut acme_exec = mk_exec(&acme_tok.plaintext_token);
+        let mut pw_exec = mk_exec(&pw_tok.plaintext_token);
+        let mut pw_cas = mk_cas(&pw_tok.plaintext_token);
+        let mut w1_cas = mk_cas(&w1_tok.plaintext_token);
+        let mut w2_cas = mk_cas(&w2_tok.plaintext_token);
+        let w1_wrk = mk_wrk(&w1_tok.plaintext_token);
+        let w2_wrk = mk_wrk(&w2_tok.plaintext_token);
+
+        let g231 = GlibcVersion {
+            major: 2,
+            minor: 31,
+        };
+        let g235 = GlibcVersion {
+            major: 2,
+            minor: 35,
+        };
+        let g239 = GlibcVersion {
+            major: 2,
+            minor: 39,
+        };
+        let g243 = GlibcVersion {
+            major: 2,
+            minor: 43,
+        };
+
+        let register_worker = |mut wrk: WorkerServiceClient<_>, id: String, glibc: GlibcVersion| async move {
+            let (tx, rx) = mpsc::channel::<WorkerToCoordinator>(16);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: id,
+                    cpu_cores: 1,
+                    max_concurrent_jobs: 1,
+                    toolchains: vec![sample_toolchain()],
+                    glibc_version: Some(glibc),
+                    auto_install_toolchains: false,
+                    speed_score: 10.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: true,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                })),
+            })
+            .await
+            .unwrap();
+            let mut stream = wrk
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                stream.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            (tx, stream)
+        };
+
+        let (w1_tx, mut w1_rx) = register_worker(w1_wrk, "w1-235".to_string(), g235).await;
+        let (w2_tx, mut w2_rx) = register_worker(w2_wrk, "w2-243".to_string(), g243).await;
+
+        let src_bytes = b"#[proc_macro] pub fn demo() {}".to_vec();
+        let src_digest = blake3::hash(&src_bytes).to_hex().to_string();
+        pw_cas
+            .upload_blob(tokio_stream::iter(
+                encode_blob_chunks(&src_digest, &src_bytes).unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let make_pm_req = |max_g: GlibcVersion| {
+            let mut req = sample_execute_request(
+                vec![InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    digest: src_digest.clone(),
+                    is_executable: false,
+                    symlink_target: String::new(),
+                }],
+                None,
+            );
+            req.normalized_args = vec![
+                "--crate-type".to_string(),
+                "proc-macro".to_string(),
+                "/__shardc__/src/lib.rs".to_string(),
+            ];
+            req.link_mode = LinkMode::WorkerNativeLibc as i32;
+            req.max_worker_glibc = Some(max_g);
+            req
+        };
+
+        let pm_req_235 = make_pm_req(g235);
+        let pm_req_239 = make_pm_req(g239);
+        let pm_req_243 = make_pm_req(g243);
+        let pm_key = compute_action_key(&pm_req_235);
+        assert_eq!(compute_action_key(&pm_req_239), pm_key);
+        assert_eq!(compute_action_key(&pm_req_243), pm_key);
+
+        // 1. Concurrent race: request A (max 2.35 -> w1-235) and request B (max 2.43 -> w2-243).
+        //    w1-235 finishes FIRST with linked_glibc=2.35; w2-243 finishes SECOND with linked_glibc=2.43.
+        //    Monotonic guard must preserve 2.35!
+        let mut s_235 = pw_exec
+            .execute(pm_req_235.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        let aj_1 = match tokio::time::timeout(Duration::from_secs(2), w1_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w1-235, got {other:?}"),
+        };
+
+        let mut pw_exec_2 = mk_exec(&pw_tok.plaintext_token);
+        let mut s_243 = pw_exec_2
+            .execute(pm_req_243.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        let aj_2 = match tokio::time::timeout(Duration::from_secs(2), w2_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob on w2-243, got {other:?}"),
+        };
+
+        let out_235 = b"libpm-glibc-2.35.so".to_vec();
+        let out_235_digest = blake3::hash(&out_235).to_hex().to_string();
+        w1_cas
+            .upload_blob(tokio_stream::iter(
+                encode_blob_chunks(&out_235_digest, &out_235).unwrap(),
+            ))
+            .await
+            .unwrap();
+        w1_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_1.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libpm.so".to_string(),
+                            digest: out_235_digest.clone(),
+                            size_bytes: out_235.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: Some(g235),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                    }),
+                    duration_ms: 10,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_235).await,
+            execute_event::Event::Completed(r) if r.linked_glibc == Some(g235)
+        ));
+
+        let out_243 = b"libpm-glibc-2.43.so".to_vec();
+        let out_243_digest = blake3::hash(&out_243).to_hex().to_string();
+        w2_cas
+            .upload_blob(tokio_stream::iter(
+                encode_blob_chunks(&out_243_digest, &out_243).unwrap(),
+            ))
+            .await
+            .unwrap();
+        w2_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_2.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        outputs: vec![OutputFile {
+                            rel_path: "libpm.so".to_string(),
+                            digest: out_243_digest,
+                            size_bytes: out_243.len() as u64,
+                            is_executable: true,
+                        }],
+                        linked_glibc: Some(g243),
+                        orig_compile_ms: 0,
+                        orig_worker_speed_score: 0.0,
+                    }),
+                    duration_ms: 10,
+                    inline_outputs: Vec::new(),
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv_terminal_event(&mut s_243).await,
+            execute_event::Event::Completed(r) if r.linked_glibc == Some(g243)
+        ));
+
+        let stored = coord
+            .state
+            .action_cache
+            .get_in(PUBLIC_NAMESPACE, &pm_key)
+            .unwrap()
+            .expect("public AC entry must exist");
+        assert_eq!(stored.linked_glibc, Some(g235));
+        assert_eq!(stored.outputs[0].digest, out_235_digest);
+
+        // 2. Tenant (`acme`) with max_worker_glibc = 2.35, 2.39, 2.43 all hit PUBLIC_NAMESPACE's 2.35 entry.
+        for max_g in [g235, g239, g243] {
+            let hit = acme_exec
+                .get_action_result(GetActionResultRequest {
+                    action_key: pm_key.clone(),
+                    secondary_action_key: None,
+                    omit_output_blobs: false,
+                    session_id: String::new(),
+                    max_worker_glibc: Some(max_g),
+                    bitcode_action_key: None,
+                    is_linked_binary: false,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(hit.hit, "glibc {max_g:?} must hit 2.35 public proc-macro");
+            let res = hit.result.unwrap();
+            assert_eq!(res.linked_glibc, Some(g235));
+            assert_eq!(res.outputs[0].digest, out_235_digest);
+        }
+
+        // 3. Fail-closed: tenant with older max_worker_glibc = 2.31 misses and does NOT delete the 2.35 entry.
+        let miss_231 = acme_exec
+            .get_action_result(GetActionResultRequest {
+                action_key: pm_key.clone(),
+                secondary_action_key: None,
+                omit_output_blobs: false,
+                session_id: String::new(),
+                max_worker_glibc: Some(g231),
+                bitcode_action_key: None,
+                is_linked_binary: false,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!miss_231.hit, "glibc 2.31 must miss 2.35 proc-macro");
+        assert_eq!(
+            coord
+                .state
+                .action_cache
+                .get_in(PUBLIC_NAMESPACE, &pm_key)
+                .unwrap()
+                .unwrap()
+                .linked_glibc,
+            Some(g235)
+        );
+
+        drop(w1_tx);
+        drop(w2_tx);
+    }
+
+    #[tokio::test]
+    async fn c_action_cache_prewarmer_write_and_tenant_public_fallback_including_stale_private() {
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.allow_client_c_cache_writes = true;
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let globex_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("globex".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "globex".to_string(),
+            })
+            .unwrap();
+        let pw_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "pw".to_string(),
+            })
+            .unwrap();
+
+        let mk_exec = |tok: &crate::transport::AuthTokenSecret| {
+            ExecutionServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap(),
+            ))
+        };
+        let mut acme_exec = mk_exec(&acme_tok.plaintext_token);
+        let mut globex_exec = mk_exec(&globex_tok.plaintext_token);
+        let mut pw_exec = mk_exec(&pw_tok.plaintext_token);
+
+        let obj_bytes = b"prewarmed-c-object-elf".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let c_key = blake3::hash(b"public-c-cache-key").to_hex().to_string();
+        let pub_c_result = CObjectResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            object_file: Some(OutputFile {
+                rel_path: "foo.o".to_string(),
+                digest: obj_digest.clone(),
+                size_bytes: obj_bytes.len() as u64,
+                is_executable: false,
+            }),
+        };
+
+        // 1. Prewarmer writes C object into PUBLIC_NAMESPACE via PutCObjectResult with inline_object.
+        assert!(
+            pw_exec
+                .put_c_object_result(PutCObjectResultRequest {
+                    cache_key: c_key.clone(),
+                    result: Some(pub_c_result.clone()),
+                    inline_object: Some(InlineBlob {
+                        digest: obj_digest.clone(),
+                        data: obj_bytes.clone(),
+                        is_zstd: false,
+                        raw_len: obj_bytes.len() as u64,
+                    }),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+
+        // Prewarmer itself reads it back from PUBLIC_NAMESPACE.
+        let pw_get = pw_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: c_key.clone(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(pw_get.hit);
+        assert_eq!(pw_get.result, Some(pub_c_result.clone()));
+
+        // 2. Tenant (`acme`) with no private entry falls back to PUBLIC_NAMESPACE.
+        let acme_get = acme_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: c_key.clone(),
+                session_id: "acme-sess-1".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(acme_get.hit);
+        assert_eq!(acme_get.result, Some(pub_c_result.clone()));
+        assert_eq!(acme_get.inline_object.unwrap().data, obj_bytes);
+
+        // 3. Tenant (`globex`) with a stale/missing-CAS private row deletes the stale private row
+        //    and STILL falls back to PUBLIC_NAMESPACE to hit Prewarmer's public entry!
+        let missing_digest = blake3::hash(b"stale-missing-c-obj").to_hex().to_string();
+        let stale_private = CObjectResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            object_file: Some(OutputFile {
+                rel_path: "stale.o".to_string(),
+                digest: missing_digest,
+                size_bytes: 99,
+                is_executable: false,
+            }),
+        };
+        coord
+            .state
+            .action_cache
+            .put_c_object_in("globex", &c_key, &stale_private)
+            .unwrap();
+        let globex_get = globex_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: c_key.clone(),
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            globex_get.hit,
+            "globex must fall back to PUBLIC_NAMESPACE after deleting stale private C-AC row"
+        );
+        assert_eq!(globex_get.result, Some(pub_c_result));
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_c_object_in("globex", &c_key)
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Private tenant C-AC entries remain isolated (globex must NOT see acme's private entry).
+        let priv_bytes = b"acme-private-c-object".to_vec();
+        let priv_digest = blake3::hash(&priv_bytes).to_hex().to_string();
+        let priv_key = blake3::hash(b"acme-private-c-key").to_hex().to_string();
+        assert!(
+            acme_exec
+                .put_c_object_result(PutCObjectResultRequest {
+                    cache_key: priv_key.clone(),
+                    result: Some(CObjectResult {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        object_file: Some(OutputFile {
+                            rel_path: "priv.o".to_string(),
+                            digest: priv_digest.clone(),
+                            size_bytes: priv_bytes.len() as u64,
+                            is_executable: false,
+                        }),
+                    }),
+                    inline_object: Some(InlineBlob {
+                        digest: priv_digest,
+                        data: priv_bytes,
+                        is_zstd: false,
+                        raw_len: 21,
+                    }),
+                    session_id: String::new(),
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .stored
+        );
+        let globex_priv = globex_exec
+            .get_c_object_result(GetCObjectResultRequest {
+                cache_key: priv_key,
+                session_id: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!globex_priv.hit);
     }
 }

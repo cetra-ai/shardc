@@ -28,7 +28,7 @@ const ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
 const C_ACTION_CACHE_TABLE: CacheTableSpec = CacheTableSpec {
     table: "c_action_cache",
     key_col: "cache_key",
-    protect_public_on_evict: false,
+    protect_public_on_evict: true,
 };
 
 #[derive(Debug)]
@@ -217,9 +217,20 @@ impl ActionCache {
         key: &str,
         result_proto: &[u8],
     ) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+        self.put_raw_locked(&mut inner, spec, namespace, key, result_proto)
+    }
+
+    fn put_raw_locked(
+        &self,
+        inner: &mut ActionCacheInner,
+        spec: CacheTableSpec,
+        namespace: &str,
+        key: &str,
+        result_proto: &[u8],
+    ) -> anyhow::Result<()> {
         let metadata_bytes = i64::try_from(result_proto.len()).unwrap_or(i64::MAX);
 
-        let mut inner = self.inner.lock().expect("action cache mutex poisoned");
         let ts = inner.next_ts_ns();
         let tx = inner.conn.transaction()?;
 
@@ -402,6 +413,100 @@ impl ActionCache {
     ) -> anyhow::Result<()> {
         let result_proto = result.encode_to_vec();
         self.put_raw(ACTION_CACHE_TABLE, namespace, action_key, &result_proto)
+    }
+
+    /// Atomically writes `(namespace, action_key) -> result` unless an existing row in
+    /// `(namespace, action_key)` decodes with `existing.linked_glibc = Some(old_g)` such that:
+    ///   - `result.linked_glibc` is `None` (never clobber a valid glibc-tagged entry with `None`), OR
+    ///   - `result.linked_glibc = Some(new_g)` AND `(old_g.major, old_g.minor) < (new_g.major, new_g.minor)`,
+    ///
+    /// AND `existing_is_valid(&existing)` returns `true`.
+    /// Uses optimistic compare-and-swap on the raw `result_proto` bytes (up to 4 retries) so
+    /// `existing_is_valid` is never invoked while holding `self.inner` (zero lock nesting, zero TOCTOU).
+    /// Returns `Ok(true)` if `result` was written, `Ok(false)` if an existing entry was preserved.
+    pub fn put_in_preserving_lower_glibc<F>(
+        &self,
+        namespace: &str,
+        action_key: &str,
+        result: &ActionResult,
+        mut existing_is_valid: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnMut(&ActionResult) -> bool,
+    {
+        let result_proto = result.encode_to_vec();
+        const MAX_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_ATTEMPTS {
+            let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+            let existing_bytes: Option<Vec<u8>> = inner
+                .conn
+                .query_row(
+                    "SELECT result_proto FROM action_cache WHERE namespace = ?1 AND action_key = ?2",
+                    params![namespace, action_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            let Some(existing_bytes) = existing_bytes else {
+                self.put_raw_locked(
+                    &mut inner,
+                    ACTION_CACHE_TABLE,
+                    namespace,
+                    action_key,
+                    &result_proto,
+                )?;
+                return Ok(true);
+            };
+
+            let existing_beats = ActionResult::decode(existing_bytes.as_slice())
+                .ok()
+                .and_then(|e| e.linked_glibc.map(|old_g| (e, old_g)))
+                .filter(|(_, old_g)| match &result.linked_glibc {
+                    None => true,
+                    Some(new_g) => (old_g.major, old_g.minor) < (new_g.major, new_g.minor),
+                });
+
+            let Some((existing_result, _)) = existing_beats else {
+                self.put_raw_locked(
+                    &mut inner,
+                    ACTION_CACHE_TABLE,
+                    namespace,
+                    action_key,
+                    &result_proto,
+                )?;
+                return Ok(true);
+            };
+
+            // Release self.inner before invoking caller validation to prevent lock nesting.
+            drop(inner);
+            if existing_is_valid(&existing_result) {
+                return Ok(false);
+            }
+
+            let mut inner = self.inner.lock().expect("action cache mutex poisoned");
+            let current_bytes: Option<Vec<u8>> = inner
+                .conn
+                .query_row(
+                    "SELECT result_proto FROM action_cache WHERE namespace = ?1 AND action_key = ?2",
+                    params![namespace, action_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current_bytes.as_deref() == Some(existing_bytes.as_slice())
+                || current_bytes.is_none()
+            {
+                self.put_raw_locked(
+                    &mut inner,
+                    ACTION_CACHE_TABLE,
+                    namespace,
+                    action_key,
+                    &result_proto,
+                )?;
+                return Ok(true);
+            }
+            // Concurrent writer modified the row while we dropped the lock; retry.
+        }
+        Ok(false)
     }
 
     pub fn delete_in(&self, namespace: &str, action_key: &str) -> anyhow::Result<()> {
@@ -847,5 +952,175 @@ mod tests {
             ac3.put_in("tenant-a", &format!("u-{i}"), &r).unwrap();
         }
         assert_eq!(ac3.entry_count_in("tenant-a").unwrap(), 4);
+    }
+
+    #[test]
+    fn put_in_preserving_lower_glibc_keeps_valid_older_and_replaces_newer_or_stale() {
+        use crate::proto::GlibcVersion;
+
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("pm-glibc.db");
+        let ac = ActionCache::open(&db_path, 64, 1024 * 1024).unwrap();
+
+        let make_res = |tag: &str, glibc: Option<(u32, u32)>| {
+            let mut r = sample_result(tag, 4);
+            r.linked_glibc = glibc.map(|(major, minor)| GlibcVersion { major, minor });
+            r
+        };
+
+        let r_none = make_res("none", None);
+        let r_243 = make_res("243", Some((2, 43)));
+        let r_239 = make_res("239", Some((2, 39)));
+        let r_235 = make_res("235", Some((2, 35)));
+        let r_235_fresh = make_res("235-fresh", Some((2, 35)));
+
+        // 1. Insert missing entry (None), then replace None with 2.43.
+        assert!(
+            ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_none, |_| true)
+                .unwrap()
+        );
+        assert!(
+            ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_243, |_| true)
+                .unwrap()
+        );
+        assert_eq!(
+            ac.get_in(PUBLIC_NAMESPACE, "k1").unwrap(),
+            Some(r_243.clone())
+        );
+
+        // 2. Lower glibc (2.39 < 2.43) replaces 2.43 even if 2.43 is valid.
+        assert!(
+            ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_239, |_| true)
+                .unwrap()
+        );
+        assert_eq!(
+            ac.get_in(PUBLIC_NAMESPACE, "k1").unwrap(),
+            Some(r_239.clone())
+        );
+
+        // 3. Newer glibc (2.43 > 2.39) and None both preserve valid 2.39; also verify no deadlock
+        //    when existing_is_valid reads from `ac`.
+        assert!(
+            !ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_243, |_| {
+                ac.entry_count().unwrap() >= 1
+            })
+            .unwrap()
+        );
+        assert!(
+            !ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_none, |_| true)
+                .unwrap()
+        );
+        assert_eq!(
+            ac.get_in(PUBLIC_NAMESPACE, "k1").unwrap(),
+            Some(r_239.clone())
+        );
+
+        // 4. Lower glibc (2.35 < 2.39) replaces valid 2.39.
+        assert!(
+            ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_235, |_| true)
+                .unwrap()
+        );
+        assert_eq!(
+            ac.get_in(PUBLIC_NAMESPACE, "k1").unwrap(),
+            Some(r_235.clone())
+        );
+
+        // 5. Equal glibc (2.35 == 2.35) refreshes.
+        assert!(
+            ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_235_fresh, |_| true)
+                .unwrap()
+        );
+        assert_eq!(
+            ac.get_in(PUBLIC_NAMESPACE, "k1").unwrap(),
+            Some(r_235_fresh.clone())
+        );
+
+        // 6. Stale lower glibc (existing_is_valid returns false) is replaced by newer glibc (2.43).
+        assert!(
+            ac.put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k1", &r_243, |_| false)
+                .unwrap()
+        );
+        assert_eq!(
+            ac.get_in(PUBLIC_NAMESPACE, "k1").unwrap(),
+            Some(r_243.clone())
+        );
+
+        // 7. Concurrent CAS race: if another writer replaces the row while `existing_is_valid` runs
+        //    (and the new row also beats the candidate), retries exhaust cleanly and preserve the winner.
+        ac.put_in(PUBLIC_NAMESPACE, "k2", &r_239).unwrap();
+        let mut attempts = 0usize;
+        let wrote = ac
+            .put_in_preserving_lower_glibc(PUBLIC_NAMESPACE, "k2", &r_243, |_| {
+                attempts += 1;
+                // Simulate concurrent writer updating the row with an even newer/different lower tag.
+                let raced = make_res(&format!("raced-{attempts}"), Some((2, 35)));
+                ac.put_in(PUBLIC_NAMESPACE, "k2", &raced).unwrap();
+                false
+            })
+            .unwrap();
+        assert!(!wrote);
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            ac.get_in(PUBLIC_NAMESPACE, "k2")
+                .unwrap()
+                .unwrap()
+                .linked_glibc,
+            Some(GlibcVersion {
+                major: 2,
+                minor: 35
+            })
+        );
+    }
+
+    #[test]
+    fn c_action_cache_eviction_protects_public_entries() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("c-public-evict.db");
+        let ac = ActionCache::open(&db_path, 2, 1024 * 1024).unwrap();
+
+        let pub_c = sample_c_object("pub-c", 8);
+        let priv_1 = sample_c_object("priv-1", 8);
+        let priv_2 = sample_c_object("priv-2", 8);
+        let priv_3 = sample_c_object("priv-3", 8);
+
+        ac.put_c_object_in(PUBLIC_NAMESPACE, "pub-k", &pub_c)
+            .unwrap();
+        ac.put_c_object_in("tenant-a", "c1", &priv_1).unwrap();
+        // Now at 2 entries; inserting c2 must evict private c1, NOT older 'public' pub-k.
+        ac.put_c_object_in("tenant-a", "c2", &priv_2).unwrap();
+        // Inserting c3 must evict private c2, still preserving 'public' pub-k.
+        ac.put_c_object_in("tenant-b", "c3", &priv_3).unwrap();
+
+        assert_eq!(
+            ac.get_c_object_in(PUBLIC_NAMESPACE, "pub-k").unwrap(),
+            Some(pub_c)
+        );
+        assert!(ac.get_c_object_in("tenant-a", "c1").unwrap().is_none());
+        assert!(ac.get_c_object_in("tenant-a", "c2").unwrap().is_none());
+        assert_eq!(ac.get_c_object_in("tenant-b", "c3").unwrap(), Some(priv_3));
+        assert_eq!(ac.c_entry_count().unwrap(), 2);
+
+        // When only 'public' entries remain, fallback evicts the oldest 'public' entry.
+        let pub_c2 = sample_c_object("pub-c2", 8);
+        let pub_c3 = sample_c_object("pub-c3", 8);
+        ac.put_c_object_in(PUBLIC_NAMESPACE, "pub-k2", &pub_c2)
+            .unwrap();
+        assert!(ac.get_c_object_in("tenant-b", "c3").unwrap().is_none());
+        ac.put_c_object_in(PUBLIC_NAMESPACE, "pub-k3", &pub_c3)
+            .unwrap();
+        assert!(
+            ac.get_c_object_in(PUBLIC_NAMESPACE, "pub-k")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            ac.get_c_object_in(PUBLIC_NAMESPACE, "pub-k2").unwrap(),
+            Some(pub_c2)
+        );
+        assert_eq!(
+            ac.get_c_object_in(PUBLIC_NAMESPACE, "pub-k3").unwrap(),
+            Some(pub_c3)
+        );
+        assert_eq!(ac.c_entry_count().unwrap(), 2);
     }
 }

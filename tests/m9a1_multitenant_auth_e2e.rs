@@ -1239,7 +1239,7 @@ async fn m9a1_e2e_role_isolation_blocks_cross_role_rpcs() {
         Code::PermissionDenied
     );
 
-    // 2. Prewarmer isolation: blocked on PutCObjectResult, GetCObjectResult, ExecuteShards, WorkerSession, AdminService::ListTokens; allowed on WhoAmI & GetClusterStatus.
+    // 2. Prewarmer isolation: blocked on ExecuteShards, WorkerSession, AdminService::ListTokens; allowed on WhoAmI, GetClusterStatus, PutCObjectResult, and GetCObjectResult.
     let pw_ch = coord.connect_channel_with_secret(&prewarmer_secret).await;
     let mut pw_id = TestCoordinator::identity_client(pw_ch.clone());
     assert_eq!(
@@ -1264,18 +1264,18 @@ async fn m9a1_e2e_role_isolation_blocks_cross_role_rpcs() {
             .await
             .unwrap_err()
             .code(),
-        Code::PermissionDenied
+        Code::InvalidArgument
     );
-    assert_eq!(
-        pw_exec
+    assert!(
+        !pw_exec
             .get_c_object_result(GetCObjectResultRequest {
                 cache_key: empty_digest.clone(),
                 session_id: String::new(),
             })
             .await
-            .unwrap_err()
-            .code(),
-        Code::PermissionDenied
+            .unwrap()
+            .into_inner()
+            .hit
     );
     assert_eq!(
         pw_exec
