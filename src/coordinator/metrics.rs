@@ -175,6 +175,28 @@ pub fn render_prometheus_metrics(state: &CoordinatorState) -> String {
         );
     }
 
+    let _ = writeln!(out, "# TYPE shardc_prewarm_queue_entries gauge");
+    let _ = writeln!(
+        out,
+        "shardc_prewarm_queue_entries{{status=\"pending\"}} {}",
+        snap.prewarm_queue_counts.pending
+    );
+    let _ = writeln!(
+        out,
+        "shardc_prewarm_queue_entries{{status=\"leased\"}} {}",
+        snap.prewarm_queue_counts.leased
+    );
+    let _ = writeln!(
+        out,
+        "shardc_prewarm_queue_entries{{status=\"completed\"}} {}",
+        snap.prewarm_queue_counts.completed
+    );
+    let _ = writeln!(
+        out,
+        "shardc_prewarm_queue_entries{{status=\"failed\"}} {}",
+        snap.prewarm_queue_counts.failed
+    );
+
     out
 }
 
@@ -703,5 +725,73 @@ mod tests {
         assert_eq!(code, 200);
         assert!(body.contains("shardc_cas_blobs 1"));
         leg_task.abort();
+    }
+
+    #[test]
+    fn prometheus_metrics_renders_prewarm_queue_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            tmp.path().join("cas"),
+            crate::cas::CasKeyMode::DigestOnly,
+            1024 * 1024,
+        )
+        .unwrap();
+        let ac = Arc::new(
+            ActionCache::open(&tmp.path().join("ac.db"), 100, 1024 * 1024).unwrap(),
+        );
+        let state = CoordinatorState::new(cas, ac, CoordinatorConfig::default());
+
+        let mk_spec = |name: &str| crate::coordinator::prewarm::PrewarmSpec {
+            crate_name: name.to_string(),
+            crate_version: "1.0.0".to_string(),
+            rustc_release: "1.99.1".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            profile_preset: "dev".to_string(),
+            features: vec![],
+        };
+        state.prewarm_queue.record_miss(&mk_spec("a"), 1000).unwrap();
+        state.prewarm_queue.record_miss(&mk_spec("b"), 1000).unwrap();
+        state.prewarm_queue.record_miss(&mk_spec("c"), 1000).unwrap();
+        state.prewarm_queue.record_miss(&mk_spec("d"), 1000).unwrap();
+
+        let leased = state
+            .prewarm_queue
+            .lease_specs(3, 60, "pw-1", &[], &[])
+            .unwrap();
+        assert_eq!(leased.len(), 3);
+        state
+            .prewarm_queue
+            .report_result(
+                &leased[0].spec_hash,
+                "pw-1",
+                crate::proto::PrewarmReportOutcomeProto::PrewarmOutcomeCompleted,
+                "",
+                900,
+            )
+            .unwrap();
+        state
+            .prewarm_queue
+            .report_result(
+                &leased[1].spec_hash,
+                "pw-1",
+                crate::proto::PrewarmReportOutcomeProto::PrewarmOutcomePermanentError,
+                "boom",
+                400,
+            )
+            .unwrap();
+
+        let rendered = render_prometheus_metrics(&state);
+        for expected in [
+            "# TYPE shardc_prewarm_queue_entries gauge",
+            "shardc_prewarm_queue_entries{status=\"pending\"} 1",
+            "shardc_prewarm_queue_entries{status=\"leased\"} 1",
+            "shardc_prewarm_queue_entries{status=\"completed\"} 1",
+            "shardc_prewarm_queue_entries{status=\"failed\"} 1",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing `{expected}` in:\n{rendered}"
+            );
+        }
     }
 }

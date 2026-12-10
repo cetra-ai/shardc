@@ -20,6 +20,7 @@ use crate::coordinator::auth::{AuthPrincipal, TokenStore};
 use crate::coordinator::builds::BuildStore;
 use crate::coordinator::cas_visibility::CasVisibilityStore;
 use crate::coordinator::crates_io::CratesIoFetcher;
+use crate::coordinator::prewarm::{PrewarmQueueCounts, PrewarmQueueStore};
 use crate::coordinator::usage::{UsageCounters, UsageStore};
 use crate::direct_fetch::{
     DIRECT_FETCH_TOKEN_TTL_SECS, DirectFetchSecret, current_unix_secs, generate_session_secret,
@@ -758,6 +759,7 @@ pub struct CoordinatorMetricsSnapshot {
     pub tenant_private_cas_bytes: HashMap<String, u64>,
     pub tenant_session_pinned_bytes: HashMap<String, u64>,
     pub tenant_usage_totals: HashMap<String, UsageCounters>,
+    pub prewarm_queue_counts: PrewarmQueueCounts,
 }
 
 #[derive(Debug)]
@@ -771,6 +773,7 @@ pub struct CoordinatorState {
     pub crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
     pub usage: Arc<UsageStore>,
     pub builds: Arc<BuildStore>,
+    pub prewarm_queue: Arc<PrewarmQueueStore>,
     pub live_uploads: Arc<LiveUploadRegistry>,
     inner: Mutex<RegistryInner>,
     worker_cas_auth: Mutex<WorkerCasAuthInner>,
@@ -892,6 +895,35 @@ impl CoordinatorState {
         usage: Arc<UsageStore>,
         builds: Arc<BuildStore>,
     ) -> Arc<Self> {
+        let prewarm_queue = PrewarmQueueStore::in_memory(
+            config.prewarm_max_queue_entries,
+            config.prewarm_max_attempts,
+        );
+        Self::with_auth_visibility_usage_builds_and_prewarm(
+            cas,
+            action_cache,
+            config,
+            crates_io_fetcher,
+            auth_store,
+            cas_visibility,
+            usage,
+            builds,
+            prewarm_queue,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_auth_visibility_usage_builds_and_prewarm(
+        cas: Arc<CasStore>,
+        action_cache: Arc<ActionCache>,
+        config: CoordinatorConfig,
+        crates_io_fetcher: Option<Arc<CratesIoFetcher>>,
+        auth_store: Option<Arc<TokenStore>>,
+        cas_visibility: Option<Arc<CasVisibilityStore>>,
+        usage: Arc<UsageStore>,
+        builds: Arc<BuildStore>,
+        prewarm_queue: Arc<PrewarmQueueStore>,
+    ) -> Arc<Self> {
         let hot_cache = HotChunkCache::new(config.hot_cache_max_bytes);
         action_cache.set_max_private_entries_per_namespace(
             (config.max_private_ac_entries_per_tenant > 0)
@@ -939,6 +971,7 @@ impl CoordinatorState {
             crates_io_fetcher,
             usage,
             builds,
+            prewarm_queue,
             live_uploads: Arc::new(LiveUploadRegistry::default()),
             inner: Mutex::new(RegistryInner::default()),
             worker_cas_auth: Mutex::new(WorkerCasAuthInner::default()),
@@ -984,8 +1017,13 @@ impl CoordinatorState {
         };
         let usage = UsageStore::open(&config.coordinator_usage_db_path())?;
         let builds = BuildStore::open(&config.coordinator_builds_db_path())?;
+        let prewarm_queue = PrewarmQueueStore::open(
+            &config.coordinator_prewarm_queue_db_path(),
+            config.coordinator.prewarm_max_queue_entries,
+            config.coordinator.prewarm_max_attempts,
+        )?;
         let crates_io_fetcher = build_crates_io_fetcher(&config.coordinator);
-        Ok(Self::with_auth_visibility_usage_and_builds(
+        Ok(Self::with_auth_visibility_usage_builds_and_prewarm(
             cas,
             action_cache,
             config.coordinator.clone(),
@@ -994,6 +1032,7 @@ impl CoordinatorState {
             cas_visibility,
             usage,
             builds,
+            prewarm_queue,
         ))
     }
 
@@ -3778,6 +3817,7 @@ impl CoordinatorState {
             .unwrap_or_default();
 
         let tenant_usage_totals = self.usage.snapshot_all_totals();
+        let prewarm_queue_counts = self.prewarm_queue.snapshot_counts();
 
         CoordinatorMetricsSnapshot {
             workers_connected,
@@ -3791,6 +3831,7 @@ impl CoordinatorState {
             tenant_private_cas_bytes,
             tenant_session_pinned_bytes,
             tenant_usage_totals,
+            prewarm_queue_counts,
         }
     }
 }

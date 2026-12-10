@@ -31,6 +31,7 @@ use crate::coordinator::auth::{
     AuthPrincipal, AuthRole, CreateTokenParams, TenantQuotas, TokenRecord, TokenStore,
     TokenStoreError, now_unix_secs,
 };
+use crate::coordinator::prewarm::extract_prewarm_spec_from_request;
 use crate::coordinator::state::{
     AssignDecision, AssignedJob, AssignedShard, CAS_PIN_GRACE, ClientShardsAssignment,
     CoordinatorState, DispatchAccess, JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry,
@@ -44,6 +45,7 @@ use crate::proto::build_telemetry_service_server::{
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::execution_service_server::{ExecutionService, ExecutionServiceServer};
 use crate::proto::identity_service_server::{IdentityService, IdentityServiceServer};
+use crate::proto::prewarm_service_server::{PrewarmService, PrewarmServiceServer};
 use crate::proto::usage_service_server::{UsageService, UsageServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
@@ -55,15 +57,18 @@ use crate::proto::{
     DownloadBlobRequest, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
-    GetCObjectResultResponse, GetClusterStatusRequest, GetUsageRequest, GetUsageResponse,
-    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob,
-    InputFile, InputKind, InstallToolchain, LinkFallbackEvent, LinkMode, ListBuildsRequest,
-    ListBuildsResponse, ListTokensRequest, ListTokensResponse, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
-    PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
-    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
-    ReportBuildRequest, ReportBuildResponse, RevokeTokenRequest, RevokeTokenResponse,
+    GetCObjectResultResponse, GetClusterStatusRequest, GetPrewarmStatsRequest,
+    GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse, GlibcVersion,
+    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
+    InputKind, InstallToolchain, LeasePrewarmSpecsRequest, LeasePrewarmSpecsResponse,
+    LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
+    ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
+    PipelinedMetadataEvent, PrepareActionRequest, PrepareActionResponse,
+    PrewarmReportOutcomeProto, PutCObjectResultRequest, PutCObjectResultResponse,
+    ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse, RenewSessionLeaseRequest,
+    RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
+    ReportPrewarmResultRequest, ReportPrewarmResultResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest,
     SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec,
     ShardsAccepted, TokenRole, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
@@ -116,6 +121,11 @@ struct UsageServiceImpl {
 
 #[derive(Clone)]
 struct BuildTelemetryServiceImpl {
+    state: Arc<CoordinatorState>,
+}
+
+#[derive(Clone)]
+struct PrewarmServiceImpl {
     state: Arc<CoordinatorState>,
 }
 
@@ -2916,6 +2926,7 @@ impl ExecutionService for ExecutionServiceImpl {
         let caller_namespace = principal_namespace(&principal).to_string();
         let max_pin_bytes = principal_max_pin_bytes(&principal);
         let access = state.dispatch_access_for_principal(&principal);
+        let is_tenant = matches!(principal, AuthPrincipal::Tenant { .. });
 
         tokio::spawn(async move {
             run_execute_task(
@@ -2923,6 +2934,7 @@ impl ExecutionService for ExecutionServiceImpl {
                 caller_namespace,
                 max_pin_bytes,
                 access,
+                is_tenant,
                 req,
                 action_key,
                 tx,
@@ -3659,6 +3671,8 @@ async fn handle_w0_terminal_event(
     state: &Arc<CoordinatorState>,
     caller_namespace: &str,
     max_pin_bytes: Option<u64>,
+    is_tenant: bool,
+    req: &ExecuteRequest,
     w0_owner_token: Option<&str>,
     all_worker_token_ids: &[String],
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
@@ -3815,6 +3829,7 @@ async fn handle_w0_terminal_event(
                     tracing::warn!(cache_key = %cache_write_key, error = %e, "failed to store sharded action cache entry");
                 }
             }
+            maybe_record_prewarm_miss(state, is_tenant, req, total_cpu_ms);
 
             let cas = Arc::clone(&state.cas);
             let hot_cache = Arc::clone(&state.hot_cache);
@@ -3923,6 +3938,7 @@ async fn run_bitcode_sharded_attempt(
     caller_namespace: &str,
     max_pin_bytes: Option<u64>,
     access: &DispatchAccess,
+    is_tenant: bool,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     req: &ExecuteRequest,
     bitcode_key: Option<&str>,
@@ -4455,6 +4471,7 @@ async fn run_bitcode_sharded_attempt(
                         {
                             tracing::warn!(cache_key = %bk, error = %e, "failed to store bitcode sharded action cache entry");
                         }
+                        maybe_record_prewarm_miss(state, is_tenant, req, total_cpu_ms);
 
                         let committed_set: HashSet<&str> = committed_outputs
                             .iter()
@@ -4573,6 +4590,7 @@ async fn run_sharded_attempt(
     state: &Arc<CoordinatorState>,
     caller_namespace: &str,
     max_pin_bytes: Option<u64>,
+    is_tenant: bool,
     tx: &mpsc::Sender<Result<ExecuteEvent, Status>>,
     req: &ExecuteRequest,
     action_key: &str,
@@ -4934,6 +4952,8 @@ async fn run_sharded_attempt(
                                             state,
                                             caller_namespace,
                                             max_pin_bytes,
+                                            is_tenant,
+                                            req,
                                             w0_owner_token.as_deref(),
                                             &all_worker_token_ids,
                                             tx,
@@ -5053,6 +5073,8 @@ async fn run_sharded_attempt(
                     state,
                     caller_namespace,
                     max_pin_bytes,
+                    is_tenant,
+                    req,
                     w0_owner_token.as_deref(),
                     &all_worker_token_ids,
                     tx,
@@ -5077,11 +5099,37 @@ async fn run_sharded_attempt(
     }
 }
 
+fn maybe_record_prewarm_miss(
+    state: &Arc<CoordinatorState>,
+    is_tenant: bool,
+    req: &ExecuteRequest,
+    cpu_ms: u64,
+) {
+    if !state.config.prewarm_queue_enabled
+        || !is_tenant
+        || req.no_cache
+        || cpu_ms < state.config.prewarm_min_compile_ms
+    {
+        return;
+    }
+    let Some(spec) = extract_prewarm_spec_from_request(req, state.cas_visibility.as_deref()) else {
+        return;
+    };
+    let queue = Arc::clone(&state.prewarm_queue);
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = queue.record_miss(&spec, cpu_ms) {
+            tracing::warn!(error = %err, crate_name = %spec.crate_name, "failed to record prewarm miss");
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_execute_task(
     state: Arc<CoordinatorState>,
     caller_namespace: String,
     max_pin_bytes: Option<u64>,
     access: DispatchAccess,
+    is_tenant: bool,
     req: ExecuteRequest,
     action_key: String,
     tx: mpsc::Sender<Result<ExecuteEvent, Status>>,
@@ -5230,6 +5278,7 @@ async fn run_execute_task(
             &caller_namespace,
             max_pin_bytes,
             &access,
+            is_tenant,
             &tx,
             &req,
             bitcode_key.as_deref(),
@@ -5264,6 +5313,7 @@ async fn run_execute_task(
             &state,
             &caller_namespace,
             max_pin_bytes,
+            is_tenant,
             &tx,
             &req,
             &action_key,
@@ -5907,6 +5957,7 @@ async fn run_execute_task(
                                         tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
                                     }
                                 }
+                                maybe_record_prewarm_miss(&state, is_tenant, &req, cpu_ms);
                                 let cas = Arc::clone(&state.cas);
                                 let hot_cache = Arc::clone(&state.hot_cache);
                                 let outputs = result.outputs.clone();
@@ -6762,6 +6813,117 @@ impl BuildTelemetryService for BuildTelemetryServiceImpl {
     }
 }
 
+#[tonic::async_trait]
+impl PrewarmService for PrewarmServiceImpl {
+    async fn lease_prewarm_specs(
+        &self,
+        request: Request<LeasePrewarmSpecsRequest>,
+    ) -> Result<Response<LeasePrewarmSpecsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Prewarmer, AuthRole::Admin],
+            "PrewarmService/LeasePrewarmSpecs",
+        )?;
+        require_not_suspended(&principal)?;
+
+        let req = request.into_inner();
+        let worker_id = req.worker_id.trim().to_string();
+        if worker_id.is_empty() || worker_id.len() > 128 {
+            return Err(Status::invalid_argument(
+                "worker_id must be between 1 and 128 bytes",
+            ));
+        }
+        if req.rustc_releases.len() > 32 || req.target_triples.len() > 32 {
+            return Err(Status::invalid_argument(
+                "rustc_releases and target_triples filters must have at most 32 entries",
+            ));
+        }
+
+        let queue = Arc::clone(&self.state.prewarm_queue);
+        let limit = req.limit;
+        let lease_secs = req.lease_secs;
+        let rustc_releases = req.rustc_releases;
+        let target_triples = req.target_triples;
+        let specs = tokio::task::spawn_blocking(move || {
+            queue.lease_specs(limit, lease_secs, &worker_id, &rustc_releases, &target_triples)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("lease_prewarm_specs task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to lease prewarm specs: {e}")))?;
+
+        Ok(Response::new(LeasePrewarmSpecsResponse { specs }))
+    }
+
+    async fn report_prewarm_result(
+        &self,
+        request: Request<ReportPrewarmResultRequest>,
+    ) -> Result<Response<ReportPrewarmResultResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Prewarmer, AuthRole::Admin],
+            "PrewarmService/ReportPrewarmResult",
+        )?;
+        require_not_suspended(&principal)?;
+
+        let req = request.into_inner();
+        let spec_hash = req.spec_hash.trim().to_string();
+        if spec_hash.is_empty() || spec_hash.len() > 128 {
+            return Err(Status::invalid_argument(
+                "spec_hash must be between 1 and 128 bytes",
+            ));
+        }
+        let worker_id = req.worker_id.trim().to_string();
+        if worker_id.is_empty() || worker_id.len() > 128 {
+            return Err(Status::invalid_argument(
+                "worker_id must be between 1 and 128 bytes",
+            ));
+        }
+        let outcome = PrewarmReportOutcomeProto::try_from(req.outcome).map_err(|_| {
+            Status::invalid_argument(format!("unknown prewarm outcome {}", req.outcome))
+        })?;
+        if outcome == PrewarmReportOutcomeProto::PrewarmOutcomeUnspecified {
+            return Err(Status::invalid_argument(
+                "outcome must not be PREWARM_OUTCOME_UNSPECIFIED",
+            ));
+        }
+
+        let queue = Arc::clone(&self.state.prewarm_queue);
+        let error_message = req.error_message;
+        let compile_ms = req.compile_ms;
+        let accepted = tokio::task::spawn_blocking(move || {
+            queue.report_result(&spec_hash, &worker_id, outcome, &error_message, compile_ms)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("report_prewarm_result task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to report prewarm result: {e}")))?;
+
+        Ok(Response::new(ReportPrewarmResultResponse { accepted }))
+    }
+
+    async fn get_prewarm_stats(
+        &self,
+        request: Request<GetPrewarmStatsRequest>,
+    ) -> Result<Response<GetPrewarmStatsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Prewarmer, AuthRole::Admin],
+            "PrewarmService/GetPrewarmStats",
+        )?;
+        require_not_suspended(&principal)?;
+
+        let queue = Arc::clone(&self.state.prewarm_queue);
+        let stats = tokio::task::spawn_blocking(move || queue.stats())
+            .await
+            .map_err(|e| Status::internal(format!("get_prewarm_stats task failed: {e}")))?
+            .map_err(|e| Status::internal(format!("failed to query prewarm stats: {e}")))?;
+
+        Ok(Response::new(stats))
+    }
+}
+
 pub async fn run_coordinator(config: &Config) -> anyhow::Result<()> {
     let state = CoordinatorState::open(config)?;
     let listener = TcpListener::bind(&config.coordinator.listen_addr)
@@ -6935,8 +7097,17 @@ pub async fn serve_coordinator_on_listener(
     );
 
     let build_telemetry_svc = tonic::service::interceptor::InterceptedService::new(
-        BuildTelemetryServiceServer::new(BuildTelemetryServiceImpl { state })
-            .max_decoding_message_size(crate::telemetry::MAX_TELEMETRY_GRPC_DECODE_BYTES)
+        BuildTelemetryServiceServer::new(BuildTelemetryServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(crate::telemetry::MAX_TELEMETRY_GRPC_DECODE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
+    let prewarm_svc = tonic::service::interceptor::InterceptedService::new(
+        PrewarmServiceServer::new(PrewarmServiceImpl { state })
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
         transport.auth_interceptor,
     );
@@ -6958,6 +7129,7 @@ pub async fn serve_coordinator_on_listener(
         .add_service(admin_svc)
         .add_service(usage_svc)
         .add_service(build_telemetry_svc)
+        .add_service(prewarm_svc)
         .serve_with_incoming(incoming)
         .await?;
 
@@ -19551,5 +19723,170 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(!globex_priv.hit);
+    }
+
+    #[tokio::test]
+    async fn prewarm_service_rbac_blocks_tenant_and_worker_allows_prewarmer_and_admin() {
+        use crate::coordinator::prewarm::PrewarmSpec;
+        use crate::proto::prewarm_service_client::PrewarmServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::Code;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+        })
+        .await;
+        let token_store = coord.state.auth_store.as_ref().unwrap();
+
+        let admin_tok = token_store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Admin,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                label: "admin".to_string(),
+                expires_at_unix_secs: None,
+                quotas: None,
+            })
+            .unwrap()
+            .plaintext_token;
+        let pw_tok = token_store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Prewarmer,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                label: "pw".to_string(),
+                expires_at_unix_secs: None,
+                quotas: None,
+            })
+            .unwrap()
+            .plaintext_token;
+        let tenant_tok = token_store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                label: "acme".to_string(),
+                expires_at_unix_secs: None,
+                quotas: None,
+            })
+            .unwrap()
+            .plaintext_token;
+        let worker_tok = token_store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: Vec::new(),
+                worker_id_prefix: None,
+                label: "worker".to_string(),
+                expires_at_unix_secs: None,
+                quotas: None,
+            })
+            .unwrap()
+            .plaintext_token;
+
+        coord
+            .state
+            .prewarm_queue
+            .record_miss(
+                &PrewarmSpec {
+                    crate_name: "serde".to_string(),
+                    crate_version: "1.0.219".to_string(),
+                    rustc_release: "1.99.1".to_string(),
+                    target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                    profile_preset: "dev".to_string(),
+                    features: vec!["derive".to_string()],
+                },
+                1_200,
+            )
+            .unwrap();
+
+        let client_for = |tok: &crate::transport::AuthTokenSecret| {
+            let interceptor = BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap();
+            PrewarmServiceClient::new(InterceptedService::new(coord.channel.clone(), interceptor))
+        };
+
+        // Tenant and Worker are denied on all 3 PrewarmService RPCs.
+        for tok in [&tenant_tok, &worker_tok] {
+            let mut cli = client_for(tok);
+            let err1 = cli
+                .lease_prewarm_specs(LeasePrewarmSpecsRequest {
+                    limit: 4,
+                    lease_secs: 60,
+                    worker_id: "pw-1".to_string(),
+                    rustc_releases: vec![],
+                    target_triples: vec![],
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err1.code(), Code::PermissionDenied);
+
+            let err2 = cli
+                .report_prewarm_result(ReportPrewarmResultRequest {
+                    spec_hash: "abc".to_string(),
+                    worker_id: "pw-1".to_string(),
+                    outcome: PrewarmReportOutcomeProto::PrewarmOutcomeCompleted as i32,
+                    error_message: String::new(),
+                    compile_ms: 500,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err2.code(), Code::PermissionDenied);
+
+            let err3 = cli
+                .get_prewarm_stats(GetPrewarmStatsRequest {})
+                .await
+                .unwrap_err();
+            assert_eq!(err3.code(), Code::PermissionDenied);
+        }
+
+        // Admin can read stats and lease/report; Prewarmer can lease and report and read stats.
+        let mut admin_cli = client_for(&admin_tok);
+        let st_admin = admin_cli
+            .get_prewarm_stats(GetPrewarmStatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(st_admin.pending_count, 1);
+
+        let mut pw_cli = client_for(&pw_tok);
+        let leased = pw_cli
+            .lease_prewarm_specs(LeasePrewarmSpecsRequest {
+                limit: 4,
+                lease_secs: 60,
+                worker_id: "pw-1".to_string(),
+                rustc_releases: vec![],
+                target_triples: vec![],
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .specs;
+        assert_eq!(leased.len(), 1);
+        assert_eq!(leased[0].crate_name, "serde");
+
+        let rep = pw_cli
+            .report_prewarm_result(ReportPrewarmResultRequest {
+                spec_hash: leased[0].spec_hash.clone(),
+                worker_id: "pw-1".to_string(),
+                outcome: PrewarmReportOutcomeProto::PrewarmOutcomeCompleted as i32,
+                error_message: String::new(),
+                compile_ms: 1_100,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(rep.accepted);
+
+        let st_after = pw_cli
+            .get_prewarm_stats(GetPrewarmStatsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(st_after.completed_count, 1);
+        assert_eq!(st_after.pending_count, 0);
     }
 }

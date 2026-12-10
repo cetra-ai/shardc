@@ -4,6 +4,7 @@ pub mod builds;
 pub mod cas_visibility;
 pub mod crates_io;
 pub mod metrics;
+pub mod prewarm;
 pub mod service;
 pub mod state;
 pub mod usage;

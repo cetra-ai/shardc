@@ -918,3 +918,65 @@ service BuildTelemetryService {
   rpc ListBuilds(ListBuildsRequest) returns (ListBuildsResponse);
   rpc GetBuild(GetBuildRequest) returns (GetBuildResponse);
 }
+
+// --- Prewarm Service (Prewarmer / Admin -> Coordinator) ---
+
+message PrewarmSpecProto {
+  string spec_hash = 1;           // BLAKE3 hex key over canonical spec fields
+  string crate_name = 2;          // crates.io package name
+  string crate_version = 3;       // exact SemVer version
+  string rustc_release = 4;       // e.g. "1.100.0"
+  string target_triple = 5;       // e.g. "x86_64-unknown-linux-gnu"
+  string profile_preset = 6;      // "dev" | "release-unwind" | "release-abort"
+  repeated string features = 7;   // sorted enabled cargo features (<= 32)
+  uint64 demand_count = 8;        // how many tenant misses requested this spec
+  uint64 max_compile_ms = 9;      // highest observed orig_compile_ms
+  uint32 attempts = 10;           // prior prewarm attempts
+}
+
+message LeasePrewarmSpecsRequest {
+  uint32 limit = 1;               // 0 -> default 8, then clamped to 1..=32
+  uint64 lease_secs = 2;          // 0 -> default 600, then clamped to 60..=3600
+  string worker_id = 3;           // non-empty prewarmer daemon identifier (<= 128 bytes)
+  repeated string rustc_releases = 4; // optional filter (empty = any, max 32)
+  repeated string target_triples = 5; // optional filter (empty = any, max 32)
+}
+
+message LeasePrewarmSpecsResponse {
+  repeated PrewarmSpecProto specs = 1;
+}
+
+enum PrewarmReportOutcomeProto {
+  PREWARM_OUTCOME_UNSPECIFIED = 0;
+  PREWARM_OUTCOME_COMPLETED = 1;
+  PREWARM_OUTCOME_RETRYABLE_ERROR = 2;
+  PREWARM_OUTCOME_PERMANENT_ERROR = 3;
+}
+
+message ReportPrewarmResultRequest {
+  string spec_hash = 1;
+  string worker_id = 2;
+  PrewarmReportOutcomeProto outcome = 3;
+  string error_message = 4;       // scrubbed & UTF-8 truncated to <= 512 bytes
+  uint64 compile_ms = 5;
+}
+
+message ReportPrewarmResultResponse {
+  bool accepted = 1;
+}
+
+message GetPrewarmStatsRequest {}
+
+message GetPrewarmStatsResponse {
+  uint64 pending_count = 1;
+  uint64 leased_count = 2;
+  uint64 completed_count = 3;
+  uint64 failed_count = 4;
+  uint64 total_demand_events = 5;
+}
+
+service PrewarmService {
+  rpc LeasePrewarmSpecs(LeasePrewarmSpecsRequest) returns (LeasePrewarmSpecsResponse);
+  rpc ReportPrewarmResult(ReportPrewarmResultRequest) returns (ReportPrewarmResultResponse);
+  rpc GetPrewarmStats(GetPrewarmStatsRequest) returns (GetPrewarmStatsResponse);
+}

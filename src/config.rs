@@ -161,6 +161,10 @@ pub struct CoordinatorConfig {
     pub crates_io_max_concurrent_per_tenant: usize,
     pub crates_io_max_fetches_per_min_per_tenant: u32,
     pub metrics_listen_addr: Option<String>,
+    pub prewarm_queue_enabled: bool,
+    pub prewarm_min_compile_ms: u64,
+    pub prewarm_max_queue_entries: usize,
+    pub prewarm_max_attempts: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -204,6 +208,10 @@ impl Default for CoordinatorConfig {
             crates_io_max_concurrent_per_tenant: DEFAULT_CRATES_IO_MAX_CONCURRENT_PER_TENANT,
             crates_io_max_fetches_per_min_per_tenant: DEFAULT_CRATES_IO_MAX_FETCHES_PER_MIN_PER_TENANT,
             metrics_listen_addr: None,
+            prewarm_queue_enabled: true,
+            prewarm_min_compile_ms: 500,
+            prewarm_max_queue_entries: 50_000,
+            prewarm_max_attempts: 3,
         }
     }
 }
@@ -603,6 +611,22 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_METRICS_LISTEN").filter(|s| !s.is_empty()) {
             config.coordinator.metrics_listen_addr = Some(val);
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_PREWARM_QUEUE_ENABLED") {
+            config.coordinator.prewarm_queue_enabled =
+                parse_env_bool("SHARDC_COORDINATOR_PREWARM_QUEUE_ENABLED", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_PREWARM_MIN_COMPILE_MS") {
+            config.coordinator.prewarm_min_compile_ms =
+                parse_env_int("SHARDC_COORDINATOR_PREWARM_MIN_COMPILE_MS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_PREWARM_MAX_QUEUE_ENTRIES") {
+            config.coordinator.prewarm_max_queue_entries =
+                parse_env_int("SHARDC_COORDINATOR_PREWARM_MAX_QUEUE_ENTRIES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_PREWARM_MAX_ATTEMPTS") {
+            config.coordinator.prewarm_max_attempts =
+                parse_env_int("SHARDC_COORDINATOR_PREWARM_MAX_ATTEMPTS", &val)?;
+        }
         if let Some(val) = env("SHARDC_WORKER_TENANT_POOL") {
             config.worker.tenant_pool = val.trim().to_string();
         }
@@ -774,6 +798,14 @@ impl Config {
             config.coordinator.crates_io_max_fetches_per_min_per_tenant >= 1,
             "coordinator.crates_io_max_fetches_per_min_per_tenant must be >= 1"
         );
+        anyhow::ensure!(
+            config.coordinator.prewarm_max_queue_entries >= 1,
+            "coordinator.prewarm_max_queue_entries must be >= 1"
+        );
+        anyhow::ensure!(
+            config.coordinator.prewarm_max_attempts >= 1,
+            "coordinator.prewarm_max_attempts must be >= 1"
+        );
         if let Some(advertise) = &config.worker.cas_advertise {
             crate::direct_fetch::validate_direct_cas_url(advertise)?;
         }
@@ -830,6 +862,12 @@ impl Config {
         self.resolved_data_dir()
             .join("coordinator")
             .join("builds.db")
+    }
+
+    pub fn coordinator_prewarm_queue_db_path(&self) -> PathBuf {
+        self.resolved_data_dir()
+            .join("coordinator")
+            .join("prewarm_queue.db")
     }
 
     pub fn worker_cas_dir(&self) -> PathBuf {
