@@ -1716,29 +1716,23 @@ fn push_bounded_span(spans: &mut Vec<CrateSpanWire>, span: CrateSpanWire) {
 }
 
 fn retain_bounded_spans(spans: &[CrateSpanWire]) -> Vec<&CrateSpanWire> {
-    if spans.len() <= crate::telemetry::MAX_BUILD_SPANS {
-        return spans.iter().collect();
-    }
-    let error_count = spans
-        .iter()
-        .filter(|s| s.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32)
-        .count()
-        .min(crate::telemetry::MAX_BUILD_SPANS);
-    let mut remaining_non_errors = crate::telemetry::MAX_BUILD_SPANS - error_count;
-    let mut remaining_errors = crate::telemetry::MAX_BUILD_SPANS;
-    let mut kept = Vec::with_capacity(crate::telemetry::MAX_BUILD_SPANS);
-    for span in spans {
-        if span.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32 {
-            if remaining_errors > 0 {
-                remaining_errors -= 1;
-                kept.push(span);
-            }
-        } else if remaining_non_errors > 0 {
-            remaining_non_errors -= 1;
-            kept.push(span);
-        }
-    }
-    kept
+    crate::telemetry::select_priority_span_indices(
+        spans,
+        crate::telemetry::MAX_BUILD_SPANS,
+        |s| s.outcome == CrateOutcomeProto::CrateOutcomeCompileError as i32,
+        |s| {
+            matches!(
+                s.kind,
+                k if k == crate::proto::CrateKindProto::CrateKindBin as i32
+                    || k == crate::proto::CrateKindProto::CrateKindTest as i32
+            )
+        },
+        |s| s.duration_ms,
+        |s| s.start_unix_ms,
+    )
+    .into_iter()
+    .map(|idx| &spans[idx])
+    .collect()
 }
 
 fn compute_peak_cores_for_spans(

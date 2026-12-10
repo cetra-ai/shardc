@@ -452,6 +452,83 @@ pub fn compute_build_estimated_local_ms(
     if est == 0 { wall_ms.max(1) } else { est }
 }
 
+/// Priority-selects up to `max_spans` indices from `items`:
+/// - Returns `Vec::new()` if `max_spans == 0` or `items.is_empty()`.
+/// - If `items.len() <= max_spans`, returns `(0..items.len()).collect()` preserving input order
+///   (zero churn for small builds and existing unit tests such as `daemon.rs:22618-22713`).
+/// - If `items.len() > max_spans`, selects `max_spans` indices using the priority tiers below,
+///   then returns the selected original indices sorted by `(start_ms(item), original_index)` ascending.
+///
+/// Priority tiers when `items.len() > max_spans`:
+///   1. `is_error == true` (ordered by `(start_ms asc, original_index asc)` — earliest errors first)
+///   2. `is_primary_target == true` (`CrateKindProto::CrateKindBin | CrateKindProto::CrateKindTest`,
+///      ordered by `(duration_ms desc, start_ms desc, original_index asc)`)
+///   3. Remaining spans ordered by `(duration_ms desc, start_ms desc, original_index asc)`
+pub fn select_priority_span_indices<T>(
+    items: &[T],
+    max_spans: usize,
+    is_error: impl Fn(&T) -> bool,
+    is_primary_target: impl Fn(&T) -> bool,
+    duration_ms: impl Fn(&T) -> u64,
+    start_ms: impl Fn(&T) -> u64,
+) -> Vec<usize> {
+    if max_spans == 0 || items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() <= max_spans {
+        return (0..items.len()).collect();
+    }
+
+    #[derive(Clone, Copy)]
+    struct SpanMeta {
+        idx: usize,
+        duration: u64,
+        start: u64,
+    }
+
+    let mut errors = Vec::new();
+    let mut primary = Vec::new();
+    let mut rest = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let meta = SpanMeta {
+            idx,
+            duration: duration_ms(item),
+            start: start_ms(item),
+        };
+        if is_error(item) {
+            errors.push(meta);
+        } else if is_primary_target(item) {
+            primary.push(meta);
+        } else {
+            rest.push(meta);
+        }
+    }
+
+    errors.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.idx.cmp(&b.idx)));
+
+    let by_slowest = |a: &SpanMeta, b: &SpanMeta| {
+        b.duration
+            .cmp(&a.duration)
+            .then_with(|| b.start.cmp(&a.start))
+            .then_with(|| a.idx.cmp(&b.idx))
+    };
+    primary.sort_unstable_by(by_slowest);
+    rest.sort_unstable_by(by_slowest);
+
+    let mut selected = Vec::with_capacity(max_spans);
+    for group in [&errors, &primary, &rest] {
+        let remaining = max_spans - selected.len();
+        if remaining == 0 {
+            break;
+        }
+        selected.extend(group.iter().take(remaining).copied());
+    }
+
+    selected.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| a.idx.cmp(&b.idx)));
+    selected.into_iter().map(|m| m.idx).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,5 +726,72 @@ mod tests {
         assert_eq!(compute_build_estimated_local_ms(&[], 0, 0), 1);
         assert_eq!(compute_build_estimated_local_ms(&[], 0, 345), 345);
         assert_eq!(compute_build_estimated_local_ms(&[500, 500], 0, 100), 1000);
+    }
+
+    #[test]
+    fn select_priority_span_indices_keeps_errors_bins_and_slowest_sorted_by_start() {
+        #[derive(Clone, Copy)]
+        struct Item {
+            err: bool,
+            primary: bool,
+            dur: u64,
+            start: u64,
+        }
+
+        let pick = |items: &[Item], max_spans: usize| {
+            select_priority_span_indices(
+                items,
+                max_spans,
+                |x| x.err,
+                |x| x.primary,
+                |x| x.dur,
+                |x| x.start,
+            )
+        };
+
+        // Empty or zero-cap returns empty.
+        assert!(pick(&[], 10).is_empty());
+        let two = [
+            Item { err: false, primary: false, dur: 10, start: 200 },
+            Item { err: false, primary: false, dur: 20, start: 100 },
+        ];
+        assert!(pick(&two, 0).is_empty());
+
+        // When len <= max_spans, input order is preserved verbatim (no re-sort by start_ms).
+        assert_eq!(pick(&two, 2), vec![0, 1]);
+        assert_eq!(pick(&two, 5), vec![0, 1]);
+
+        // When len > max_spans, tiers are:
+        // 1) errors (earliest start_ms asc, original_index asc)
+        // 2) primary targets (duration desc, start_ms desc, original_index asc)
+        // 3) remaining (duration desc, start_ms desc, original_index asc)
+        // Final result is sorted by (start_ms asc, original_index asc).
+        let items = vec![
+            Item { err: false, primary: false, dur: 50, start: 10 },    // [0] dropped fast lib
+            Item { err: false, primary: false, dur: 200, start: 50 },   // [1] slow lib tie (earlier start)
+            Item { err: false, primary: false, dur: 200, start: 120 },  // [2] slow lib tie (later start -> wins!)
+            Item { err: false, primary: true, dur: 5, start: 300 },     // [3] primary fast (kept)
+            Item { err: true, primary: true, dur: 1, start: 250 },      // [4] error + primary (kept once in tier 1)
+            Item { err: false, primary: false, dur: 500, start: 20 },   // [5] slowest lib (kept)
+            Item { err: true, primary: false, dur: 2, start: 40 },      // [6] error (kept)
+            Item { err: false, primary: true, dur: 100, start: 90 },    // [7] primary slower (kept)
+        ];
+
+        // Cap = 5: both errors (4, 6), both primaries (3, 7), and 1 slowest lib (5).
+        let selected_5 = pick(&items, 5);
+        assert_eq!(selected_5, vec![5, 6, 7, 4, 3]);
+
+        // Cap = 6: adds the tie-winner slowest lib (idx 2, dur=200, start=120 > idx 1's start=50).
+        let selected_6 = pick(&items, 6);
+        assert_eq!(selected_6, vec![5, 6, 7, 2, 4, 3]);
+
+        // When errors alone exceed max_spans, earliest errors by (start_ms asc, original_index asc) win.
+        let many_errors = vec![
+            Item { err: true, primary: false, dur: 999, start: 300 },
+            Item { err: true, primary: false, dur: 10, start: 100 },
+            Item { err: true, primary: false, dur: 1, start: 100 },
+            Item { err: true, primary: false, dur: 50, start: 200 },
+        ];
+        assert_eq!(pick(&many_errors, 3), vec![1, 2, 3]);
     }
 }

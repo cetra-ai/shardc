@@ -331,14 +331,36 @@ impl BuildStore {
         let peak_cores = i64::from(req.peak_cores.min(65_536));
         let created_at_unix_secs = clamp_u64_to_i64(now_unix_secs());
 
+        let bounded_in = &req.spans[..req.spans.len().min(4096)];
         let mut crate_names = BTreeSet::new();
-        let mut stored_spans = Vec::with_capacity(req.spans.len().min(MAX_BUILD_SPANS));
-        for span in req.spans.into_iter().take(MAX_BUILD_SPANS) {
+        for span in bounded_in {
             let crate_name = scrub_secrets_and_paths(&span.crate_name, &[], MAX_METADATA_STR_BYTES);
             let normalized_name = crate_name.trim().to_ascii_lowercase();
             if !normalized_name.is_empty() {
                 crate_names.insert(normalized_name);
             }
+        }
+        let selected_indices = crate::telemetry::select_priority_span_indices(
+            bounded_in,
+            MAX_BUILD_SPANS,
+            |s| {
+                normalize_crate_outcome(s.outcome)
+                    == CrateOutcomeProto::CrateOutcomeCompileError as i32
+            },
+            |s| {
+                matches!(
+                    normalize_crate_kind(s.kind),
+                    k if k == CrateKindProto::CrateKindBin as i32
+                        || k == CrateKindProto::CrateKindTest as i32
+                )
+            },
+            |s| s.duration_ms.min(MAX_BUILD_WALL_MS),
+            |s| s.start_ms.min(MAX_BUILD_WALL_MS),
+        );
+        let mut stored_spans = Vec::with_capacity(selected_indices.len());
+        for idx in selected_indices {
+            let span = &bounded_in[idx];
+            let crate_name = scrub_secrets_and_paths(&span.crate_name, &[], MAX_METADATA_STR_BYTES);
             stored_spans.push(StoredCrateSpan {
                 crate_name,
                 kind: normalize_crate_kind(span.kind),
@@ -850,5 +872,112 @@ mod tests {
         assert!(!rl_store.try_consume_report_permit("tenant_a"));
         // Independent per tenant.
         assert!(rl_store.try_consume_report_permit("tenant_b"));
+    }
+
+    #[test]
+    fn record_build_retains_final_bin_and_slowest_spans_beyond_512() {
+        let store = BuildStore::in_memory();
+        let mut req = sample_req("org/huge-workspace", 1_700_000_010_000);
+        req.status = BuildStatusProto::BuildStatusFailed as i32;
+        req.total_crates = 600;
+        req.spans.clear();
+
+        // 590 fast library crates first (starting at t=10..600).
+        for idx in 0..590u64 {
+            req.spans.push(CrateSpanProto {
+                crate_name: format!("fast_lib_{idx}"),
+                kind: CrateKindProto::CrateKindLib as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteHit as i32,
+                start_ms: 10 + idx,
+                duration_ms: 15,
+                estimated_local_ms: 50,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+            });
+        }
+        // 5 slow library crates beyond index 512.
+        for idx in 0..5u64 {
+            req.spans.push(CrateSpanProto {
+                crate_name: format!("slow_lib_{idx}"),
+                kind: CrateKindProto::CrateKindLib as i32,
+                outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+                start_ms: 700 + idx,
+                duration_ms: 5_000 + idx,
+                estimated_local_ms: 8_000,
+                fallback_reason: String::new(),
+                stderr_snippet: String::new(),
+                fix_hint: String::new(),
+            });
+        }
+        // 2 late compile errors, plus final bin and test targets with tiny durations.
+        req.spans.push(CrateSpanProto {
+            crate_name: "late_err_lib".to_string(),
+            kind: CrateKindProto::CrateKindLib as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeCompileError as i32,
+            start_ms: 800,
+            duration_ms: 1,
+            estimated_local_ms: 1,
+            fallback_reason: String::new(),
+            stderr_snippet: "error[E0308]".to_string(),
+            fix_hint: String::new(),
+        });
+        req.spans.push(CrateSpanProto {
+            crate_name: "late_err_bin".to_string(),
+            kind: CrateKindProto::CrateKindBin as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeCompileError as i32,
+            start_ms: 810,
+            duration_ms: 1,
+            estimated_local_ms: 1,
+            fallback_reason: String::new(),
+            stderr_snippet: "error[E0425]".to_string(),
+            fix_hint: String::new(),
+        });
+        req.spans.push(CrateSpanProto {
+            crate_name: "final_app_bin".to_string(),
+            kind: CrateKindProto::CrateKindBin as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeSharded as i32,
+            start_ms: 900,
+            duration_ms: 3,
+            estimated_local_ms: 10,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            fix_hint: String::new(),
+        });
+        req.spans.push(CrateSpanProto {
+            crate_name: "final_int_test".to_string(),
+            kind: CrateKindProto::CrateKindTest as i32,
+            outcome: CrateOutcomeProto::CrateOutcomeRemoteMiss as i32,
+            start_ms: 950,
+            duration_ms: 4,
+            estimated_local_ms: 12,
+            fallback_reason: String::new(),
+            stderr_snippet: String::new(),
+            fix_hint: String::new(),
+        });
+
+        let build_id = store.record_build("acme", req).unwrap();
+        let (_summary, spans) = store.get_build("acme", &build_id).unwrap().unwrap();
+        assert_eq!(spans.len(), MAX_BUILD_SPANS);
+
+        let names: Vec<&str> = spans.iter().map(|s| s.crate_name.as_str()).collect();
+        assert!(names.contains(&"late_err_lib"));
+        assert!(names.contains(&"late_err_bin"));
+        assert!(names.contains(&"final_app_bin"));
+        assert!(names.contains(&"final_int_test"));
+        for idx in 0..5u64 {
+            assert!(names.contains(&format!("slow_lib_{idx}").as_str()));
+        }
+        // Retained spans must remain ordered by start_ms ascending.
+        assert!(spans.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
+        // Earliest fast_lib_0 was dropped in favor of errors/bins/slowest/newer fast_libs...
+        assert!(!names.contains(&"fast_lib_0"));
+
+        // ...yet fast_lib_0 remains searchable via crate_names_index (up to 4,096 incoming spans).
+        let (found, _) = store
+            .list_builds("acme", 0, None, None, None, Some("fast_lib_0"))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].build_id, build_id);
     }
 }
