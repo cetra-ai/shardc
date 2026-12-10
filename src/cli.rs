@@ -241,6 +241,28 @@ pub enum PrewarmCommand {
         #[arg(long)]
         json: bool,
     },
+    Daemon {
+        #[arg(long)]
+        coordinator: Option<String>,
+        #[arg(long)]
+        tls_ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        auth_token_file: Option<PathBuf>,
+        #[arg(long)]
+        worker_id: Option<String>,
+        #[arg(long, default_value_t = 15)]
+        poll_interval_secs: u64,
+        #[arg(long, default_value_t = 4)]
+        batch_size: u32,
+        #[arg(long, default_value_t = 600)]
+        lease_secs: u64,
+        #[arg(long = "rustc-release")]
+        rustc_releases: Vec<String>,
+        #[arg(long = "target-triple")]
+        target_triples: Vec<String>,
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -1842,6 +1864,110 @@ mod tests {
                     assert!(json);
                 }
                 other => panic!("expected Prewarm Stats, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_prewarm_daemon() {
+        let inv = parse_invocation(
+            &args(&[
+                "shardc",
+                "prewarm",
+                "daemon",
+                "--coordinator",
+                "https://coord.example:9443",
+                "--tls-ca-cert",
+                "/etc/mr/ca.pem",
+                "--auth-token-file",
+                "/etc/mr/prewarmer.tok",
+                "--worker-id",
+                "pw-node-1",
+                "--poll-interval-secs",
+                "30",
+                "--batch-size",
+                "8",
+                "--lease-secs",
+                "900",
+                "--rustc-release",
+                "1.99.1",
+                "--rustc-release",
+                "1.100.0",
+                "--target-triple",
+                "x86_64-unknown-linux-gnu",
+                "--once",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action:
+                        PrewarmCommand::Daemon {
+                            coordinator,
+                            tls_ca_cert,
+                            auth_token_file,
+                            worker_id,
+                            poll_interval_secs,
+                            batch_size,
+                            lease_secs,
+                            rustc_releases,
+                            target_triples,
+                            once,
+                        },
+                } => {
+                    assert_eq!(coordinator.as_deref(), Some("https://coord.example:9443"));
+                    assert_eq!(tls_ca_cert, Some(PathBuf::from("/etc/mr/ca.pem")));
+                    assert_eq!(
+                        auth_token_file,
+                        Some(PathBuf::from("/etc/mr/prewarmer.tok"))
+                    );
+                    assert_eq!(worker_id.as_deref(), Some("pw-node-1"));
+                    assert_eq!(poll_interval_secs, 30);
+                    assert_eq!(batch_size, 8);
+                    assert_eq!(lease_secs, 900);
+                    assert_eq!(rustc_releases, vec!["1.99.1", "1.100.0"]);
+                    assert_eq!(target_triples, vec!["x86_64-unknown-linux-gnu"]);
+                    assert!(once);
+                }
+                other => panic!("expected Prewarm Daemon, got {other:?}"),
+            },
+            other => panic!("expected Command, got {other:?}"),
+        }
+
+        let inv_default =
+            parse_invocation(&args(&["shardc", "prewarm", "daemon"]), false).unwrap();
+        match inv_default {
+            Invocation::Command(cli) => match cli.command {
+                Command::Prewarm {
+                    action:
+                        PrewarmCommand::Daemon {
+                            coordinator,
+                            tls_ca_cert,
+                            auth_token_file,
+                            worker_id,
+                            poll_interval_secs,
+                            batch_size,
+                            lease_secs,
+                            rustc_releases,
+                            target_triples,
+                            once,
+                        },
+                } => {
+                    assert!(coordinator.is_none());
+                    assert!(tls_ca_cert.is_none());
+                    assert!(auth_token_file.is_none());
+                    assert!(worker_id.is_none());
+                    assert_eq!(poll_interval_secs, 15);
+                    assert_eq!(batch_size, 4);
+                    assert_eq!(lease_secs, 600);
+                    assert!(rustc_releases.is_empty());
+                    assert!(target_triples.is_empty());
+                    assert!(!once);
+                }
+                other => panic!("expected Prewarm Daemon, got {other:?}"),
             },
             other => panic!("expected Command, got {other:?}"),
         }

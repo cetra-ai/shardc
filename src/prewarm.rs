@@ -16,7 +16,9 @@ use crate::coordinator::auth::now_unix_secs;
 use crate::proto::identity_service_client::IdentityServiceClient;
 use crate::proto::prewarm_service_client::PrewarmServiceClient;
 use crate::proto::{
-    GetPrewarmStatsRequest, MAX_GRPC_MESSAGE_BYTES, TokenRole, WhoAmIRequest,
+    GetPrewarmStatsRequest, LeasePrewarmSpecsRequest, MAX_GRPC_MESSAGE_BYTES,
+    PrewarmReportOutcomeProto, PrewarmSpecProto, ReportPrewarmResultRequest, TokenRole,
+    WhoAmIRequest,
 };
 
 pub const SEED_MANIFEST_VERSION: u32 = 1;
@@ -28,6 +30,24 @@ const MAX_FEATURES_PER_DEP: usize = 32;
 const MAX_REVERSE_DEPS_PER_CRATE: usize = 10_000;
 const SEED_BATCH_TIMEOUT: Duration = Duration::from_secs(1800);
 const SEED_SINGLE_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_DAEMON_FILTERS: usize = 32;
+const MAX_WORKER_ID_LEN: usize = 128;
+const MAX_REPORT_ERROR_BYTES: usize = 512;
+
+const TRANSIENT_STDERR_MARKERS: &[&str] = &[
+    "could not resolve host",
+    "failed to download",
+    "spurious network error",
+    "connection refused",
+    "connection reset",
+    "timed out",
+    "http 5",
+    "status 429",
+    "status 50",
+    "coordinator",
+    "transport error",
+    "unavailable",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SeedManifest {
@@ -190,6 +210,29 @@ pub(crate) fn validate_target_triple(s: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Validates a stable `X.Y.Z` rustc release string (`<= 32` bytes).
+pub fn validate_rustc_release(s: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !s.is_empty() && s.len() <= 32,
+        "invalid rustc release {s:?}"
+    );
+    let mut parts = s.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        anyhow::bail!("invalid rustc release {s:?}; expected X.Y.Z");
+    };
+    for seg in [major, minor, patch] {
+        anyhow::ensure!(
+            !seg.is_empty()
+                && seg.bytes().all(|b| b.is_ascii_digit())
+                && seg.parse::<u32>().is_ok(),
+            "invalid rustc release {s:?}; expected X.Y.Z"
+        );
+    }
+    Ok(())
+}
+
 /// Validates a synthetic dependency entry before emitting it into `Cargo.toml`.
 pub fn validate_synthetic_dep(dep: &SyntheticDep) -> anyhow::Result<()> {
     validate_crate_name(&dep.name)?;
@@ -206,6 +249,17 @@ pub fn validate_synthetic_dep(dep: &SyntheticDep) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn parse_single_profile(token: &str) -> anyhow::Result<PrewarmProfile> {
+    match token {
+        "dev" => Ok(PrewarmProfile::Dev),
+        "release-unwind" => Ok(PrewarmProfile::ReleaseUnwind),
+        "release-abort" => Ok(PrewarmProfile::ReleaseAbort),
+        other => anyhow::bail!(
+            "unknown prewarm profile {other:?}; expected dev, release-unwind, or release-abort"
+        ),
+    }
+}
+
 /// Parses a comma-separated list of prewarm profile names, preserving order
 /// and deduplicating repeated values.
 pub(crate) fn parse_profiles(profiles_csv: &str) -> anyhow::Result<Vec<PrewarmProfile>> {
@@ -220,14 +274,7 @@ pub(crate) fn parse_profiles(profiles_csv: &str) -> anyhow::Result<Vec<PrewarmPr
             !token.is_empty(),
             "--profiles contains an empty profile entry"
         );
-        let profile = match token {
-            "dev" => PrewarmProfile::Dev,
-            "release-unwind" => PrewarmProfile::ReleaseUnwind,
-            "release-abort" => PrewarmProfile::ReleaseAbort,
-            other => anyhow::bail!(
-                "unknown prewarm profile {other:?}; expected dev, release-unwind, or release-abort"
-            ),
-        };
+        let profile = parse_single_profile(token)?;
         if !out.contains(&profile) {
             out.push(profile);
         }
@@ -1325,6 +1372,291 @@ pub async fn run_prewarm_stats(client_cfg: &ClientConfig, json: bool) -> anyhow:
     Ok(())
 }
 
+/// Classifies a prewarm build result into `Completed`, `RetryableError`, or
+/// `PermanentError` for reporting to `PrewarmService::ReportPrewarmResult`.
+pub fn classify_prewarm_build_outcome(
+    exit_ok: bool,
+    timed_out: bool,
+    stderr: &str,
+) -> PrewarmReportOutcomeProto {
+    if exit_ok {
+        return PrewarmReportOutcomeProto::PrewarmOutcomeCompleted;
+    }
+    if timed_out {
+        return PrewarmReportOutcomeProto::PrewarmOutcomeRetryableError;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if TRANSIENT_STDERR_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        PrewarmReportOutcomeProto::PrewarmOutcomeRetryableError
+    } else {
+        PrewarmReportOutcomeProto::PrewarmOutcomePermanentError
+    }
+}
+
+fn resolve_prewarmer_worker_id(worker_id: Option<String>) -> anyhow::Result<String> {
+    if let Some(raw) = worker_id {
+        let trimmed = raw.trim();
+        anyhow::ensure!(
+            !trimmed.is_empty() && trimmed.len() <= MAX_WORKER_ID_LEN,
+            "--worker-id must be between 1 and {MAX_WORKER_ID_LEN} bytes"
+        );
+        return Ok(trimmed.to_string());
+    }
+
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+    let Some(host) = hostname else {
+        return Ok("prewarmer-local".to_string());
+    };
+    let mut candidate = format!("prewarmer-{host}");
+    while candidate.len() > MAX_WORKER_ID_LEN {
+        candidate.pop();
+    }
+    if candidate.is_empty() {
+        Ok("prewarmer-local".to_string())
+    } else {
+        Ok(candidate)
+    }
+}
+
+async fn detect_local_rustc_release_and_host() -> anyhow::Result<(String, String)> {
+    let out = tokio::process::Command::new("rustc")
+        .arg("-vV")
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("failed to execute `rustc -vV`")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`rustc -vV` exited with status {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (release, _, _, host_triple, _) = crate::worker::toolchain::parse_rustc_vv(&stdout)
+        .context("failed to parse `rustc -vV` output")?;
+    Ok((release, host_triple))
+}
+
+fn validate_leased_spec(spec: &PrewarmSpecProto) -> anyhow::Result<(SyntheticDep, PrewarmProfile)> {
+    validate_rustc_release(&spec.rustc_release)?;
+    validate_target_triple(&spec.target_triple)?;
+    let profile = parse_single_profile(&spec.profile_preset)?;
+    let dep = SyntheticDep {
+        name: spec.crate_name.clone(),
+        version: spec.crate_version.clone(),
+        default_features: false,
+        features: spec.features.clone(),
+    };
+    validate_synthetic_dep(&dep)?;
+    Ok((dep, profile))
+}
+
+fn is_fatal_prewarm_rpc_status(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unauthenticated | tonic::Code::PermissionDenied | tonic::Code::InvalidArgument
+    )
+}
+
+async fn sleep_or_ctrl_c(secs: u64) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => false,
+        _ = tokio::signal::ctrl_c() => true,
+    }
+}
+
+/// Demand-driven pre-warmer daemon: polls `PrewarmService::LeasePrewarmSpecs`,
+/// compiles official `crates.io` crates into `PUBLIC_NAMESPACE`, and reports
+/// classified outcomes via `PrewarmService::ReportPrewarmResult`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_prewarm_daemon(
+    client_cfg: &ClientConfig,
+    worker_id: Option<String>,
+    poll_interval_secs: u64,
+    batch_size: u32,
+    lease_secs: u64,
+    mut rustc_releases: Vec<String>,
+    mut target_triples: Vec<String>,
+    once: bool,
+) -> anyhow::Result<()> {
+    let lease_secs = if lease_secs == 0 { 600 } else { lease_secs }.clamp(60, 3600);
+    let batch_size = if batch_size == 0 { 4 } else { batch_size }.clamp(1, 32);
+    let poll_interval_secs = poll_interval_secs.max(1);
+
+    anyhow::ensure!(
+        rustc_releases.len() <= MAX_DAEMON_FILTERS,
+        "at most {MAX_DAEMON_FILTERS} --rustc-release filters may be specified"
+    );
+    anyhow::ensure!(
+        target_triples.len() <= MAX_DAEMON_FILTERS,
+        "at most {MAX_DAEMON_FILTERS} --target-triple filters may be specified"
+    );
+    for rel in &rustc_releases {
+        validate_rustc_release(rel)?;
+    }
+    for triple in &target_triples {
+        validate_target_triple(triple)?;
+    }
+
+    let worker_id = resolve_prewarmer_worker_id(worker_id)?;
+    let (local_rustc_release, local_host_triple) = detect_local_rustc_release_and_host().await?;
+    if rustc_releases.is_empty() {
+        rustc_releases.push(local_rustc_release.clone());
+    }
+    if target_triples.is_empty() {
+        target_triples.push(local_host_triple.clone());
+    }
+
+    let channel = connect_coordinator_channel(client_cfg).await?;
+    let mut id_client = IdentityServiceClient::new(channel.clone())
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+    let whoami = id_client.who_am_i(WhoAmIRequest {}).await?.into_inner();
+    validate_prewarmer_whoami(whoami.role, whoami.multi_tenant)?;
+
+    let mut client = PrewarmServiceClient::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+
+    let build_timeout = Duration::from_secs(lease_secs.saturating_sub(30).max(30));
+
+    loop {
+        let specs = match client
+            .lease_prewarm_specs(LeasePrewarmSpecsRequest {
+                limit: batch_size,
+                lease_secs,
+                worker_id: worker_id.clone(),
+                rustc_releases: rustc_releases.clone(),
+                target_triples: target_triples.clone(),
+            })
+            .await
+        {
+            Ok(resp) => resp.into_inner().specs,
+            Err(status) => {
+                if is_fatal_prewarm_rpc_status(&status) || once {
+                    return Err(anyhow::Error::new(status).context("LeasePrewarmSpecs failed"));
+                }
+                tracing::warn!(
+                    error = %status,
+                    poll_interval_secs,
+                    "LeasePrewarmSpecs failed; sleeping before retry"
+                );
+                if sleep_or_ctrl_c(poll_interval_secs).await {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        if specs.is_empty() {
+            if once {
+                break;
+            }
+            if sleep_or_ctrl_c(poll_interval_secs).await {
+                break;
+            }
+            continue;
+        }
+
+        for spec in specs {
+            let (outcome, error_message, compile_ms) = match validate_leased_spec(&spec) {
+                Err(err) => (
+                    PrewarmReportOutcomeProto::PrewarmOutcomePermanentError,
+                    crate::telemetry::scrub_secrets_and_paths(
+                        &err.to_string(),
+                        &[],
+                        MAX_REPORT_ERROR_BYTES,
+                    ),
+                    0u64,
+                ),
+                Ok((dep, profile)) => {
+                    let rustup_toolchain = (spec.rustc_release != local_rustc_release)
+                        .then_some(spec.rustc_release.as_str());
+                    let target_triple = (spec.target_triple != local_host_triple)
+                        .then_some(spec.target_triple.as_str());
+                    match run_shardc_cargo_build(
+                        client_cfg,
+                        &[dep],
+                        profile,
+                        rustup_toolchain,
+                        target_triple,
+                        build_timeout,
+                    )
+                    .await
+                    {
+                        Ok(build_outcome) => {
+                            let classified = classify_prewarm_build_outcome(
+                                build_outcome.exit_ok,
+                                build_outcome.timed_out,
+                                &build_outcome.stderr,
+                            );
+                            let err_msg = if build_outcome.exit_ok {
+                                String::new()
+                            } else {
+                                crate::telemetry::scrub_secrets_and_paths(
+                                    &build_outcome.stderr,
+                                    &[],
+                                    MAX_REPORT_ERROR_BYTES,
+                                )
+                            };
+                            (classified, err_msg, build_outcome.elapsed_ms)
+                        }
+                        Err(err) => (
+                            PrewarmReportOutcomeProto::PrewarmOutcomeRetryableError,
+                            crate::telemetry::scrub_secrets_and_paths(
+                                &err.to_string(),
+                                &[],
+                                MAX_REPORT_ERROR_BYTES,
+                            ),
+                            0u64,
+                        ),
+                    }
+                }
+            };
+
+            if let Err(status) = client
+                .report_prewarm_result(ReportPrewarmResultRequest {
+                    spec_hash: spec.spec_hash.clone(),
+                    worker_id: worker_id.clone(),
+                    outcome: outcome as i32,
+                    error_message,
+                    compile_ms,
+                })
+                .await
+            {
+                if is_fatal_prewarm_rpc_status(&status) || once {
+                    return Err(anyhow::Error::new(status).context("ReportPrewarmResult failed"));
+                }
+                tracing::warn!(
+                    spec_hash = spec.spec_hash,
+                    error = %status,
+                    "ReportPrewarmResult failed; relying on lease expiry"
+                );
+            }
+        }
+
+        if once {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1593,12 +1925,14 @@ mod tests {
         let cwd = PathBuf::from("/workspace/project");
 
         // 1) auth_token_env takes precedence over auth_token_file, relative ca path absolutized
-        let mut cfg = ClientConfig::default();
-        cfg.coordinator_url = "https://coord.example:9443".to_string();
-        cfg.tls_ca_cert = Some(PathBuf::from("certs/ca.pem"));
-        cfg.auth_token_file = Some(PathBuf::from("secrets/ignored.tok"));
-        cfg.auth_token_env = Some(AuthTokenSecret::new("env-secret-token".to_string()).unwrap());
-        cfg.upload_build_telemetry = true;
+        let mut cfg = ClientConfig {
+            coordinator_url: "https://coord.example:9443".to_string(),
+            tls_ca_cert: Some(PathBuf::from("certs/ca.pem")),
+            auth_token_file: Some(PathBuf::from("secrets/ignored.tok")),
+            auth_token_env: Some(AuthTokenSecret::new("env-secret-token".to_string()).unwrap()),
+            upload_build_telemetry: true,
+            ..Default::default()
+        };
 
         let dir1 = tmp.path().join("case1");
         std::fs::create_dir_all(&dir1).unwrap();
@@ -1666,5 +2000,70 @@ mod tests {
             );
         }
         assert!(validate_prewarmer_whoami(999, true).is_err());
+    }
+
+    #[test]
+    fn classify_prewarm_build_outcome_distinguishes_transient_and_permanent_errors() {
+        assert_eq!(
+            classify_prewarm_build_outcome(true, false, "warning: unused"),
+            PrewarmReportOutcomeProto::PrewarmOutcomeCompleted
+        );
+        assert_eq!(
+            classify_prewarm_build_outcome(false, true, "compile error"),
+            PrewarmReportOutcomeProto::PrewarmOutcomeRetryableError
+        );
+
+        for transient_stderr in [
+            "error: Could not resolve host: static.crates.io",
+            "Caused by: failed to download from https://static.crates.io/...",
+            "warning: spurious network error (3 tries remaining)",
+            "transport error: Connection refused (os error 111)",
+            "Connection reset by peer",
+            "operation timed out waiting for response",
+            "upstream returned HTTP 503 Service Unavailable",
+            "HTTP Status 429 Too Many Requests",
+            "unexpected status 502 from registry",
+            "coordinator channel closed unexpectedly",
+            "service unavailable: try again later",
+        ] {
+            assert_eq!(
+                classify_prewarm_build_outcome(false, false, transient_stderr),
+                PrewarmReportOutcomeProto::PrewarmOutcomeRetryableError,
+                "expected transient outcome for stderr: {transient_stderr:?}"
+            );
+        }
+
+        for permanent_stderr in [
+            "error[E0308]: mismatched types",
+            "error: failed to select a version for the requirement `foo = \"=9.9.9\"`",
+            "error: feature `nonexistent` does not exist in package `serde`",
+        ] {
+            assert_eq!(
+                classify_prewarm_build_outcome(false, false, permanent_stderr),
+                PrewarmReportOutcomeProto::PrewarmOutcomePermanentError,
+                "expected permanent outcome for stderr: {permanent_stderr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rustc_release_accepts_stable_xyz_and_rejects_invalid() {
+        assert!(validate_rustc_release("1.99.1").is_ok());
+        assert!(validate_rustc_release("1.100.0").is_ok());
+        for bad in [
+            "",
+            "1.99",
+            "1.99.1.0",
+            "1.99.1-nightly",
+            "1.99.1-beta.1",
+            "1.99.x",
+            "1..1",
+            "123456789012345678901234567890123",
+        ] {
+            assert!(
+                validate_rustc_release(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

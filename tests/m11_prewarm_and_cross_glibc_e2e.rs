@@ -2,16 +2,21 @@
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use shardc::action_cache::PUBLIC_NAMESPACE;
 use shardc::action_key::compute_action_key;
 use shardc::cas::{decode_inline_blob, encode_blob_chunks};
 use shardc::config::{Config, SANDBOX_MODE_LINUX_NS};
 use shardc::coordinator::auth::{AuthRole, CreateTokenParams, TenantQuotas};
 use shardc::coordinator::{CoordinatorState, serve_coordinator_on_listener};
+use shardc::prewarm::{PrewarmStatsJson, SEED_MANIFEST_VERSION, SeedManifest};
 use shardc::proto::build_telemetry_service_client::BuildTelemetryServiceClient;
 use shardc::proto::cas_service_client::CasServiceClient;
 use shardc::proto::execution_service_client::ExecutionServiceClient;
@@ -35,6 +40,53 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
+
+const SHARDC_BIN: &str = env!("CARGO_BIN_EXE_shardc");
+
+const SANITIZED_ENV_VARS: &[&str] = &[
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_INCREMENTAL",
+    "CARGO_BUILD_INCREMENTAL",
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_TARGET",
+    "CARGO_BUILD_JOBS",
+    "RUSTUP_TOOLCHAIN",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "LD_LIBRARY_PATH",
+    "RUSTDOC",
+    "SHARDC_REAL_RUSTDOC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC",
+    "MAKEFLAGS",
+    "CARGO_MAKEFLAGS",
+    "MFLAGS",
+    "CARGO_MANIFEST_DIR",
+    "OUT_DIR",
+    "SHARDC_TELEMETRY",
+    "SHARDC_BUILD_ID",
+    "GITHUB_ACTIONS",
+    "SHARDC_DISABLE",
+    "SHARDC_NO_CACHE",
+    "SHARDC_CONFIG",
+    "SHARDC_WRAPPER_MODE",
+    "SHARDC_COLOCATED_WORKER",
+    "SHARDC_DATA_DIR",
+    "SHARDC_DAEMON_SOCKET",
+    "SHARDC_BWOB",
+    "SHARDC_COORDINATOR",
+    "SHARDC_TLS_CA_CERT",
+    "SHARDC_CLIENT_TLS_CA_CERT",
+    "SHARDC_AUTH_TOKEN_FILE",
+    "SHARDC_CLIENT_AUTH_TOKEN_FILE",
+    "SHARDC_AUTH_TOKEN",
+    "SHARDC_ALLOW_INSECURE_HTTP_TOKEN",
+    "SHARDC_CLIENT_CACHE_C_COMPILES",
+];
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -1566,5 +1618,289 @@ async fn m11_e2e_demand_queue_enqueue_lease_report_and_rbac() {
     assert_eq!(final_stats.total_demand_events, 2);
 
     drop(wrk_tx);
+    coord.shutdown().await;
+}
+
+fn write_token_file(path: &Path, token: &str) -> PathBuf {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, format!("{token}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    path.to_path_buf()
+}
+
+fn append_tar_csv(builder: &mut tar::Builder<GzEncoder<Vec<u8>>>, path: &str, body: &str) {
+    let bytes = body.as_bytes();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(0o644);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_cksum();
+    builder.append_data(&mut header, path, bytes).unwrap();
+}
+
+async fn run_shardc_cli(isolation_dir: &Path, args: &[&str]) -> Output {
+    let xdg_cfg = isolation_dir.join("xdg_config");
+    let xdg_rt = isolation_dir.join("xdg_runtime");
+    fs::create_dir_all(&xdg_cfg).unwrap();
+    fs::create_dir_all(&xdg_rt).unwrap();
+    fs::set_permissions(&xdg_rt, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut cmd = tokio::process::Command::new(SHARDC_BIN);
+    for var in SANITIZED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(s) = key.to_str()
+            && (s.starts_with("SHARDC_") || s.starts_with("CARGO_"))
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .args(args);
+
+    tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .unwrap_or_else(|_| panic!("timed out running shardc {args:?}"))
+        .unwrap_or_else(|e| panic!("failed to execute shardc {args:?}: {e}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m11_e2e_cli_prewarm_commands_and_whoami_role_gate() {
+    let work_dir = TempDir::new().unwrap();
+    let home_dir = work_dir.path().join("home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    // 1. `shardc prewarm generate-seed` against a synthetic .tar.gz -> valid seed.json.
+    let dump_path = work_dir.path().join("db-dump.tar.gz");
+    let seed_path = work_dir.path().join("out").join("seed.json");
+    {
+        let crates_csv = "id,name,downloads\n1,itoa,10000\n2,ryu,5000\n";
+        let crate_downloads_csv = "crate_id,downloads\n1,25000\n2,12000\n";
+        let versions_csv = "id,crate_id,num,yanked,downloads,links,has_lib\n10,1,1.0.14,f,100,,t\n20,2,1.0.18,f,50,,t\n";
+        let dependencies_csv = "version_id,crate_id,kind\n20,1,0\n";
+
+        let gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        append_tar_csv(
+            &mut builder,
+            "2026-12-10/data/crate_downloads.csv",
+            crate_downloads_csv,
+        );
+        append_tar_csv(&mut builder, "2026-12-10/data/crates.csv", crates_csv);
+        append_tar_csv(
+            &mut builder,
+            "2026-12-10/data/dependencies.csv",
+            dependencies_csv,
+        );
+        append_tar_csv(&mut builder, "2026-12-10/data/versions.csv", versions_csv);
+        let gz_bytes = builder.into_inner().unwrap().finish().unwrap();
+        fs::write(&dump_path, gz_bytes).unwrap();
+    }
+
+    let gen_out = run_shardc_cli(
+        &home_dir,
+        &[
+            "prewarm",
+            "generate-seed",
+            "--dump",
+            dump_path.to_str().unwrap(),
+            "--out",
+            seed_path.to_str().unwrap(),
+            "--limit",
+            "10",
+            "--max-deps",
+            "2",
+            "--versions-per-crate",
+            "1",
+        ],
+    )
+    .await;
+    assert!(
+        gen_out.status.success(),
+        "generate-seed failed: {}",
+        String::from_utf8_lossy(&gen_out.stderr)
+    );
+    let manifest: SeedManifest =
+        serde_json::from_str(&fs::read_to_string(&seed_path).unwrap()).unwrap();
+    assert_eq!(manifest.version, SEED_MANIFEST_VERSION);
+    assert_eq!(manifest.crates.len(), 2);
+    assert_eq!(manifest.crates[0].name, "itoa");
+    assert_eq!(manifest.crates[0].version, "1.0.14");
+    assert_eq!(manifest.crates[0].downloads, 25000);
+    assert_eq!(manifest.crates[0].reverse_deps, 1);
+
+    // 2. `shardc prewarm seed --dry-run` -> exits 0 without connecting to any coordinator.
+    let dry_out = run_shardc_cli(
+        &home_dir,
+        &[
+            "prewarm",
+            "seed",
+            "--manifest",
+            seed_path.to_str().unwrap(),
+            "--profiles",
+            "dev,release-abort",
+            "--batch-size",
+            "5",
+            "--coordinator",
+            "https://127.0.0.1:1",
+            "--dry-run",
+        ],
+    )
+    .await;
+    assert!(
+        dry_out.status.success(),
+        "seed --dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry_out.stdout);
+    assert!(dry_stdout.contains("Dry run: 2 crates across 1 batch(es) and 2 profile(s)"));
+    assert!(dry_stdout.contains("version = \"=1.0.14\""));
+
+    // Start HTTPS multi-tenant coordinator for live WhoAmI gate, stats, and daemon tests.
+    let sec_dir = TempDir::new().unwrap();
+    let (ca_pem, server_pem, server_key) = generate_ephemeral_test_pki(sec_dir.path());
+    let coord = TestCoordinator::start_https_multitenant_with_config(
+        ca_pem.clone(),
+        server_pem,
+        server_key,
+        |cfg| {
+            cfg.coordinator.prewarm_queue_enabled = true;
+        },
+    )
+    .await;
+
+    let (_pw_id, pw_secret) = create_token(
+        &coord,
+        AuthRole::Prewarmer,
+        None,
+        &["default"],
+        None,
+        None,
+        "m11-t5-pw",
+    );
+    let (_ta_id, tenant_secret) = create_token(
+        &coord,
+        AuthRole::Tenant,
+        Some("tenant-cli-test"),
+        &["default"],
+        None,
+        Some(TenantQuotas::pro()),
+        "m11-t5-tenant",
+    );
+
+    let pw_tok_file = write_token_file(&work_dir.path().join("pw.tok"), pw_secret.as_str());
+    let tenant_tok_file =
+        write_token_file(&work_dir.path().join("tenant.tok"), tenant_secret.as_str());
+
+    // 3. `shardc prewarm seed` & `shardc prewarm daemon --once` with Tenant token -> fail fast with role error (D1).
+    let seed_denied = run_shardc_cli(
+        &home_dir,
+        &[
+            "prewarm",
+            "seed",
+            "--manifest",
+            seed_path.to_str().unwrap(),
+            "--coordinator",
+            &coord.coord_url,
+            "--tls-ca-cert",
+            ca_pem.to_str().unwrap(),
+            "--auth-token-file",
+            tenant_tok_file.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert!(
+        !seed_denied.status.success(),
+        "seed with Tenant token must fail"
+    );
+    let seed_denied_stderr = String::from_utf8_lossy(&seed_denied.stderr);
+    assert!(
+        seed_denied_stderr.contains("prewarmer") && seed_denied_stderr.contains("tenant"),
+        "expected D1 WhoAmI role error in seed stderr, got: {seed_denied_stderr}"
+    );
+
+    let daemon_denied = run_shardc_cli(
+        &home_dir,
+        &[
+            "prewarm",
+            "daemon",
+            "--coordinator",
+            &coord.coord_url,
+            "--tls-ca-cert",
+            ca_pem.to_str().unwrap(),
+            "--auth-token-file",
+            tenant_tok_file.to_str().unwrap(),
+            "--worker-id",
+            "pw-denied-test",
+            "--once",
+        ],
+    )
+    .await;
+    assert!(
+        !daemon_denied.status.success(),
+        "daemon --once with Tenant token must fail"
+    );
+    let daemon_denied_stderr = String::from_utf8_lossy(&daemon_denied.stderr);
+    assert!(
+        daemon_denied_stderr.contains("prewarmer") && daemon_denied_stderr.contains("tenant"),
+        "expected D1 WhoAmI role error in daemon stderr, got: {daemon_denied_stderr}"
+    );
+
+    // 4. `shardc prewarm stats --json` and `shardc prewarm daemon --once` (empty queue) with Prewarmer token.
+    let stats_out = run_shardc_cli(
+        &home_dir,
+        &[
+            "prewarm",
+            "stats",
+            "--coordinator",
+            &coord.coord_url,
+            "--tls-ca-cert",
+            ca_pem.to_str().unwrap(),
+            "--auth-token-file",
+            pw_tok_file.to_str().unwrap(),
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        stats_out.status.success(),
+        "stats --json failed: {}",
+        String::from_utf8_lossy(&stats_out.stderr)
+    );
+    let stats_json: PrewarmStatsJson =
+        serde_json::from_slice(&stats_out.stdout).expect("valid PrewarmStatsJson");
+    assert_eq!(stats_json.pending_count, 0);
+    assert_eq!(stats_json.leased_count, 0);
+    assert_eq!(stats_json.completed_count, 0);
+    assert_eq!(stats_json.failed_count, 0);
+    assert_eq!(stats_json.total_demand_events, 0);
+
+    let daemon_ok = run_shardc_cli(
+        &home_dir,
+        &[
+            "prewarm",
+            "daemon",
+            "--coordinator",
+            &coord.coord_url,
+            "--tls-ca-cert",
+            ca_pem.to_str().unwrap(),
+            "--auth-token-file",
+            pw_tok_file.to_str().unwrap(),
+            "--worker-id",
+            "pw-cli-e2e",
+            "--once",
+        ],
+    )
+    .await;
+    assert!(
+        daemon_ok.status.success(),
+        "daemon --once on empty queue failed: {}",
+        String::from_utf8_lossy(&daemon_ok.stderr)
+    );
+
     coord.shutdown().await;
 }

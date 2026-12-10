@@ -468,6 +468,40 @@ fn run() -> anyhow::Result<i32> {
                         rt.block_on(shardc::prewarm::run_prewarm_stats(&config.client, json))?;
                         Ok(0)
                     }
+                    PrewarmCommand::Daemon {
+                        coordinator,
+                        tls_ca_cert,
+                        auth_token_file,
+                        worker_id,
+                        poll_interval_secs,
+                        batch_size,
+                        lease_secs,
+                        rustc_releases,
+                        target_triples,
+                        once,
+                    } => {
+                        if let Some(c) = coordinator {
+                            config.client.coordinator_url = c;
+                        }
+                        if let Some(ca) = tls_ca_cert {
+                            config.client.tls_ca_cert = Some(ca);
+                        }
+                        if let Some(tf) = auth_token_file {
+                            config.client.auth_token_file = Some(tf);
+                            config.client.auth_token_env = None;
+                        }
+                        rt.block_on(shardc::prewarm::run_prewarm_daemon(
+                            &config.client,
+                            worker_id,
+                            poll_interval_secs,
+                            batch_size,
+                            lease_secs,
+                            rustc_releases,
+                            target_triples,
+                            once,
+                        ))?;
+                        Ok(0)
+                    }
                 },
                 Command::Login { .. } | Command::Init { .. } | Command::Doctor { .. } => {
                     unreachable!("handled before Config::load")
