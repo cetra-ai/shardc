@@ -1,5 +1,8 @@
 name: Deploy Website to Cloudflare Pages
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 on:
   push:
     branches: [main]
