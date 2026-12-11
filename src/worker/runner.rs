@@ -2668,7 +2668,9 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                     let _ = tx.send(res);
                                 }
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
+                            Some(coordinator_to_worker::Msg::Registered(_))
+                            | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
+                            | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");

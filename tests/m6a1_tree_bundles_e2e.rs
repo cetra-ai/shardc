@@ -671,6 +671,7 @@ impl LegacyWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
                                 | Some(coordinator_to_worker::Msg::BitcodeCguTask(_))
                                 | Some(coordinator_to_worker::Msg::BitcodeCguResult(_))
+                                | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,

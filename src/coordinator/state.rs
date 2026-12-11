@@ -440,6 +440,7 @@ pub struct AssignedJob {
     pub worker_tx: mpsc::Sender<Result<CoordinatorToWorker, Status>>,
     pub event_rx: mpsc::UnboundedReceiver<JobEvent>,
     pub parallel_frontend_threads: u32,
+    pub cpu_slots: u32,
 }
 
 #[derive(Debug)]
@@ -575,43 +576,132 @@ pub(crate) fn effective_requested_parallel_frontend_threads(
     }
 }
 
+pub(crate) fn effective_codegen_slot_cap(args: &[String]) -> u32 {
+    let mut saw_emit = false;
+    let mut has_codegen_emit = false;
+    let mut explicit_cgu: Option<u32> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            saw_emit = true;
+            for item in val.split(',') {
+                let kind = item.split('=').next().unwrap_or("");
+                if matches!(kind, "link" | "obj" | "asm" | "llvm-bc" | "llvm-ir" | "mir") {
+                    has_codegen_emit = true;
+                }
+            }
+        } else if arg == "--emit" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                saw_emit = true;
+                for item in val.split(',') {
+                    let kind = item.split('=').next().unwrap_or("");
+                    if matches!(kind, "link" | "obj" | "asm" | "llvm-bc" | "llvm-ir" | "mir") {
+                        has_codegen_emit = true;
+                    }
+                }
+                i += 1;
+            }
+        } else if arg == "-C" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                if let Some(n_str) = val.strip_prefix("codegen-units=")
+                    && let Ok(n) = n_str.parse::<u32>()
+                {
+                    explicit_cgu = Some(n.max(1));
+                }
+                i += 1;
+            }
+        } else if let Some(n_str) = arg.strip_prefix("-Ccodegen-units=")
+            && let Ok(n) = n_str.parse::<u32>()
+        {
+            explicit_cgu = Some(n.max(1));
+        }
+        i += 1;
+    }
+
+    if saw_emit && !has_codegen_emit {
+        1
+    } else {
+        explicit_cgu.unwrap_or(16)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn reserve_parallel_frontend_slots(
+fn allocate_job_cpu_slots(
     config: &CoordinatorConfig,
     worker: &mut WorkerSessionEntry,
     req: &ExecuteRequest,
     job_id: &str,
-    available_free: usize,
+    available_free_for_pf: usize,
+    codegen_available_free: usize,
+    is_solo: bool,
+    tenant_cap: Option<u32>,
     allow_parallel_frontend: bool,
     bitcode_arch_opt: Option<&str>,
-) -> u32 {
-    let desired = effective_requested_parallel_frontend_threads(config, req);
+) -> (u32, u32, usize) {
     let cpu_cap = if worker.cpu_cores > 0 {
         worker.cpu_cores
     } else {
-        u32::MAX
+        worker.max_concurrent_jobs.max(1)
     };
-    if allow_parallel_frontend
+    let worker_slot_cap = worker.max_concurrent_jobs.max(1).min(cpu_cap);
+    let max_per_job = config.max_cpu_slots_per_job.max(1);
+
+    let desired = effective_requested_parallel_frontend_threads(config, req);
+    let parallel_frontend_threads = if allow_parallel_frontend
         && desired >= 2
-        && available_free >= 2
+        && available_free_for_pf >= 2
         && should_try_bitcode_sharding(config, req)
         && worker_supports_parallel_frontend(worker, req, bitcode_arch_opt)
     {
         let k = desired
-            .min(u32::try_from(available_free).unwrap_or(u32::MAX))
+            .min(u32::try_from(available_free_for_pf).unwrap_or(u32::MAX))
             .min(cpu_cap)
+            .min(max_per_job)
             .min(crate::config::MAX_PARALLEL_FRONTEND_THREADS);
-        if k >= 2 {
-            worker
-                .reserved_extra_slots
-                .insert(job_id.to_string(), (k - 1) as usize);
-            k
-        } else {
-            0
-        }
+        if k >= 2 { k } else { 0 }
     } else {
         0
+    };
+
+    let codegen_slots = if bitcode_arch_opt.is_some() || !should_try_bitcode_sharding(config, req) {
+        1
+    } else {
+        let cgu_cap = effective_codegen_slot_cap(&req.normalized_args);
+        let raw = max_per_job
+            .min(cgu_cap)
+            .min(cpu_cap)
+            .min(u32::try_from(codegen_available_free).unwrap_or(u32::MAX));
+        if is_solo {
+            raw.max(1)
+        } else {
+            raw.min((worker_slot_cap / 2).max(1))
+                .min(tenant_cap.map_or(u32::MAX, |c| (c / 2).max(1)))
+                .max(1)
+        }
+    };
+
+    let cpu_slots = codegen_slots.max(parallel_frontend_threads).max(1);
+    if cpu_slots > 1 {
+        worker
+            .reserved_extra_slots
+            .insert(job_id.to_string(), (cpu_slots - 1) as usize);
     }
+    let early_release_extra_slots =
+        if bitcode_arch_opt.is_some() || (codegen_slots == 1 && cpu_slots > 1) {
+            (cpu_slots - 1) as usize
+        } else {
+            0
+        };
+    (cpu_slots, parallel_frontend_threads, early_release_extra_slots)
 }
 
 #[derive(Debug)]
@@ -636,8 +726,11 @@ struct InFlightJob {
     worker_id: String,
     session_id: u64,
     namespace: String,
+    tenant_max_concurrent_jobs: Option<u32>,
     event_tx: mpsc::UnboundedSender<JobEvent>,
     pipelined_sent: u8,
+    reserved_slots: usize,
+    early_release_extra_slots: usize,
 }
 
 #[derive(Debug)]
@@ -1917,7 +2010,7 @@ impl CoordinatorState {
             return AssignDecision::Busy;
         }
 
-        let remaining_free = if !inner.wait_queue.is_empty() {
+        let sim_result = if !inner.wait_queue.is_empty() {
             let mut free_counts = free_worker_slot_counts(&inner.workers);
             let mut sim_active = inner.tenant_active_jobs.clone();
             let mut remaining_keys: Vec<u64> = inner.wait_queue.keys().copied().collect();
@@ -2072,9 +2165,13 @@ impl CoordinatorState {
                 wake_eligible_waiters_locked(&mut inner);
                 return AssignDecision::Busy;
             }
-            Some(free_counts)
+            Some((free_counts, remaining_keys, sim_active))
         } else {
             None
+        };
+        let (remaining_free, sim_remaining_keys, mut sim_active) = match sim_result {
+            Some((fc, rk, sa)) => (Some(fc), rk, sa),
+            None => (None, Vec::new(), HashMap::new()),
         };
 
         let unit_work_ms = request_unit_work_ms(clamped_est_ms, &free_candidates);
@@ -2095,27 +2192,87 @@ impl CoordinatorState {
             .map(|w| w.worker_id.clone())
             .expect("free_candidates non-empty");
 
+        let (effective_tenant_active, unsimulated_worker_waiters, unsimulated_same_tenant_waiters) =
+            if remaining_free.is_some() {
+                let effective_tenant_active = if !access.namespace.is_empty() {
+                    sim_active.get(&access.namespace).copied().unwrap_or(0)
+                } else {
+                    tenant_active
+                };
+                let mut unsimulated_worker_waiters = 0usize;
+                let mut unsimulated_same_tenant_waiters = 0usize;
+                let chosen_worker = &inner.workers[&chosen_id];
+                for k in sim_remaining_keys {
+                    if waiter_guard.is_some_and(|g| g.key == k) {
+                        continue;
+                    }
+                    let w = &inner.wait_queue[&k];
+                    if !waiter_matches_worker(w, chosen_worker) {
+                        continue;
+                    }
+                    let ns = w.access.namespace.as_str();
+                    let cap_ok = w.access.max_concurrent_jobs.is_none_or(|cap| {
+                        sim_active.get(ns).copied().unwrap_or(0) < cap as usize
+                    });
+                    if !cap_ok {
+                        continue;
+                    }
+                    unsimulated_worker_waiters += 1;
+                    if !access.namespace.is_empty() && ns == access.namespace {
+                        unsimulated_same_tenant_waiters += 1;
+                    }
+                    if !ns.is_empty() {
+                        *sim_active.entry(ns.to_string()).or_insert(0) += 1;
+                    }
+                }
+                (
+                    effective_tenant_active,
+                    unsimulated_worker_waiters,
+                    unsimulated_same_tenant_waiters,
+                )
+            } else {
+                (tenant_active, 0, 0)
+            };
+
         let job_id = Uuid::new_v4().to_string();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
+        let raw_worker_free =
+            (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
         let available_free = remaining_free
             .as_ref()
             .and_then(|fc| fc.get(&chosen_id).copied())
-            .unwrap_or_else(|| {
-                (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker))
-            });
-        let capped_available_free = access.max_concurrent_jobs.map_or(available_free, |cap| {
-            available_free.min((cap as usize).saturating_sub(tenant_active))
-        });
-        let parallel_frontend_threads = reserve_parallel_frontend_slots(
-            &self.config,
-            worker,
-            req,
-            &job_id,
-            capped_available_free,
-            allow_parallel_frontend,
-            None,
-        );
+            .unwrap_or(raw_worker_free);
+        let had_simulated_worker_waiters = available_free < raw_worker_free;
+        let worker_free_after_waiters = available_free
+            .saturating_sub(unsimulated_worker_waiters)
+            .max(1);
+        let tenant_free = access
+            .max_concurrent_jobs
+            .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(effective_tenant_active));
+        let tenant_free_after_waiters = tenant_free
+            .saturating_sub(unsimulated_same_tenant_waiters)
+            .max(1);
+        let codegen_available_free = worker_free_after_waiters
+            .min(tenant_free_after_waiters)
+            .max(1);
+        let is_solo = worker_active_load(worker) == 0
+            && effective_tenant_active == 0
+            && !had_simulated_worker_waiters
+            && unsimulated_worker_waiters == 0;
+        let (cpu_slots, parallel_frontend_threads, early_release_extra_slots) =
+            allocate_job_cpu_slots(
+                &self.config,
+                worker,
+                req,
+                &job_id,
+                codegen_available_free,
+                codegen_available_free,
+                is_solo,
+                access.max_concurrent_jobs,
+                allow_parallel_frontend,
+                None,
+            );
         worker.active_jobs.insert(job_id.clone());
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
@@ -2129,11 +2286,14 @@ impl CoordinatorState {
                 worker_id: worker_id.clone(),
                 session_id,
                 namespace: access.namespace.clone(),
+                tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                 event_tx,
                 pipelined_sent: 0,
+                reserved_slots: cpu_slots as usize,
+                early_release_extra_slots,
             },
         );
-        inc_tenant_active(&mut inner, &access.namespace);
+        inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
         remove_waiter_and_maybe_wake(&mut inner, waiter_guard);
         AssignDecision::Assigned(AssignedJob {
             job_id,
@@ -2145,6 +2305,7 @@ impl CoordinatorState {
             worker_tx,
             event_rx,
             parallel_frontend_threads,
+            cpu_slots,
         })
     }
 
@@ -2250,11 +2411,14 @@ impl CoordinatorState {
                     worker_id: worker_id.clone(),
                     session_id,
                     namespace: access.namespace.clone(),
+                    tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                     event_tx,
                     pipelined_sent: 0,
+                    reserved_slots: 1,
+                    early_release_extra_slots: 0,
                 },
             );
-            inc_tenant_active(&mut inner, &access.namespace);
+            inc_tenant_active(&mut inner, &access.namespace, 1);
             shards.push(AssignedShard {
                 shard_index: idx as u32,
                 job_id,
@@ -2385,11 +2549,14 @@ impl CoordinatorState {
                     worker_id: worker_id.clone(),
                     session_id,
                     namespace: access.namespace.clone(),
+                    tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                     event_tx,
                     pipelined_sent: 0,
+                    reserved_slots: 1,
+                    early_release_extra_slots: 0,
                 },
             );
-            inc_tenant_active(&mut inner, &access.namespace);
+            inc_tenant_active(&mut inner, &access.namespace, 1);
             shards.push(AssignedShard {
                 shard_index,
                 job_id,
@@ -2510,18 +2677,24 @@ impl CoordinatorState {
         let worker = inner.workers.get_mut(&chosen_id).expect("chosen worker exists");
         let available_free =
             (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
-        let capped_available_free = access.max_concurrent_jobs.map_or(available_free, |cap| {
-            available_free.min((cap as usize).saturating_sub(tenant_active))
-        });
-        let parallel_frontend_threads = reserve_parallel_frontend_slots(
-            &self.config,
-            worker,
-            req,
-            &job_id,
-            capped_available_free,
-            true,
-            Some(target_arch),
-        );
+        let tenant_free = access
+            .max_concurrent_jobs
+            .map_or(usize::MAX, |cap| (cap as usize).saturating_sub(tenant_active));
+        let capped_available_free = available_free.min(tenant_free);
+        let is_solo = worker_active_load(worker) == 0 && tenant_active == 0;
+        let (cpu_slots, parallel_frontend_threads, early_release_extra_slots) =
+            allocate_job_cpu_slots(
+                &self.config,
+                worker,
+                req,
+                &job_id,
+                capped_available_free,
+                capped_available_free,
+                is_solo,
+                access.max_concurrent_jobs,
+                true,
+                Some(target_arch),
+            );
         worker.active_jobs.insert(job_id.clone());
         let worker_id = worker.worker_id.clone();
         let speed_score = effective_worker_speed(worker.last_speed_score);
@@ -2536,11 +2709,14 @@ impl CoordinatorState {
                 worker_id: worker_id.clone(),
                 session_id,
                 namespace: access.namespace.clone(),
+                tenant_max_concurrent_jobs: access.max_concurrent_jobs,
                 event_tx,
                 pipelined_sent: 0,
+                reserved_slots: cpu_slots as usize,
+                early_release_extra_slots,
             },
         );
-        inc_tenant_active(&mut inner, &access.namespace);
+        inc_tenant_active(&mut inner, &access.namespace, cpu_slots as usize);
         Some(AssignedJob {
             job_id,
             worker_id,
@@ -2551,6 +2727,7 @@ impl CoordinatorState {
             worker_tx,
             event_rx,
             parallel_frontend_threads,
+            cpu_slots,
         })
     }
 
@@ -2567,31 +2744,96 @@ impl CoordinatorState {
     pub fn deliver_bitcode_cgu_emit(&self, session_id: u64, emit: BitcodeCguEmit) {
         let emit_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let Some(job) = inner.in_flight_jobs.get(&emit.parent_job_id) else {
-                return;
+            let early_release = {
+                let Some(job) = inner.in_flight_jobs.get_mut(&emit.parent_job_id) else {
+                    return;
+                };
+                if job.session_id != session_id {
+                    return;
+                }
+                std::mem::take(&mut job.early_release_extra_slots)
             };
-            if job.session_id != session_id {
-                return;
-            }
-            let worker_id = job.worker_id.clone();
-            let released_slots = if let Some(worker) = inner.workers.get_mut(&worker_id)
-                && worker.session_id == session_id
-            {
-                worker
-                    .reserved_extra_slots
-                    .remove(&emit.parent_job_id)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            if released_slots > 0 {
-                wake_eligible_waiters_locked(&mut inner);
+            if early_release > 0 {
+                release_job_slots_locked(&mut inner, session_id, &emit.parent_job_id, early_release);
             }
             inner.bitcode_emit_txs.get(&emit.parent_job_id).cloned()
         };
         if let Some(tx) = emit_tx {
             let _ = tx.send(emit);
         }
+    }
+
+    pub fn release_job_slots(&self, session_id: u64, job_id: &str, released_slots: u32) -> usize {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        release_job_slots_locked(&mut inner, session_id, job_id, released_slots as usize)
+    }
+
+    pub fn grant_extra_job_slots(
+        &self,
+        session_id: u64,
+        job_id: &str,
+        desired_extra_slots: u32,
+    ) -> (u32, Option<mpsc::Sender<Result<CoordinatorToWorker, Status>>>) {
+        let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
+        let (worker_id, ns, tenant_cap, reserved_slots) = {
+            let Some(job) = inner.in_flight_jobs.get(job_id) else {
+                return (0, None);
+            };
+            if job.session_id != session_id {
+                return (0, None);
+            }
+            (
+                job.worker_id.clone(),
+                job.namespace.clone(),
+                job.tenant_max_concurrent_jobs,
+                job.reserved_slots,
+            )
+        };
+        let Some(worker_tx) = inner
+            .workers
+            .get(&worker_id)
+            .filter(|w| w.session_id == session_id)
+            .map(|w| w.tx.clone())
+        else {
+            return (0, None);
+        };
+        if desired_extra_slots == 0 || !inner.wait_queue.is_empty() {
+            return (0, Some(worker_tx));
+        }
+        let tenant_active = tenant_active_for(&inner, &ns);
+        let tenant_free =
+            tenant_cap.map_or(usize::MAX, |c| (c as usize).saturating_sub(tenant_active));
+        let granted = {
+            let worker = inner.workers.get(&worker_id).expect("worker verified above");
+            let worker_free =
+                (worker.max_concurrent_jobs as usize).saturating_sub(worker_active_load(worker));
+            let cpu_cap = if worker.cpu_cores > 0 {
+                worker.cpu_cores
+            } else {
+                worker.max_concurrent_jobs.max(1)
+            };
+            let worker_cpu_headroom = (cpu_cap as usize).saturating_sub(reserved_slots);
+            let per_job_headroom =
+                (self.config.max_cpu_slots_per_job.max(1) as usize).saturating_sub(reserved_slots);
+            (desired_extra_slots as usize)
+                .min(worker_free)
+                .min(worker_cpu_headroom)
+                .min(per_job_headroom)
+                .min(tenant_free)
+        };
+        if granted > 0 {
+            if let Some(job) = inner.in_flight_jobs.get_mut(job_id) {
+                job.reserved_slots += granted;
+            }
+            if let Some(worker) = inner.workers.get_mut(&worker_id) {
+                *worker
+                    .reserved_extra_slots
+                    .entry(job_id.to_string())
+                    .or_insert(0) += granted;
+            }
+            inc_tenant_active(&mut inner, &ns, granted);
+        }
+        (granted as u32, Some(worker_tx))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2674,7 +2916,7 @@ impl CoordinatorState {
                 done_tx,
             },
         );
-        inc_tenant_active(&mut inner, &access.namespace);
+        inc_tenant_active(&mut inner, &access.namespace, 1);
         Some(AssignedBitcodeCguTask {
             task_id,
             worker_id,
@@ -2695,7 +2937,7 @@ impl CoordinatorState {
                 return;
             }
             let task = inner.bitcode_tasks.remove(&done.task_id).expect("checked above");
-            dec_tenant_active(&mut inner, &task.namespace);
+            dec_tenant_active(&mut inner, &task.namespace, 1);
             if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
@@ -2714,7 +2956,7 @@ impl CoordinatorState {
             let Some(task) = inner.bitcode_tasks.remove(task_id) else {
                 return;
             };
-            dec_tenant_active(&mut inner, &task.namespace);
+            dec_tenant_active(&mut inner, &task.namespace, 1);
             let tx = if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                 && worker.session_id == task.session_id
             {
@@ -2753,7 +2995,7 @@ impl CoordinatorState {
             let mut targets = Vec::new();
             for task_id in task_ids {
                 if let Some(task) = inner.bitcode_tasks.remove(&task_id) {
-                    dec_tenant_active(&mut inner, &task.namespace);
+                    dec_tenant_active(&mut inner, &task.namespace, 1);
                     if let Some(worker) = inner.workers.get_mut(&task.worker_id)
                         && worker.session_id == task.session_id
                     {
@@ -2783,7 +3025,7 @@ impl CoordinatorState {
     pub fn emit_pipelined_metadata(&self, session_id: u64, pm: JobPipelinedMetadata) {
         let event_tx = {
             let mut inner = self.inner.lock().expect("coordinator state mutex poisoned");
-            let (released_slots, event_tx) = {
+            let (early_release, event_tx) = {
                 let RegistryInner {
                     workers,
                     in_flight_jobs,
@@ -2795,23 +3037,22 @@ impl CoordinatorState {
                 if job.session_id != session_id {
                     return;
                 }
-                let released_slots = if let Some(worker) = workers.get_mut(&job.worker_id)
+                if let Some(worker) = workers.get_mut(&job.worker_id)
                     && worker.session_id == session_id
                 {
                     worker.last_heartbeat = Instant::now();
-                    worker.reserved_extra_slots.remove(&pm.job_id).unwrap_or(0)
-                } else {
-                    0
-                };
-                if job.pipelined_sent >= MAX_PIPELINED_EVENTS_PER_JOB {
-                    (released_slots, None)
+                }
+                let early_release = std::mem::take(&mut job.early_release_extra_slots);
+                let tx = if job.pipelined_sent >= MAX_PIPELINED_EVENTS_PER_JOB {
+                    None
                 } else {
                     job.pipelined_sent += 1;
-                    (released_slots, Some(job.event_tx.clone()))
-                }
+                    Some(job.event_tx.clone())
+                };
+                (early_release, tx)
             };
-            if released_slots > 0 {
-                wake_eligible_waiters_locked(&mut inner);
+            if early_release > 0 {
+                release_job_slots_locked(&mut inner, session_id, &pm.job_id, early_release);
             }
             let Some(event_tx) = event_tx else {
                 return;
@@ -2831,7 +3072,7 @@ impl CoordinatorState {
                 return;
             }
             let job = inner.in_flight_jobs.remove(job_id).expect("checked above");
-            dec_tenant_active(&mut inner, &job.namespace);
+            dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
             if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
@@ -2852,7 +3093,7 @@ impl CoordinatorState {
             let Some(job) = inner.in_flight_jobs.remove(job_id) else {
                 return;
             };
-            dec_tenant_active(&mut inner, &job.namespace);
+            dec_tenant_active(&mut inner, &job.namespace, job.reserved_slots);
             let tx = if let Some(worker) = inner.workers.get_mut(&job.worker_id)
                 && worker.session_id == job.session_id
             {
@@ -4330,7 +4571,7 @@ fn drain_worker_orphans_locked(
             && existing.session_id == session_id
             && let Some(job) = inner.in_flight_jobs.remove(&job_id)
         {
-            dec_tenant_active(inner, &job.namespace);
+            dec_tenant_active(inner, &job.namespace, job.reserved_slots);
             job_senders.push(job.event_tx);
         }
     }
@@ -4339,7 +4580,7 @@ fn drain_worker_orphans_locked(
             && existing.session_id == session_id
             && let Some(task) = inner.bitcode_tasks.remove(&task_id)
         {
-            dec_tenant_active(inner, &task.namespace);
+            dec_tenant_active(inner, &task.namespace, 1);
             bitcode_orphans.push(OrphanedBitcodeTask {
                 task_id,
                 parent_job_id: task.parent_job_id,
@@ -4443,19 +4684,62 @@ fn tenant_active_for(inner: &RegistryInner, ns: &str) -> usize {
     }
 }
 
-fn inc_tenant_active(inner: &mut RegistryInner, ns: &str) {
-    if ns.is_empty() {
-        return;
+fn release_job_slots_locked(
+    inner: &mut RegistryInner,
+    session_id: u64,
+    job_id: &str,
+    max_to_release: usize,
+) -> usize {
+    if max_to_release == 0 {
+        return 0;
     }
-    *inner.tenant_active_jobs.entry(ns.to_string()).or_insert(0) += 1;
+    let Some(job) = inner.in_flight_jobs.get_mut(job_id) else {
+        return 0;
+    };
+    if job.session_id != session_id {
+        return 0;
+    }
+    let actual = max_to_release.min(job.reserved_slots.saturating_sub(1));
+    if actual == 0 {
+        return 0;
+    }
+    job.reserved_slots -= actual;
+    job.early_release_extra_slots = job
+        .early_release_extra_slots
+        .min(job.reserved_slots.saturating_sub(1));
+    let worker_id = job.worker_id.clone();
+    let ns = job.namespace.clone();
+    if let Some(worker) = inner.workers.get_mut(&worker_id)
+        && worker.session_id == session_id
+    {
+        worker.last_heartbeat = Instant::now();
+        if let Entry::Occupied(mut entry) = worker.reserved_extra_slots.entry(job_id.to_string()) {
+            let new_val = entry.get().saturating_sub(actual);
+            if new_val == 0 {
+                entry.remove();
+            } else {
+                *entry.get_mut() = new_val;
+            }
+        }
+    }
+    dec_tenant_active(inner, &ns, actual);
+    wake_eligible_waiters_locked(inner);
+    actual
 }
 
-fn dec_tenant_active(inner: &mut RegistryInner, ns: &str) {
-    if ns.is_empty() {
+fn inc_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
+    if ns.is_empty() || delta == 0 {
+        return;
+    }
+    *inner.tenant_active_jobs.entry(ns.to_string()).or_insert(0) += delta;
+}
+
+fn dec_tenant_active(inner: &mut RegistryInner, ns: &str, delta: usize) {
+    if ns.is_empty() || delta == 0 {
         return;
     }
     if let Some(count) = inner.tenant_active_jobs.get_mut(ns) {
-        *count = count.saturating_sub(1);
+        *count = count.saturating_sub(delta);
         if *count == 0 {
             inner.tenant_active_jobs.remove(ns);
         }
@@ -6138,13 +6422,47 @@ mod tests {
         heavy_req.estimated_duration_ms = 0;
         heavy_req.is_workspace_crate = true;
         heavy_req.source_bytes = 128 * 1024;
-        heavy_req.parallel_frontend_threads = 8;
+        heavy_req.parallel_frontend_threads = 4;
+        heavy_req.normalized_args = vec!["-C".to_string(), "codegen-units=1".to_string()];
+
+        // Multi-CGU heavy job holds codegen slots past emit_pipelined_metadata.
+        let mut multi_cgu_req = sharding_request();
+        multi_cgu_req.estimated_duration_ms = 0;
+        multi_cgu_req.is_workspace_crate = true;
+        multi_cgu_req.source_bytes = 128 * 1024;
+        multi_cgu_req.parallel_frontend_threads = 4;
+        multi_cgu_req.normalized_args = vec!["-C".to_string(), "codegen-units=4".to_string()];
+        let j_multi = match state.try_assign_job(&multi_cgu_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.cpu_slots, 4);
+                assert_eq!(a.parallel_frontend_threads, 4);
+                a.job_id
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        state.emit_pipelined_metadata(
+            sid,
+            JobPipelinedMetadata {
+                job_id: j_multi.clone(),
+                metadata: None,
+                json_artifact_line: Vec::new(),
+                inline_blob: None,
+            },
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers["w-pf"];
+            assert_eq!(w.reserved_extra_slots.get(&j_multi).copied(), Some(3));
+            assert_eq!(worker_active_load(w), 4);
+        }
+        state.finish_job(sid, &j_multi, JobEvent::Failed("done".to_string()));
 
         // Higher-priority queued waiter reserves 1 slot, leaving 5 free slots (then cpu_cap=4).
         let waiter = state.register_queue_waiter(&sharding_request(), None);
         let j1 = match state.try_assign_job(&heavy_req, None) {
             AssignDecision::Assigned(a) => {
                 assert_eq!(a.parallel_frontend_threads, 4);
+                assert_eq!(a.cpu_slots, 4);
                 a.job_id
             }
             other => panic!("expected Assigned, got {other:?}"),
@@ -7226,6 +7544,11 @@ mod tests {
             other => panic!("expected Assigned, got {other:?}"),
         };
         assert_eq!(assigned_1.worker_id, "w-def-ns-1");
+        state.finish_job(
+            assigned_1.session_id,
+            &assigned_1.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
 
         // Excluding w-def-ns-1 leaves only ("default", "none") and ("enterprise", "linux-ns") -> NoEligibleWorker!
         assert!(matches!(
@@ -7828,7 +8151,7 @@ mod tests {
         legacy_state.finish_job(leg_long.session_id, &leg_long.job_id, JobEvent::Failed("done".to_string()));
         legacy_state.unregister_worker_session("w-leg", sid_leg);
 
-        // (e) parallel_frontend_threads respects tenant remaining cap (cap - tenant_active).
+        // (e) parallel_frontend_threads and cpu_slots strictly respect tenant remaining cap (cap - tenant_active).
         let (sid_pf, _rx_pf) = reg_worker("w-pf-cap", 8);
         let cap2_access = DispatchAccess {
             allowed_pools: Some(vec!["default".to_string()]),
@@ -7842,26 +8165,26 @@ mod tests {
         pf_req.estimated_duration_ms = 5_000;
         pf_req.is_workspace_crate = true;
         pf_req.source_bytes = 128 * 1024;
-        pf_req.parallel_frontend_threads = 4;
-        // 1st job: tenant_active = 0, cap = 3 -> remaining = 3 -> parallel_frontend_threads capped at 3!
+        pf_req.parallel_frontend_threads = 2;
+        pf_req.normalized_args = vec!["-C".to_string(), "codegen-units=2".to_string()];
+        // 1st job: tenant_active = 0, cap = 3 -> cgu_cap = 2, pf = 2 -> cpu_slots = 2, tenant_active = 2.
         let pf1 = match state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access) {
             AssignDecision::Assigned(j) => j,
             other => panic!("expected Assigned, got {other:?}"),
         };
-        assert_eq!(pf1.parallel_frontend_threads, 3);
-        // 2nd job: tenant_active = 1, cap = 3 -> remaining = 2 -> parallel_frontend_threads capped at 2!
+        assert_eq!(pf1.parallel_frontend_threads, 2);
+        assert_eq!(pf1.cpu_slots, 2);
+        assert_eq!(state.tenant_active_job_count("cap2-tenant"), 2);
+        // 2nd job: tenant_active = 2, cap = 3 -> remaining = 1 < 2 -> cpu_slots = 1, parallel_frontend_threads = 0!
         let pf2 = match state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access) {
             AssignDecision::Assigned(j) => j,
             other => panic!("expected Assigned, got {other:?}"),
         };
-        assert_eq!(pf2.parallel_frontend_threads, 2);
-        // 3rd job: tenant_active = 2, cap = 3 -> remaining = 1 < 2 -> parallel_frontend_threads = 0!
-        let pf3 = match state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access) {
-            AssignDecision::Assigned(j) => j,
-            other => panic!("expected Assigned, got {other:?}"),
-        };
-        assert_eq!(pf3.parallel_frontend_threads, 0);
-        // 4th job: tenant_active = 3 == cap -> Busy!
+        assert_eq!(pf2.parallel_frontend_threads, 0);
+        assert_eq!(pf2.cpu_slots, 1);
+        assert!(pf1.cpu_slots + pf2.cpu_slots <= 3);
+        assert_eq!(state.tenant_active_job_count("cap2-tenant"), 3);
+        // 3rd job: tenant_active = 3 == cap -> Busy!
         assert!(matches!(
             state.try_assign_job_for_waiter_with_access(&pf_req, None, None, true, &cap2_access),
             AssignDecision::Busy
@@ -8584,5 +8907,454 @@ mod tests {
             .collect();
         assert!(flags.contains(&true));
         assert!(flags.contains(&false));
+    }
+
+    #[test]
+    fn effective_codegen_slot_cap_parses_emit_and_cgu_flags() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(effective_codegen_slot_cap(&[]), 16);
+        assert_eq!(effective_codegen_slot_cap(&s(&["--emit=metadata"])), 1);
+        assert_eq!(
+            effective_codegen_slot_cap(&s(&["--emit", "dep-info,metadata"])),
+            1
+        );
+        assert_eq!(
+            effective_codegen_slot_cap(&s(&["-C", "codegen-units=8", "--emit=metadata"])),
+            1
+        );
+        assert_eq!(
+            effective_codegen_slot_cap(&s(&["--emit=metadata,link"])),
+            16
+        );
+        assert_eq!(
+            effective_codegen_slot_cap(&s(&["--emit", "obj", "-C", "codegen-units=4"])),
+            4
+        );
+        assert_eq!(
+            effective_codegen_slot_cap(&s(&["-Ccodegen-units=6"])),
+            6
+        );
+        assert_eq!(
+            effective_codegen_slot_cap(&s(&["-C", "codegen-units=0"])),
+            1
+        );
+        assert_eq!(
+            effective_codegen_slot_cap(&s(&[
+                "-C",
+                "codegen-units=8",
+                "--",
+                "-C",
+                "codegen-units=2",
+                "--emit=metadata",
+            ])),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn cpu_slot_budget_solo_burst_shared_split_and_waiter_headroom() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.max_cpu_slots_per_job = 12;
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state.register_worker(
+            sid,
+            WorkerRegister {
+                worker_id: "w-burst".to_string(),
+                cpu_cores: 16,
+                max_concurrent_jobs: 16,
+                toolchains: vec![sharding_toolchain(false)],
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: "default".to_string(),
+                ..Default::default()
+            },
+            tx,
+            sd_tx,
+        );
+
+        let access_a = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "tenant-a".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(16),
+        };
+        let access_b_capped = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "tenant-b".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(1),
+        };
+
+        // Light crate always gets 1 CPU slot.
+        let mut light_req = sharding_request();
+        light_req.estimated_duration_ms = 500;
+        light_req.is_workspace_crate = false;
+        light_req.source_bytes = 4 * 1024;
+        let light = match state.try_assign_job_for_waiter_with_access(
+            &light_req,
+            None,
+            None,
+            false,
+            &access_a,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(light.cpu_slots, 1);
+        assert_eq!(state.tenant_active_job_count("tenant-a"), 1);
+        state.finish_job(sid, &light.job_id, JobEvent::Failed("done".to_string()));
+        assert_eq!(state.tenant_active_job_count("tenant-a"), 0);
+
+        // Solo heavy crate bursts up to min(max_cpu_slots_per_job=12, cgu_cap=16, cpu_cap=16) = 12.
+        let mut heavy_req = sharding_request();
+        heavy_req.estimated_duration_ms = 5_000;
+        heavy_req.is_workspace_crate = true;
+        heavy_req.source_bytes = 128 * 1024;
+        let solo_heavy = match state.try_assign_job_for_waiter_with_access(
+            &heavy_req,
+            None,
+            None,
+            false,
+            &access_a,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(solo_heavy.cpu_slots, 12);
+        assert_eq!(state.tenant_active_job_count("tenant-a"), 12);
+        state.finish_job(sid, &solo_heavy.job_id, JobEvent::Failed("done".to_string()));
+
+        // Shared worker/tenant: job 1 takes 1 slot, then job 2 is non-solo -> capped at <= min(16/2, 16/2) = 8.
+        let blocker = match state.try_assign_job_for_waiter_with_access(
+            &light_req,
+            None,
+            None,
+            false,
+            &access_a,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        let shared_heavy = match state.try_assign_job_for_waiter_with_access(
+            &heavy_req,
+            None,
+            None,
+            false,
+            &access_a,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(shared_heavy.cpu_slots, 8);
+        assert_eq!(state.tenant_active_job_count("tenant-a"), 9);
+        state.finish_job(sid, &blocker.job_id, JobEvent::Failed("done".to_string()));
+        state.finish_job(sid, &shared_heavy.job_id, JobEvent::Failed("done".to_string()));
+
+        // Cross-tenant waiter isolation & over-cap waiter bounding:
+        // Tenant B (cap = 1) has 5 queued waiters, and Tenant A has cap = 8 on a 16-core worker.
+        // Tenant B's 5 waiters can only take 1 simulated slot (because Tenant B's cap is 1!),
+        // and MUST NOT reduce Tenant A's tenant_free (8)!
+        let mut b_waiters = Vec::new();
+        for _ in 0..5 {
+            b_waiters.push(
+                state
+                    .try_register_queue_waiter_with_access(&light_req, None, access_b_capped.clone())
+                    .unwrap(),
+            );
+        }
+        let access_a_cap8 = DispatchAccess {
+            max_concurrent_jobs: Some(8),
+            ..access_a.clone()
+        };
+        // Tenant A has fair_share_active=0 < Tenant B's wait? Wait: B has active=0 too, so B's first waiter
+        // wins 1 slot in simulation (bringing B to 1/1), then B's remaining 4 waiters are blocked by B's cap=1,
+        // so VirtualSelf (Tenant A) wins!
+        // Worker had 16 free - 1 simulated B waiter = 15 free, unsimulated B waiters all over B's cap=1 -> 0!
+        // Tenant A is not solo (had_simulated_worker_waiters = true), so A gets min(12, 16, 15, 8, 16/2, 8/2) = 4
+        // (and notably NOT reduced below 4 by B's 5 queued waiters!).
+        let a_with_b_waiters = match state.try_assign_job_for_waiter_with_access(
+            &heavy_req,
+            None,
+            None,
+            false,
+            &access_a_cap8,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned for tenant-a despite over-cap tenant-b waiters, got {other:?}"),
+        };
+        assert_eq!(a_with_b_waiters.cpu_slots, 4);
+        state.finish_job(
+            sid,
+            &a_with_b_waiters.job_id,
+            JobEvent::Failed("done".to_string()),
+        );
+        drop(b_waiters);
+    }
+
+    #[tokio::test]
+    async fn release_and_grant_job_slots_respect_caps_queue_max_per_job_and_prevent_double_release() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.max_cpu_slots_per_job = 6;
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        state.register_worker(
+            sid,
+            WorkerRegister {
+                worker_id: "w-rg".to_string(),
+                cpu_cores: 8,
+                max_concurrent_jobs: 8,
+                toolchains: vec![sharding_toolchain(false)],
+                sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: "default".to_string(),
+                ..Default::default()
+            },
+            tx,
+            sd_tx,
+        );
+
+        let access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "rg-tenant".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(5),
+        };
+        let mut heavy_req = sharding_request();
+        heavy_req.estimated_duration_ms = 5_000;
+        heavy_req.is_workspace_crate = true;
+        heavy_req.source_bytes = 128 * 1024;
+
+        let job = match state.try_assign_job_for_waiter_with_access(
+            &heavy_req,
+            None,
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        // Solo clamped by tenant cap 5 (< max_cpu_slots_per_job=6).
+        assert_eq!(job.cpu_slots, 5);
+        assert_eq!(state.tenant_active_job_count("rg-tenant"), 5);
+
+        // Wrong session or 0 slots -> no-op.
+        assert_eq!(state.release_job_slots(sid + 1, &job.job_id, 2), 0);
+        assert_eq!(state.release_job_slots(sid, &job.job_id, 0), 0);
+        assert_eq!(state.release_job_slots(sid, "missing-job", 2), 0);
+
+        // Enqueue waiter at tenant cap 5/5, then release 3 slots -> wakes waiter!
+        let waiter = state
+            .try_register_queue_waiter_with_access(&heavy_req, None, access.clone())
+            .unwrap();
+        let notified = waiter.notified_owned();
+        assert_eq!(state.release_job_slots(sid, &job.job_id, 3), 3);
+        tokio::time::timeout(Duration::from_secs(1), notified)
+            .await
+            .expect("release_job_slots must wake queued waiter");
+        assert_eq!(state.tenant_active_job_count("rg-tenant"), 2);
+
+        // While waiter is in wait_queue, grant_extra_job_slots must return 0!
+        let (granted_queued, tx_opt) = state.grant_extra_job_slots(sid, &job.job_id, 4);
+        assert_eq!(granted_queued, 0);
+        assert!(tx_opt.is_some());
+        drop(waiter);
+
+        // Now wait queue is empty: grant_extra_job_slots grants up to tenant_free (5 - 2 = 3, total 5 <= max_per_job=6).
+        let (granted, _) = state.grant_extra_job_slots(sid, &job.job_id, 10);
+        assert_eq!(granted, 3);
+        assert_eq!(state.tenant_active_job_count("rg-tenant"), 5);
+
+        // Double release / over-release cannot go below 1 slot for the running job (5 -> 1 releases 4, second release returns 0).
+        assert_eq!(state.release_job_slots(sid, &job.job_id, 10), 4);
+        assert_eq!(state.release_job_slots(sid, &job.job_id, 1), 0);
+        assert_eq!(state.tenant_active_job_count("rg-tenant"), 1);
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers["w-rg"];
+            assert!(!w.reserved_extra_slots.contains_key(&job.job_id));
+            assert_eq!(worker_active_load(w), 1);
+        }
+
+        // Now release/boost on a larger tenant cap to verify max_cpu_slots_per_job (6) cap in grant_extra_job_slots.
+        let wide_access = DispatchAccess {
+            namespace: "wide-tenant".to_string(),
+            max_concurrent_jobs: Some(16),
+            ..access
+        };
+        let mut light_req = sharding_request();
+        light_req.estimated_duration_ms = 500;
+        light_req.is_workspace_crate = false;
+        light_req.source_bytes = 1024;
+        let light = match state.try_assign_job_for_waiter_with_access(
+            &light_req,
+            None,
+            None,
+            false,
+            &wide_access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(light.cpu_slots, 1);
+        // worker_free = 8 - 2 = 6, cpu_headroom = 8 - 1 = 7, per_job_headroom = 6 - 1 = 5 -> granted = 5!
+        let (granted_wide, _) = state.grant_extra_job_slots(sid, &light.job_id, 10);
+        assert_eq!(granted_wide, 5);
+        assert_eq!(state.tenant_active_job_count("wide-tenant"), 6);
+
+        state.finish_job(sid, &job.job_id, JobEvent::Failed("done".to_string()));
+        state.finish_job(sid, &light.job_id, JobEvent::Failed("done".to_string()));
+        assert_eq!(state.tenant_active_job_count("rg-tenant"), 0);
+        assert_eq!(state.tenant_active_job_count("wide-tenant"), 0);
+    }
+
+    #[tokio::test]
+    async fn cpu_slot_tenant_accounting_symmetric_on_finish_cancel_early_release_boost_and_disconnect() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.parallel_frontend_threads = 4;
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let mut tc = sharding_toolchain(true);
+        tc.bitcode_sharding_supported = true;
+        tc.llvm_targets = vec!["aarch64".to_string()];
+        tc.parallel_frontend_supported = true;
+
+        let reg = |wid: &str| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(32);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: wid.to_string(),
+                    cpu_cores: 8,
+                    max_concurrent_jobs: 8,
+                    toolchains: vec![tc.clone()],
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: "default".to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+        let sid1 = reg("w-sym-1");
+        let _sid2 = reg("w-sym-2");
+
+        let access = DispatchAccess {
+            allowed_pools: Some(vec!["default".to_string()]),
+            require_sandboxed: true,
+            allow_auto_install: false,
+            namespace: "sym-tenant".to_string(),
+            fair_share_weight: 1,
+            max_concurrent_jobs: Some(32),
+        };
+
+        let mut req_1cgu_pf = sharding_request();
+        req_1cgu_pf.estimated_duration_ms = 5_000;
+        req_1cgu_pf.is_workspace_crate = true;
+        req_1cgu_pf.source_bytes = 128 * 1024;
+        req_1cgu_pf.parallel_frontend_threads = 4;
+        req_1cgu_pf.normalized_args = vec!["-C".to_string(), "codegen-units=1".to_string()];
+
+        // 1. 1-CGU PF early release on emit_pipelined_metadata + boost + finish_job.
+        let j1 = match state.try_assign_job_for_waiter_with_access(
+            &req_1cgu_pf,
+            None,
+            None,
+            true,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        assert_eq!(j1.cpu_slots, 4);
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 4);
+
+        state.emit_pipelined_metadata(
+            j1.session_id,
+            JobPipelinedMetadata {
+                job_id: j1.job_id.clone(),
+                metadata: None,
+                json_artifact_line: Vec::new(),
+                inline_blob: None,
+            },
+        );
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 1);
+
+        let (granted, _) = state.grant_extra_job_slots(j1.session_id, &j1.job_id, 3);
+        assert_eq!(granted, 3);
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 4);
+
+        state.finish_job(j1.session_id, &j1.job_id, JobEvent::Failed("done".to_string()));
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 0);
+
+        // 2. Bitcode shard 0 early release on deliver_bitcode_cgu_emit + cancel_job.
+        let shard0 = state
+            .try_assign_bitcode_shard0_with_access(&req_1cgu_pf, &access)
+            .expect("bitcode shard0 should assign");
+        assert_eq!(shard0.cpu_slots, 4);
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 4);
+        let _emit_rx = state.register_bitcode_parent(shard0.job_id.clone());
+        state.deliver_bitcode_cgu_emit(
+            shard0.session_id,
+            BitcodeCguEmit {
+                parent_job_id: shard0.job_id.clone(),
+                cgu_id: "cgu0".to_string(),
+                bc_digest: "0".repeat(64),
+                bc_raw_size: 10,
+                bc_zstd_inline: Vec::new(),
+            },
+        );
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 1);
+        state.cleanup_bitcode_parent_and_tasks(&shard0.job_id, "cleanup");
+        state.cancel_job(&shard0.job_id, "cancel").await;
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 0);
+
+        // 3. Worker disconnect drains multi-slot + boosted job back to exact 0.
+        let mut heavy_req = sharding_request();
+        heavy_req.estimated_duration_ms = 5_000;
+        heavy_req.is_workspace_crate = true;
+        heavy_req.source_bytes = 128 * 1024;
+        let j3 = match state.try_assign_job_for_waiter_with_access(
+            &heavy_req,
+            Some("w-sym-2"),
+            None,
+            false,
+            &access,
+        ) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned on w-sym-1, got {other:?}"),
+        };
+        assert_eq!(j3.worker_id, "w-sym-1");
+        assert_eq!(j3.cpu_slots, 8);
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 8);
+        state.unregister_worker_session("w-sym-1", sid1);
+        assert_eq!(state.tenant_active_job_count("sym-tenant"), 0);
     }
 }

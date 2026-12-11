@@ -24,6 +24,11 @@ pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const SANDBOX_MODE_NONE: &str = "none";
 pub const SANDBOX_MODE_LINUX_NS: &str = "linux-ns";
 pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 16;
+pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
+pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
+pub const CGROUP_CPU_MODE_REQUIRED: &str = "required";
+pub const CGROUP_CPU_MODE_OFF: &str = "off";
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -167,6 +172,7 @@ pub struct CoordinatorConfig {
     pub prewarm_min_compile_ms: u64,
     pub prewarm_max_queue_entries: usize,
     pub prewarm_max_attempts: u32,
+    pub max_cpu_slots_per_job: u32,
 }
 
 impl Default for CoordinatorConfig {
@@ -214,6 +220,7 @@ impl Default for CoordinatorConfig {
             prewarm_min_compile_ms: 500,
             prewarm_max_queue_entries: 50_000,
             prewarm_max_attempts: 3,
+            max_cpu_slots_per_job: DEFAULT_MAX_CPU_SLOTS_PER_JOB,
         }
     }
 }
@@ -254,6 +261,8 @@ pub struct WorkerConfig {
     pub sandbox_mode: String,
     pub bwrap_path: Option<PathBuf>,
     pub max_job_fsize_bytes: u64,
+    pub cgroup_cpu_mode: String,
+    pub cgroup_root: Option<PathBuf>,
 }
 
 impl Default for WorkerConfig {
@@ -278,6 +287,8 @@ impl Default for WorkerConfig {
             sandbox_mode: SANDBOX_MODE_NONE.to_string(),
             bwrap_path: None,
             max_job_fsize_bytes: DEFAULT_MAX_JOB_FSIZE_BYTES,
+            cgroup_cpu_mode: CGROUP_CPU_MODE_AUTO.to_string(),
+            cgroup_root: None,
         }
     }
 }
@@ -657,6 +668,20 @@ impl Config {
             config.worker.max_job_fsize_bytes =
                 parse_env_int("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_MAX_CPU_SLOTS_PER_JOB") {
+            config.coordinator.max_cpu_slots_per_job =
+                parse_env_int("SHARDC_COORDINATOR_MAX_CPU_SLOTS_PER_JOB", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_CGROUP_CPU_MODE") {
+            config.worker.cgroup_cpu_mode = val;
+        }
+        if let Some(val) = env("SHARDC_WORKER_CGROUP_ROOT") {
+            config.worker.cgroup_root = if val.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(val))
+            };
+        }
         if let Some(val) = env("SHARDC_TLS_CA_CERT").filter(|s| !s.is_empty()) {
             let path = PathBuf::from(val);
             config.client.tls_ca_cert = Some(path.clone());
@@ -715,6 +740,16 @@ impl Config {
             .is_some_and(|p| p.as_os_str().is_empty())
         {
             config.worker.bwrap_path = None;
+        }
+        config.worker.cgroup_cpu_mode =
+            normalize_and_validate_cgroup_cpu_mode(&config.worker.cgroup_cpu_mode)?;
+        if config
+            .worker
+            .cgroup_root
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().is_empty())
+        {
+            config.worker.cgroup_root = None;
         }
 
         anyhow::ensure!(
@@ -813,6 +848,12 @@ impl Config {
         anyhow::ensure!(
             config.coordinator.prewarm_max_attempts >= 1,
             "coordinator.prewarm_max_attempts must be >= 1"
+        );
+        anyhow::ensure!(
+            (1..=MAX_ALLOWED_CPU_SLOTS_PER_JOB)
+                .contains(&config.coordinator.max_cpu_slots_per_job),
+            "coordinator.max_cpu_slots_per_job must be in 1..={MAX_ALLOWED_CPU_SLOTS_PER_JOB}, got {}",
+            config.coordinator.max_cpu_slots_per_job
         );
         if let Some(advertise) = &config.worker.cas_advertise {
             crate::direct_fetch::validate_direct_cas_url(advertise)?;
@@ -1137,6 +1178,18 @@ pub fn normalize_and_validate_sandbox_mode(mode: &str) -> anyhow::Result<String>
         SANDBOX_MODE_LINUX_NS => Ok(SANDBOX_MODE_LINUX_NS.to_string()),
         _ => anyhow::bail!(
             "invalid worker.sandbox_mode {mode:?}: expected \"none\" or \"linux-ns\""
+        ),
+    }
+}
+
+pub fn normalize_and_validate_cgroup_cpu_mode(mode: &str) -> anyhow::Result<String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | CGROUP_CPU_MODE_AUTO => Ok(CGROUP_CPU_MODE_AUTO.to_string()),
+        CGROUP_CPU_MODE_REQUIRED => Ok(CGROUP_CPU_MODE_REQUIRED.to_string()),
+        CGROUP_CPU_MODE_OFF => Ok(CGROUP_CPU_MODE_OFF.to_string()),
+        _ => anyhow::bail!(
+            "invalid worker.cgroup_cpu_mode {mode:?}: expected \"auto\", \"required\", or \"off\""
         ),
     }
 }
@@ -3330,5 +3383,94 @@ async_c_cache_puts = false
             (k == "HOME").then(String::new)
         });
         assert_eq!(empty_home, None);
+    }
+
+    #[test]
+    fn cpu_slots_and_cgroup_config_defaults_env_and_validation() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.coordinator.max_cpu_slots_per_job,
+            DEFAULT_MAX_CPU_SLOTS_PER_JOB
+        );
+        assert_eq!(default_cfg.worker.cgroup_cpu_mode, CGROUP_CPU_MODE_AUTO);
+        assert!(default_cfg.worker.cgroup_root.is_none());
+
+        assert_eq!(
+            normalize_and_validate_cgroup_cpu_mode("").unwrap(),
+            CGROUP_CPU_MODE_AUTO
+        );
+        assert_eq!(
+            normalize_and_validate_cgroup_cpu_mode("  AUTO ").unwrap(),
+            CGROUP_CPU_MODE_AUTO
+        );
+        assert_eq!(
+            normalize_and_validate_cgroup_cpu_mode(" Required ").unwrap(),
+            CGROUP_CPU_MODE_REQUIRED
+        );
+        assert_eq!(
+            normalize_and_validate_cgroup_cpu_mode("OFF").unwrap(),
+            CGROUP_CPU_MODE_OFF
+        );
+        assert!(normalize_and_validate_cgroup_cpu_mode("strict").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[coordinator]\nmax_cpu_slots_per_job = 24\n[worker]\ncgroup_cpu_mode = \" REQUIRED \"\ncgroup_root = \"/sys/fs/cgroup/shardc\"\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.coordinator.max_cpu_slots_per_job, 24);
+        assert_eq!(toml_cfg.worker.cgroup_cpu_mode, CGROUP_CPU_MODE_REQUIRED);
+        assert_eq!(
+            toml_cfg.worker.cgroup_root.as_deref(),
+            Some(Path::new("/sys/fs/cgroup/shardc"))
+        );
+
+        let empty_root_toml = dir.path().join("empty_root.toml");
+        std::fs::write(&empty_root_toml, "[worker]\ncgroup_root = \"\"\n").unwrap();
+        let empty_root_cfg = Config::load_with_env(Some(&empty_root_toml), &|_| None).unwrap();
+        assert!(empty_root_cfg.worker.cgroup_root.is_none());
+
+        // Empty SHARDC_WORKER_CGROUP_ROOT explicitly clears TOML cgroup_root.
+        let mut vars = HashMap::new();
+        vars.insert("SHARDC_COORDINATOR_MAX_CPU_SLOTS_PER_JOB", "64");
+        vars.insert("SHARDC_WORKER_CGROUP_CPU_MODE", "off");
+        vars.insert("SHARDC_WORKER_CGROUP_ROOT", "");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.coordinator.max_cpu_slots_per_job, 64);
+        assert_eq!(env_cfg.worker.cgroup_cpu_mode, CGROUP_CPU_MODE_OFF);
+        assert!(env_cfg.worker.cgroup_root.is_none());
+
+        vars.insert("SHARDC_WORKER_CGROUP_ROOT", "/sys/fs/cgroup/override");
+        let env_cfg2 = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            env_cfg2.worker.cgroup_root.as_deref(),
+            Some(Path::new("/sys/fs/cgroup/override"))
+        );
+
+        for invalid_slots in ["0", "65"] {
+            assert!(
+                Config::load_with_env(None, &|k| {
+                    (k == "SHARDC_COORDINATOR_MAX_CPU_SLOTS_PER_JOB")
+                        .then(|| invalid_slots.to_string())
+                })
+                .is_err(),
+                "expected error for max_cpu_slots_per_job={invalid_slots}"
+            );
+        }
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_CGROUP_CPU_MODE").then(|| "bogus".to_string())
+            })
+            .is_err()
+        );
     }
 }

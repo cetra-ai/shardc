@@ -1065,7 +1065,10 @@ async fn m8d_parallel_frontend_non_keyed_ac_sharing_and_ice_retry() {
     coord.wait_for_zero_active_jobs().await;
 
     // 4. Post-pipelining ICE (JobPipelinedMetadata followed by exit_code == 101) does NOT retry.
-    let req_ice_post = make_nightly_execute_request("ice_post_crate", true, 128 * 1024, 4);
+    let mut req_ice_post = make_nightly_execute_request("ice_post_crate", true, 128 * 1024, 4);
+    req_ice_post
+        .normalized_args
+        .extend(["-C".to_string(), "codegen-units=1".to_string()]);
     let mut stream_ice_post = exec.execute(req_ice_post).await.unwrap().into_inner();
     let assign_post = worker.recv_assign_job().await;
     assert_eq!(assign_post.parallel_frontend_threads, 4);
