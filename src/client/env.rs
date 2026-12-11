@@ -978,6 +978,36 @@ pub struct EnvDiscoveryOptions<'a> {
     pub direct_extern_crates: &'a [&'a str],
     pub learned_keys: &'a [String],
     pub auto_discovery: bool,
+    pub preserve_manifest_env_paths: bool,
+}
+
+/// Returns `true` when a workspace crate can safely bind-mount its real
+/// `CARGO_MANIFEST_DIR` read-only inside a `linux-ns` (`bwrap`) worker.
+pub fn can_use_real_manifest_dir_mount(
+    manifest_dir: Option<&Path>,
+    client_env: &HashMap<String, String>,
+) -> bool {
+    if !crate::client::collect::detect_is_workspace_crate(manifest_dir, client_env) {
+        return false;
+    }
+    let Some(mdir_str) = manifest_dir.and_then(Path::to_str) else {
+        return false;
+    };
+    if client_env.get("CARGO_MANIFEST_DIR").map(String::as_str) != Some(mdir_str) {
+        return false;
+    }
+    if crate::coordinator::validate::validate_real_manifest_dir_mount_path(mdir_str).is_err() {
+        return false;
+    }
+    if let Some(mpath) = client_env.get("CARGO_MANIFEST_PATH")
+        && (mpath.contains(['\0', '\n', '\r'])
+            || !mpath
+                .strip_prefix(mdir_str)
+                .is_some_and(|rest| rest.starts_with('/')))
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1122,9 +1152,12 @@ pub fn collect_normalized_env_with_options(
             }
         }
 
-        let normalize_path = is_path_cargo_env(key)
-            || from_build_script
-            || (discovered && config_relative_keys.contains(key));
+        let skip_manifest_path_norm = options.preserve_manifest_env_paths
+            && matches!(key.as_str(), "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH");
+        let normalize_path = !skip_manifest_path_norm
+            && (is_path_cargo_env(key)
+                || from_build_script
+                || (discovered && config_relative_keys.contains(key)));
         let final_val = if normalize_path {
             normalize_env_path_value(
                 val,
@@ -1694,6 +1727,7 @@ fn main() {
                 direct_extern_crates: &["sqlx_macros"],
                 learned_keys: &learned,
                 auto_discovery: false,
+                preserve_manifest_env_paths: false,
             },
         );
         let disabled_map: HashMap<String, String> = disabled
@@ -1729,6 +1763,7 @@ fn main() {
                 direct_extern_crates: &["sqlx_macros"],
                 learned_keys: &learned,
                 auto_discovery: true,
+                preserve_manifest_env_paths: false,
             },
         );
         assert_eq!(
@@ -1972,5 +2007,163 @@ fn main() {
         )
         .unwrap();
         assert_eq!(detect_direct_manifest_env_macro_key(Some(&pkg6), &pkg6_lib), None);
+    }
+
+    #[test]
+    fn collect_normalized_env_preserves_manifest_paths_when_enabled_but_still_normalizes_out_dir() {
+        let tmp = TempDir::new().unwrap();
+        let manifest_dir = tmp.path().join("ws/crates/demo");
+        let out_dir = tmp.path().join("ws/target/debug/build/demo-123/out");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mdir_str = manifest_dir.to_string_lossy().into_owned();
+        let mpath_str = manifest_dir.join("Cargo.toml").to_string_lossy().into_owned();
+        let odir_str = out_dir.to_string_lossy().into_owned();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("CARGO_MANIFEST_DIR".into(), mdir_str.clone());
+        client_env.insert("CARGO_MANIFEST_PATH".into(), mpath_str.clone());
+        client_env.insert("OUT_DIR".into(), odir_str);
+
+        let canonical = collect_normalized_env_with_options(
+            &client_env,
+            Some(&manifest_dir),
+            Some(&out_dir),
+            &[],
+            &EnvDiscoveryOptions {
+                preserve_manifest_env_paths: false,
+                ..Default::default()
+            },
+        );
+        let canonical_map: HashMap<String, String> = canonical
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(
+            canonical_map.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            Some("/__shardc__/src")
+        );
+        assert_eq!(
+            canonical_map.get("CARGO_MANIFEST_PATH").map(String::as_str),
+            Some("/__shardc__/src/Cargo.toml")
+        );
+        assert_eq!(
+            canonical_map.get("OUT_DIR").map(String::as_str),
+            Some("/__shardc__/out")
+        );
+
+        let preserved = collect_normalized_env_with_options(
+            &client_env,
+            Some(&manifest_dir),
+            Some(&out_dir),
+            &[],
+            &EnvDiscoveryOptions {
+                preserve_manifest_env_paths: true,
+                ..Default::default()
+            },
+        );
+        let preserved_map: HashMap<String, String> = preserved
+            .env_vars
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
+        assert_eq!(
+            preserved_map.get("CARGO_MANIFEST_DIR").map(String::as_str),
+            Some(mdir_str.as_str())
+        );
+        assert_eq!(
+            preserved_map.get("CARGO_MANIFEST_PATH").map(String::as_str),
+            Some(mpath_str.as_str())
+        );
+        assert_eq!(
+            preserved_map.get("OUT_DIR").map(String::as_str),
+            Some("/__shardc__/out")
+        );
+    }
+
+    #[test]
+    fn can_use_real_manifest_dir_mount_accepts_workspace_and_rejects_registry_mismatch_and_reserved() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+        let ws_crate = tmp.path().join("ws/crates/foo");
+        let reg_crate = cargo_home.join("registry/src/index.crates.io/foo-1.0.0");
+        fs::create_dir_all(&ws_crate).unwrap();
+        fs::create_dir_all(&reg_crate).unwrap();
+
+        let ws_str = ws_crate.to_string_lossy().into_owned();
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+        env.insert("CARGO_MANIFEST_DIR".to_string(), ws_str.clone());
+        env.insert(
+            "CARGO_MANIFEST_PATH".to_string(),
+            format!("{ws_str}/Cargo.toml"),
+        );
+
+        // Workspace crate with matching CARGO_MANIFEST_DIR and valid CARGO_MANIFEST_PATH.
+        assert!(can_use_real_manifest_dir_mount(Some(&ws_crate), &env));
+
+        // Without CARGO_MANIFEST_PATH is also valid.
+        let mut env_no_mpath = env.clone();
+        env_no_mpath.remove("CARGO_MANIFEST_PATH");
+        assert!(can_use_real_manifest_dir_mount(Some(&ws_crate), &env_no_mpath));
+
+        // Registry crate is rejected.
+        let mut reg_env = env.clone();
+        reg_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            reg_crate.to_string_lossy().into_owned(),
+        );
+        reg_env.insert(
+            "CARGO_MANIFEST_PATH".to_string(),
+            reg_crate.join("Cargo.toml").to_string_lossy().into_owned(),
+        );
+        assert!(!can_use_real_manifest_dir_mount(Some(&reg_crate), &reg_env));
+
+        // None manifest_dir is rejected.
+        assert!(!can_use_real_manifest_dir_mount(None, &env));
+
+        // Mismatched CARGO_MANIFEST_DIR is rejected.
+        let mut mismatch_env = env.clone();
+        mismatch_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            tmp.path().join("other").to_string_lossy().into_owned(),
+        );
+        assert!(!can_use_real_manifest_dir_mount(Some(&ws_crate), &mismatch_env));
+
+        // CARGO_MANIFEST_PATH outside manifest_dir or containing newline is rejected.
+        let mut bad_mpath_env = env.clone();
+        bad_mpath_env.insert(
+            "CARGO_MANIFEST_PATH".to_string(),
+            "/other/Cargo.toml".to_string(),
+        );
+        assert!(!can_use_real_manifest_dir_mount(Some(&ws_crate), &bad_mpath_env));
+        bad_mpath_env.insert(
+            "CARGO_MANIFEST_PATH".to_string(),
+            format!("{ws_str}/Cargo.toml\n"),
+        );
+        assert!(!can_use_real_manifest_dir_mount(Some(&ws_crate), &bad_mpath_env));
+
+        // Reserved paths and /tmp itself are rejected.
+        for reserved in ["/etc/foo", "/usr/local/src", "/__shardc__/src", "/tmp"] {
+            let mut reserved_env = HashMap::new();
+            reserved_env.insert(
+                "CARGO_HOME".to_string(),
+                cargo_home.to_string_lossy().into_owned(),
+            );
+            reserved_env.insert("CARGO_MANIFEST_DIR".to_string(), reserved.to_string());
+            reserved_env.insert(
+                "CARGO_MANIFEST_PATH".to_string(),
+                format!("{reserved}/Cargo.toml"),
+            );
+            assert!(
+                !can_use_real_manifest_dir_mount(Some(Path::new(reserved)), &reserved_env),
+                "expected {reserved} to be rejected"
+            );
+        }
     }
 }

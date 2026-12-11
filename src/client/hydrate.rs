@@ -88,6 +88,12 @@ pub fn format_hydration_reason(raw_reason: &str) -> String {
         "test_manifest_env_dep:CARGO_MANIFEST_PATH" => {
             "test uses env!(\"CARGO_MANIFEST_PATH\")".to_string()
         }
+        "manifest_env_dep:CARGO_MANIFEST_DIR" => {
+            "crate uses env!(\"CARGO_MANIFEST_DIR\")".to_string()
+        }
+        "manifest_env_dep:CARGO_MANIFEST_PATH" => {
+            "crate uses env!(\"CARGO_MANIFEST_PATH\")".to_string()
+        }
         "remote_link_disabled" => "remote linking disabled (BwoB off)".to_string(),
         "shardable_local_link" => {
             "local linking required (custom linker or unsupported crate type)".to_string()
@@ -2504,6 +2510,14 @@ mod tests {
         assert_eq!(
             format_hydration_reason("test_manifest_env_dep:CARGO_MANIFEST_PATH"),
             "test uses env!(\"CARGO_MANIFEST_PATH\")"
+        );
+        assert_eq!(
+            format_hydration_reason("manifest_env_dep:CARGO_MANIFEST_DIR"),
+            "crate uses env!(\"CARGO_MANIFEST_DIR\")"
+        );
+        assert_eq!(
+            format_hydration_reason("manifest_env_dep:CARGO_MANIFEST_PATH"),
+            "crate uses env!(\"CARGO_MANIFEST_PATH\")"
         );
         assert_eq!(
             format_hydration_reason("remote_link_disabled"),
