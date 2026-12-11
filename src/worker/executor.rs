@@ -184,6 +184,11 @@ pub struct ExecutionContext {
 pub enum SlotControlMsg {
     /// Permanently release `n` reclaimed CPU slots (drop worker permits + send `JobSlotsReleased`).
     Release(u32),
+    /// Request up to `desired_extra` additional CPU slots for link-time boost (`rust-lld`).
+    RequestBoost {
+        desired_extra: u32,
+        reply_tx: tokio::sync::oneshot::Sender<u32>,
+    },
 }
 
 pub(crate) struct SlotReclaimTracker {
@@ -733,6 +738,104 @@ async fn send_bitcode_swap_response(
     Ok(())
 }
 
+async fn handle_lld_boost_connection(
+    mut stream: tokio::net::UnixStream,
+    slot_control_tx: Option<&tokio::sync::mpsc::UnboundedSender<SlotControlMsg>>,
+    cgroup_guard: Option<&crate::worker::cgroup::JobCgroupGuard>,
+    current_held_slots: &mut u32,
+    last_cgroup_slots: &mut u32,
+) {
+    const MAX_BOOST_REQ_BYTES: usize = 4096;
+    let mut req_line = String::new();
+    let read_res = {
+        let mut reader = BufReader::new((&mut stream).take(MAX_BOOST_REQ_BYTES as u64 + 1));
+        tokio::time::timeout(Duration::from_millis(500), reader.read_line(&mut req_line)).await
+    };
+    let parsed_req: Option<crate::worker::lld_driver::LldLinkBoostRequest> = match read_res {
+        Ok(Ok(n)) if n > 0 && req_line.len() <= MAX_BOOST_REQ_BYTES => {
+            serde_json::from_str(req_line.trim_end_matches(['\r', '\n'])).ok()
+        }
+        _ => None,
+    };
+
+    let Some(req) = parsed_req else {
+        if let Some(cg) = cgroup_guard
+            && *last_cgroup_slots != *current_held_slots
+            && matches!(cg.update_cpu_slots(*current_held_slots).await, Ok(true))
+        {
+            *last_cgroup_slots = *current_held_slots;
+        }
+        return;
+    };
+
+    let target = req
+        .desired_threads
+        .clamp(1, crate::worker::lld_driver::DEFAULT_LINK_BOOST_SLOTS);
+    let desired_extra = target.saturating_sub(*current_held_slots);
+    if desired_extra > 0
+        && let Some(tx) = slot_control_tx
+    {
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(SlotControlMsg::RequestBoost {
+                desired_extra,
+                reply_tx,
+            })
+            .is_ok()
+        {
+            let granted = match tokio::time::timeout(Duration::from_millis(750), &mut reply_rx)
+                .await
+            {
+                Ok(Ok(g)) => g,
+                Ok(Err(_)) => 0,
+                Err(_elapsed) => {
+                    reply_rx.close();
+                    if let Ok(late_g) = reply_rx.try_recv()
+                        && late_g > 0
+                    {
+                        let _ = tx.send(SlotControlMsg::Release(late_g));
+                    }
+                    0
+                }
+            };
+            if granted > 0 {
+                let new_slots = current_held_slots.saturating_add(granted);
+                if let Some(cg) = cgroup_guard {
+                    if matches!(cg.update_cpu_slots(new_slots).await, Ok(true)) {
+                        *current_held_slots = new_slots;
+                        *last_cgroup_slots = new_slots;
+                    } else {
+                        let _ = tx.send(SlotControlMsg::Release(granted));
+                    }
+                } else {
+                    *current_held_slots = new_slots;
+                }
+            }
+        }
+    }
+
+    if let Some(cg) = cgroup_guard
+        && *last_cgroup_slots != *current_held_slots
+        && matches!(cg.update_cpu_slots(*current_held_slots).await, Ok(true))
+    {
+        *last_cgroup_slots = *current_held_slots;
+    }
+
+    let resp = crate::worker::lld_driver::LldLinkBoostResponse {
+        threads: (*current_held_slots).max(1),
+    };
+    if let Ok(mut payload) = serde_json::to_string(&resp) {
+        payload.push('\n');
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            stream.write_all(payload.as_bytes()).await?;
+            stream.flush().await?;
+            let _ = stream.shutdown().await;
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+    }
+}
+
 fn resolve_emit_or_tmp_root_and_rel<'a>(
     emit_dir: &'a Path,
     tmp_dir: &'a Path,
@@ -1033,6 +1136,7 @@ struct BitcodeDriverState {
     bg_tasks: tokio::task::JoinSet<CguBgOutcome>,
     bc_rx_closed: bool,
     result_rx_closed: bool,
+    emitted_any: Arc<AtomicBool>,
 }
 
 fn atomic_write_file(dir: &Path, dest: &Path, bytes: &[u8]) -> anyhow::Result<()> {
@@ -1118,6 +1222,7 @@ fn spawn_local_compile(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_emit_cgu(
     bg_tasks: &mut tokio::task::JoinSet<CguBgOutcome>,
     parent_job_id: String,
@@ -1126,6 +1231,7 @@ fn spawn_emit_cgu(
     emit_dir: PathBuf,
     emit_tx: tokio::sync::mpsc::UnboundedSender<crate::proto::BitcodeCguEmit>,
     cas_uploader: Arc<dyn OutputUploader>,
+    emitted_any: Arc<AtomicBool>,
 ) {
     enum EmitPrepOutcome {
         Ready(String, u64, Vec<u8>, Option<Vec<u8>>),
@@ -1200,6 +1306,7 @@ fn spawn_emit_cgu(
         if emit_tx.send(emit).is_err() {
             return CguBgOutcome::EmitFailed(cgu_id);
         }
+        emitted_any.store(true, Ordering::Release);
         CguBgOutcome::EmitSent
     });
 }
@@ -1333,6 +1440,7 @@ fn handle_bc_path(
             drv.emit_dir.clone(),
             drv.bc_cfg.emit_tx.clone(),
             Arc::clone(cas_uploader),
+            Arc::clone(&drv.emitted_any),
         );
     }
 }
@@ -1897,6 +2005,43 @@ impl Executor for LocalProcessExecutor {
                 (None, None, None, None)
             };
 
+        let (lld_boost_sock_path, _lld_boost_sock_guard, mut lld_boost_listener) =
+            if is_linux_ns
+                && ctx.link_mode == LinkMode::ClientVirtualSysroot
+                && ctx.slot_control_tx.is_some()
+            {
+                let sock_dir = match tempfile::Builder::new().prefix("mr-lb-").tempdir() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed creating lld boost IPC socket dir: {e}"
+                        ));
+                    }
+                };
+                let sock_path = sock_dir.path().join("s");
+                let listener = match tokio::net::UnixListener::bind(&sock_path) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed binding lld boost IPC socket {}: {e}",
+                            sock_path.display()
+                        ));
+                    }
+                };
+                #[cfg(unix)]
+                if let Err(e) =
+                    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+                {
+                    return ExecutionOutcome::ExecutionError(format!(
+                        "failed setting permissions on lld boost IPC socket {}: {e}",
+                        sock_path.display()
+                    ));
+                }
+                (Some(sock_path), Some(sock_dir), Some(listener))
+            } else {
+                (None, None, None)
+            };
+
         let real_manifest_dir_mount =
             crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
         let effective_cpu_slots = ctx.cpu_slots.max(1);
@@ -1938,7 +2083,10 @@ impl Executor for LocalProcessExecutor {
             let mut env_vars: Vec<(String, String)> = ctx
                 .normalized_env
                 .iter()
-                .filter(|e| e.key != crate::worker::lld_driver::ENV_LLD_THREADS)
+                .filter(|e| {
+                    e.key != crate::worker::lld_driver::ENV_LLD_THREADS
+                        && e.key != crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET
+                })
                 .map(|e| (e.key.clone(), e.value.clone()))
                 .collect();
             if let Some(ref lld_env) = sysroot_lld_env {
@@ -1973,6 +2121,12 @@ impl Executor for LocalProcessExecutor {
                     format!("{CANONICAL_PREFIX}/ctl/bc_lld_err.txt"),
                 ));
             }
+            if lld_boost_sock_path.is_some() {
+                env_vars.push((
+                    crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET.to_string(),
+                    format!("{CANONICAL_PREFIX}/lld_boost.sock"),
+                ));
+            }
             let in_sandbox_cwd = format!("{CANONICAL_PREFIX}/src");
             let spec = BwrapMountSpec {
                 bwrap_bin,
@@ -1986,6 +2140,7 @@ impl Executor for LocalProcessExecutor {
                 lld_bin_host: sysroot_lld_env.as_ref().map(|e| e.lld_bin.as_path()),
                 bc_objs_host_dir: bc_obj_dir_opt.as_deref(),
                 bc_lld_sock_host_path: bc_lld_sock_path.as_deref(),
+                lld_boost_sock_host_path: lld_boost_sock_path.as_deref(),
                 env_vars: &env_vars,
                 jobserver_fifo_in_sandbox: Some(&in_sandbox_fifo),
                 in_sandbox_cwd: &in_sandbox_cwd,
@@ -2021,7 +2176,8 @@ impl Executor for LocalProcessExecutor {
                 .env_remove("MAKEFLAGS")
                 .env_remove("MFLAGS")
                 .env_remove("CARGO_MAKEFLAGS")
-                .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS);
+                .env_remove(crate::worker::lld_driver::ENV_LLD_THREADS)
+                .env_remove(crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET);
             if let Some(fifo) = &ctx.jobserver_fifo {
                 let mut makeflags = std::ffi::OsString::from("--jobserver-auth=fifo:");
                 makeflags.push(fifo);
@@ -2115,6 +2271,7 @@ impl Executor for LocalProcessExecutor {
                 bg_tasks: tokio::task::JoinSet::new(),
                 bc_rx_closed: false,
                 result_rx_closed: false,
+                emitted_any: Arc::new(AtomicBool::new(false)),
             })
         } else {
             None
@@ -2294,9 +2451,46 @@ impl Executor for LocalProcessExecutor {
 
         let mut bc_lld_swap_err: Option<String> = None;
         let mut lld_swap_handled = false;
+        let mut current_held_slots: u32 = effective_cpu_slots;
+        let mut last_cgroup_slots: u32 = effective_cpu_slots;
+        let mut lld_boost_handled = false;
 
         let status = if let Some(ref mut drv) = bc_driver {
             'rustc_wait: loop {
+                if !lld_boost_handled
+                    && current_held_slots > 1
+                    && drv.emitted_any.load(Ordering::Acquire)
+                {
+                    current_held_slots = 1;
+                    if let Some(ref cg) = cgroup_guard {
+                        if last_cgroup_slots != 1 {
+                            let update_res = tokio::select! {
+                                biased;
+                                _ = &mut cancel_fut => {
+                                    drv.watcher_stop.store(true, Ordering::Release);
+                                    drv.bg_tasks.abort_all();
+                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                }
+                                _ = &mut sleep => {
+                                    drv.watcher_stop.store(true, Ordering::Release);
+                                    drv.bg_tasks.abort_all();
+                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                    return ExecutionOutcome::ExecutionError(format!(
+                                        "job {} timed out after {:?}",
+                                        ctx.job_id, ctx.timeout
+                                    ));
+                                }
+                                res = cg.update_cpu_slots(1) => res,
+                            };
+                            if matches!(update_res, Ok(true)) {
+                                last_cgroup_slots = 1;
+                            }
+                        }
+                    } else {
+                        last_cgroup_slots = 1;
+                    }
+                }
                 tokio::select! {
                     biased;
                     _ = &mut cancel_fut => {
@@ -2697,6 +2891,40 @@ impl Executor for LocalProcessExecutor {
                             }
                         }
                     }
+                    boost_accept_res = async { lld_boost_listener.as_ref().expect("checked").accept().await }, if lld_boost_listener.is_some() && !lld_boost_handled => {
+                        lld_boost_handled = true;
+                        let _ = lld_boost_listener.take();
+                        if current_held_slots > 1 && drv.emitted_any.load(Ordering::Acquire) {
+                            current_held_slots = 1;
+                        }
+                        if let Ok((stream, _)) = boost_accept_res {
+                            tokio::select! {
+                                biased;
+                                _ = &mut cancel_fut => {
+                                    drv.watcher_stop.store(true, Ordering::Release);
+                                    drv.bg_tasks.abort_all();
+                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                }
+                                _ = &mut sleep => {
+                                    drv.watcher_stop.store(true, Ordering::Release);
+                                    drv.bg_tasks.abort_all();
+                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                    return ExecutionOutcome::ExecutionError(format!(
+                                        "job {} timed out after {:?}",
+                                        ctx.job_id, ctx.timeout
+                                    ));
+                                }
+                                _ = handle_lld_boost_connection(
+                                    stream,
+                                    ctx.slot_control_tx.as_ref(),
+                                    cgroup_guard.as_ref(),
+                                    &mut current_held_slots,
+                                    &mut last_cgroup_slots,
+                                ) => {}
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -2745,7 +2973,7 @@ impl Executor for LocalProcessExecutor {
                             }
                         }
                     }
-                    _ = reclaim_interval.tick(), if reclaim_enabled => {
+                    _ = reclaim_interval.tick(), if reclaim_enabled && !lld_boost_handled => {
                         if let Some(ref fifo) = private_fifo {
                             let cap = fifo.current_capacity();
                             if cap > 1
@@ -2779,6 +3007,10 @@ impl Executor for LocalProcessExecutor {
                                             true
                                         };
                                         if cgroup_ok {
+                                            current_held_slots = new_slots;
+                                            if cgroup_guard.is_some() {
+                                                last_cgroup_slots = new_slots;
+                                            }
                                             if let Some(ref tx) = ctx.slot_control_tx {
                                                 let _ = tx.send(SlotControlMsg::Release(drained));
                                             }
@@ -2787,6 +3019,33 @@ impl Executor for LocalProcessExecutor {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    boost_accept_res = async { lld_boost_listener.as_ref().expect("checked").accept().await }, if lld_boost_listener.is_some() && !lld_boost_handled => {
+                        lld_boost_handled = true;
+                        let _ = lld_boost_listener.take();
+                        if let Ok((stream, _)) = boost_accept_res {
+                            tokio::select! {
+                                biased;
+                                _ = &mut cancel_fut => {
+                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                }
+                                _ = &mut sleep => {
+                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                    return ExecutionOutcome::ExecutionError(format!(
+                                        "job {} timed out after {:?}",
+                                        ctx.job_id, ctx.timeout
+                                    ));
+                                }
+                                _ = handle_lld_boost_connection(
+                                    stream,
+                                    ctx.slot_control_tx.as_ref(),
+                                    cgroup_guard.as_ref(),
+                                    &mut current_held_slots,
+                                    &mut last_cgroup_slots,
+                                ) => {}
                             }
                         }
                     }
@@ -6872,6 +7131,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             bg_tasks: tokio::task::JoinSet::new(),
             bc_rx_closed: false,
             result_rx_closed: false,
+            emitted_any: Arc::new(AtomicBool::new(false)),
         };
 
         let cgu_emit = "bin.allocator_shim.rcgu".to_string();
@@ -6887,6 +7147,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
             drv.emit_dir.clone(),
             drv.bc_cfg.emit_tx.clone(),
             Arc::clone(&uploader),
+            Arc::clone(&drv.emitted_any),
         );
         let outcome = drv
             .bg_tasks
@@ -7522,6 +7783,7 @@ sleep 1.5
             .expect("slot_control channel closed before releasing");
         match msg {
             SlotControlMsg::Release(n) => assert_eq!(n, 2),
+            other => panic!("expected SlotControlMsg::Release(2), got {other:?}"),
         }
         assert!(
             !exec_task.is_finished(),
@@ -7535,6 +7797,358 @@ sleep 1.5
                     result.exit_code,
                     0,
                     "fake rustc failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lld_boost_ipc_raises_cgroup_pauses_reclaim_and_rolls_back_on_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Part 1: Direct handle_lld_boost_connection tests (success + cgroup-error rollback).
+        {
+            let dir = TempDir::new().unwrap();
+            let cg_dir = dir.path().join("cg_ok");
+            std::fs::create_dir_all(&cg_dir).unwrap();
+            let cg_ok = crate::worker::cgroup::JobCgroupGuard::Direct {
+                dir: cg_dir.clone(),
+                procs_fd: None,
+            };
+            let sock_ok = dir.path().join("boost_ok.sock");
+            let listener_ok = tokio::net::UnixListener::bind(&sock_ok).unwrap();
+            let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+
+            let client_ok = tokio::spawn(async move {
+                let mut stream = tokio::net::UnixStream::connect(&sock_ok).await.unwrap();
+                stream
+                    .write_all(b"{\"desired_threads\":8}\n")
+                    .await
+                    .unwrap();
+                stream.flush().await.unwrap();
+                let mut resp = String::new();
+                BufReader::new(stream).read_line(&mut resp).await.unwrap();
+                serde_json::from_str::<crate::worker::lld_driver::LldLinkBoostResponse>(resp.trim())
+                    .unwrap()
+            });
+
+            let (server_stream, _) = listener_ok.accept().await.unwrap();
+            let responder = tokio::spawn(async move {
+                match slot_rx.recv().await.unwrap() {
+                    SlotControlMsg::RequestBoost {
+                        desired_extra,
+                        reply_tx,
+                    } => {
+                        assert_eq!(desired_extra, 6);
+                        let _ = reply_tx.send(4);
+                    }
+                    other => panic!("expected RequestBoost, got {other:?}"),
+                }
+            });
+
+            let mut current_held = 2;
+            let mut last_cgroup = 2;
+            handle_lld_boost_connection(
+                server_stream,
+                Some(&slot_tx),
+                Some(&cg_ok),
+                &mut current_held,
+                &mut last_cgroup,
+            )
+            .await;
+            responder.await.unwrap();
+            let resp = client_ok.await.unwrap();
+            assert_eq!(resp.threads, 6);
+            assert_eq!(current_held, 6);
+            assert_eq!(last_cgroup, 6);
+            assert_eq!(
+                std::fs::read_to_string(cg_dir.join("cpu.max")).unwrap(),
+                "600000 100000\n"
+            );
+
+            // Cgroup error rolls back via SlotControlMsg::Release(granted).
+            let cg_missing = crate::worker::cgroup::JobCgroupGuard::Direct {
+                dir: dir.path().join("does_not_exist"),
+                procs_fd: None,
+            };
+            let sock_err = dir.path().join("boost_err.sock");
+            let listener_err = tokio::net::UnixListener::bind(&sock_err).unwrap();
+            let (slot_tx2, mut slot_rx2) = tokio::sync::mpsc::unbounded_channel();
+
+            let client_err = tokio::spawn(async move {
+                let mut stream = tokio::net::UnixStream::connect(&sock_err).await.unwrap();
+                stream
+                    .write_all(b"{\"desired_threads\":8}\n")
+                    .await
+                    .unwrap();
+                stream.flush().await.unwrap();
+                let mut resp = String::new();
+                BufReader::new(stream).read_line(&mut resp).await.unwrap();
+                serde_json::from_str::<crate::worker::lld_driver::LldLinkBoostResponse>(resp.trim())
+                    .unwrap()
+            });
+            let (server_stream2, _) = listener_err.accept().await.unwrap();
+            let responder2 = tokio::spawn(async move {
+                match slot_rx2.recv().await.unwrap() {
+                    SlotControlMsg::RequestBoost {
+                        desired_extra,
+                        reply_tx,
+                    } => {
+                        assert_eq!(desired_extra, 6);
+                        let _ = reply_tx.send(4);
+                    }
+                    other => panic!("expected RequestBoost, got {other:?}"),
+                }
+                match slot_rx2.recv().await.unwrap() {
+                    SlotControlMsg::Release(n) => assert_eq!(n, 4),
+                    other => panic!("expected Release(4) rollback, got {other:?}"),
+                }
+            });
+
+            let mut current_held2 = 2;
+            let mut last_cgroup2 = 2;
+            handle_lld_boost_connection(
+                server_stream2,
+                Some(&slot_tx2),
+                Some(&cg_missing),
+                &mut current_held2,
+                &mut last_cgroup2,
+            )
+            .await;
+            responder2.await.unwrap();
+            let resp2 = client_err.await.unwrap();
+            assert_eq!(resp2.threads, 2);
+            assert_eq!(current_held2, 2);
+            assert_eq!(last_cgroup2, 2);
+        }
+
+        // Part 2: Real bwrap execution with ClientVirtualSysroot + sysroot/metadata.json +
+        // SysrootLldConfig verifying reclaim -> UDS boost -> reclaim pause -> single-accept cap.
+        let bwrap_bin = crate::worker::bwrap::probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux");
+        let tc = crate::worker::toolchain::discover_toolchains()
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+        let cgroup_cpu = crate::worker::cgroup::CgroupCpuController::probe("auto", None)
+            .expect("CgroupCpuController::probe(auto, None)");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+
+        let probe_dir = dir.path().join("probe");
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        let probe_rs = dir.path().join("boost_probe.rs");
+        let probe_bin = probe_dir.join("boost_probe");
+        std::fs::write(
+            &probe_rs,
+            r#"use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+fn main() {
+    let sock_env = std::env::var("SHARDC_LLD_BOOST_IPC_SOCKET")
+        .expect("SHARDC_LLD_BOOST_IPC_SOCKET must be set");
+    assert_eq!(sock_env, "/__shardc__/lld_boost.sock");
+    let threads_env = std::env::var("SHARDC_LLD_THREADS")
+        .expect("SHARDC_LLD_THREADS must be set");
+    assert_eq!(threads_env, "4");
+
+    // Take 3 tokens, wait briefly, return 2 tokens so live reclaim drains 2 -> current=2.
+    let mut fifo = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/__shardc__/ctl/jobserver.fifo")
+        .expect("open jobserver.fifo");
+    let mut buf = [0u8; 3];
+    fifo.read_exact(&mut buf).expect("read 3 tokens");
+    std::thread::sleep(Duration::from_millis(350));
+    fifo.write_all(b"++").expect("return 2 tokens");
+    fifo.flush().expect("flush fifo");
+    std::thread::sleep(Duration::from_millis(1200));
+
+    // Request link boost over UDS; expect current(2) + granted(4) = 6.
+    let mut stream = UnixStream::connect(&sock_env).expect("connect lld_boost.sock");
+    stream
+        .write_all(b"{\"desired_threads\":8}\n")
+        .expect("write boost req");
+    stream.flush().expect("flush boost req");
+    let mut resp_line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut resp_line)
+        .expect("read boost resp");
+    assert_eq!(resp_line.trim(), "{\"threads\":6}");
+
+    // Single-accept cap: a second connection must fail/refuse/EOF without response.
+    if let Ok(mut s2) = UnixStream::connect(&sock_env) {
+        let _ = s2.write_all(b"{\"desired_threads\":8}\n");
+        let mut resp2 = String::new();
+        let n = BufReader::new(s2).read_line(&mut resp2).unwrap_or(0);
+        assert_eq!(n, 0, "second boost connection must not receive response");
+    }
+
+    // Wait > 1s with 1 idle token remaining in FIFO (since we held 1, returned 2, worker drained 2;
+    // actually let's leave 1 idle by returning our 1 held token too -> no further reclaim must fire!).
+    fifo.write_all(b"+").expect("return final token");
+    fifo.flush().expect("flush fifo");
+    std::thread::sleep(Duration::from_millis(1000));
+}
+"#,
+        )
+        .unwrap();
+        let compile_status = std::process::Command::new(&tc.rustc_bin)
+            .arg(&probe_rs)
+            .arg("-o")
+            .arg(&probe_bin)
+            .status()
+            .unwrap();
+        assert!(compile_status.success(), "host compile of boost_probe failed");
+
+        let meta = crate::client::sysroot::SysrootMetadata {
+            version: crate::client::sysroot::SYSROOT_METADATA_VERSION,
+            target_triple: tc.info.host_triple.clone(),
+            client_glibc: (2, 35),
+            pt_interp: "/lib64/ld-linux-x86-64.so.2".to_string(),
+            has_pie_crt: true,
+            has_non_pie_crt: false,
+            ext_dirs: Vec::new(),
+        };
+        let meta_digest = mgr
+            .cas
+            .put_bytes(
+                None,
+                false,
+                &serde_json::to_vec(&meta).unwrap(),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, b"fn main() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "lld_boost_bwrap",
+                &[
+                    InputFile {
+                        canonical_path: "src/main.rs".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: src_digest,
+                        symlink_target: String::new(),
+                    },
+                    InputFile {
+                        canonical_path: "sysroot/metadata.json".to_string(),
+                        kind: InputKind::Regular as i32,
+                        is_executable: false,
+                        digest: meta_digest,
+                        symlink_target: String::new(),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let fake_driver = dir.path().join("fake_driver");
+        std::fs::write(&fake_driver, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_lld = dir.path().join("fake_lld");
+        std::fs::write(&fake_lld, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu,
+        });
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let uploader = Arc::new(MockUploader::default());
+
+        let exec_task = tokio::spawn(async move {
+            executor
+                .execute(
+                    ExecutionContext {
+                        job_id: "lld_boost_bwrap".to_string(),
+                        rustc_bin: probe_bin,
+                        sandbox: sb,
+                        normalized_args: vec![
+                            "--crate-name".to_string(),
+                            "demo".to_string(),
+                            "--crate-type".to_string(),
+                            "bin".to_string(),
+                        ],
+                        normalized_env: vec![EnvVar {
+                            key: crate::worker::lld_driver::ENV_LLD_BOOST_IPC_SOCKET.to_string(),
+                            value: "/evil/spoof_boost.sock".to_string(),
+                        }],
+                        timeout: Duration::from_secs(15),
+                        jobserver_fifo: None,
+                        pipelined_tx: None,
+                        shard_execution: None,
+                        link_mode: LinkMode::ClientVirtualSysroot,
+                        worker_glibc: None,
+                        sysroot_lld: Some(SysrootLldConfig {
+                            lld_bin: fake_lld,
+                            driver_bin: fake_driver,
+                        }),
+                        bitcode_shard: None,
+                        parallel_frontend_threads: 0,
+                        cpu_slots: 4,
+                        slot_control_tx: Some(slot_tx),
+                    },
+                    cancel_rx,
+                    uploader,
+                )
+                .await
+        });
+
+        let mut released_before_boost = Vec::new();
+        let mut boost_granted = false;
+        while let Some(msg) = tokio::time::timeout(Duration::from_secs(8), slot_rx.recv())
+            .await
+            .expect("timed out waiting on slot_rx")
+        {
+            match msg {
+                SlotControlMsg::Release(n) => {
+                    assert!(
+                        !boost_granted,
+                        "reclaim must stay paused after lld boost accepted (got Release({n}))"
+                    );
+                    released_before_boost.push(n);
+                }
+                SlotControlMsg::RequestBoost {
+                    desired_extra,
+                    reply_tx,
+                } => {
+                    assert_eq!(
+                        desired_extra, 6,
+                        "after reclaiming 2 from 4, desired_extra for target 8 must be 6"
+                    );
+                    let _ = reply_tx.send(4);
+                    boost_granted = true;
+                }
+            }
+        }
+        assert_eq!(released_before_boost, vec![2]);
+        assert!(boost_granted);
+
+        let outcome = exec_task.await.unwrap();
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.exit_code,
+                    0,
+                    "boost_probe failed: {}",
                     String::from_utf8_lossy(&result.stderr)
                 );
             }

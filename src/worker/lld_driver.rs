@@ -15,12 +15,25 @@ pub const ENV_LLD_FALLBACK_FILE: &str = "SHARDC_LLD_FALLBACK_FILE";
 pub const ENV_LLD_BITCODE_IPC_SOCKET: &str = "SHARDC_LLD_BITCODE_IPC_SOCKET";
 pub const ENV_LLD_BITCODE_ERROR_FILE: &str = "SHARDC_LLD_BITCODE_ERROR_FILE";
 pub const ENV_LLD_THREADS: &str = "SHARDC_LLD_THREADS";
+pub const ENV_LLD_BOOST_IPC_SOCKET: &str = "SHARDC_LLD_BOOST_IPC_SOCKET";
+pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 8;
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
 const MAX_RSP_DEPTH: usize = 8;
 const MAX_RSP_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
 const DRIVER_RSP_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_BITCODE_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LLD_BOOST_IPC_RESPONSE_BYTES: usize = 4096;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct LldLinkBoostRequest {
+    pub desired_threads: u32,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct LldLinkBoostResponse {
+    pub threads: u32,
+}
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct LldBitcodeSwapRequest {
@@ -886,6 +899,44 @@ fn swap_bitcode_objects_over_uds(
     Ok(resp.replacements)
 }
 
+fn request_link_boost_over_uds(sock_path: &Path, desired_threads: u32) -> Result<u32, String> {
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        format!(
+            "failed connecting to lld boost IPC socket {}: {e}",
+            sock_path.display()
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let req = LldLinkBoostRequest { desired_threads };
+    let mut payload = serde_json::to_string(&req)
+        .map_err(|e| format!("failed serializing lld boost request: {e}"))?;
+    payload.push('\n');
+    stream
+        .write_all(payload.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending lld boost request: {e}"))?;
+
+    let mut reader = BufReader::new(stream.take(MAX_LLD_BOOST_IPC_RESPONSE_BYTES as u64 + 1));
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed reading lld boost response: {e}"))?;
+    if n == 0 {
+        return Err("lld boost IPC socket closed before response".to_string());
+    }
+    if line.len() > MAX_LLD_BOOST_IPC_RESPONSE_BYTES {
+        return Err("lld boost response exceeded 4 KiB limit".to_string());
+    }
+    let resp: LldLinkBoostResponse = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
+        .map_err(|e| format!("invalid lld boost response JSON: {e}"))?;
+    if resp.threads < 1 {
+        return Err("lld boost response threads must be >= 1".to_string());
+    }
+    Ok(resp.threads)
+}
+
 fn read_required_path_env(name: &str) -> Result<PathBuf, LldDriverError> {
     let val = std::env::var_os(name).filter(|v| !v.is_empty()).ok_or_else(|| {
         LldDriverError::InvalidEnv(format!("missing required environment variable {name}"))
@@ -898,7 +949,11 @@ fn apply_lld_thread_limit(lld_args: &mut Vec<String>, max_threads: usize) {
     let mut i = 0;
     while i < lld_args.len() {
         let arg = &lld_args[i];
-        if arg == "--threads" || arg == "--thinlto-jobs" {
+        if arg == "--threads"
+            || arg == "-threads"
+            || arg == "--thinlto-jobs"
+            || arg == "-thinlto-jobs"
+        {
             if i + 1 < lld_args.len() {
                 i += 2;
             } else {
@@ -907,8 +962,11 @@ fn apply_lld_thread_limit(lld_args: &mut Vec<String>, max_threads: usize) {
             continue;
         }
         if arg.starts_with("--threads=")
+            || arg.starts_with("-threads=")
             || arg == "--no-threads"
+            || arg == "-no-threads"
             || arg.starts_with("--thinlto-jobs=")
+            || arg.starts_with("-thinlto-jobs=")
         {
             i += 1;
             continue;
@@ -929,7 +987,8 @@ fn run_lld_driver_inner(
     fallback_ref: Option<&Path>,
     bitcode_ipc_sock: Option<&Path>,
     bitcode_err_file: Option<&Path>,
-    max_threads: Option<usize>,
+    mut max_threads: Option<usize>,
+    lld_boost_sock: Option<&Path>,
 ) -> i32 {
     let meta = match crate::client::sysroot::load_sysroot_metadata(sysroot_dir) {
         Ok(m) => m,
@@ -991,6 +1050,13 @@ fn run_lld_driver_inner(
                 lld_args[idx] = replacement.clone();
             }
         }
+    }
+
+    if let Some(boost_sock) = lld_boost_sock
+        && let Ok(threads) = request_link_boost_over_uds(boost_sock, DEFAULT_LINK_BOOST_SLOTS)
+        && threads >= 1
+    {
+        max_threads = Some(threads as usize);
     }
 
     if let Some(threads) = max_threads {
@@ -1104,6 +1170,10 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         }
     };
 
+    let lld_boost_sock = std::env::var_os(ENV_LLD_BOOST_IPC_SOCKET)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
     run_lld_driver_inner(
         args,
         &lld_bin,
@@ -1113,6 +1183,7 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         bitcode_ipc_sock.as_deref(),
         bitcode_err_file.as_deref(),
         max_threads,
+        lld_boost_sock.as_deref(),
     )
 }
 
@@ -1740,6 +1811,7 @@ mod tests {
             Some(&sock_ok),
             Some(&bitcode_err_file),
             None,
+            None,
         );
         server_ok.join().unwrap();
         let _ = std::fs::remove_file(&sock_ok);
@@ -1785,6 +1857,7 @@ mod tests {
             Some(&sock_err),
             Some(&bitcode_err_file),
             None,
+            None,
         );
         server_err.join().unwrap();
         let _ = std::fs::remove_file(&sock_err);
@@ -1806,15 +1879,22 @@ mod tests {
         let mut args = vec![
             "--eh-frame-hdr".to_string(),
             "--threads=64".to_string(),
+            "-threads=64".to_string(),
             "-o".to_string(),
             "out.bin".to_string(),
             "--threads".to_string(),
             "64".to_string(),
+            "-threads".to_string(),
+            "32".to_string(),
             "--no-threads".to_string(),
+            "-no-threads".to_string(),
             "main.o".to_string(),
             "--thinlto-jobs=64".to_string(),
+            "-thinlto-jobs=64".to_string(),
             "--thinlto-jobs".to_string(),
             "64".to_string(),
+            "-thinlto-jobs".to_string(),
+            "32".to_string(),
             "-lc".to_string(),
         ];
         apply_lld_thread_limit(&mut args, 3);
@@ -1834,5 +1914,124 @@ mod tests {
         let mut edge = vec!["a.o".to_string(), "--threads".to_string()];
         apply_lld_thread_limit(&mut edge, 0);
         assert_eq!(edge, vec!["a.o", "--threads=1"]);
+    }
+
+    #[test]
+    fn request_link_boost_over_uds_overrides_threads_and_falls_back_silently_on_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc-sysroot");
+        std::fs::create_dir_all(sysroot_dir.join("lib")).unwrap();
+        std::fs::create_dir_all(rustc_sysroot.join("lib")).unwrap();
+        let meta = sample_meta(false);
+        std::fs::write(
+            sysroot_dir.join("metadata.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let recorded_args_path = dir.path().join("recorded_args.txt");
+        let fake_lld = dir.path().join("fake-lld");
+        let script = format!(
+            "#!/bin/sh\n: > \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\n",
+            recorded_args_path.display(),
+            recorded_args_path.display()
+        );
+        std::fs::write(&fake_lld, script).unwrap();
+        std::fs::set_permissions(&fake_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let obj = dir.path().join("main.o");
+        std::fs::write(&obj, b"ELF").unwrap();
+
+        // (a) Valid boost response overrides static max_threads=2 with 6.
+        let sock_ok = std::env::temp_dir().join(format!(
+            "mr-test-boost-ok-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&sock_ok);
+        let listener_ok = UnixListener::bind(&sock_ok).unwrap();
+        let server_ok = std::thread::spawn(move || {
+            let (mut stream, _) = listener_ok.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: LldLinkBoostRequest = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req.desired_threads, DEFAULT_LINK_BOOST_SLOTS);
+            let resp = LldLinkBoostResponse { threads: 6 };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            stream.write_all(out.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let fallback_file = dir.path().join("fallback.txt");
+        let code_ok = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                "-Wl,-threads=99".to_string(),
+                obj.to_string_lossy().into_owned(),
+            ],
+            &fake_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            Some(&sock_ok),
+        );
+        server_ok.join().unwrap();
+        let _ = std::fs::remove_file(&sock_ok);
+
+        assert_eq!(code_ok, 0);
+        assert!(!fallback_file.exists());
+        let recorded = std::fs::read_to_string(&recorded_args_path).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert!(lines.contains(&"--threads=6"), "lines={lines:?}");
+        assert!(!lines.contains(&"--threads=2"), "lines={lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("threads=99")));
+
+        // (b) Missing/unreachable socket silently falls back to static max_threads=2.
+        let missing_sock = dir.path().join("missing-boost.sock");
+        let code_fb = run_lld_driver_inner(
+            &["-pie".to_string(), obj.to_string_lossy().into_owned()],
+            &fake_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            Some(&missing_sock),
+        );
+        assert_eq!(code_fb, 0);
+        assert!(!fallback_file.exists());
+        let recorded_fb = std::fs::read_to_string(&recorded_args_path).unwrap();
+        let lines_fb: Vec<&str> = recorded_fb.lines().collect();
+        assert!(lines_fb.contains(&"--threads=2"), "lines_fb={lines_fb:?}");
+
+        // (c) Oversized (>4 KiB) response is rejected cleanly by request_link_boost_over_uds.
+        let sock_big = std::env::temp_dir().join(format!(
+            "mr-test-boost-big-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&sock_big);
+        let listener_big = UnixListener::bind(&sock_big).unwrap();
+        let server_big = std::thread::spawn(move || {
+            let (mut stream, _) = listener_big.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let pad = " ".repeat(MAX_LLD_BOOST_IPC_RESPONSE_BYTES + 16);
+            let _ = stream.write_all(format!("{{\"threads\":4}}{pad}\n").as_bytes());
+            let _ = stream.flush();
+        });
+        let err = request_link_boost_over_uds(&sock_big, 8).unwrap_err();
+        server_big.join().unwrap();
+        let _ = std::fs::remove_file(&sock_big);
+        assert!(err.contains("4 KiB"), "unexpected error: {err}");
     }
 }

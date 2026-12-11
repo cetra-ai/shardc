@@ -30,7 +30,8 @@ use crate::proto::{
     BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
     DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
-    JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
+    JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, JobSlotsRequest, LinkMode,
+    MAX_CONCURRENT_CAS_TRANSFERS,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
     ShardCompileError, ShardCompleted, ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains,
     UploadBlobLiveAck, UploadBlobLiveStage, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
@@ -1173,6 +1174,39 @@ impl Drop for BitcodeMailboxGuard {
     }
 }
 
+type SlotGrantMailboxMap = Arc<Mutex<HashMap<String, oneshot::Sender<u32>>>>;
+
+struct SlotGrantMailboxGuard {
+    mailboxes: SlotGrantMailboxMap,
+    job_id: String,
+}
+
+impl Drop for SlotGrantMailboxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.mailboxes.lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+async fn send_job_slots_released(
+    out_tx: &mpsc::Sender<WorkerToCoordinator>,
+    job_id: &str,
+    released_slots: u32,
+) -> bool {
+    out_tx
+        .send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobSlotsReleased(
+                JobSlotsReleased {
+                    job_id: job_id.to_string(),
+                    released_slots,
+                },
+            )),
+        })
+        .await
+        .is_ok()
+}
+
 struct CancelKeyGuard {
     active_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     key: String,
@@ -2249,6 +2283,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         let assemble_mailboxes: AssembleMailboxMap = Arc::new(Mutex::new(HashMap::new()));
         let bitcode_result_mailboxes: BitcodeResultMailboxMap =
             Arc::new(Mutex::new(HashMap::new()));
+        let slot_grant_mailboxes: SlotGrantMailboxMap = Arc::new(Mutex::new(HashMap::new()));
         let bg_uploads = Arc::new(BackgroundUploadSupervisor::new(
             sandbox_mgr.work_dir.join(UPLOAD_STAGING_DIR_NAME),
         ));
@@ -2377,6 +2412,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                 let bg_uploads_c = Arc::clone(&bg_uploads);
                                 let local_cas_c =
                                     direct_cas_auth.as_ref().map(|_| Arc::clone(&sandbox_mgr.cas));
+                                let slot_grant_mailboxes_c = Arc::clone(&slot_grant_mailboxes);
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -2411,6 +2447,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                         requested_cpu_slots,
                                         cpu_cores,
                                         max_concurrent_jobs,
+                                        slot_grant_mailboxes_c,
                                     )
                                     .await;
                                 });
@@ -2682,9 +2719,32 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                     let _ = tx.send(res);
                                 }
                             }
-                            Some(coordinator_to_worker::Msg::Registered(_))
-                            | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
-                            | None => {}
+                            Some(coordinator_to_worker::Msg::JobSlotsGrant(grant)) => {
+                                let delivered = slot_grant_mailboxes
+                                    .lock()
+                                    .expect("slot_grant_mailboxes mutex poisoned")
+                                    .remove(&grant.job_id)
+                                    .is_some_and(|tx| tx.send(grant.granted_extra_slots).is_ok());
+                                if !delivered && grant.granted_extra_slots > 0 {
+                                    let msg = WorkerToCoordinator {
+                                        msg: Some(worker_to_coordinator::Msg::JobSlotsReleased(
+                                            JobSlotsReleased {
+                                                job_id: grant.job_id,
+                                                released_slots: grant.granted_extra_slots,
+                                            },
+                                        )),
+                                    };
+                                    if let Err(mpsc::error::TrySendError::Full(msg)) =
+                                        out_tx.try_send(msg)
+                                    {
+                                        let out_tx_c = out_tx.clone();
+                                        tokio::spawn(async move {
+                                            let _ = out_tx_c.send(msg).await;
+                                        });
+                                    }
+                                }
+                            }
+                            Some(coordinator_to_worker::Msg::Registered(_)) | None => {}
                         },
                         Ok(None) => {
                             tracing::info!("coordinator closed WorkerSession stream");
@@ -2719,6 +2779,10 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         bitcode_result_mailboxes
             .lock()
             .expect("bitcode_result_mailboxes mutex poisoned")
+            .clear();
+        slot_grant_mailboxes
+            .lock()
+            .expect("slot_grant_mailboxes mutex poisoned")
             .clear();
         while job_tasks.join_next().await.is_some() {}
         bg_uploads.shutdown().await;
@@ -3649,6 +3713,7 @@ async fn run_assigned_job(
     requested_cpu_slots: u32,
     cpu_cores: u32,
     max_concurrent_jobs: u32,
+    slot_grant_mailboxes: SlotGrantMailboxMap,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -4200,46 +4265,149 @@ async fn run_assigned_job(
         (None, None)
     };
 
-    let (slot_control_tx, slot_control_task) =
-        if is_linux_ns && effective_cpu_slots >= 2 && !is_sharded && codegen_slot_cap > 1 {
-            let mut extra_permits = permit.split((semaphore_permits - 1) as usize);
-            let (tx, mut rx) = mpsc::unbounded_channel::<SlotControlMsg>();
-            let out_tx_c = out_tx.clone();
-            let job_id_c = job_id.clone();
-            let handle = tokio::spawn(async move {
-                while let Some(msg) = rx.recv().await {
-                    match msg {
-                        SlotControlMsg::Release(n) => {
-                            let to_drop = extra_permits
-                                .as_ref()
-                                .map_or(0, |p| (n as usize).min(p.num_permits()));
-                            if to_drop > 0 {
-                                if let Some(ref mut p) = extra_permits {
-                                    drop(p.split(to_drop));
-                                }
-                                if out_tx_c
-                                    .send(WorkerToCoordinator {
-                                        msg: Some(worker_to_coordinator::Msg::JobSlotsReleased(
-                                            JobSlotsReleased {
-                                                job_id: job_id_c.clone(),
-                                                released_slots: to_drop as u32,
-                                            },
-                                        )),
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
+    let (slot_control_tx, slot_control_task) = if is_linux_ns
+        && ((effective_cpu_slots >= 2 && !is_sharded && codegen_slot_cap > 1)
+            || link_mode == LinkMode::ClientVirtualSysroot)
+    {
+        let mut extra_permits =
+            if !is_sharded && !(can_pipeline_rmeta && codegen_slot_cap == 1) && semaphore_permits > 1
+            {
+                permit.split((semaphore_permits - 1) as usize)
+            } else {
+                None
+            };
+        let (tx, mut rx) = mpsc::unbounded_channel::<SlotControlMsg>();
+        let out_tx_c = out_tx.clone();
+        let job_id_c = job_id.clone();
+        let semaphore_c = Arc::clone(&semaphore);
+        let handle = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    SlotControlMsg::Release(n) => {
+                        let to_drop = extra_permits
+                            .as_ref()
+                            .map_or(0, |p| (n as usize).min(p.num_permits()));
+                        if to_drop > 0 {
+                            if let Some(ref mut p) = extra_permits {
+                                drop(p.split(to_drop));
+                            }
+                            if !send_job_slots_released(&out_tx_c, &job_id_c, to_drop as u32).await
+                            {
+                                break;
                             }
                         }
                     }
+                    SlotControlMsg::RequestBoost {
+                        desired_extra,
+                        mut reply_tx,
+                    } => {
+                        if desired_extra == 0 {
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+                        let (grant_tx, mut grant_rx) = oneshot::channel::<u32>();
+                        slot_grant_mailboxes
+                            .lock()
+                            .expect("slot_grant_mailboxes mutex poisoned")
+                            .insert(job_id_c.clone(), grant_tx);
+                        let mailbox_guard = SlotGrantMailboxGuard {
+                            mailboxes: Arc::clone(&slot_grant_mailboxes),
+                            job_id: job_id_c.clone(),
+                        };
+                        if out_tx_c
+                            .send(WorkerToCoordinator {
+                                msg: Some(worker_to_coordinator::Msg::JobSlotsRequest(
+                                    JobSlotsRequest {
+                                        job_id: job_id_c.clone(),
+                                        desired_extra_slots: desired_extra,
+                                    },
+                                )),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            drop(mailbox_guard);
+                            let _ = reply_tx.send(0);
+                            break;
+                        }
+
+                        let wait_res = tokio::select! {
+                            biased;
+                            _ = reply_tx.closed() => None,
+                            res = tokio::time::timeout(Duration::from_millis(500), &mut grant_rx) => Some(res),
+                        };
+                        drop(mailbox_guard);
+
+                        let granted = match wait_res {
+                            None => {
+                                grant_rx.close();
+                                if let Ok(late_g) = grant_rx.try_recv()
+                                    && late_g > 0
+                                {
+                                    let _ = send_job_slots_released(&out_tx_c, &job_id_c, late_g)
+                                        .await;
+                                }
+                                continue;
+                            }
+                            Some(Err(_elapsed)) => {
+                                grant_rx.close();
+                                if let Ok(late_g) = grant_rx.try_recv()
+                                    && late_g > 0
+                                {
+                                    let _ = send_job_slots_released(&out_tx_c, &job_id_c, late_g)
+                                        .await;
+                                }
+                                let _ = reply_tx.send(0);
+                                continue;
+                            }
+                            Some(Ok(Err(_closed))) => {
+                                let _ = reply_tx.send(0);
+                                continue;
+                            }
+                            Some(Ok(Ok(g))) => g,
+                        };
+
+                        if granted == 0 {
+                            let _ = reply_tx.send(0);
+                            continue;
+                        }
+
+                        let acquired = match Arc::clone(&semaphore_c).try_acquire_many_owned(granted)
+                        {
+                            Ok(p) => Some(p),
+                            Err(_) => tokio::time::timeout(
+                                Duration::from_millis(50),
+                                Arc::clone(&semaphore_c).acquire_many_owned(granted),
+                            )
+                            .await
+                            .ok()
+                            .and_then(Result::ok),
+                        };
+
+                        if let Some(p) = acquired {
+                            if reply_tx.send(granted).is_ok() {
+                                if let Some(ref mut existing) = extra_permits {
+                                    existing.merge(p);
+                                } else {
+                                    extra_permits = Some(p);
+                                }
+                            } else {
+                                drop(p);
+                                let _ =
+                                    send_job_slots_released(&out_tx_c, &job_id_c, granted).await;
+                            }
+                        } else {
+                            let _ = send_job_slots_released(&out_tx_c, &job_id_c, granted).await;
+                            let _ = reply_tx.send(0);
+                        }
+                    }
                 }
-            });
-            (Some(tx), Some(handle))
-        } else {
-            (None, None)
-        };
+            }
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
 
     let _permit = permit;
     let normalized_args =
@@ -7823,6 +7991,7 @@ mod tests {
             1,
             1,
             1,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .await;
 
@@ -8000,6 +8169,7 @@ mod tests {
             1,
             2,
             2,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .await;
 
@@ -8074,6 +8244,7 @@ mod tests {
             1,
             2,
             2,
+            Arc::new(Mutex::new(HashMap::new())),
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");

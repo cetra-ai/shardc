@@ -25,6 +25,7 @@ pub struct BwrapMountSpec<'a> {
     pub lld_bin_host: Option<&'a Path>,
     pub bc_objs_host_dir: Option<&'a Path>,
     pub bc_lld_sock_host_path: Option<&'a Path>,
+    pub lld_boost_sock_host_path: Option<&'a Path>,
     pub env_vars: &'a [(String, String)],
     pub jobserver_fifo_in_sandbox: Option<&'a str>,
     pub in_sandbox_cwd: &'a str,
@@ -704,6 +705,11 @@ mod imp {
             args.push(OsString::from("--bind"));
             args.push(sock.as_os_str().to_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bc_lld.sock")));
+        }
+        if let Some(sock) = spec.lld_boost_sock_host_path {
+            args.push(OsString::from("--bind"));
+            args.push(sock.as_os_str().to_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/lld_boost.sock")));
         }
 
         if let Some(mount_path_str) = spec.real_manifest_dir_mount {
@@ -1681,6 +1687,7 @@ exit 0
                 lld_bin_host: None,
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
                 env_vars: &env,
                 jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/src",
