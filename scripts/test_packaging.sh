@@ -160,6 +160,7 @@ echo "PASS: D16 secret-handling & injection checks passed"
 
 echo "=== Check 4: Live local HTTP install.sh happy path + fail-closed negative tests ==="
 unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+unset SHARDC_NO_SHIM SHARDC_SHIM_DIR SHARDC_MODIFY_PATH SHARDC_INSTALL_DIR
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -255,8 +256,13 @@ fi
 PORT="$(cat "$PORT_FILE")"
 BASE_URL="http://127.0.0.1:${PORT}"
 
-# 4a. Happy path
+# 4a. Happy path (passive cargo shim + idempotent shell rc PATH setup)
 HAPPY_DIR="$TMP_DIR/bin"
+HAPPY_HOME="$TMP_DIR/home"
+mkdir -p "$HAPPY_HOME"
+HOME="$HAPPY_HOME" \
+CI="" \
+SHELL="/bin/bash" \
 SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
 SHARDC_VERSION="v0.1.0" \
 SHARDC_INSTALL_DIR="$HAPPY_DIR" \
@@ -272,7 +278,59 @@ if [ "$INSTALLED_OUT" != "shardc 0.1.0-smoke" ]; then
   echo "Unexpected --version output: $INSTALLED_OUT" >&2
   exit 1
 fi
-echo "PASS: Happy-path install and binary verification succeeded"
+
+HAPPY_DIR_ABS="$(cd "$HAPPY_DIR" && pwd)"
+SHIM_PATH="$HAPPY_HOME/.shardc/shims/cargo"
+if [ ! -L "$SHIM_PATH" ]; then
+  echo "Expected passive cargo shim symlink at $SHIM_PATH" >&2
+  exit 1
+fi
+SHIM_TARGET="$(readlink "$SHIM_PATH")"
+if [ "$SHIM_TARGET" != "$HAPPY_DIR_ABS/shardc" ]; then
+  echo "Unexpected shim symlink target: $SHIM_TARGET (expected $HAPPY_DIR_ABS/shardc)" >&2
+  exit 1
+fi
+
+BASHRC_PATH="$HAPPY_HOME/.bashrc"
+if [ ! -f "$BASHRC_PATH" ]; then
+  echo "Expected $BASHRC_PATH to be created" >&2
+  exit 1
+fi
+if [ "$(grep -Fc '# shardc' "$BASHRC_PATH")" -ne 1 ]; then
+  echo "Expected exactly 1 '# shardc' line in $BASHRC_PATH" >&2
+  exit 1
+fi
+if ! grep -Fq ':$PATH" # shardc' "$BASHRC_PATH"; then
+  echo "Expected literal \$PATH in $BASHRC_PATH" >&2
+  cat "$BASHRC_PATH" >&2
+  exit 1
+fi
+if [ "$OS" = "Linux" ]; then
+  PROFILE_PATH="$HAPPY_HOME/.profile"
+  if [ ! -f "$PROFILE_PATH" ] || [ "$(grep -Fc '# shardc' "$PROFILE_PATH")" -ne 1 ]; then
+    echo "Expected exactly 1 '# shardc' line in $PROFILE_PATH on Linux" >&2
+    exit 1
+  fi
+fi
+
+# Re-run install.sh with the same HOME to verify idempotency
+HOME="$HAPPY_HOME" \
+CI="" \
+SHELL="/bin/bash" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$HAPPY_DIR" \
+  sh scripts/install.sh
+
+if [ "$(grep -Fc '# shardc' "$BASHRC_PATH")" -ne 1 ]; then
+  echo "Expected '# shardc' count in $BASHRC_PATH to remain 1 after re-run" >&2
+  exit 1
+fi
+if [ "$OS" = "Linux" ] && [ "$(grep -Fc '# shardc' "$HAPPY_HOME/.profile")" -ne 1 ]; then
+  echo "Expected '# shardc' count in $HAPPY_HOME/.profile to remain 1 after re-run" >&2
+  exit 1
+fi
+echo "PASS: Happy-path install, passive cargo shim, and idempotent rc update succeeded"
 
 # 4b. Tampered checksum
 python3 - "$WWW_DIR/SHA256SUMS" <<'PY'
@@ -286,8 +344,11 @@ with open(path, "w", encoding="utf-8") as f:
     f.write(first + content[1:])
 PY
 
+NEG_HOME="$TMP_DIR/home-neg"
+mkdir -p "$NEG_HOME"
 BAD_DIR="$TMP_DIR/bin-bad"
-if SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+if HOME="$NEG_HOME" \
+   SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
    SHARDC_VERSION="v0.1.0" \
    SHARDC_INSTALL_DIR="$BAD_DIR" \
    sh scripts/install.sh >/dev/null 2>&1; then
@@ -307,7 +368,8 @@ run_negative_case() {
   _desc="$1"
   _url="$2"
   _ver="$3"
-  if SHARDC_DOWNLOAD_BASE_URL="$_url" \
+  if HOME="$NEG_HOME" \
+     SHARDC_DOWNLOAD_BASE_URL="$_url" \
      SHARDC_VERSION="$_ver" \
      SHARDC_INSTALL_DIR="$NEG_DIR" \
      sh scripts/install.sh >/dev/null 2>&1; then
@@ -326,6 +388,99 @@ run_negative_case "localhost prefix bypass" "http://127.0.0.1.evil.com" "v0.1.0"
 run_negative_case "userinfo authority bypass" "http://localhost@evil.com" "v0.1.0"
 run_negative_case "custom base URL with latest" "$BASE_URL" "latest"
 run_negative_case "path traversal version" "$BASE_URL" "../v0.1.0"
+
+# 4d. Shim opt-out (--no-shim, SHARDC_NO_SHIM=true), CI mode, and read-only rc handling
+NOSHIM_CLI_DIR="$TMP_DIR/bin-noshim"
+NOSHIM_CLI_HOME="$TMP_DIR/home-noshim"
+mkdir -p "$NOSHIM_CLI_HOME"
+HOME="$NOSHIM_CLI_HOME" \
+CI="" \
+SHELL="/bin/bash" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$NOSHIM_CLI_DIR" \
+  sh scripts/install.sh --no-shim
+
+if [ ! -x "$NOSHIM_CLI_DIR/shardc" ]; then
+  echo "Expected shardc binary in $NOSHIM_CLI_DIR with --no-shim" >&2
+  exit 1
+fi
+if [ -e "$NOSHIM_CLI_HOME/.shardc/shims/cargo" ] || [ -L "$NOSHIM_CLI_HOME/.shardc/shims/cargo" ]; then
+  echo "ERROR: cargo shim should not exist with --no-shim" >&2
+  exit 1
+fi
+if [ -e "$NOSHIM_CLI_HOME/.bashrc" ] || [ -e "$NOSHIM_CLI_HOME/.profile" ]; then
+  echo "ERROR: rc files should not be created with --no-shim" >&2
+  exit 1
+fi
+
+NOSHIM_ENV_DIR="$TMP_DIR/bin-noshim-env"
+NOSHIM_ENV_HOME="$TMP_DIR/home-noshim-env"
+mkdir -p "$NOSHIM_ENV_HOME"
+HOME="$NOSHIM_ENV_HOME" \
+CI="" \
+SHELL="/bin/bash" \
+SHARDC_NO_SHIM="true" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$NOSHIM_ENV_DIR" \
+  sh scripts/install.sh
+
+if [ ! -x "$NOSHIM_ENV_DIR/shardc" ]; then
+  echo "Expected shardc binary in $NOSHIM_ENV_DIR with SHARDC_NO_SHIM=true" >&2
+  exit 1
+fi
+if [ -e "$NOSHIM_ENV_HOME/.shardc/shims/cargo" ] || [ -L "$NOSHIM_ENV_HOME/.shardc/shims/cargo" ]; then
+  echo "ERROR: cargo shim should not exist with SHARDC_NO_SHIM=true" >&2
+  exit 1
+fi
+if [ -e "$NOSHIM_ENV_HOME/.bashrc" ] || [ -e "$NOSHIM_ENV_HOME/.profile" ]; then
+  echo "ERROR: rc files should not be created with SHARDC_NO_SHIM=true" >&2
+  exit 1
+fi
+
+CI_DIR="$TMP_DIR/bin-ci"
+CI_HOME="$TMP_DIR/home-ci"
+mkdir -p "$CI_HOME"
+HOME="$CI_HOME" \
+CI="true" \
+SHELL="/bin/bash" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$CI_DIR" \
+  sh scripts/install.sh
+
+if [ ! -L "$CI_HOME/.shardc/shims/cargo" ]; then
+  echo "Expected cargo shim symlink when CI=true" >&2
+  exit 1
+fi
+if [ -e "$CI_HOME/.bashrc" ] || [ -e "$CI_HOME/.profile" ]; then
+  echo "ERROR: rc files should not be created when CI=true" >&2
+  exit 1
+fi
+
+RO_DIR="$TMP_DIR/bin-ro"
+RO_HOME="$TMP_DIR/home-ro"
+mkdir -p "$RO_HOME"
+printf '# existing read-only bashrc\n' > "$RO_HOME/.bashrc"
+chmod 0444 "$RO_HOME/.bashrc"
+HOME="$RO_HOME" \
+CI="" \
+SHELL="/bin/bash" \
+SHARDC_DOWNLOAD_BASE_URL="$BASE_URL" \
+SHARDC_VERSION="v0.1.0" \
+SHARDC_INSTALL_DIR="$RO_DIR" \
+  sh scripts/install.sh
+
+if [ ! -x "$RO_DIR/shardc" ] || [ ! -L "$RO_HOME/.shardc/shims/cargo" ]; then
+  echo "Expected binary and shim to install even when .bashrc is read-only" >&2
+  exit 1
+fi
+if grep -Fq '# shardc' "$RO_HOME/.bashrc"; then
+  echo "ERROR: read-only .bashrc should not have been modified" >&2
+  exit 1
+fi
+echo "PASS: --no-shim, SHARDC_NO_SHIM, CI mode, and read-only rc checks passed"
 
 echo "=== Check 5: Dockerfile, .dockerignore & docs/DEPLOY_CLOUD.md structural checks ==="
 python3 - <<'PY'
