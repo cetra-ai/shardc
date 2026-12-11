@@ -539,39 +539,105 @@ fn check_link_arg_token(tok: &str) -> bool {
     !is_unsafe_link_arg_token(tok)
 }
 
-fn update_remote_link_codegen_guard(val: &str, remote_link_disqualified: &mut bool) {
+fn is_strippable_remote_linker_driver(driver: &str) -> bool {
+    matches!(driver, "cc" | "gcc" | "clang")
+}
+
+fn is_strippable_fuse_ld_token(tok: &str) -> bool {
+    tok.strip_prefix("-fuse-ld=")
+        .is_some_and(|v| matches!(v, "mold" | "lld" | "ld.lld" | "gold" | "bfd"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteLinkCodegenAction {
+    Keep,
+    StripWhole,
+    ReplaceValue(String),
+    Disqualify,
+}
+
+fn classify_remote_link_codegen_val(val: &str) -> RemoteLinkCodegenAction {
     let (raw_key, opt_val) = match val.split_once('=') {
         Some((k, v)) => (k, Some(v)),
         None => (val, None),
     };
     match raw_key.replace('_', "-").as_str() {
-        "linker" | "linker-flavor" => {
-            *remote_link_disqualified = true;
+        "linker" => {
+            if opt_val.is_some_and(is_strippable_remote_linker_driver) {
+                RemoteLinkCodegenAction::StripWhole
+            } else {
+                RemoteLinkCodegenAction::Disqualify
+            }
         }
+        "linker-flavor" => RemoteLinkCodegenAction::Disqualify,
         "target-feature" => {
             if opt_val.is_some_and(|v| v.split(',').any(|item| item == "+crt-static")) {
-                *remote_link_disqualified = true;
+                RemoteLinkCodegenAction::Disqualify
+            } else {
+                RemoteLinkCodegenAction::Keep
             }
         }
-        "link-arg" => {
-            let Some(v) = opt_val else {
-                *remote_link_disqualified = true;
-                return;
-            };
-            if !check_link_arg_token(v) {
-                *remote_link_disqualified = true;
-            }
-        }
+        "link-arg" => match opt_val {
+            None => RemoteLinkCodegenAction::Disqualify,
+            Some(v) if is_strippable_fuse_ld_token(v) => RemoteLinkCodegenAction::StripWhole,
+            Some(v) if check_link_arg_token(v) => RemoteLinkCodegenAction::Keep,
+            Some(_) => RemoteLinkCodegenAction::Disqualify,
+        },
         "link-args" => {
             let Some(v) = opt_val else {
-                *remote_link_disqualified = true;
-                return;
+                return RemoteLinkCodegenAction::Disqualify;
             };
-            if !v.split_ascii_whitespace().all(check_link_arg_token) {
-                *remote_link_disqualified = true;
+            let mut total = 0usize;
+            let mut kept = Vec::new();
+            for tok in v.split_ascii_whitespace() {
+                total += 1;
+                if is_strippable_fuse_ld_token(tok) {
+                    continue;
+                }
+                if !check_link_arg_token(tok) {
+                    return RemoteLinkCodegenAction::Disqualify;
+                }
+                kept.push(tok);
+            }
+            if kept.len() == total {
+                RemoteLinkCodegenAction::Keep
+            } else if kept.is_empty() {
+                RemoteLinkCodegenAction::StripWhole
+            } else {
+                RemoteLinkCodegenAction::ReplaceValue(format!("link-args={}", kept.join(" ")))
             }
         }
-        _ => {}
+        _ => RemoteLinkCodegenAction::Keep,
+    }
+}
+
+fn apply_remote_link_codegen_action(
+    val: &str,
+    base_idx: usize,
+    two_arg: bool,
+    prefix: &str,
+    remote_link_disqualified: &mut bool,
+    remote_link_strip_indices: &mut Vec<usize>,
+    remote_link_value_replacements: &mut Vec<(usize, String)>,
+) {
+    match classify_remote_link_codegen_val(val) {
+        RemoteLinkCodegenAction::Keep => {}
+        RemoteLinkCodegenAction::StripWhole => {
+            remote_link_strip_indices.push(base_idx);
+            if two_arg {
+                remote_link_strip_indices.push(base_idx + 1);
+            }
+        }
+        RemoteLinkCodegenAction::ReplaceValue(new_val) => {
+            if two_arg {
+                remote_link_value_replacements.push((base_idx + 1, new_val));
+            } else {
+                remote_link_value_replacements.push((base_idx, format!("{prefix}{new_val}")));
+            }
+        }
+        RemoteLinkCodegenAction::Disqualify => {
+            *remote_link_disqualified = true;
+        }
     }
 }
 
@@ -793,6 +859,8 @@ pub fn classify_rustc_args(
     let mut pending_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_static_libs: Vec<(String, bool)> = Vec::new();
     let mut remote_link_disqualified = false;
+    let mut remote_link_strip_indices: Vec<usize> = Vec::new();
+    let mut remote_link_value_replacements: Vec<(usize, String)> = Vec::new();
     let mut linker_only_indices: Vec<usize> = Vec::new();
     let mut linker_only_codegen_indices: Vec<usize> = Vec::new();
     let mut last_emit_val_idx: Option<usize> = None;
@@ -1019,7 +1087,15 @@ pub fn classify_rustc_args(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
-            update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
+            apply_remote_link_codegen_action(
+                val,
+                normalized_args.len(),
+                true,
+                "",
+                &mut remote_link_disqualified,
+                &mut remote_link_strip_indices,
+                &mut remote_link_value_replacements,
+            );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
                 linker_only_indices.push(normalized_args.len() + 1);
@@ -1043,7 +1119,15 @@ pub fn classify_rustc_args(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
-            update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
+            apply_remote_link_codegen_action(
+                val,
+                normalized_args.len(),
+                false,
+                "--codegen=",
+                &mut remote_link_disqualified,
+                &mut remote_link_strip_indices,
+                &mut remote_link_value_replacements,
+            );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
                 linker_only_codegen_indices.push(normalized_args.len());
@@ -1064,7 +1148,15 @@ pub fn classify_rustc_args(
                 &mut linker_plugin_lto,
                 &mut explicit_codegen_units,
             );
-            update_remote_link_codegen_guard(val, &mut remote_link_disqualified);
+            apply_remote_link_codegen_action(
+                val,
+                normalized_args.len(),
+                false,
+                "-C",
+                &mut remote_link_disqualified,
+                &mut remote_link_strip_indices,
+                &mut remote_link_value_replacements,
+            );
             if is_linker_only_codegen_val(val) {
                 linker_only_indices.push(normalized_args.len());
                 linker_only_codegen_indices.push(normalized_args.len());
@@ -1753,6 +1845,17 @@ pub fn classify_rustc_args(
         } else {
             None
         };
+
+        for (idx, replacement) in remote_link_value_replacements {
+            normalized_args[idx] = replacement;
+        }
+        normalized_args = strip_indices_and_remap(
+            &normalized_args,
+            &remote_link_strip_indices,
+            &mut input_rs_arg_idx,
+            &mut direct_externs,
+            None,
+        );
 
         if !saw_out_dir {
             normalized_args.splice(
@@ -3048,10 +3151,13 @@ mod tests {
         let disqualifier_flags: &[&[&str]] = &[
             &["-l", "framework=Security"],
             &["-L", "framework=/Library/Frameworks"],
-            &["-C", "linker=clang"],
+            &["-C", "linker=custom-ld"],
+            &["-C", "linker=/opt/bin/clang"],
             &["-C", "linker_flavor=ld.lld"],
             &["-C", "target-feature=+crt-static"],
             &["-C", "target_feature=+avx2,+crt-static"],
+            &["-C", "link-arg=-fuse-ld=/tmp/evil-ld"],
+            &["-C", "link-arg=-fuse-ld=custom"],
             &["-C", "link-arg=-static"],
             &["-C", "link-arg=-Wl,--static"],
             &["-C", "link-arg=-static-pie"],
@@ -3465,6 +3571,190 @@ mod tests {
                 ),
                 "expected RemoteEligible for -C {ok_lpl}"
             );
+        }
+    }
+
+    #[test]
+    fn remote_link_strips_standard_fuse_ld_and_linker_drivers() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let target_dir = cwd.join("target");
+        let deps_dir = target_dir.join("debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let dep_rlib = deps_dir.join("libdep.rlib");
+        fs::write(&dep_rlib, b"rlib").unwrap();
+        let extern_val = format!("dep={}", dep_rlib.display());
+
+        for (crate_name, crate_type, input_rs) in [
+            ("app", "bin", "src/main.rs"),
+            ("pm", "proc-macro", "src/lib.rs"),
+        ] {
+            let baseline_args = s(&[
+                "--crate-name",
+                crate_name,
+                "--crate-type",
+                crate_type,
+                "-C",
+                "opt-level=2",
+                "--extern",
+                &extern_val,
+                input_rs,
+            ]);
+            let baseline_remote = match classify_rustc_args(
+                &baseline_args,
+                cwd,
+                Some(cwd),
+                None,
+                Some(&target_dir),
+                &[],
+            ) {
+                Classification::RemoteLinkable { remote, .. } => remote,
+                other => panic!("expected baseline RemoteLinkable for {crate_type}, got {other:?}"),
+            };
+
+            let stripped_args = s(&[
+                "--crate-name",
+                crate_name,
+                "--crate-type",
+                crate_type,
+                "-C",
+                "opt-level=2",
+                "-C",
+                "link-arg=-fuse-ld=mold",
+                "-Clink-arg=-fuse-ld=lld",
+                "--codegen=link-arg=-fuse-ld=ld.lld",
+                "-C",
+                "link-arg=-fuse-ld=gold",
+                "-C",
+                "link-arg=-fuse-ld=bfd",
+                "-C",
+                "linker=clang",
+                "-C",
+                "linker=gcc",
+                "-C",
+                "linker=cc",
+                "--extern",
+                &extern_val,
+                input_rs,
+            ]);
+            match classify_rustc_args(
+                &stripped_args,
+                cwd,
+                Some(cwd),
+                None,
+                Some(&target_dir),
+                &[],
+            ) {
+                Classification::RemoteLinkable { remote, .. } => {
+                    assert!(
+                        !remote.normalized_args.iter().any(|a| {
+                            a.contains("fuse-ld")
+                                || a.contains("linker=")
+                                || matches!(a.as_str(), "clang" | "gcc" | "cc")
+                        }),
+                        "stripped flag leaked into remote.normalized_args for {crate_type}: {:?}",
+                        remote.normalized_args
+                    );
+                    assert_eq!(remote.normalized_args, baseline_remote.normalized_args);
+                    assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], input_rs);
+                    assert_eq!(remote.direct_externs.len(), 1);
+                    assert_eq!(
+                        remote.normalized_args[remote.direct_externs[0].arg_idx],
+                        extern_val
+                    );
+                }
+                other => panic!("expected RemoteLinkable for {crate_type}, got {other:?}"),
+            }
+
+            // Mixed -C link-args / --codegen=link-args / -Clink-args strips -fuse-ld=* and preserves safe tokens.
+            for (mixed_flags, expected_arg) in [
+                (
+                    vec!["-C", "link-args=-fuse-ld=mold -Wl,-z,relro"],
+                    vec!["-C", "link-args=-Wl,-z,relro"],
+                ),
+                (
+                    vec!["--codegen=link-args=-fuse-ld=lld -Wl,-z,now"],
+                    vec!["--codegen=link-args=-Wl,-z,now"],
+                ),
+                (
+                    vec!["-Clink-args=-fuse-ld=mold -Wl,-z,relro"],
+                    vec!["-Clink-args=-Wl,-z,relro"],
+                ),
+            ] {
+                let mut mixed_args = s(&[
+                    "--crate-name",
+                    crate_name,
+                    "--crate-type",
+                    crate_type,
+                    "-C",
+                    "opt-level=2",
+                ]);
+                mixed_args.extend(s(&mixed_flags));
+                mixed_args.extend(s(&["--extern", &extern_val, input_rs]));
+
+                match classify_rustc_args(
+                    &mixed_args,
+                    cwd,
+                    Some(cwd),
+                    None,
+                    Some(&target_dir),
+                    &[],
+                ) {
+                    Classification::RemoteLinkable { remote, .. } => {
+                        assert!(
+                            !remote.normalized_args.iter().any(|a| a.contains("fuse-ld")),
+                            "fuse-ld leaked into remote.normalized_args for {crate_type}: {:?}",
+                            remote.normalized_args
+                        );
+                        assert!(
+                            remote
+                                .normalized_args
+                                .windows(expected_arg.len())
+                                .any(|w| w.iter().map(String::as_str).eq(expected_arg.iter().copied())),
+                            "expected {expected_arg:?} in {:?} for {crate_type}",
+                            remote.normalized_args
+                        );
+                        assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], input_rs);
+                        assert_eq!(
+                            remote.normalized_args[remote.direct_externs[0].arg_idx],
+                            extern_val
+                        );
+                    }
+                    other => panic!(
+                        "expected RemoteLinkable for {crate_type} with {mixed_flags:?}, got {other:?}"
+                    ),
+                }
+            }
+
+            // Mixed -C link-args with an unsafe token still disqualifies remote linking.
+            let unsafe_mixed_args = s(&[
+                "--crate-name",
+                crate_name,
+                "--crate-type",
+                crate_type,
+                "-C",
+                "link-args=-fuse-ld=mold -lssl",
+                input_rs,
+            ]);
+            let res = classify_rustc_args(
+                &unsafe_mixed_args,
+                cwd,
+                Some(cwd),
+                None,
+                Some(&target_dir),
+                &[],
+            );
+            if crate_type == "bin" {
+                assert!(
+                    matches!(res, Classification::ShardableLocalLink(_)),
+                    "expected ShardableLocalLink for bin with unsafe mixed link-args, got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res, Classification::LocalOnly { .. }),
+                    "expected LocalOnly for proc-macro with unsafe mixed link-args, got {res:?}"
+                );
+            }
         }
     }
 }
