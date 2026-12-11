@@ -49,6 +49,28 @@ pub fn probe_lld_for_toolchain(sysroot: &Path, host_triple: &str) -> Option<Path
     None
 }
 
+/// Returns `true` if `<sysroot>/lib/rustlib/<host_triple>/codegen-backends/` contains
+/// a Cranelift codegen backend shared library (`librustc_codegen_cranelift*.so` or `.dylib`).
+pub fn probe_cranelift_for_toolchain(sysroot: &Path, host_triple: &str) -> bool {
+    let dir = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("codegen-backends");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        name_str.starts_with("librustc_codegen_cranelift")
+            && (name_str.ends_with(".so") || name_str.ends_with(".dylib"))
+            && entry.path().is_file()
+    })
+}
+
 /// Parses `rustc -vV` output into
 /// `(release, commit_hash, commit_date, host_triple, llvm_version)`.
 /// Returns `None` if any required field is missing/empty or `commit_hash == "unknown"`.
@@ -194,6 +216,7 @@ pub fn probe_rustc_binary_in_dir(
         None => (None, Vec::new()),
     };
     let parallel_frontend_supported = probe_parallel_frontend_support(&direct_bin, &rustc_release);
+    let cranelift_supported = probe_cranelift_for_toolchain(&sysroot_path, &host_triple);
 
     Ok(Some(DiscoveredToolchain {
         info: ToolchainInfo {
@@ -208,7 +231,7 @@ pub fn probe_rustc_binary_in_dir(
             bitcode_sharding_supported,
             llvm_targets,
             parallel_frontend_supported,
-            cranelift_supported: false,
+            cranelift_supported,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
@@ -235,6 +258,7 @@ fn merge_into_existing(existing: &mut DiscoveredToolchain, tc: DiscoveredToolcha
     existing.info.supports_sysroot_lld_linking |= tc.info.supports_sysroot_lld_linking;
     existing.info.bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
     existing.info.parallel_frontend_supported |= tc.info.parallel_frontend_supported;
+    existing.info.cranelift_supported |= tc.info.cranelift_supported;
     if existing.cgu_plugin_path.is_none() && tc.cgu_plugin_path.is_some() {
         existing.cgu_plugin_path = tc.cgu_plugin_path;
     }
@@ -563,8 +587,16 @@ pub fn install_toolchain_blocking(
 
         populate_installed_targets(&mut tc, &spec);
         if tc.info.target_triples.contains(&req.target_triple) {
-            tc.rustup_toolchain_name = Some(spec.clone());
-            return Ok(Some(tc));
+            if req.require_cranelift && !tc.info.cranelift_supported {
+                let _ = try_install_cranelift_component(&spec);
+                let sysroot_path = tc.rustc_bin.parent().and_then(Path::parent);
+                tc.info.cranelift_supported = sysroot_path
+                    .is_some_and(|s| probe_cranelift_for_toolchain(s, &tc.info.host_triple));
+            }
+            if !req.require_cranelift || tc.info.cranelift_supported {
+                tc.rustup_toolchain_name = Some(spec.clone());
+                return Ok(Some(tc));
+            }
         }
     }
 
@@ -582,6 +614,25 @@ pub fn try_install_rustc_dev_component(tc_name: &str) -> bool {
         .output()
         .map(|out| out.status.success())
         .unwrap_or(false)
+}
+
+/// Best-effort installation of the Cranelift codegen backend component for a rustup nightly toolchain.
+/// Tries `rustc-codegen-cranelift` first, then falls back to `rustc-codegen-cranelift-preview`.
+pub fn try_install_cranelift_component(tc_name: &str) -> bool {
+    if !validate_toolchain_spec(tc_name) {
+        return false;
+    }
+    for component in ["rustc-codegen-cranelift", "rustc-codegen-cranelift-preview"] {
+        let ok = Command::new("rustup")
+            .args(["component", "add", component, "--toolchain", tc_name])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if ok {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1407,5 +1458,116 @@ Available unstable options:
             },
         );
         assert!(list[0].info.parallel_frontend_supported);
+    }
+
+    #[test]
+    fn probe_cranelift_for_toolchain_detects_so_and_dylib_and_ignores_unrelated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let linux_sysroot = dir.path().join("linux-sysroot");
+        let linux_host = "x86_64-unknown-linux-gnu";
+        assert!(!probe_cranelift_for_toolchain(&linux_sysroot, linux_host));
+
+        let linux_backends = linux_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(linux_host)
+            .join("codegen-backends");
+        std::fs::create_dir_all(&linux_backends).unwrap();
+        std::fs::write(linux_backends.join("librustc_codegen_llvm.so"), b"elf").unwrap();
+        assert!(!probe_cranelift_for_toolchain(&linux_sysroot, linux_host));
+
+        // Subdirectory matching the name must not count as a shared library file.
+        std::fs::create_dir_all(linux_backends.join("librustc_codegen_cranelift.so")).unwrap();
+        assert!(!probe_cranelift_for_toolchain(&linux_sysroot, linux_host));
+
+        std::fs::write(
+            linux_backends.join("librustc_codegen_cranelift-1.101.0-nightly.so"),
+            b"elf",
+        )
+        .unwrap();
+        assert!(probe_cranelift_for_toolchain(&linux_sysroot, linux_host));
+
+        let mac_sysroot = dir.path().join("mac-sysroot");
+        let mac_host = "aarch64-apple-darwin";
+        let mac_backends = mac_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join(mac_host)
+            .join("codegen-backends");
+        std::fs::create_dir_all(&mac_backends).unwrap();
+        std::fs::write(
+            mac_backends.join("librustc_codegen_cranelift-1.101.0-nightly.dylib"),
+            b"macho",
+        )
+        .unwrap();
+        assert!(probe_cranelift_for_toolchain(&mac_sysroot, mac_host));
+    }
+
+    #[test]
+    fn merge_into_existing_ors_cranelift_supported() {
+        let base_info = ToolchainInfo {
+            rustc_release: "1.101.0-nightly".to_string(),
+            commit_hash: "abc123".to_string(),
+            commit_date: "2026-11-02".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+        };
+        let mut list = vec![DiscoveredToolchain {
+            info: base_info.clone(),
+            rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        }];
+
+        let mut second_info = base_info;
+        second_info.cranelift_supported = true;
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: second_info,
+                rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert_eq!(list.len(), 1);
+        assert!(list[0].info.cranelift_supported);
+
+        let third_info = ToolchainInfo {
+            cranelift_supported: false,
+            ..list[0].info.clone()
+        };
+        merge_toolchain_into(
+            &mut list,
+            DiscoveredToolchain {
+                info: third_info,
+                rustc_bin: PathBuf::from("/opt/nightly/bin/rustc"),
+                cgu_plugin_path: None,
+                lld_bin: None,
+                llvm_lib_path: None,
+                rustup_toolchain_name: None,
+            },
+        );
+        assert!(list[0].info.cranelift_supported);
+    }
+
+    #[test]
+    fn try_install_cranelift_component_rejects_invalid_toolchain_spec() {
+        assert!(!try_install_cranelift_component(""));
+        assert!(!try_install_cranelift_component("nightly 2026-11-03"));
+        assert!(!try_install_cranelift_component("../nightly-2026-11-03"));
+        assert!(!try_install_cranelift_component("nightly;echo"));
+        assert!(!try_install_cranelift_component("nightly&&id"));
     }
 }

@@ -1227,8 +1227,8 @@ impl Drop for AssembleTasksGuard {
 }
 
 struct InFlightInstallGuard {
-    in_flight: Arc<Mutex<HashSet<(String, String)>>>,
-    key: (String, String),
+    in_flight: Arc<Mutex<HashSet<(String, String, bool)>>>,
+    key: (String, String, bool),
 }
 
 impl Drop for InFlightInstallGuard {
@@ -1509,6 +1509,7 @@ fn aggregate_toolchain_infos(
                 allow_sysroot_lld && tc.info.supports_sysroot_lld_linking;
             aggregated[idx].bitcode_sharding_supported |= tc.info.bitcode_sharding_supported;
             aggregated[idx].parallel_frontend_supported |= tc.info.parallel_frontend_supported;
+            aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
@@ -1895,7 +1896,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
     } else {
         None
     };
-    let in_flight_installs: Arc<Mutex<HashSet<(String, String)>>> =
+    let in_flight_installs: Arc<Mutex<HashSet<(String, String, bool)>>> =
         Arc::new(Mutex::new(HashSet::new()));
 
     let (direct_cas_auth, cas_advertise_url, _direct_cas_listener_guard) =
@@ -2429,6 +2430,8 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                                 .target_triples
                                                 .iter()
                                                 .any(|t| t == &req.target_triple)
+                                            && (!req.require_cranelift
+                                                || tc.info.cranelift_supported)
                                     });
                                     if already_installed {
                                         Some(aggregate_toolchain_infos(&guard, allow_sysroot_lld))
@@ -2451,7 +2454,11 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                                     continue;
                                 }
 
-                                let key = (req.commit_hash.clone(), req.target_triple.clone());
+                                let key = (
+                                    req.commit_hash.clone(),
+                                    req.target_triple.clone(),
+                                    req.require_cranelift,
+                                );
                                 let inserted = in_flight_installs
                                     .lock()
                                     .expect("in_flight_installs mutex poisoned")
@@ -3666,6 +3673,29 @@ async fn run_assigned_job(
         .await;
         return;
     }
+    if shard_spec.is_some()
+        && crate::action_key::parse_effective_codegen_backend(&req.normalized_args)
+            .has_explicit_flag
+    {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "cgu sharding unsupported with explicit -Z codegen-backend".to_string(),
+        )
+        .await;
+        return;
+    }
+    if bitcode_shard_spec.is_some() && crate::action_key::request_requires_cranelift(&req) {
+        remove_cancel(&active_cancels, &job_id);
+        send_job_error(
+            &out_tx,
+            job_id,
+            "bitcode sharding unsupported with cranelift codegen backend".to_string(),
+        )
+        .await;
+        return;
+    }
     let validated_shard = match shard_spec {
         Some(spec) => match validate_shard_spec(&job_id, spec, assemble_mailbox.is_some()) {
             Ok(v) => Some(v),
@@ -3725,14 +3755,15 @@ async fn run_assigned_job(
             &out_tx,
             job_id,
             format!(
-                "no matching toolchain for {} ({}) host={} target={} llvm={} (cgu_plugin_required={}, bitcode_shard0={})",
+                "no matching toolchain for {} ({}) host={} target={} llvm={} (cgu_plugin_required={}, bitcode_shard0={}, cranelift_required={})",
                 req.rustc_release,
                 req.rustc_commit_hash,
                 req.host_triple,
                 req.target_triple,
                 req.llvm_version,
                 require_cgu_plugin,
-                is_bitcode_shard0
+                is_bitcode_shard0,
+                crate::action_key::request_requires_cranelift(&req)
             ),
         )
         .await;
@@ -4379,6 +4410,7 @@ fn find_matching_toolchain_inner(
             Ok(LinkMode::ClientVirtualSysroot) => (false, request_requires_host_abi(req), true),
             Err(_) => return None,
         };
+    let require_cranelift = crate::action_key::request_requires_cranelift(req);
     let matches = |tc: &&DiscoveredToolchain, require_host: bool| -> bool {
         tc.info.rustc_release == req.rustc_release
             && tc.info.commit_hash == req.rustc_commit_hash
@@ -4390,6 +4422,7 @@ fn find_matching_toolchain_inner(
                 .target_triples
                 .iter()
                 .any(|t| t == &req.target_triple)
+            && (!require_cranelift || tc.info.cranelift_supported)
             && (!require_cgu_plugin || tc.cgu_plugin_path.as_ref().is_some_and(|p| p.is_file()))
             && (!require_lld
                 || (tc.info.supports_sysroot_lld_linking
@@ -6328,6 +6361,116 @@ mod tests {
         );
         assert_eq!(aggregated_false.len(), 1);
         assert!(!aggregated_false[0].parallel_frontend_supported);
+    }
+
+    #[test]
+    fn aggregate_toolchain_infos_ors_cranelift_supported() {
+        let make_tc = |bin: &str, cranelift_supported: bool| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.101.0-nightly".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-11-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported,
+            },
+            rustc_bin: PathBuf::from(bin),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let aggregated = aggregate_toolchain_infos(
+            &[
+                make_tc("/opt/a/bin/rustc", false),
+                make_tc("/opt/b/bin/rustc", true),
+            ],
+            false,
+        );
+        assert_eq!(aggregated.len(), 1);
+        assert!(aggregated[0].cranelift_supported);
+
+        let aggregated_false = aggregate_toolchain_infos(
+            &[
+                make_tc("/opt/a/bin/rustc", false),
+                make_tc("/opt/b/bin/rustc", false),
+            ],
+            false,
+        );
+        assert_eq!(aggregated_false.len(), 1);
+        assert!(!aggregated_false[0].cranelift_supported);
+    }
+
+    #[test]
+    fn find_matching_toolchain_enforces_cranelift_supported() {
+        let make_tc = |bin: &str, cranelift_supported: bool| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.101.0-nightly".to_string(),
+                commit_hash: "deadbeef12345678".to_string(),
+                commit_date: "2026-11-01".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "23.1.5".to_string(),
+                target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported,
+            },
+            rustc_bin: PathBuf::from(bin),
+            cgu_plugin_path: None,
+            lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let llvm_only = vec![make_tc("/opt/llvm-only/bin/rustc", false)];
+        let both = vec![
+            make_tc("/opt/llvm-only/bin/rustc", false),
+            make_tc("/opt/with-clif/bin/rustc", true),
+        ];
+
+        let make_req = |args: Vec<&str>| ExecuteRequest {
+            rustc_release: "1.101.0-nightly".to_string(),
+            rustc_commit_hash: "deadbeef12345678".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.1.5".to_string(),
+            normalized_args: args.into_iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+
+        let clif_req = make_req(vec!["-Z", "codegen-backend=cranelift"]);
+        assert_eq!(find_matching_toolchain(&llvm_only, &clif_req, false), None);
+        assert_eq!(
+            find_matching_toolchain(&both, &clif_req, false).map(|m| m.rustc_bin),
+            Some(PathBuf::from("/opt/with-clif/bin/rustc"))
+        );
+
+        let llvm_req = make_req(vec!["-Z", "codegen-backend=llvm"]);
+        assert_eq!(
+            find_matching_toolchain(&llvm_only, &llvm_req, false).map(|m| m.rustc_bin),
+            Some(PathBuf::from("/opt/llvm-only/bin/rustc"))
+        );
+
+        let last_wins_llvm_req = make_req(vec![
+            "-Z",
+            "codegen-backend=cranelift",
+            "-Z",
+            "codegen-backend=llvm",
+        ]);
+        assert_eq!(
+            find_matching_toolchain(&llvm_only, &last_wins_llvm_req, false).map(|m| m.rustc_bin),
+            Some(PathBuf::from("/opt/llvm-only/bin/rustc"))
+        );
     }
 
     #[test]
