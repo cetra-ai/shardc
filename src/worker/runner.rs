@@ -1793,10 +1793,20 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
         });
     let resolved_sandbox_mode = if sandbox_mode == SANDBOX_MODE_LINUX_NS {
         let bwrap_bin = probe_bwrap_sandbox(config.worker.bwrap_path.as_deref())?;
+        let cgroup_cpu = crate::worker::cgroup::CgroupCpuController::probe(
+            &config.worker.cgroup_cpu_mode,
+            config.worker.cgroup_root.as_deref(),
+        )?;
+        tracing::info!(
+            backend = cgroup_cpu.backend_name(),
+            mode = %config.worker.cgroup_cpu_mode,
+            "initialized worker cgroup v2 CPU controller"
+        );
         WorkerSandboxMode::LinuxNs {
             bwrap_bin,
             max_job_fsize_bytes: config.worker.max_job_fsize_bytes,
             helper_exe: helper_exe.clone(),
+            cgroup_cpu,
         }
     } else {
         WorkerSandboxMode::None

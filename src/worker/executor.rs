@@ -1591,8 +1591,9 @@ impl Executor for LocalProcessExecutor {
                 bwrap_bin,
                 max_job_fsize_bytes,
                 helper_exe,
+                cgroup_cpu,
             } => (
-                Some((bwrap_bin.as_path(), *max_job_fsize_bytes)),
+                Some((bwrap_bin.as_path(), *max_job_fsize_bytes, cgroup_cpu)),
                 true,
                 helper_exe.is_some(),
             ),
@@ -1838,7 +1839,8 @@ impl Executor for LocalProcessExecutor {
             crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
         let effective_cpu_slots = ctx.cpu_slots.max(1);
 
-        let (mut cmd, _private_fifo) = if let Some((bwrap_bin, max_job_fsize_bytes)) = bwrap_cfg {
+        let (mut cmd, _private_fifo, _cgroup_guard) =
+            if let Some((bwrap_bin, max_job_fsize_bytes, cgroup_cpu)) = bwrap_cfg {
             let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
                 ctx.sandbox.ctl_dir.join("jobserver.fifo"),
                 effective_cpu_slots,
@@ -1928,9 +1930,11 @@ impl Executor for LocalProcessExecutor {
                 in_sandbox_args: &spawn_args,
                 max_job_fsize_bytes,
                 real_manifest_dir_mount,
+                cpu_slots: effective_cpu_slots,
+                cgroup_cpu,
             };
             match build_bwrap_rustc_command(&spec) {
-                Ok(c) => (c, Some(private_fifo)),
+                Ok((c, cg_guard)) => (c, Some(private_fifo), cg_guard),
                 Err(e) => {
                     return ExecutionOutcome::ExecutionError(format!(
                         "failed constructing bwrap command: {e}"
@@ -2009,7 +2013,7 @@ impl Executor for LocalProcessExecutor {
                     err_path,
                 );
             }
-            (cmd, None)
+            (cmd, None, None)
         };
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::worker::bitcode::BitcodeCodeGenSpec;
+use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerSandboxMode {
@@ -10,6 +11,7 @@ pub enum WorkerSandboxMode {
         bwrap_bin: PathBuf,
         max_job_fsize_bytes: u64,
         helper_exe: Option<PathBuf>,
+        cgroup_cpu: CgroupCpuController,
     },
 }
 
@@ -29,6 +31,8 @@ pub struct BwrapMountSpec<'a> {
     pub in_sandbox_args: &'a [String],
     pub max_job_fsize_bytes: u64,
     pub real_manifest_dir_mount: Option<&'a str>,
+    pub cpu_slots: u32,
+    pub cgroup_cpu: &'a CgroupCpuController,
 }
 
 #[cfg(target_os = "linux")]
@@ -47,6 +51,7 @@ mod imp {
         BitcodeCodeGenSpec, INTERNAL_BITCODE_COMPILE_SUBCOMMAND, MAX_BITCODE_INPUT_BYTES,
         MAX_BITCODE_OBJECT_BYTES,
     };
+    use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
     use crate::worker::safe_fs;
 
     use super::BwrapMountSpec;
@@ -329,7 +334,8 @@ mod imp {
         }
     }
 
-    pub async fn run_bwrap_bitcode_compile(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_bitcode_compile_with_cgroup(
         bwrap_bin: &Path,
         helper_exe: &Path,
         llvm_lib_path: &Path,
@@ -337,6 +343,7 @@ mod imp {
         spec: &BitcodeCodeGenSpec,
         max_job_fsize_bytes: u64,
         timeout: Duration,
+        cgroup_cpu: &CgroupCpuController,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(!bc_bytes.is_empty(), "LLVM bitcode input is empty");
         anyhow::ensure!(
@@ -477,10 +484,8 @@ mod imp {
             OsString::from(format!("{out_mount}/output.o")),
         ]);
 
-        let mut cmd = tokio::process::Command::new(bwrap_bin);
-        cmd.args(&args)
-            .env_clear()
-            .stdin(Stdio::null())
+        let (mut cmd, _cg_guard) = cgroup_cpu.wrap_bwrap_command(1, bwrap_bin, &args)?;
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .process_group(0)
@@ -594,7 +599,7 @@ mod imp {
 
     pub fn build_bwrap_rustc_command(
         spec: &BwrapMountSpec<'_>,
-    ) -> anyhow::Result<tokio::process::Command> {
+    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
         let mut args = vec![
             OsString::from("--unshare-all"),
             OsString::from("--cap-drop"),
@@ -749,11 +754,12 @@ mod imp {
             args.push(OsString::from(arg));
         }
 
-        let mut cmd = tokio::process::Command::new(spec.bwrap_bin);
-        cmd.args(&args).env_clear();
+        let (mut cmd, cg_guard) = spec
+            .cgroup_cpu
+            .wrap_bwrap_command(spec.cpu_slots, spec.bwrap_bin, &args)?;
         apply_rlimit_fsize(&mut cmd, spec.max_job_fsize_bytes);
 
-        Ok(cmd)
+        Ok((cmd, cg_guard))
     }
 }
 
@@ -763,6 +769,7 @@ mod imp {
     use std::time::Duration;
 
     use crate::worker::bitcode::BitcodeCodeGenSpec;
+    use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
 
     use super::BwrapMountSpec;
 
@@ -772,11 +779,12 @@ mod imp {
 
     pub fn build_bwrap_rustc_command(
         _spec: &BwrapMountSpec<'_>,
-    ) -> anyhow::Result<tokio::process::Command> {
+    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
         anyhow::bail!("linux-ns bwrap worker sandbox is only supported on Linux")
     }
 
-    pub async fn run_bwrap_bitcode_compile(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_bitcode_compile_with_cgroup(
         _bwrap_bin: &Path,
         _helper_exe: &Path,
         _llvm_lib_path: &Path,
@@ -784,6 +792,7 @@ mod imp {
         _spec: &BitcodeCodeGenSpec,
         _max_job_fsize_bytes: u64,
         _timeout: Duration,
+        _cgroup_cpu: &CgroupCpuController,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("linux-ns bwrap bitcode compile is only supported on Linux")
     }
@@ -799,8 +808,35 @@ pub fn probe_bwrap_sandbox(bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf>
 /// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__shardc__`.
 pub fn build_bwrap_rustc_command(
     spec: &BwrapMountSpec<'_>,
-) -> anyhow::Result<tokio::process::Command> {
+) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
     imp::build_bwrap_rustc_command(spec)
+}
+
+/// Runs `shardc __internal-bitcode-compile` inside a fresh `bwrap --unshare-all` sandbox
+/// with RO `libLLVM`/`input.bc`/`spec.json`, concurrent capped stderr draining, process-group
+/// timeout/drop cleanup, `safe_fs` read-back + ELF validation, and cgroup v2 CPU quota.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bwrap_bitcode_compile_with_cgroup(
+    bwrap_bin: &Path,
+    helper_exe: &Path,
+    llvm_lib_path: &Path,
+    bc_bytes: &[u8],
+    spec: &BitcodeCodeGenSpec,
+    max_job_fsize_bytes: u64,
+    timeout: Duration,
+    cgroup_cpu: &CgroupCpuController,
+) -> anyhow::Result<Vec<u8>> {
+    imp::run_bwrap_bitcode_compile_with_cgroup(
+        bwrap_bin,
+        helper_exe,
+        llvm_lib_path,
+        bc_bytes,
+        spec,
+        max_job_fsize_bytes,
+        timeout,
+        cgroup_cpu,
+    )
+    .await
 }
 
 /// Runs `shardc __internal-bitcode-compile` inside a fresh `bwrap --unshare-all` sandbox
@@ -815,7 +851,7 @@ pub async fn run_bwrap_bitcode_compile(
     max_job_fsize_bytes: u64,
     timeout: Duration,
 ) -> anyhow::Result<Vec<u8>> {
-    imp::run_bwrap_bitcode_compile(
+    run_bwrap_bitcode_compile_with_cgroup(
         bwrap_bin,
         helper_exe,
         llvm_lib_path,
@@ -823,6 +859,7 @@ pub async fn run_bwrap_bitcode_compile(
         spec,
         max_job_fsize_bytes,
         timeout,
+        &CgroupCpuController::Disabled,
     )
     .await
 }
@@ -888,6 +925,7 @@ mod tests {
             bwrap_bin: bwrap_bin.clone(),
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
+            cgroup_cpu: CgroupCpuController::Disabled,
         });
 
         // (b) Real .rlib compilation inside bwrap
@@ -1405,6 +1443,7 @@ exit 7
             bwrap_bin,
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
+            cgroup_cpu: CgroupCpuController::Disabled,
         });
 
         let lib_src = br#"pub const DIR: &str = env!("CARGO_MANIFEST_DIR");
@@ -1643,6 +1682,8 @@ exit 0
                 in_sandbox_args: &args,
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: mount,
+                cpu_slots: 1,
+                cgroup_cpu: &CgroupCpuController::Disabled,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -1696,6 +1737,7 @@ exit 0
             bwrap_bin,
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
+            cgroup_cpu: CgroupCpuController::Disabled,
         });
 
         let probe_rs = dir.path().join("fifo_probe.rs");
