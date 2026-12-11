@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -14,6 +16,277 @@ use crate::proto::{BuildSourceProto, ClusterStatus};
 
 const CLUSTER_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CARGO_SHIM_ACTIVE_ENV: &str = "SHARDC_CARGO_SHIM_ACTIVE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CargoShimDecision {
+    Intercept,
+    Passthrough,
+}
+
+/// Returns `true` if `args` represent an interceptable Cargo build/test/check/clippy/run/bench/doc/nextest
+/// invocation (and not a help/version/list/explain query or `-C <dir>` invocation).
+pub fn is_shim_interceptable_cargo_args(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    let rest = if extract_cargo_plus_toolchain(args).is_some() {
+        &args[1..]
+    } else {
+        args
+    };
+    let mut i = 0usize;
+    let mut found_subcommand = false;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-h" | "--help" | "-V" | "--version" | "--list") {
+            return false;
+        }
+        if !found_subcommand {
+            if matches!(
+                a,
+                "-v" | "-vv"
+                    | "-vvv"
+                    | "-q"
+                    | "--verbose"
+                    | "--quiet"
+                    | "--frozen"
+                    | "--locked"
+                    | "--offline"
+            ) {
+                i += 1;
+                continue;
+            }
+            if a.starts_with("--color=")
+                || a.starts_with("--config=")
+                || (a.starts_with("-Z") && a.len() > 2)
+            {
+                i += 1;
+                continue;
+            }
+            if matches!(a, "--color" | "--config" | "-Z") {
+                if rest.get(i + 1).is_some_and(|v| v != "--") {
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            if a.starts_with('-') {
+                return false;
+            }
+            if matches!(
+                a,
+                "build"
+                    | "b"
+                    | "test"
+                    | "t"
+                    | "check"
+                    | "c"
+                    | "clippy"
+                    | "run"
+                    | "r"
+                    | "bench"
+                    | "doc"
+                    | "nextest"
+            ) {
+                found_subcommand = true;
+                i += 1;
+            } else {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    found_subcommand
+}
+
+/// Pure synchronous decision for whether an `argv[0] == "cargo"` shim invocation should
+/// intercept into `run_cargo` or immediately `exec` the real `cargo`.
+pub fn decide_cargo_shim_with_env(
+    args: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> CargoShimDecision {
+    if env(CARGO_SHIM_ACTIVE_ENV).as_deref() == Some("1") {
+        return CargoShimDecision::Passthrough;
+    }
+    if !is_shim_interceptable_cargo_args(args) {
+        return CargoShimDecision::Passthrough;
+    }
+    if let Some(val) = env("SHARDC_DISABLE")
+        && crate::config::parse_env_bool("SHARDC_DISABLE", val.trim()).unwrap_or(false)
+    {
+        return CargoShimDecision::Passthrough;
+    }
+    if let Some(val) = env("SHARDC_CARGO_SHIM") {
+        let t = val.trim();
+        if !t.is_empty()
+            && matches!(
+                crate::config::parse_env_bool("SHARDC_CARGO_SHIM", t),
+                Ok(false)
+            )
+        {
+            return CargoShimDecision::Passthrough;
+        }
+    }
+    let has_env_config = env("SHARDC_CONFIG").is_some_and(|s| !s.is_empty())
+        || env("SHARDC_COORDINATOR").is_some_and(|s| !s.is_empty());
+    let default_cfg_exists = Config::resolved_config_dir_with_env(env)
+        .map(|d| d.join("config.toml"))
+        .is_some_and(|p| p.is_file());
+    if !has_env_config && !default_cfg_exists {
+        return CargoShimDecision::Passthrough;
+    }
+    match Config::load_with_env(None, env) {
+        Err(err) => {
+            eprintln!("shardc cargo shim: config error ({err:#}); falling back to real cargo");
+            CargoShimDecision::Passthrough
+        }
+        Ok(cfg) => {
+            if cfg.client.disable || cfg.client.cargo_shim == Some(false) {
+                CargoShimDecision::Passthrough
+            } else {
+                CargoShimDecision::Intercept
+            }
+        }
+    }
+}
+
+fn is_executable_file(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+    }
+}
+
+fn is_self_or_shim(candidate: &Path, self_exe: &Path, self_exe_canon: &Path) -> bool {
+    candidate == self_exe
+        || std::fs::canonicalize(candidate).ok().as_deref() == Some(self_exe_canon)
+}
+
+fn try_cargo_in_dir(
+    dir: &Path,
+    cwd: &Path,
+    self_exe: &Path,
+    self_exe_canon: &Path,
+) -> Option<PathBuf> {
+    let base = if dir.as_os_str().is_empty() {
+        cwd.to_path_buf()
+    } else if dir.is_relative() {
+        cwd.join(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    let cand = lexical_normalize(&base.join("cargo"));
+    if is_executable_file(&cand) && !is_self_or_shim(&cand, self_exe, self_exe_canon) {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+/// Resolves the real `cargo` binary skipping `self_exe` and any symlink whose canonical path
+/// matches `canonicalize(self_exe)`. Returns the **un-canonicalized** lexically normalized
+/// `<dir>/cargo` path (never the canonicalized target, so `rustup` proxies preserve `argv[0] == "cargo"`).
+/// Searches `path_env`, then `$CARGO_HOME/bin/cargo`, then `$HOME/.cargo/bin/cargo`.
+pub fn resolve_real_cargo_with_env(
+    cwd: &Path,
+    self_exe: &Path,
+    path_env: Option<&OsStr>,
+    cargo_home_env: Option<&OsStr>,
+    home_env: Option<&OsStr>,
+) -> anyhow::Result<PathBuf> {
+    let self_exe_canon =
+        std::fs::canonicalize(self_exe).unwrap_or_else(|_| lexical_normalize(self_exe));
+    if let Some(pv) = path_env.filter(|s| !s.is_empty()) {
+        for dir in std::env::split_paths(pv) {
+            if let Some(cand) = try_cargo_in_dir(&dir, cwd, self_exe, &self_exe_canon) {
+                return Ok(cand);
+            }
+        }
+    }
+    if let Some(ch) = cargo_home_env.filter(|s| !s.is_empty())
+        && let Some(cand) =
+            try_cargo_in_dir(&PathBuf::from(ch).join("bin"), cwd, self_exe, &self_exe_canon)
+    {
+        return Ok(cand);
+    }
+    if let Some(home) = home_env.filter(|s| !s.is_empty())
+        && let Some(cand) = try_cargo_in_dir(
+            &PathBuf::from(home).join(".cargo").join("bin"),
+            cwd,
+            self_exe,
+            &self_exe_canon,
+        )
+    {
+        return Ok(cand);
+    }
+    anyhow::bail!("failed to locate real cargo binary on PATH, CARGO_HOME, or HOME/.cargo/bin")
+}
+
+pub fn resolve_real_cargo(cwd: &Path) -> anyhow::Result<PathBuf> {
+    let self_exe = std::env::current_exe().context("failed to locate current executable")?;
+    let path_env = std::env::var_os("PATH");
+    let cargo_home_env = std::env::var_os("CARGO_HOME");
+    let home_env = std::env::var_os("HOME");
+    resolve_real_cargo_with_env(
+        cwd,
+        &self_exe,
+        path_env.as_deref(),
+        cargo_home_env.as_deref(),
+        home_env.as_deref(),
+    )
+}
+
+/// Creates `shim_dir` if needed and atomically installs `<shim_dir>/cargo -> canonical(target_exe)`
+/// (reusing `install_wrapper_symlink`).
+pub fn ensure_cargo_shim_symlink(shim_dir: &Path, target_exe: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(shim_dir).with_context(|| {
+        format!(
+            "failed to create cargo shim directory {}",
+            shim_dir.display()
+        )
+    })?;
+    let canon_target =
+        std::fs::canonicalize(target_exe).unwrap_or_else(|_| lexical_normalize(target_exe));
+    install_wrapper_symlink(shim_dir, &canon_target, "cargo")
+}
+
+/// Synchronously replaces the current process (Unix `CommandExt::exec`) with the real `cargo`,
+/// setting `SHARDC_CARGO_SHIM_ACTIVE=1` and removing `SHARDC_AUTH_TOKEN`.
+/// Falls back to spawning and returning exit code on non-Unix.
+pub fn exec_real_cargo_passthrough(args: &[String], cwd: &Path) -> anyhow::Result<i32> {
+    let real_cargo = resolve_real_cargo(cwd)?;
+    let mut cmd = std::process::Command::new(&real_cargo);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env(CARGO_SHIM_ACTIVE_ENV, "1")
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .env_remove("SHARDC_BUILD_ID");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Err(anyhow::Error::new(err)
+            .context(format!("failed to exec real cargo {}", real_cargo.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd
+            .status()
+            .with_context(|| format!("failed to execute real cargo {}", real_cargo.display()))?;
+        Ok(exit_code_from_status(status))
+    }
+}
 
 fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
     status
@@ -223,7 +496,8 @@ pub async fn resolve_cargo_bwob_target_dir(
     manifest_path: Option<&Path>,
     plus_toolchain: Option<&str>,
 ) -> Option<PathBuf> {
-    let mut cmd = tokio::process::Command::new("cargo");
+    let cargo_bin = resolve_real_cargo(cwd).unwrap_or_else(|_| PathBuf::from("cargo"));
+    let mut cmd = tokio::process::Command::new(&cargo_bin);
     if let Some(tc) = plus_toolchain.filter(|s| !s.is_empty()) {
         if tc.starts_with('+') {
             cmd.arg(tc);
@@ -236,6 +510,7 @@ pub async fn resolve_cargo_bwob_target_dir(
         cmd.arg("--manifest-path").arg(mp);
     }
     cmd.current_dir(cwd)
+        .env(CARGO_SHIM_ACTIVE_ENV, "1")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("SHARDC_AUTH_TOKEN")
@@ -520,10 +795,12 @@ pub async fn run_cargo(
     cargo_args: &[String],
     cwd: &Path,
 ) -> anyhow::Result<i32> {
+    let cargo_bin = resolve_real_cargo(cwd).unwrap_or_else(|_| PathBuf::from("cargo"));
     if config.client.disable {
-        let status = tokio::process::Command::new("cargo")
+        let status = tokio::process::Command::new(&cargo_bin)
             .args(cargo_args)
             .current_dir(cwd)
+            .env(CARGO_SHIM_ACTIVE_ENV, "1")
             .env_remove("SHARDC_AUTH_TOKEN")
             .env_remove("SHARDC_BUILD_ID")
             .stdin(Stdio::inherit())
@@ -535,16 +812,18 @@ pub async fn run_cargo(
         return Ok(exit_code_from_status(status));
     }
 
-    let mut cmd = tokio::process::Command::new("cargo");
+    let mut cmd = tokio::process::Command::new(&cargo_bin);
     cmd.args(cargo_args)
         .current_dir(cwd)
+        .env(CARGO_SHIM_ACTIVE_ENV, "1")
         .env_remove("SHARDC_AUTH_TOKEN")
         .env_remove("SHARDC_BUILD_ID")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let exe = std::env::current_exe().context("failed to locate current executable")?;
+    let raw_exe = std::env::current_exe().context("failed to locate current executable")?;
+    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
     cmd.env("RUSTC_WRAPPER", &exe);
     if std::env::var_os("CARGO_INCREMENTAL").is_none()
         && std::env::var_os("CARGO_BUILD_INCREMENTAL").is_none()
@@ -1401,5 +1680,306 @@ mod tests {
             let (repo, _, _) = collect_git_metadata(&sub_dir, "sub").await;
             assert_eq!(repo, "my-git-repo");
         }
+    }
+
+    #[test]
+    fn shim_interceptable_cargo_args_matrix() {
+        let intercept_cases: &[&[&str]] = &[
+            &["build"],
+            &["b"],
+            &["test"],
+            &["t"],
+            &["check"],
+            &["c"],
+            &["clippy"],
+            &["run"],
+            &["r"],
+            &["bench"],
+            &["doc"],
+            &["nextest"],
+            &["+nightly", "build", "--release"],
+            &["--offline", "check"],
+            &["-Z", "unstable-options", "build"],
+            &["--color", "always", "build"],
+            &["run", "--", "--help"],
+            &["test", "--", "--version"],
+        ];
+        for case in intercept_cases {
+            assert!(
+                is_shim_interceptable_cargo_args(&vec_args(case)),
+                "expected intercept for {case:?}"
+            );
+        }
+
+        let passthrough_cases: &[&[&str]] = &[
+            &[],
+            &["--version"],
+            &["-V"],
+            &["--help"],
+            &["-h"],
+            &["--list"],
+            &["--explain", "E0382"],
+            &["--explain", "E0382", "build"],
+            &["-C", "sub", "build"],
+            &["-Csub", "build"],
+            &["-Z", "--", "build"],
+            &["metadata"],
+            &["fmt"],
+            &["tree"],
+            &["add", "serde"],
+            &["publish"],
+            &["clean"],
+            &["install", "ripgrep"],
+            &["build", "--help"],
+            &["clippy", "-h"],
+            &["+nightly", "metadata"],
+            &["--unknown-global", "build"],
+        ];
+        for case in passthrough_cases {
+            assert!(
+                !is_shim_interceptable_cargo_args(&vec_args(case)),
+                "expected passthrough for {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decide_cargo_shim_passive_when_unconfigured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let xdg_str = xdg.to_string_lossy().to_string();
+        let args = vec_args(&["build", "--release"]);
+
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| {
+                (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
+            }),
+            CargoShimDecision::Passthrough
+        );
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| match k {
+                "XDG_CONFIG_HOME" => Some(xdg_str.clone()),
+                "SHARDC_CARGO_SHIM" => Some("1".to_string()),
+                _ => None,
+            }),
+            CargoShimDecision::Passthrough
+        );
+    }
+
+    #[test]
+    fn decide_cargo_shim_active_when_config_exists_or_env_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        let cfg_dir = xdg.join("shardc");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[client]\ncoordinator_url = \"http://127.0.0.1:9876\"\n",
+        )
+        .unwrap();
+        let xdg_str = xdg.to_string_lossy().to_string();
+        let args = vec_args(&["build", "--release"]);
+
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| {
+                (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
+            }),
+            CargoShimDecision::Intercept
+        );
+
+        let empty_xdg = tmp.path().join("empty_xdg");
+        std::fs::create_dir_all(&empty_xdg).unwrap();
+        let empty_xdg_str = empty_xdg.to_string_lossy().to_string();
+
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| match k {
+                "XDG_CONFIG_HOME" => Some(empty_xdg_str.clone()),
+                "SHARDC_COORDINATOR" => Some("http://127.0.0.1:9876".to_string()),
+                _ => None,
+            }),
+            CargoShimDecision::Intercept
+        );
+
+        let custom_cfg = tmp.path().join("custom.toml");
+        std::fs::write(
+            &custom_cfg,
+            "[client]\ncoordinator_url = \"http://127.0.0.1:9876\"\n",
+        )
+        .unwrap();
+        let custom_cfg_str = custom_cfg.to_string_lossy().to_string();
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| match k {
+                "XDG_CONFIG_HOME" => Some(empty_xdg_str.clone()),
+                "SHARDC_CONFIG" => Some(custom_cfg_str.clone()),
+                _ => None,
+            }),
+            CargoShimDecision::Intercept
+        );
+    }
+
+    #[test]
+    fn decide_cargo_shim_respects_recursion_guard_disable_and_cargo_shim_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        let cfg_dir = xdg.join("shardc");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[client]\ncoordinator_url = \"http://127.0.0.1:9876\"\n",
+        )
+        .unwrap();
+        let xdg_str = xdg.to_string_lossy().to_string();
+        let args = vec_args(&["build"]);
+
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| match k {
+                "XDG_CONFIG_HOME" => Some(xdg_str.clone()),
+                "SHARDC_CARGO_SHIM_ACTIVE" => Some("1".to_string()),
+                _ => None,
+            }),
+            CargoShimDecision::Passthrough
+        );
+
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| match k {
+                "XDG_CONFIG_HOME" => Some(xdg_str.clone()),
+                "SHARDC_DISABLE" => Some("1".to_string()),
+                _ => None,
+            }),
+            CargoShimDecision::Passthrough
+        );
+
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| match k {
+                "XDG_CONFIG_HOME" => Some(xdg_str.clone()),
+                "SHARDC_CARGO_SHIM" => Some("0".to_string()),
+                _ => None,
+            }),
+            CargoShimDecision::Passthrough
+        );
+
+        std::fs::write(&cfg_path, "[client]\ncargo_shim = false\n").unwrap();
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| {
+                (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
+            }),
+            CargoShimDecision::Passthrough
+        );
+
+        // Even with TOML cargo_shim = false, SHARDC_CARGO_SHIM=1 re-enables.
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| match k {
+                "XDG_CONFIG_HOME" => Some(xdg_str.clone()),
+                "SHARDC_CARGO_SHIM" => Some("1".to_string()),
+                _ => None,
+            }),
+            CargoShimDecision::Intercept
+        );
+
+        // TOML client.disable = true disables interception.
+        std::fs::write(&cfg_path, "[client]\ndisable = true\n").unwrap();
+        assert_eq!(
+            decide_cargo_shim_with_env(&args, &|k| {
+                (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
+            }),
+            CargoShimDecision::Passthrough
+        );
+    }
+
+    #[test]
+    fn decide_cargo_shim_falls_back_on_malformed_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        let cfg_dir = xdg.join("shardc");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), "not valid toml = [[[").unwrap();
+        let xdg_str = xdg.to_string_lossy().to_string();
+
+        assert_eq!(
+            decide_cargo_shim_with_env(&vec_args(&["build"]), &|k| {
+                (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
+            }),
+            CargoShimDecision::Passthrough
+        );
+    }
+
+    #[test]
+    fn resolve_real_cargo_skips_self_symlink_and_preserves_un_canonicalized_proxy_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let shim_dir = tmp.path().join("shim");
+        let real_dir = tmp.path().join("real");
+        let proxy_targets = tmp.path().join("toolchains");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&proxy_targets).unwrap();
+
+        let fake_self = bin_dir.join("shardc");
+        std::fs::write(&fake_self, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_self, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_rustup = proxy_targets.join("rustup");
+        std::fs::write(&fake_rustup, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shim_cargo = shim_dir.join("cargo");
+        std::os::unix::fs::symlink(&fake_self, &shim_cargo).unwrap();
+
+        let real_cargo = real_dir.join("cargo");
+        std::os::unix::fs::symlink(&fake_rustup, &real_cargo).unwrap();
+
+        let joined_path = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
+        let resolved = resolve_real_cargo_with_env(
+            tmp.path(),
+            &fake_self,
+            Some(joined_path.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved, real_cargo);
+        assert_ne!(resolved, fake_rustup);
+
+        // CARGO_HOME/bin fallback when PATH only has shim_dir, and self-symlink in CARGO_HOME/bin is skipped.
+        let cargo_home_self = tmp.path().join("cargo_home_self");
+        std::fs::create_dir_all(cargo_home_self.join("bin")).unwrap();
+        std::os::unix::fs::symlink(&fake_self, cargo_home_self.join("bin/cargo")).unwrap();
+
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(home_dir.join(".cargo/bin")).unwrap();
+        let home_cargo = home_dir.join(".cargo/bin/cargo");
+        std::os::unix::fs::symlink(&fake_rustup, &home_cargo).unwrap();
+
+        let resolved_fallback = resolve_real_cargo_with_env(
+            tmp.path(),
+            &fake_self,
+            Some(shim_dir.as_os_str()),
+            Some(cargo_home_self.as_os_str()),
+            Some(home_dir.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(resolved_fallback, home_cargo);
+
+        // CARGO_HOME/bin succeeds when it holds real cargo.
+        let cargo_home_real = tmp.path().join("cargo_home_real");
+        std::fs::create_dir_all(cargo_home_real.join("bin")).unwrap();
+        let ch_cargo = cargo_home_real.join("bin/cargo");
+        std::os::unix::fs::symlink(&fake_rustup, &ch_cargo).unwrap();
+
+        let resolved_ch = resolve_real_cargo_with_env(
+            tmp.path(),
+            &fake_self,
+            Some(shim_dir.as_os_str()),
+            Some(cargo_home_real.as_os_str()),
+            Some(home_dir.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(resolved_ch, ch_cargo);
     }
 }

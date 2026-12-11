@@ -64,6 +64,7 @@ pub struct ClientConfig {
     pub allow_insecure_http_token: bool,
     pub auto_env_discovery: bool,
     pub upload_build_telemetry: bool,
+    pub cargo_shim: Option<bool>,
 }
 
 impl Default for ClientConfig {
@@ -105,6 +106,7 @@ impl Default for ClientConfig {
             allow_insecure_http_token: false,
             auto_env_discovery: true,
             upload_build_telemetry: true,
+            cargo_shim: None,
         }
     }
 }
@@ -535,6 +537,12 @@ impl Config {
         if let Some(val) = env("SHARDC_TELEMETRY") {
             config.client.upload_build_telemetry = parse_env_bool("SHARDC_TELEMETRY", &val)?;
         }
+        if let Some(val) = env("SHARDC_CARGO_SHIM") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                config.client.cargo_shim = Some(parse_env_bool("SHARDC_CARGO_SHIM", trimmed)?);
+            }
+        }
         if let Some(val) = env("SHARDC_WORKER_CAS_LISTEN") {
             config.worker.cas_listen = Some(val);
         }
@@ -951,6 +959,22 @@ impl Config {
         Self::resolved_config_dir_with_env(&|k| std::env::var(k).ok()).map(|d| d.join("token"))
     }
 
+    /// Returns `$SHARDC_SHIM_DIR` (when non-empty), else `$HOME/.shardc/shims` (when `$HOME` is non-empty).
+    pub fn resolved_shim_dir_with_env(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        if let Some(dir) = env("SHARDC_SHIM_DIR").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
+        env("HOME")
+            .filter(|s| !s.is_empty())
+            .map(|h| PathBuf::from(h).join(".shardc").join("shims"))
+    }
+
+    /// Calls `resolved_shim_dir_with_env(&|k| std::env::var(k).ok())`, falling back to `dirs::home_dir()` if `HOME` is unset.
+    pub fn default_shim_dir() -> Option<PathBuf> {
+        Self::resolved_shim_dir_with_env(&|k| std::env::var(k).ok())
+            .or_else(|| dirs::home_dir().map(|h| h.join(".shardc").join("shims")))
+    }
+
     /// Computes the daemon socket path WITHOUT creating any parent directories.
     /// Returns `(socket_path, needs_private_dir_check)` where `needs_private_dir_check`
     /// is `false` when `client.daemon_socket` was explicitly configured, and `true`
@@ -1094,7 +1118,7 @@ fn create_dir_0700(dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn parse_env_bool(name: &str, val: &str) -> anyhow::Result<bool> {
+pub(crate) fn parse_env_bool(name: &str, val: &str) -> anyhow::Result<bool> {
     match val.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" => Ok(true),
         "0" | "false" | "no" | "" => Ok(false),
@@ -3228,5 +3252,83 @@ async_c_cache_puts = false
             err.to_string().contains("SHARDC_TELEMETRY"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn cargo_shim_defaults_to_none_and_parses_toml_and_env() {
+        assert_eq!(Config::default().client.cargo_shim, None);
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let xdg_str = xdg.to_string_lossy().to_string();
+
+        let default_loaded = Config::load_with_env(None, &|k| {
+            (k == "XDG_CONFIG_HOME").then(|| xdg_str.clone())
+        })
+        .unwrap();
+        assert_eq!(default_loaded.client.cargo_shim, None);
+
+        let cfg_path = tmp.path().join("config.toml");
+        std::fs::write(&cfg_path, "[client]\ncargo_shim = false\n").unwrap();
+        let toml_false = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_false.client.cargo_shim, Some(false));
+
+        std::fs::write(&cfg_path, "[client]\ncargo_shim = true\n").unwrap();
+        let toml_true = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_true.client.cargo_shim, Some(true));
+
+        for (raw, expected) in [("0", false), ("false", false), ("1", true), ("true", true)] {
+            let loaded = Config::load_with_env(Some(&cfg_path), &|k| {
+                (k == "SHARDC_CARGO_SHIM").then(|| raw.to_string())
+            })
+            .unwrap();
+            assert_eq!(loaded.client.cargo_shim, Some(expected), "raw={raw}");
+        }
+
+        // Empty/whitespace env value leaves config untouched.
+        let untouched = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_CARGO_SHIM").then(|| "   ".to_string())
+        })
+        .unwrap();
+        assert_eq!(untouched.client.cargo_shim, Some(true));
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "XDG_CONFIG_HOME" => Some(xdg_str.clone()),
+            "SHARDC_CARGO_SHIM" => Some("maybe".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_CARGO_SHIM"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn resolved_shim_dir_prefers_env_then_home() {
+        let from_env = Config::resolved_shim_dir_with_env(&|k| match k {
+            "SHARDC_SHIM_DIR" => Some("/custom/shims".to_string()),
+            "HOME" => Some("/home/alice".to_string()),
+            _ => None,
+        });
+        assert_eq!(from_env, Some(PathBuf::from("/custom/shims")));
+
+        let empty_env_falls_back = Config::resolved_shim_dir_with_env(&|k| match k {
+            "SHARDC_SHIM_DIR" => Some(String::new()),
+            "HOME" => Some("/home/alice".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            empty_env_falls_back,
+            Some(PathBuf::from("/home/alice/.shardc/shims"))
+        );
+
+        let neither = Config::resolved_shim_dir_with_env(&|_| None);
+        assert_eq!(neither, None);
+
+        let empty_home = Config::resolved_shim_dir_with_env(&|k| {
+            (k == "HOME").then(String::new)
+        });
+        assert_eq!(empty_home, None);
     }
 }
