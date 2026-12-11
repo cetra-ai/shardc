@@ -126,6 +126,12 @@ pub enum Command {
     },
     Hydrate {
         path: Option<PathBuf>,
+        /// Show why stubs were hydrated in the target directory (read-only; does not download stubs).
+        #[arg(long)]
+        why: bool,
+        /// Emit machine-readable JSON (requires `--why`).
+        #[arg(long, requires = "why")]
+        json: bool,
     },
     Whoami {
         #[arg(long)]
@@ -871,8 +877,10 @@ mod tests {
             parse_invocation(&args(&["shardc", "hydrate", "target/bwob"]), false).unwrap();
         match hydrate_path_inv {
             Invocation::Command(cli) => match cli.command {
-                Command::Hydrate { path } => {
+                Command::Hydrate { path, why, json } => {
                     assert_eq!(path, Some(PathBuf::from("target/bwob")));
+                    assert!(!why);
+                    assert!(!json);
                 }
                 other => panic!("expected Command::Hydrate, got {other:?}"),
             },
@@ -883,13 +891,64 @@ mod tests {
             parse_invocation(&args(&["shardc", "hydrate"]), false).unwrap();
         match hydrate_default_inv {
             Invocation::Command(cli) => match cli.command {
-                Command::Hydrate { path } => {
+                Command::Hydrate { path, why, json } => {
                     assert!(path.is_none());
+                    assert!(!why);
+                    assert!(!json);
                 }
                 other => panic!("expected Command::Hydrate, got {other:?}"),
             },
             other => panic!("expected Invocation::Command, got {other:?}"),
         }
+
+        let hydrate_why_inv =
+            parse_invocation(&args(&["shardc", "hydrate", "--why"]), false).unwrap();
+        match hydrate_why_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Hydrate { path, why, json } => {
+                    assert!(path.is_none());
+                    assert!(why);
+                    assert!(!json);
+                }
+                other => panic!("expected Command::Hydrate, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let hydrate_why_json_inv =
+            parse_invocation(&args(&["shardc", "hydrate", "--why", "--json"]), false).unwrap();
+        match hydrate_why_json_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Hydrate { path, why, json } => {
+                    assert!(path.is_none());
+                    assert!(why);
+                    assert!(json);
+                }
+                other => panic!("expected Command::Hydrate, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let hydrate_path_why_inv =
+            parse_invocation(&args(&["shardc", "hydrate", "/tmp/t", "--why"]), false).unwrap();
+        match hydrate_path_why_inv {
+            Invocation::Command(cli) => match cli.command {
+                Command::Hydrate { path, why, json } => {
+                    assert_eq!(path, Some(PathBuf::from("/tmp/t")));
+                    assert!(why);
+                    assert!(!json);
+                }
+                other => panic!("expected Command::Hydrate, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let hydrate_json_only_err =
+            parse_invocation(&args(&["shardc", "hydrate", "--json"]), false).unwrap_err();
+        assert_eq!(
+            hydrate_json_only_err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
     }
 
     #[test]

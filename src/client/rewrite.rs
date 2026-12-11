@@ -319,6 +319,46 @@ pub fn verify_env_dep_lines(
     Ok(())
 }
 
+fn match_manifest_path_env_dep_body(body: &[u8]) -> Option<&'static str> {
+    let rest = body.strip_prefix(b"# env-dep:")?;
+    let key = match rest.iter().position(|&b| b == b'=') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    if key == b"CARGO_MANIFEST_DIR" {
+        Some("CARGO_MANIFEST_DIR")
+    } else if key == b"CARGO_MANIFEST_PATH" {
+        Some("CARGO_MANIFEST_PATH")
+    } else {
+        None
+    }
+}
+
+/// Checks whether a `.d` dep-info payload contains a `# env-dep:` line for
+/// `CARGO_MANIFEST_DIR` or `CARGO_MANIFEST_PATH` (including macro-expanded occurrences
+/// such as `insta`). Returns `"CARGO_MANIFEST_DIR"` or `"CARGO_MANIFEST_PATH"`, or `None`.
+pub fn find_manifest_path_env_dep(dep_info: &[u8]) -> Option<&'static str> {
+    for line in dep_info.split_inclusive(|&b| b == b'\n') {
+        let (body, _) = split_line_and_ending(line);
+        if let Some(key) = match_manifest_path_env_dep_body(body) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// Same check over already-parsed `# env-dep:...` lines returned by CGU shard events
+/// (`ClientShardsEvent::ShardObjects.event.env_dep_lines`).
+pub fn find_manifest_path_env_dep_in_lines(lines: &[String]) -> Option<&'static str> {
+    for line in lines {
+        let (body, _) = split_line_and_ending(line.as_bytes());
+        if let Some(key) = match_manifest_path_env_dep_body(body) {
+            return Some(key);
+        }
+    }
+    None
+}
+
 /// Rewrites `.d` dep-info files line-by-line (applying Makefile `\ ` escaping
 /// on non-comment lines and unescaped replacements on `#` comments) and guards
 /// against silent `option_env!` miscompiles by verifying every `# env-dep:` line
@@ -1246,6 +1286,55 @@ mod tests {
         assert_eq!(
             extract_missing_compile_env_keys(&json_stderr, &client_env),
             vec!["M8G_SECOND".to_string(), "M8G_FIRST".to_string()]
+        );
+    }
+
+    #[test]
+    fn find_manifest_path_env_dep_detects_dir_and_path_in_dep_info_and_lines() {
+        let dir_dep = b"/__shardc__/emit/t: /__shardc__/src/lib.rs\r\n# env-dep:FOO=bar\r\n# env-dep:CARGO_MANIFEST_DIR=/__shardc__/src\r\n";
+        assert_eq!(
+            find_manifest_path_env_dep(dir_dep),
+            Some("CARGO_MANIFEST_DIR")
+        );
+
+        let path_dep = b"/__shardc__/emit/t: /__shardc__/src/lib.rs\n# env-dep:CARGO_MANIFEST_PATH=/__shardc__/src/Cargo.toml";
+        assert_eq!(
+            find_manifest_path_env_dep(path_dep),
+            Some("CARGO_MANIFEST_PATH")
+        );
+
+        let bare_dir_dep = b"# env-dep:CARGO_MANIFEST_DIR\n";
+        assert_eq!(
+            find_manifest_path_env_dep(bare_dir_dep),
+            Some("CARGO_MANIFEST_DIR")
+        );
+
+        let clean_dep = b"/__shardc__/emit/t: /__shardc__/src/lib.rs\n# env-dep:CARGO_PKG_NAME=demo\n# env-dep:CARGO_MANIFEST_DIR_EXTRA=1\n";
+        assert_eq!(find_manifest_path_env_dep(clean_dep), None);
+
+        assert_eq!(
+            find_manifest_path_env_dep_in_lines(&[
+                "# env-dep:FOO=1".to_string(),
+                "# env-dep:CARGO_MANIFEST_DIR=/__shardc__/src".to_string(),
+            ]),
+            Some("CARGO_MANIFEST_DIR")
+        );
+        assert_eq!(
+            find_manifest_path_env_dep_in_lines(&[
+                "# env-dep:CARGO_MANIFEST_PATH=/__shardc__/src/Cargo.toml".to_string(),
+            ]),
+            Some("CARGO_MANIFEST_PATH")
+        );
+        assert_eq!(
+            find_manifest_path_env_dep_in_lines(&["# env-dep:CARGO_MANIFEST_PATH".to_string()]),
+            Some("CARGO_MANIFEST_PATH")
+        );
+        assert_eq!(
+            find_manifest_path_env_dep_in_lines(&[
+                "# env-dep:CARGO_PKG_NAME=demo".to_string(),
+                "# env-dep:OTHER=CARGO_MANIFEST_DIR".to_string(),
+            ]),
+            None
         );
     }
 }

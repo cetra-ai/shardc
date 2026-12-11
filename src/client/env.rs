@@ -23,6 +23,7 @@ pub fn is_hard_denied_env(key: &str) -> bool {
             | "LD_LIBRARY_PATH"
             | "SHARDC_AUTH_TOKEN"
             | "SHARDC_BUILD_ID"
+            | "SHARDC_HYDRATION_RUN_ID"
     )
 }
 
@@ -784,6 +785,24 @@ fn scan_crate_rs_for_env(
         } else {
             HashSet::new()
         },
+    }
+}
+
+/// Scans a crate's `.rs` source files (reusing `scan_crate_rs_for_env`) to detect whether
+/// the crate directly invokes `env!(...)` or `option_env!(...)` for `CARGO_MANIFEST_DIR`
+/// or `CARGO_MANIFEST_PATH`. Returns the first matched key (deterministic order:
+/// `CARGO_MANIFEST_DIR` before `CARGO_MANIFEST_PATH`), or `None`.
+pub fn detect_direct_manifest_env_macro_key(
+    manifest_dir: Option<&Path>,
+    input_rs: &Path,
+) -> Option<&'static str> {
+    let outcome = scan_crate_rs_for_env(manifest_dir, Some(input_rs), false, false, true);
+    if outcome.discovered_keys.contains("CARGO_MANIFEST_DIR") {
+        Some("CARGO_MANIFEST_DIR")
+    } else if outcome.discovered_keys.contains("CARGO_MANIFEST_PATH") {
+        Some("CARGO_MANIFEST_PATH")
+    } else {
+        None
     }
 }
 
@@ -1853,5 +1872,105 @@ fn main() {
             .collect();
         assert!(!forwarded.contains_key("SHARDC_BUILD_ID"));
         assert!(res.blocked_secret_keys.is_empty());
+    }
+
+    #[test]
+    fn detect_direct_manifest_env_macro_key_cases() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Direct env!("CARGO_MANIFEST_DIR") in input_rs.
+        let pkg1 = tmp.path().join("pkg1");
+        fs::create_dir_all(pkg1.join("src")).unwrap();
+        let pkg1_lib = pkg1.join("src/lib.rs");
+        fs::write(
+            &pkg1_lib,
+            "#[test] fn t() { let _ = env!(\"CARGO_MANIFEST_DIR\"); }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_direct_manifest_env_macro_key(Some(&pkg1), &pkg1_lib),
+            Some("CARGO_MANIFEST_DIR")
+        );
+
+        // 2. option_env!("CARGO_MANIFEST_PATH") in input_rs.
+        let pkg2 = tmp.path().join("pkg2");
+        fs::create_dir_all(pkg2.join("src")).unwrap();
+        let pkg2_lib = pkg2.join("src/lib.rs");
+        fs::write(
+            &pkg2_lib,
+            "#[test] fn t() { let _ = option_env!(\"CARGO_MANIFEST_PATH\"); }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_direct_manifest_env_macro_key(Some(&pkg2), &pkg2_lib),
+            Some("CARGO_MANIFEST_PATH")
+        );
+
+        // 3. Deterministic priority: CARGO_MANIFEST_DIR wins over CARGO_MANIFEST_PATH.
+        let pkg3 = tmp.path().join("pkg3");
+        fs::create_dir_all(pkg3.join("src")).unwrap();
+        let pkg3_lib = pkg3.join("src/lib.rs");
+        fs::write(
+            &pkg3_lib,
+            "#[test] fn t() { let _ = (option_env!(\"CARGO_MANIFEST_PATH\"), env!(\"CARGO_MANIFEST_DIR\")); }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_direct_manifest_env_macro_key(Some(&pkg3), &pkg3_lib),
+            Some("CARGO_MANIFEST_DIR")
+        );
+
+        // 4. Submodule under src/.
+        let pkg4 = tmp.path().join("pkg4");
+        fs::create_dir_all(pkg4.join("src/nested")).unwrap();
+        let pkg4_lib = pkg4.join("src/lib.rs");
+        fs::write(&pkg4_lib, "mod nested;\n").unwrap();
+        fs::write(
+            pkg4.join("src/nested/mod.rs"),
+            "pub fn dir() -> &'static str { env!(\"CARGO_MANIFEST_DIR\") }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_direct_manifest_env_macro_key(Some(&pkg4), &pkg4_lib),
+            Some("CARGO_MANIFEST_DIR")
+        );
+
+        // 5. Integration test under tests/ (directly in test file and in tests/common/).
+        let pkg5 = tmp.path().join("pkg5");
+        fs::create_dir_all(pkg5.join("src")).unwrap();
+        fs::create_dir_all(pkg5.join("tests/common")).unwrap();
+        fs::write(pkg5.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let pkg5_test = pkg5.join("tests/it.rs");
+        fs::write(
+            &pkg5_test,
+            "#[test] fn it() { let _ = env!(\"CARGO_MANIFEST_DIR\"); }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_direct_manifest_env_macro_key(Some(&pkg5), &pkg5_test),
+            Some("CARGO_MANIFEST_DIR")
+        );
+        let pkg5_test_common = pkg5.join("tests/it_common.rs");
+        fs::write(&pkg5_test_common, "mod common;\n").unwrap();
+        fs::write(
+            pkg5.join("tests/common/mod.rs"),
+            "pub fn p() -> Option<&'static str> { option_env!(\"CARGO_MANIFEST_PATH\") }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_direct_manifest_env_macro_key(Some(&pkg5), &pkg5_test_common),
+            Some("CARGO_MANIFEST_PATH")
+        );
+
+        // 6. Clean crate returns None (ignores comments and other env! keys).
+        let pkg6 = tmp.path().join("pkg6");
+        fs::create_dir_all(pkg6.join("src")).unwrap();
+        let pkg6_lib = pkg6.join("src/lib.rs");
+        fs::write(
+            &pkg6_lib,
+            "// env!(\"CARGO_MANIFEST_DIR\")\n#[test] fn clean() { let _ = env!(\"CARGO_PKG_NAME\"); }\n",
+        )
+        .unwrap();
+        assert_eq!(detect_direct_manifest_env_macro_key(Some(&pkg6), &pkg6_lib), None);
     }
 }

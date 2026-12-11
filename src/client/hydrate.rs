@@ -1,9 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use tokio::net::UnixStream;
@@ -39,6 +41,345 @@ pub struct ParsedLocalInputs {
 pub struct HydrationPlan {
     pub targets: Vec<HydrateTarget>,
     pub used_search_dir_fallback: bool,
+}
+
+pub const HYDRATION_LOG_FILENAME: &str = ".shardc-hydration.jsonl";
+pub const HYDRATION_RUN_ID_ENV: &str = "SHARDC_HYDRATION_RUN_ID";
+pub const HYDRATION_SUMMARY_MIN_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct HydrationEventRecord {
+    pub ts_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub crate_name: String,
+    pub crate_kind: String,
+    pub reason: String,
+    pub hydrated_count: u64,
+    pub hydrated_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct HydrationReasonSummaryRow {
+    pub crate_name: String,
+    pub crate_kind: String,
+    pub reason: String,
+    pub hydrated_count: u64,
+    pub hydrated_bytes: u64,
+    pub events: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct HydrationWhyReport {
+    pub target_root: PathBuf,
+    pub total_hydrated_count: u64,
+    pub total_hydrated_bytes: u64,
+    pub entries: Vec<HydrationReasonSummaryRow>,
+}
+
+/// Maps internal fallback/local-only reason codes to concise human-readable explanations.
+pub fn format_hydration_reason(raw_reason: &str) -> String {
+    let trimmed = raw_reason.trim();
+    match trimmed {
+        "build script" => "build script (runs locally)".to_string(),
+        "test_manifest_env_dep:CARGO_MANIFEST_DIR" => {
+            "test uses env!(\"CARGO_MANIFEST_DIR\")".to_string()
+        }
+        "test_manifest_env_dep:CARGO_MANIFEST_PATH" => {
+            "test uses env!(\"CARGO_MANIFEST_PATH\")".to_string()
+        }
+        "remote_link_disabled" => "remote linking disabled (BwoB off)".to_string(),
+        "shardable_local_link" => {
+            "local linking required (custom linker or unsupported crate type)".to_string()
+        }
+        "local_link_cgu_sharded" => "local linking after CGU sharding".to_string(),
+        "rustdoc" => "rustdoc (runs locally)".to_string(),
+        "excluded crate" => "excluded via client.exclude_crates".to_string(),
+        "unsupported codegen flag" => "unsupported -C codegen flag (e.g. incremental)".to_string(),
+        "proc_macro_external_dylib" => "proc-macro links external shared library".to_string(),
+        "no_compatible_link_worker" => "no compatible remote link worker online".to_string(),
+        "dag_closure_incomplete" => "incomplete dependency DAG metadata".to_string(),
+        "ineligible_remote_link_target" => "target not eligible for remote linking".to_string(),
+        "materialize_env_dep_mismatch" => "compile-time env var mismatch".to_string(),
+        "compile_error_local_fallback" => "compile error local retry".to_string(),
+        "" => "local fallback".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Resolves the target directory root where `.shardc-hydration.jsonl` should be written.
+pub fn resolve_hydration_log_target_root(
+    cargo_target_dir: Option<&Path>,
+    hint_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = cargo_target_dir.filter(|d| !d.as_os_str().is_empty()) {
+        let norm_dir = lexical_normalize(dir);
+        let hint_matches = match hint_path {
+            None => true,
+            Some(h) if h.as_os_str().is_empty() => true,
+            Some(h) => lexical_normalize(h).starts_with(&norm_dir),
+        };
+        if hint_matches {
+            return Some(norm_dir);
+        }
+    }
+
+    let hint = hint_path.filter(|h| !h.as_os_str().is_empty())?;
+    let norm = lexical_normalize(hint);
+
+    for anc in norm.ancestors() {
+        if anc.parent().is_none() || anc.as_os_str().is_empty() {
+            break;
+        }
+        if anc.join("CACHEDIR.TAG").is_file()
+            || anc.join(".cargo-lock").exists()
+            || anc.join(".rustc_info.json").is_file()
+        {
+            return Some(anc.to_path_buf());
+        }
+    }
+
+    for anc in norm.ancestors() {
+        if anc.parent().is_none() || anc.as_os_str().is_empty() {
+            break;
+        }
+        if matches!(
+            anc.file_name().and_then(|n| n.to_str()),
+            Some("bwob" | "target")
+        ) {
+            return Some(anc.to_path_buf());
+        }
+    }
+
+    None
+}
+
+/// Best-effort single-write JSONL append to `<target_root>/.shardc-hydration.jsonl`.
+/// No-ops when `record.hydrated_bytes == 0`.
+pub fn append_hydration_event(target_root: &Path, record: &HydrationEventRecord) {
+    if record.hydrated_bytes == 0 {
+        return;
+    }
+    let mut line = match serde_json::to_string(record) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to serialize hydration event record");
+            return;
+        }
+    };
+    line.push('\n');
+
+    let log_path = target_root.join(HYDRATION_LOG_FILENAME);
+    let mut file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(
+                path = %log_path.display(),
+                error = %err,
+                "failed to open hydration log file"
+            );
+            return;
+        }
+    };
+    if let Err(err) = file.write_all(line.as_bytes()) {
+        tracing::warn!(
+            path = %log_path.display(),
+            error = %err,
+            "failed to write hydration event record"
+        );
+    }
+}
+
+/// Reads `<target_root>/.shardc-hydration.jsonl`, optionally filters by `run_id`,
+/// and groups entries by `(crate_name, crate_kind, reason)` sorted by bytes descending.
+pub fn load_hydration_why_report(
+    target_root: &Path,
+    run_id_filter: Option<&str>,
+) -> HydrationWhyReport {
+    let log_path = target_root.join(HYDRATION_LOG_FILENAME);
+    let Ok(contents) = std::fs::read_to_string(&log_path) else {
+        return HydrationWhyReport {
+            target_root: target_root.to_path_buf(),
+            total_hydrated_count: 0,
+            total_hydrated_bytes: 0,
+            entries: Vec::new(),
+        };
+    };
+
+    let mut grouped: BTreeMap<(String, String, String), (u64, u64, u64)> = BTreeMap::new();
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<HydrationEventRecord>(trimmed) else {
+            continue;
+        };
+        if let Some(want) = run_id_filter
+            && rec.run_id.as_deref() != Some(want)
+        {
+            continue;
+        }
+        let key = (rec.crate_name, rec.crate_kind, rec.reason);
+        let entry = grouped.entry(key).or_insert((0, 0, 0));
+        entry.0 = entry.0.saturating_add(rec.hydrated_count);
+        entry.1 = entry.1.saturating_add(rec.hydrated_bytes);
+        entry.2 = entry.2.saturating_add(1);
+    }
+
+    let mut total_hydrated_count = 0u64;
+    let mut total_hydrated_bytes = 0u64;
+    let mut entries = Vec::with_capacity(grouped.len());
+    for ((crate_name, crate_kind, reason), (hydrated_count, hydrated_bytes, events)) in grouped {
+        total_hydrated_count = total_hydrated_count.saturating_add(hydrated_count);
+        total_hydrated_bytes = total_hydrated_bytes.saturating_add(hydrated_bytes);
+        entries.push(HydrationReasonSummaryRow {
+            crate_name,
+            crate_kind,
+            reason,
+            hydrated_count,
+            hydrated_bytes,
+            events,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.hydrated_bytes
+            .cmp(&a.hydrated_bytes)
+            .then_with(|| a.crate_name.cmp(&b.crate_name))
+            .then_with(|| a.crate_kind.cmp(&b.crate_kind))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+
+    HydrationWhyReport {
+        target_root: target_root.to_path_buf(),
+        total_hydrated_count,
+        total_hydrated_bytes,
+        entries,
+    }
+}
+
+/// Formats a `HydrationWhyReport` as human-readable text.
+pub fn format_hydration_why_report(report: &HydrationWhyReport) -> String {
+    use std::fmt::Write;
+
+    if report.entries.is_empty() {
+        return format!(
+            "No stub hydrations recorded in {}.\n",
+            report.target_root.display()
+        );
+    }
+
+    let mut out = format!(
+        "Hydrated {} across {} file(s) in {}:\n",
+        crate::client::wrap::format_human_bytes(report.total_hydrated_bytes),
+        report.total_hydrated_count,
+        report.target_root.display()
+    );
+    for (idx, row) in report.entries.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  {:>2}. {} ({})  {} ({} file(s))  {}",
+            idx + 1,
+            row.crate_name,
+            row.crate_kind,
+            crate::client::wrap::format_human_bytes(row.hydrated_bytes),
+            row.hydrated_count,
+            row.reason
+        );
+    }
+    out
+}
+
+/// Formats a 1-line summary for `shardc cargo` stderr when non-`build.rs` hydration reaches
+/// `HYDRATION_SUMMARY_MIN_BYTES` (or `force_summary` is true).
+pub fn format_cargo_hydration_summary_line(
+    report: &HydrationWhyReport,
+    force_summary: bool,
+) -> Option<String> {
+    if report.total_hydrated_bytes == 0 {
+        return None;
+    }
+    let non_build_bytes = report
+        .entries
+        .iter()
+        .filter(|e| e.crate_kind != "build.rs")
+        .fold(0u64, |acc, e| acc.saturating_add(e.hydrated_bytes));
+    if !force_summary && non_build_bytes < HYDRATION_SUMMARY_MIN_BYTES {
+        return None;
+    }
+
+    let non_build: Vec<&HydrationReasonSummaryRow> = report
+        .entries
+        .iter()
+        .filter(|e| e.crate_kind != "build.rs")
+        .collect();
+    let displayed: Vec<&HydrationReasonSummaryRow> = if non_build.is_empty() {
+        report.entries.iter().collect()
+    } else {
+        non_build
+    };
+
+    let mut parts: Vec<String> = displayed
+        .iter()
+        .take(2)
+        .map(|row| format!("{}: {}", row.crate_name, row.reason))
+        .collect();
+    if displayed.len() > 2 {
+        parts.push(format!("+{} more", displayed.len() - 2));
+    }
+    let details = parts.join(", ");
+
+    Some(format!(
+        "shardc: hydrated {} ({} files) for {} local crate(s) ({details}). Run `shardc hydrate --why` for details.",
+        crate::client::wrap::format_human_bytes(report.total_hydrated_bytes),
+        report.total_hydrated_count,
+        report.entries.len()
+    ))
+}
+
+pub(crate) fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn extract_rustdoc_crate_name(args: &[String], cwd: &Path) -> String {
+    let expanded = expand_response_files(args, cwd).unwrap_or_else(|_| args.to_vec());
+    let mut crate_name: Option<String> = None;
+    let mut i = 0;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            break;
+        }
+        if let Some((val, two)) = take_eq_or_next(&expanded, i, "--crate-name") {
+            if !val.is_empty() {
+                crate_name = Some(val.to_string());
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "--crate-name" {
+            break;
+        }
+        if is_two_arg_local_flag(arg)
+            || matches!(
+                arg.as_str(),
+                "--extern" | "-L" | "--crate-type" | "--emit" | "-C" | "--codegen"
+            )
+        {
+            i += if i + 1 < expanded.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+    crate_name.unwrap_or_else(|| "<rustdoc>".to_string())
 }
 
 /// Outcome of pre-local hydration for a local compiler/driver invocation.
@@ -1195,7 +1536,41 @@ pub async fn run_rustdoc_wrapper(
         )
         .await
         {
-            Ok(LocalHydrationResult::Hydrated { .. }) => {}
+            Ok(LocalHydrationResult::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+            }) => {
+                if hydrated_bytes > 0 {
+                    let cargo_target_dir = std::env::var_os("CARGO_TARGET_DIR")
+                        .filter(|s| !s.is_empty())
+                        .map(|p| lexical_normalize(&cwd.join(Path::new(&p))));
+                    let hint_path =
+                        parse_local_invocation_inputs(LocalInvocationKind::Rustdoc, args, cwd)
+                            .search_dirs
+                            .into_iter()
+                            .next();
+                    if let Some(target_root) = resolve_hydration_log_target_root(
+                        cargo_target_dir.as_deref(),
+                        hint_path.as_deref(),
+                    ) {
+                        let run_id = std::env::var(HYDRATION_RUN_ID_ENV)
+                            .ok()
+                            .filter(|s| !s.is_empty());
+                        append_hydration_event(
+                            &target_root,
+                            &HydrationEventRecord {
+                                ts_unix_ms: current_unix_ms(),
+                                run_id,
+                                crate_name: extract_rustdoc_crate_name(args, cwd),
+                                crate_kind: "rustdoc".to_string(),
+                                reason: format_hydration_reason("rustdoc"),
+                                hydrated_count: hydrated_count as u64,
+                                hydrated_bytes,
+                            },
+                        );
+                    }
+                }
+            }
             Ok(LocalHydrationResult::MissingStubs { missing }) => {
                 let cleanup = cleanup_stale_stubs(&missing, &dag_store);
                 eprintln!("{}", format_evicted_stubs_error(&missing, &cleanup));
@@ -1274,18 +1649,41 @@ async fn discover_stubs_recursively(mut root: PathBuf) -> Vec<HydrateTarget> {
     .unwrap_or_default()
 }
 
-/// Implements `shardc hydrate [path]`: recursively discovers all `MRSTUB01` stubs under
-/// `path` (or defaults to `CARGO_TARGET_DIR` / `resolve_cargo_bwob_target_dir(cwd, None, None)` /
-/// `cwd.join("target/bwob")`), batch-hydrates them via the shared non-spawning
-/// `connect_running_daemon(config)` helper, otherwise calling `hydrate_stubs_direct` directly.
+/// Implements `shardc hydrate [--why [--json]] [path]`:
+/// - When `why` is `true`: read-only inspection of `<target_root>/.shardc-hydration.jsonl`
+///   (never downloads stubs), printing either JSON (`--json`) or human-readable breakdown.
+/// - When `why` is `false`: recursively discovers all `MRSTUB01` stubs under `path`
+///   (or defaults to `CARGO_TARGET_DIR` / `resolve_cargo_bwob_target_dir(cwd, None, None)` /
+///   `cwd.join("target/bwob")`), batch-hydrates them via the shared non-spawning
+///   `connect_running_daemon(config)` helper, otherwise calling `hydrate_stubs_direct` directly.
+///
 /// Returns `Ok(1)` if an explicit `path` does not exist or if any stub is missing from Coordinator CAS;
 /// returns `Ok(0)` if no explicit `path` was passed and the default dir does not exist or has 0 stubs.
 pub async fn run_hydrate(
     config: &Config,
     path: Option<&Path>,
+    why: bool,
+    json: bool,
     cwd: &Path,
 ) -> anyhow::Result<i32> {
     let (target_root, explicit) = resolve_hydrate_target_root(path, cwd).await;
+    if why {
+        if !target_root.exists() && explicit {
+            eprintln!(
+                "shardc hydrate: path does not exist: {}",
+                target_root.display()
+            );
+            return Ok(1);
+        }
+        let report = load_hydration_why_report(&target_root, None);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", format_hydration_why_report(&report));
+        }
+        return Ok(0);
+    }
+
     if !target_root.exists() {
         if explicit {
             eprintln!(
@@ -1902,7 +2300,7 @@ mod tests {
         config.client.daemon_socket = Some(dir.path().join("no-daemon.sock"));
 
         // 1. Hydrates both stubs and preserves exact original mtime.
-        let code = run_hydrate(&config, Some(&target_dir), dir.path())
+        let code = run_hydrate(&config, Some(&target_dir), false, false, dir.path())
             .await
             .unwrap();
         assert_eq!(code, 0);
@@ -1918,7 +2316,7 @@ mod tests {
         // 2. Missing CAS blob returns non-zero (1) and cleans up the stale stub.
         let missing_stub = deps_dir.join("libmissing.rlib");
         write_stub_with_mtime(&missing_stub, b"not-in-cas-bytes", false, None);
-        let missing_code = run_hydrate(&config, Some(&target_dir), dir.path())
+        let missing_code = run_hydrate(&config, Some(&target_dir), false, false, dir.path())
             .await
             .unwrap();
         assert_ne!(missing_code, 0);
@@ -1937,7 +2335,7 @@ mod tests {
         let root_symlink = dir.path().join("target-link");
         symlink(&sym_target_dir, &root_symlink).unwrap();
 
-        let sym_code = run_hydrate(&config, Some(&root_symlink), dir.path())
+        let sym_code = run_hydrate(&config, Some(&root_symlink), false, false, dir.path())
             .await
             .unwrap();
         assert_eq!(sym_code, 0);
@@ -2091,5 +2489,321 @@ mod tests {
         let compat_diag = format_missing_stubs_error(&missing);
         assert!(compat_diag.contains("missing CAS stub"));
         assert!(!compat_diag.contains("removed "));
+    }
+
+    #[test]
+    fn format_hydration_reason_mappings() {
+        assert_eq!(
+            format_hydration_reason("build script"),
+            "build script (runs locally)"
+        );
+        assert_eq!(
+            format_hydration_reason("test_manifest_env_dep:CARGO_MANIFEST_DIR"),
+            "test uses env!(\"CARGO_MANIFEST_DIR\")"
+        );
+        assert_eq!(
+            format_hydration_reason("test_manifest_env_dep:CARGO_MANIFEST_PATH"),
+            "test uses env!(\"CARGO_MANIFEST_PATH\")"
+        );
+        assert_eq!(
+            format_hydration_reason("remote_link_disabled"),
+            "remote linking disabled (BwoB off)"
+        );
+        assert_eq!(
+            format_hydration_reason("shardable_local_link"),
+            "local linking required (custom linker or unsupported crate type)"
+        );
+        assert_eq!(
+            format_hydration_reason("local_link_cgu_sharded"),
+            "local linking after CGU sharding"
+        );
+        assert_eq!(format_hydration_reason("rustdoc"), "rustdoc (runs locally)");
+        assert_eq!(
+            format_hydration_reason("excluded crate"),
+            "excluded via client.exclude_crates"
+        );
+        assert_eq!(
+            format_hydration_reason("unsupported codegen flag"),
+            "unsupported -C codegen flag (e.g. incremental)"
+        );
+        assert_eq!(
+            format_hydration_reason("proc_macro_external_dylib"),
+            "proc-macro links external shared library"
+        );
+        assert_eq!(
+            format_hydration_reason("no_compatible_link_worker"),
+            "no compatible remote link worker online"
+        );
+        assert_eq!(
+            format_hydration_reason("dag_closure_incomplete"),
+            "incomplete dependency DAG metadata"
+        );
+        assert_eq!(
+            format_hydration_reason("ineligible_remote_link_target"),
+            "target not eligible for remote linking"
+        );
+        assert_eq!(
+            format_hydration_reason("materialize_env_dep_mismatch"),
+            "compile-time env var mismatch"
+        );
+        assert_eq!(
+            format_hydration_reason("compile_error_local_fallback"),
+            "compile error local retry"
+        );
+        assert_eq!(format_hydration_reason(""), "local fallback");
+        assert_eq!(format_hydration_reason("  custom_reason  "), "custom_reason");
+    }
+
+    #[test]
+    fn append_and_load_hydration_why_report_groups_and_sorts_by_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target/bwob");
+        fs::create_dir_all(&target).unwrap();
+
+        // 0-byte record is a no-op and must not create the file.
+        append_hydration_event(
+            &target,
+            &HydrationEventRecord {
+                ts_unix_ms: 1,
+                run_id: Some("run-1".to_string()),
+                crate_name: "noop".to_string(),
+                crate_kind: "bin".to_string(),
+                reason: "noop".to_string(),
+                hydrated_count: 0,
+                hydrated_bytes: 0,
+            },
+        );
+        assert!(!target.join(HYDRATION_LOG_FILENAME).exists());
+
+        append_hydration_event(
+            &target,
+            &HydrationEventRecord {
+                ts_unix_ms: 10,
+                run_id: Some("run-1".to_string()),
+                crate_name: "alpha".to_string(),
+                crate_kind: "test".to_string(),
+                reason: format_hydration_reason("test_manifest_env_dep:CARGO_MANIFEST_DIR"),
+                hydrated_count: 2,
+                hydrated_bytes: 1_000,
+            },
+        );
+        append_hydration_event(
+            &target,
+            &HydrationEventRecord {
+                ts_unix_ms: 20,
+                run_id: Some("run-1".to_string()),
+                crate_name: "alpha".to_string(),
+                crate_kind: "test".to_string(),
+                reason: format_hydration_reason("test_manifest_env_dep:CARGO_MANIFEST_DIR"),
+                hydrated_count: 3,
+                hydrated_bytes: 2_500,
+            },
+        );
+        append_hydration_event(
+            &target,
+            &HydrationEventRecord {
+                ts_unix_ms: 30,
+                run_id: Some("run-1".to_string()),
+                crate_name: "beta".to_string(),
+                crate_kind: "bin".to_string(),
+                reason: format_hydration_reason("shardable_local_link"),
+                hydrated_count: 4,
+                hydrated_bytes: 10_000,
+            },
+        );
+        append_hydration_event(
+            &target,
+            &HydrationEventRecord {
+                ts_unix_ms: 40,
+                run_id: Some("run-2".to_string()),
+                crate_name: "gamma".to_string(),
+                crate_kind: "bin".to_string(),
+                reason: "other".to_string(),
+                hydrated_count: 1,
+                hydrated_bytes: 50_000,
+            },
+        );
+        append_hydration_event(
+            &target,
+            &HydrationEventRecord {
+                ts_unix_ms: 50,
+                run_id: None,
+                crate_name: "legacy".to_string(),
+                crate_kind: "bin".to_string(),
+                reason: "legacy".to_string(),
+                hydrated_count: 1,
+                hydrated_bytes: 99_000,
+            },
+        );
+
+        // Append a malformed line to ensure it's ignored gracefully.
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(target.join(HYDRATION_LOG_FILENAME))
+            .unwrap();
+        writeln!(f, "{{not valid json").unwrap();
+        writeln!(f).unwrap();
+
+        let all = load_hydration_why_report(&target, None);
+        assert_eq!(all.entries.len(), 4);
+        assert_eq!(all.total_hydrated_count, 11);
+        assert_eq!(all.total_hydrated_bytes, 162_500);
+        assert_eq!(all.entries[0].crate_name, "legacy");
+        assert_eq!(all.entries[1].crate_name, "gamma");
+        assert_eq!(all.entries[2].crate_name, "beta");
+        assert_eq!(all.entries[3].crate_name, "alpha");
+        assert_eq!(all.entries[3].events, 2);
+        assert_eq!(all.entries[3].hydrated_count, 5);
+        assert_eq!(all.entries[3].hydrated_bytes, 3_500);
+
+        let run1 = load_hydration_why_report(&target, Some("run-1"));
+        assert_eq!(run1.entries.len(), 2);
+        assert_eq!(run1.total_hydrated_count, 9);
+        assert_eq!(run1.total_hydrated_bytes, 13_500);
+        assert_eq!(run1.entries[0].crate_name, "beta");
+        assert_eq!(run1.entries[1].crate_name, "alpha");
+
+        let rendered = format_hydration_why_report(&run1);
+        assert!(rendered.contains("Hydrated "));
+        assert!(rendered.contains("across 9 file(s)"));
+        assert!(rendered.contains("1. beta (bin)"));
+        assert!(rendered.contains("2. alpha (test)"));
+    }
+
+    #[test]
+    fn format_cargo_hydration_summary_line_threshold_and_build_script_exclusion() {
+        let target = PathBuf::from("/tmp/target/bwob");
+        let empty = HydrationWhyReport {
+            target_root: target.clone(),
+            total_hydrated_count: 0,
+            total_hydrated_bytes: 0,
+            entries: Vec::new(),
+        };
+        assert_eq!(format_cargo_hydration_summary_line(&empty, true), None);
+
+        // Large build.rs hydration alone does not trigger non-forced summary.
+        let build_only = HydrationWhyReport {
+            target_root: target.clone(),
+            total_hydrated_count: 3,
+            total_hydrated_bytes: 20 * 1024 * 1024,
+            entries: vec![HydrationReasonSummaryRow {
+                crate_name: "build_script_build".to_string(),
+                crate_kind: "build.rs".to_string(),
+                reason: "build script (runs locally)".to_string(),
+                hydrated_count: 3,
+                hydrated_bytes: 20 * 1024 * 1024,
+                events: 1,
+            }],
+        };
+        assert_eq!(format_cargo_hydration_summary_line(&build_only, false), None);
+        let forced_build = format_cargo_hydration_summary_line(&build_only, true).unwrap();
+        assert!(forced_build.contains("build_script_build: build script (runs locally)"));
+
+        // Non-build.rs under 10 MiB does not trigger unless forced; >= 10 MiB triggers and
+        // excludes build.rs from the top-2 detail list.
+        let mixed_under = HydrationWhyReport {
+            target_root: target.clone(),
+            total_hydrated_count: 5,
+            total_hydrated_bytes: 15 * 1024 * 1024,
+            entries: vec![
+                HydrationReasonSummaryRow {
+                    crate_name: "build_script_build".to_string(),
+                    crate_kind: "build.rs".to_string(),
+                    reason: "build script (runs locally)".to_string(),
+                    hydrated_count: 2,
+                    hydrated_bytes: 12 * 1024 * 1024,
+                    events: 1,
+                },
+                HydrationReasonSummaryRow {
+                    crate_name: "small_test".to_string(),
+                    crate_kind: "test".to_string(),
+                    reason: "test uses env!(\"CARGO_MANIFEST_DIR\")".to_string(),
+                    hydrated_count: 3,
+                    hydrated_bytes: 3 * 1024 * 1024,
+                    events: 1,
+                },
+            ],
+        };
+        assert_eq!(format_cargo_hydration_summary_line(&mixed_under, false), None);
+
+        let over = HydrationWhyReport {
+            target_root: target,
+            total_hydrated_count: 10,
+            total_hydrated_bytes: 26 * 1024 * 1024,
+            entries: vec![
+                HydrationReasonSummaryRow {
+                    crate_name: "build_script_build".to_string(),
+                    crate_kind: "build.rs".to_string(),
+                    reason: "build script (runs locally)".to_string(),
+                    hydrated_count: 2,
+                    hydrated_bytes: 11 * 1024 * 1024,
+                    events: 1,
+                },
+                HydrationReasonSummaryRow {
+                    crate_name: "crate_a".to_string(),
+                    crate_kind: "test".to_string(),
+                    reason: "test uses env!(\"CARGO_MANIFEST_DIR\")".to_string(),
+                    hydrated_count: 3,
+                    hydrated_bytes: 6 * 1024 * 1024,
+                    events: 1,
+                },
+                HydrationReasonSummaryRow {
+                    crate_name: "crate_b".to_string(),
+                    crate_kind: "bin".to_string(),
+                    reason: "local linking required (custom linker or unsupported crate type)"
+                        .to_string(),
+                    hydrated_count: 3,
+                    hydrated_bytes: 5 * 1024 * 1024,
+                    events: 1,
+                },
+                HydrationReasonSummaryRow {
+                    crate_name: "crate_c".to_string(),
+                    crate_kind: "cdylib".to_string(),
+                    reason: "excluded via client.exclude_crates".to_string(),
+                    hydrated_count: 2,
+                    hydrated_bytes: 4 * 1024 * 1024,
+                    events: 1,
+                },
+            ],
+        };
+        let line = format_cargo_hydration_summary_line(&over, false).unwrap();
+        assert!(line.contains("shardc: hydrated 26.00 MiB (10 files) for 4 local crate(s)"));
+        assert!(line.contains("crate_a: test uses env!(\"CARGO_MANIFEST_DIR\"), crate_b: "));
+        assert!(line.contains("+1 more"));
+        assert!(!line.contains("build_script_build"));
+        assert!(line.contains("Run `shardc hydrate --why` for details."));
+    }
+
+    #[test]
+    fn resolve_hydration_log_target_root_handles_override_markers_and_structural_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_target = dir.path().join("target/bwob");
+        let custom_target = dir.path().join("custom-out");
+        let custom_deps = custom_target.join("debug/deps");
+        fs::create_dir_all(&cargo_target).unwrap();
+        fs::create_dir_all(&custom_deps).unwrap();
+        fs::write(custom_target.join("CACHEDIR.TAG"), b"Signature").unwrap();
+
+        // Hint inside CARGO_TARGET_DIR -> returns CARGO_TARGET_DIR.
+        assert_eq!(
+            resolve_hydration_log_target_root(
+                Some(&cargo_target),
+                Some(&cargo_target.join("debug/deps")),
+            ),
+            Some(cargo_target.clone())
+        );
+
+        // Hint outside CARGO_TARGET_DIR (explicit --target-dir) -> falls through to marker check.
+        assert_eq!(
+            resolve_hydration_log_target_root(Some(&cargo_target), Some(&custom_deps)),
+            Some(custom_target.clone())
+        );
+
+        // Structural fallback when markers don't exist yet.
+        let uninit_bwob = dir.path().join("other/bwob/debug/deps");
+        assert_eq!(
+            resolve_hydration_log_target_root(None, Some(&uninit_bwob)),
+            Some(dir.path().join("other/bwob"))
+        );
     }
 }

@@ -388,8 +388,8 @@ fn run() -> anyhow::Result<i32> {
                     rt.block_on(run_daemon(&config, socket.as_deref(), idle_timeout))?;
                     Ok(0)
                 }
-                Command::Hydrate { path } => {
-                    rt.block_on(run_hydrate(&config, path.as_deref(), &cwd))
+                Command::Hydrate { path, why, json } => {
+                    rt.block_on(run_hydrate(&config, path.as_deref(), why, json, &cwd))
                 }
                 Command::Whoami {
                     coordinator,

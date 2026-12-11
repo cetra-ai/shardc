@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -11,6 +12,9 @@ use anyhow::Context;
 
 use crate::client::classify::lexical_normalize;
 use crate::client::daemon::DaemonClient;
+use crate::client::hydrate::{
+    HYDRATION_RUN_ID_ENV, format_cargo_hydration_summary_line, load_hydration_why_report,
+};
 use crate::config::Config;
 use crate::proto::{BuildSourceProto, ClusterStatus};
 
@@ -271,7 +275,8 @@ pub fn exec_real_cargo_passthrough(args: &[String], cwd: &Path) -> anyhow::Resul
         .current_dir(cwd)
         .env(CARGO_SHIM_ACTIVE_ENV, "1")
         .env_remove("SHARDC_AUTH_TOKEN")
-        .env_remove("SHARDC_BUILD_ID");
+        .env_remove("SHARDC_BUILD_ID")
+        .env_remove(HYDRATION_RUN_ID_ENV);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -388,6 +393,37 @@ pub fn cargo_args_specify_target_dir(args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Extracts `--target-dir <path>` or `--target-dir=<path>` from `args` (before `--`).
+pub fn extract_cargo_target_dir(args: &[String]) -> Option<PathBuf> {
+    let mut target_dir = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--target-dir" {
+            match args.get(i + 1).map(String::as_str) {
+                Some("--") | None => break,
+                Some(val) => {
+                    if !val.is_empty() {
+                        target_dir = Some(PathBuf::from(val));
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(val) = arg.strip_prefix("--target-dir=")
+            && !val.is_empty()
+        {
+            target_dir = Some(PathBuf::from(val));
+        }
+        i += 1;
+    }
+    target_dir
 }
 
 /// Extracts `--manifest-path <path>` or `--manifest-path=<path>` from `args` (before `--`).
@@ -803,6 +839,7 @@ pub async fn run_cargo(
             .env(CARGO_SHIM_ACTIVE_ENV, "1")
             .env_remove("SHARDC_AUTH_TOKEN")
             .env_remove("SHARDC_BUILD_ID")
+            .env_remove(HYDRATION_RUN_ID_ENV)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
@@ -818,6 +855,7 @@ pub async fn run_cargo(
         .env(CARGO_SHIM_ACTIVE_ENV, "1")
         .env_remove("SHARDC_AUTH_TOKEN")
         .env_remove("SHARDC_BUILD_ID")
+        .env_remove(HYDRATION_RUN_ID_ENV)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -840,20 +878,33 @@ pub async fn run_cargo(
     let bwob_enabled = config.resolved_bwob(true);
     cmd.env("SHARDC_BWOB", if bwob_enabled { "1" } else { "0" });
 
+    let mut effective_bwob_target_dir: Option<PathBuf> = None;
+    let mut hydration_run_id: Option<String> = None;
+
     if bwob_enabled {
-        if !cargo_args_specify_target_dir(cargo_args)
-            && std::env::var_os("CARGO_TARGET_DIR")
-                .filter(|s| !s.is_empty())
-                .is_none()
-            && !is_non_project_cargo_invocation(cargo_args)
-            && let Some(bwob_target_dir) = resolve_cargo_bwob_target_dir(
-                cwd,
-                extract_cargo_manifest_path(cargo_args).as_deref(),
-                extract_cargo_plus_toolchain(cargo_args).as_deref(),
-            )
-            .await
-        {
-            cmd.env("CARGO_TARGET_DIR", &bwob_target_dir);
+        if !is_non_project_cargo_invocation(cargo_args) {
+            let run_id = uuid::Uuid::new_v4().to_string();
+            cmd.env(HYDRATION_RUN_ID_ENV, &run_id);
+            hydration_run_id = Some(run_id);
+
+            if let Some(cli_target_dir) = extract_cargo_target_dir(cargo_args) {
+                effective_bwob_target_dir = Some(lexical_normalize(&cwd.join(cli_target_dir)));
+            } else if let Some(env_target_dir) =
+                std::env::var_os("CARGO_TARGET_DIR").filter(|s| !s.is_empty())
+            {
+                effective_bwob_target_dir =
+                    Some(lexical_normalize(&cwd.join(Path::new(&env_target_dir))));
+            } else if !cargo_args_specify_target_dir(cargo_args)
+                && let Some(bwob_target_dir) = resolve_cargo_bwob_target_dir(
+                    cwd,
+                    extract_cargo_manifest_path(cargo_args).as_deref(),
+                    extract_cargo_plus_toolchain(cargo_args).as_deref(),
+                )
+                .await
+            {
+                cmd.env("CARGO_TARGET_DIR", &bwob_target_dir);
+                effective_bwob_target_dir = Some(bwob_target_dir);
+            }
         }
 
         match ensure_rustdoc_wrapper_symlink(&config.client_bin_dir(), &exe) {
@@ -1098,6 +1149,22 @@ pub async fn run_cargo(
         )
         .await;
     }
+
+    let force_summary = std::env::var("SHARDC_SUMMARY")
+        .ok()
+        .and_then(|v| crate::config::parse_env_bool("SHARDC_SUMMARY", v.trim()).ok())
+        .unwrap_or(false);
+    if bwob_enabled
+        && (std::io::stderr().is_terminal() || force_summary)
+        && let (Some(target_root), Some(run_id)) =
+            (effective_bwob_target_dir.as_ref(), hydration_run_id.as_deref())
+    {
+        let report = load_hydration_why_report(target_root, Some(run_id));
+        if let Some(line) = format_cargo_hydration_summary_line(&report, force_summary) {
+            eprintln!("{line}");
+        }
+    }
+
     Ok(exit_code)
 }
 
@@ -1356,6 +1423,24 @@ mod tests {
             "build",
             "--release"
         ])));
+
+        assert_eq!(
+            extract_cargo_target_dir(&vec_args(&["build", "--target-dir", "out/t"])),
+            Some(PathBuf::from("out/t"))
+        );
+        assert_eq!(
+            extract_cargo_target_dir(&vec_args(&[
+                "build",
+                "--target-dir=out/a",
+                "--target-dir",
+                "out/b"
+            ])),
+            Some(PathBuf::from("out/b"))
+        );
+        assert_eq!(
+            extract_cargo_target_dir(&vec_args(&["test", "--", "--target-dir", "out/t"])),
+            None
+        );
 
         assert_eq!(
             extract_cargo_manifest_path(&vec_args(&["build", "--manifest-path", "a/Cargo.toml"])),

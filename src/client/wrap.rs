@@ -34,16 +34,20 @@ use crate::client::dag::{
     filter_native_libs_for_dag_record, is_standard_os_runtime_lib,
 };
 use crate::client::env::{
-    EnvDiscoveryOptions, collect_normalized_env_with_options, is_auto_forward_allowed_env,
-    is_hard_denied_env, is_secret_env,
+    EnvDiscoveryOptions, collect_normalized_env_with_options,
+    detect_direct_manifest_env_macro_key, is_auto_forward_allowed_env, is_hard_denied_env,
+    is_secret_env,
 };
 use crate::client::hydrate::{
-    LocalHydrationResult, LocalInvocationKind, hydrate_for_local_invocation,
+    HYDRATION_RUN_ID_ENV, HydrationEventRecord, LocalHydrationResult, LocalInvocationKind,
+    append_hydration_event, current_unix_ms, format_hydration_reason, hydrate_for_local_invocation,
+    parse_local_invocation_inputs, resolve_hydration_log_target_root,
 };
 use crate::client::rewrite::{
-    EnvDepMismatch, PathMapping, extract_missing_compile_env_keys,
-    rewrite_dep_info_and_verify_env, rewrite_dep_info_paths, rewrite_stderr,
-    rewrite_stderr_with_rules, should_fallback_on_compile_error, verify_env_dep_lines,
+    EnvDepMismatch, PathMapping, extract_missing_compile_env_keys, find_manifest_path_env_dep,
+    find_manifest_path_env_dep_in_lines, rewrite_dep_info_and_verify_env, rewrite_dep_info_paths,
+    rewrite_stderr, rewrite_stderr_with_rules, should_fallback_on_compile_error,
+    verify_env_dep_lines,
 };
 use crate::client::sysroot::{
     AugmentedSysrootRequest, BaseSysrootCacheData, ElfStubCache, ExternalLibKind,
@@ -118,6 +122,7 @@ fn missing_stub_wrap_output(
 enum MaterializeError {
     NotFound(String),
     EnvDepMismatch(EnvDepMismatch),
+    TestManifestEnvDep(&'static str),
     Other(anyhow::Error),
 }
 
@@ -384,6 +389,7 @@ async fn run_local_early_traced(
         None,
         None,
         None,
+        Some(reason),
     )
     .await
     {
@@ -865,6 +871,7 @@ async fn run_local_fallback_traced(
     daemon: Option<&DaemonClient>,
     suppress_emitted_metadata_path: Option<&str>,
     crate_time_key: Option<&str>,
+    local_reason: Option<&str>,
     trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let exec_started = trace.is_some().then(Instant::now);
@@ -883,6 +890,7 @@ async fn run_local_fallback_traced(
         suppress_emitted_metadata_path,
         crate_time_key,
         trace.as_ref().map(|_| &mut captured_telemetry_stderr),
+        local_reason,
     )
     .await;
     if let Some(t) = trace {
@@ -920,6 +928,7 @@ async fn run_shardable_or_local_fallback(
     out_dir_env: Option<&Path>,
     suppress_emitted_metadata_path: Option<&str>,
     fallback_crate_time_key: Option<&str>,
+    local_reason: Option<&str>,
     mut trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
     let dag_ctx_opt = if fallback_dag_ctx.has_untracked_externs
@@ -960,6 +969,7 @@ async fn run_shardable_or_local_fallback(
                     daemon,
                     suppress_emitted_metadata_path,
                     fallback_crate_time_key,
+                    local_reason,
                     trace,
                 )
                 .await;
@@ -982,6 +992,7 @@ async fn run_shardable_or_local_fallback(
                     daemon,
                     suppress_emitted_metadata_path,
                     fallback_crate_time_key,
+                    local_reason,
                     trace,
                 )
                 .await;
@@ -1007,6 +1018,7 @@ async fn run_shardable_or_local_fallback(
             )
         });
 
+        let mut shard_fallback_reason: Option<String> = None;
         if config.client.cgu_sharding
             && is_nightly_release(&toolchain.release)
             && let Some(ref sysroot_rustc) = toolchain.sysroot_rustc
@@ -1031,6 +1043,7 @@ async fn run_shardable_or_local_fallback(
                 out_dir_env.map(Path::to_path_buf),
                 local_crate_time_key.as_deref(),
                 local_link,
+                &mut shard_fallback_reason,
                 trace.as_deref_mut(),
             )
             .await
@@ -1045,7 +1058,15 @@ async fn run_shardable_or_local_fallback(
                 }
             }
         }
+        if let (Some(t), Some(reason)) = (trace.as_deref_mut(), shard_fallback_reason.as_deref()) {
+            if t.outcome() == "local_only" {
+                t.set_outcome("local_only", Some(reason.to_string()));
+            } else {
+                t.set_fallback(reason);
+            }
+        }
 
+        let effective_reason = shard_fallback_reason.as_deref().or(local_reason);
         return run_local_fallback_traced(
             config,
             rustc_path,
@@ -1061,6 +1082,7 @@ async fn run_shardable_or_local_fallback(
             local_crate_time_key
                 .as_deref()
                 .or(fallback_crate_time_key),
+            effective_reason,
             trace,
         )
         .await;
@@ -1079,6 +1101,7 @@ async fn run_shardable_or_local_fallback(
         daemon,
         suppress_emitted_metadata_path,
         fallback_crate_time_key,
+        local_reason,
         trace,
     )
     .await
@@ -1169,6 +1192,11 @@ async fn run_wrap_traced(
     let dag_store = DagStore::new(config.client_dag_dir());
 
     if config.client.disable || is_fast_probe(args) {
+        let local_reason = if config.client.disable {
+            "disabled"
+        } else {
+            "fast_probe"
+        };
         if let Some(t) = trace.as_mut() {
             if config.client.disable {
                 t.set_outcome("disabled", Some("disabled".to_string()));
@@ -1191,6 +1219,7 @@ async fn run_wrap_traced(
             None,
             None,
             None,
+            Some(local_reason),
         )
         .await;
         if let (Some(t), Some(started)) = (trace.as_mut(), exec_started) {
@@ -1241,6 +1270,39 @@ async fn run_wrap_traced(
             shardable_fallback,
             dag_ctx,
         } => {
+            if remote.crate_time_kind == CrateTimeKind::Test
+                && let Some(key) =
+                    detect_direct_manifest_env_macro_key(manifest_dir, &remote.input_rs_abs)
+            {
+                let reason = format!("test_manifest_env_dep:{key}");
+                tracing::debug!(
+                    key,
+                    "test crate uses compile-time manifest path env macro; falling back to unsharded local rustc"
+                );
+                if let Some(t) = trace.as_mut() {
+                    t.set_outcome("local_only", Some(reason.clone()));
+                }
+                return run_shardable_or_local_fallback(
+                    None,
+                    dag_ctx,
+                    daemon,
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    manifest_dir,
+                    out_dir_env,
+                    None,
+                    None,
+                    Some(&reason),
+                    trace.as_mut(),
+                )
+                .await;
+            }
             let want_remote_link = match remote.remote_link_kind {
                 RemoteLinkKind::ProcMacro => true,
                 RemoteLinkKind::Bin | RemoteLinkKind::Test => bwob_enabled,
@@ -1266,6 +1328,7 @@ async fn run_wrap_traced(
                     out_dir_env,
                     None,
                     None,
+                    Some("remote_link_disabled"),
                     trace.as_mut(),
                 )
                 .await;
@@ -1274,6 +1337,41 @@ async fn run_wrap_traced(
         }
         Classification::ShardableLocalLink(local_link) => {
             let fallback_dag_ctx = local_link.dag_ctx.clone();
+            if local_link.is_test_crate
+                && let Some(key) = detect_direct_manifest_env_macro_key(
+                    manifest_dir,
+                    &local_link.remote_shard.input_rs_abs,
+                )
+            {
+                let reason = format!("test_manifest_env_dep:{key}");
+                tracing::debug!(
+                    key,
+                    "shardable test crate uses compile-time manifest path env macro; falling back to unsharded local rustc"
+                );
+                if let Some(t) = trace.as_mut() {
+                    t.set_outcome("local_only", Some(reason.clone()));
+                }
+                return run_shardable_or_local_fallback(
+                    None,
+                    fallback_dag_ctx,
+                    daemon,
+                    config,
+                    rustc_path,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    manifest_dir,
+                    out_dir_env,
+                    None,
+                    None,
+                    Some(&reason),
+                    trace.as_mut(),
+                )
+                .await;
+            }
             if let Some(t) = trace.as_mut() {
                 t.set_outcome("local_only", Some("shardable_local_link".to_string()));
             }
@@ -1293,6 +1391,7 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
+                Some("shardable_local_link"),
                 trace.as_mut(),
             )
             .await;
@@ -1318,6 +1417,7 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
+                Some(reason),
                 trace.as_mut(),
             )
             .await;
@@ -1357,6 +1457,7 @@ async fn run_wrap_traced(
                     out_dir_env,
                     None,
                     None,
+                    Some("probe_driver_unsupported"),
                     trace.as_mut(),
                 )
                 .await;
@@ -1385,6 +1486,7 @@ async fn run_wrap_traced(
                         out_dir_env,
                         None,
                         None,
+                        Some("probe_driver_failed"),
                         trace.as_mut(),
                     )
                     .await;
@@ -1414,6 +1516,7 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
+                Some("probe_driver_failed"),
                 trace.as_mut(),
             )
             .await;
@@ -1459,6 +1562,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
+            Some("unsupported_split_debuginfo"),
             trace.as_mut(),
         )
         .await;
@@ -1496,6 +1600,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
+            Some("ineligible_remote_link_target"),
             trace.as_mut(),
         )
         .await;
@@ -1539,6 +1644,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
+            Some("dag_closure_incomplete"),
             trace.as_mut(),
         )
         .await;
@@ -1564,6 +1670,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
+            Some("non_portable_local_so_dep"),
             trace.as_mut(),
         )
         .await;
@@ -1602,6 +1709,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
+            Some("proc_macro_external_dylib"),
             trace.as_mut(),
         )
         .await;
@@ -1629,6 +1737,7 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
+                Some("missing_client_glibc"),
                 trace.as_mut(),
             )
             .await;
@@ -1669,6 +1778,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
+            Some("no_matching_host_worker"),
             trace.as_mut(),
         )
         .await;
@@ -1762,6 +1872,7 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
+                Some("no_compatible_link_worker"),
                 trace.as_mut(),
             )
             .await;
@@ -1793,6 +1904,7 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 None,
+                Some("missing_direct_extern_canonical"),
                 trace.as_mut(),
             )
             .await;
@@ -1940,6 +2052,8 @@ async fn run_wrap_traced(
             Fallback {
                 missing_native_libs: Vec<String>,
                 missing_env_keys: Vec<String>,
+                disable_shardable_fallback: bool,
+                reason: Option<String>,
             },
         }
 
@@ -1951,6 +2065,8 @@ async fn run_wrap_traced(
                 .unwrap_or_default(),
         };
         let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+        let mut disable_shardable_fallback = false;
+        let mut fallback_reason: Option<String> = None;
 
         for bundle_attempt in 0..2 {
             let use_bundles_this_attempt = caps.has_tree_bundle_worker && bundle_attempt == 0;
@@ -1973,9 +2089,11 @@ async fn run_wrap_traced(
             }
             let Some(mut collected) = collected_opt else {
                 tracing::debug!("input collection failed or exceeded budget; falling back to local rustc");
+                let reason = "input_collection_failed".to_string();
                 if let Some(t) = trace.as_mut() {
-                    t.set_fallback("input_collection_failed");
+                    t.set_fallback(reason.clone());
                 }
+                fallback_reason = Some(reason);
                 break;
             };
             if let Some(t) = trace.as_mut() {
@@ -2004,9 +2122,11 @@ async fn run_wrap_traced(
                     error = %err,
                     "failed to collect in-target native .so stubs; falling back locally"
                 );
+                let reason = "in_target_native_stubs_failed".to_string();
                 if let Some(t) = trace.as_mut() {
-                    t.set_fallback("in_target_native_stubs_failed");
+                    t.set_fallback(reason.clone());
                 }
+                fallback_reason = Some(reason);
                 break;
             }
 
@@ -2203,6 +2323,7 @@ async fn run_wrap_traced(
                                     stream_stdio,
                                     req.omit_output_blobs,
                                     is_proc_macro_crate,
+                                    classified.crate_time_kind == CrateTimeKind::Test,
                                     trace.as_mut(),
                                 ) {
                                     FinalizeRemoteOutcome::Completed(out) => {
@@ -2232,19 +2353,39 @@ async fn run_wrap_traced(
                                     outcome @ (FinalizeRemoteOutcome::RetryWithoutTreeBundles
                                     | FinalizeRemoteOutcome::Fallback { .. }) => {
                                         drop(remote_fut);
-                                        let (missing_native_libs, missing_env_keys) = match outcome {
+                                        let (
+                                            missing_native_libs,
+                                            missing_env_keys,
+                                            outcome_disable_shardable_fallback,
+                                            outcome_reason,
+                                        ) = match outcome {
                                             FinalizeRemoteOutcome::RetryWithoutTreeBundles => {
                                                 let _ = dc
                                                     .invalidate_cluster_status(
                                                         &config.client.coordinator_url,
                                                     )
                                                     .await;
-                                                (Vec::new(), Vec::new())
+                                                (
+                                                    Vec::new(),
+                                                    Vec::new(),
+                                                    false,
+                                                    Some(
+                                                        "retry_without_tree_bundles_exhausted"
+                                                            .to_string(),
+                                                    ),
+                                                )
                                             }
                                             FinalizeRemoteOutcome::Fallback {
                                                 missing_native_libs,
                                                 missing_env_keys,
-                                            } => (missing_native_libs, missing_env_keys),
+                                                disable_shardable_fallback,
+                                                reason,
+                                            } => (
+                                                missing_native_libs,
+                                                missing_env_keys,
+                                                disable_shardable_fallback,
+                                                reason,
+                                            ),
                                             FinalizeRemoteOutcome::Completed(_) => unreachable!(),
                                         };
                                         if pipelined_emitted.is_none()
@@ -2311,6 +2452,8 @@ async fn run_wrap_traced(
                                                             break AttemptOutcome::Fallback {
                                                                 missing_native_libs,
                                                                 missing_env_keys,
+                                                                disable_shardable_fallback: outcome_disable_shardable_fallback,
+                                                                reason: Some("speculative_promote_failed".to_string()),
                                                             };
                                                         }
                                                     }
@@ -2323,6 +2466,8 @@ async fn run_wrap_traced(
                                                     break AttemptOutcome::Fallback {
                                                         missing_native_libs,
                                                         missing_env_keys,
+                                                        disable_shardable_fallback: outcome_disable_shardable_fallback,
+                                                        reason: outcome_reason,
                                                     };
                                                 }
                                             }
@@ -2336,6 +2481,8 @@ async fn run_wrap_traced(
                                             break AttemptOutcome::Fallback {
                                                 missing_native_libs,
                                                 missing_env_keys,
+                                                disable_shardable_fallback: outcome_disable_shardable_fallback,
+                                                reason: outcome_reason,
                                             };
                                         }
                                     }
@@ -2381,6 +2528,8 @@ async fn run_wrap_traced(
                                                 break AttemptOutcome::Fallback {
                                                     missing_native_libs: Vec::new(),
                                                     missing_env_keys: Vec::new(),
+                                                    disable_shardable_fallback: false,
+                                                    reason: Some("speculative_promote_failed".to_string()),
                                                 };
                                             }
                                         }
@@ -2448,6 +2597,7 @@ async fn run_wrap_traced(
                                     stream_stdio,
                                     req.omit_output_blobs,
                                     is_proc_macro_crate,
+                                    classified.crate_time_kind == CrateTimeKind::Test,
                                     trace.as_mut(),
                                 ) {
                                     FinalizeRemoteOutcome::Completed(out) => {
@@ -2469,15 +2619,23 @@ async fn run_wrap_traced(
                                         break AttemptOutcome::Fallback {
                                             missing_native_libs: Vec::new(),
                                             missing_env_keys: Vec::new(),
+                                            disable_shardable_fallback: false,
+                                            reason: Some(
+                                                "retry_without_tree_bundles_exhausted".to_string(),
+                                            ),
                                         };
                                     }
                                     FinalizeRemoteOutcome::Fallback {
                                         missing_native_libs,
                                         missing_env_keys,
+                                        disable_shardable_fallback,
+                                        reason,
                                     } => {
                                         break AttemptOutcome::Fallback {
                                             missing_native_libs,
                                             missing_env_keys,
+                                            disable_shardable_fallback,
+                                            reason,
                                         };
                                     }
                                 }
@@ -2496,6 +2654,21 @@ async fn run_wrap_traced(
                     AttemptOutcome::Fallback {
                         missing_native_libs,
                         missing_env_keys,
+                        disable_shardable_fallback: true,
+                        reason,
+                    } => {
+                        break 'reactive AttemptOutcome::Fallback {
+                            missing_native_libs,
+                            missing_env_keys,
+                            disable_shardable_fallback: true,
+                            reason,
+                        };
+                    }
+                    AttemptOutcome::Fallback {
+                        missing_native_libs,
+                        missing_env_keys,
+                        disable_shardable_fallback: false,
+                        reason,
                     } => {
                         if config.client.auto_env_discovery && !missing_env_keys.is_empty() {
                             let learnable = record_learned_env_and_warn_secrets(
@@ -2584,6 +2757,8 @@ async fn run_wrap_traced(
                         break 'reactive AttemptOutcome::Fallback {
                             missing_native_libs,
                             missing_env_keys,
+                            disable_shardable_fallback: false,
+                            reason,
                         };
                     }
                 }
@@ -2597,13 +2772,24 @@ async fn run_wrap_traced(
                         .await;
                     continue;
                 }
-                AttemptOutcome::Fallback { .. } => {
+                AttemptOutcome::Fallback {
+                    disable_shardable_fallback: no_shard,
+                    reason,
+                    ..
+                } => {
+                    disable_shardable_fallback = no_shard;
+                    fallback_reason = reason;
                     final_pipelined_emitted = pipelined_emitted;
                     break;
                 }
             }
         }
 
+        if let (Some(t), Some(reason)) = (trace.as_mut(), fallback_reason.as_deref())
+            && t.outcome() != "local_fallback"
+        {
+            t.set_fallback(reason);
+        }
         let suppress_emitted_metadata_path = if stream_stdio {
             final_pipelined_emitted
                 .as_ref()
@@ -2612,7 +2798,11 @@ async fn run_wrap_traced(
             None
         };
         return run_shardable_or_local_fallback(
-            shardable_fallback,
+            if disable_shardable_fallback {
+                None
+            } else {
+                shardable_fallback
+            },
             fallback_dag_ctx,
             daemon,
             config,
@@ -2627,6 +2817,7 @@ async fn run_wrap_traced(
             out_dir_env,
             suppress_emitted_metadata_path,
             crate_time_key.as_deref(),
+            fallback_reason.as_deref(),
             trace.as_mut(),
         )
         .await;
@@ -2668,6 +2859,7 @@ async fn run_wrap_traced(
             out_dir_env,
             None,
             None,
+            Some("input_collection_failed"),
             trace.as_mut(),
         )
         .await;
@@ -2736,6 +2928,7 @@ async fn run_wrap_traced(
         omit_output_blobs,
         is_remote_link,
         is_proc_macro_crate,
+        classified.crate_time_kind == CrateTimeKind::Test,
         &classified.external_native_search_dirs,
         &classified.native_search_dirs,
         &proactive_libs,
@@ -2762,12 +2955,20 @@ async fn run_wrap_traced(
             }
             Ok(missing_stub_wrap_output(&missing_stubs, &dag_store, stream_stdio))
         }
-        Ok(RemoteExecuteOutcome::Fallback) => {
+        Ok(RemoteExecuteOutcome::Fallback {
+            disable_shardable_fallback,
+            reason,
+        }) => {
+            let reason_str = reason.unwrap_or_else(|| "direct_remote_fallback".to_string());
             if let Some(t) = trace.as_mut() {
-                t.set_fallback("direct_remote_fallback");
+                t.set_fallback(reason_str.clone());
             }
             run_shardable_or_local_fallback(
-                shardable_fallback,
+                if disable_shardable_fallback {
+                    None
+                } else {
+                    shardable_fallback
+                },
                 fallback_dag_ctx,
                 daemon,
                 config,
@@ -2782,14 +2983,16 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 crate_time_key.as_deref(),
+                Some(&reason_str),
                 trace.as_mut(),
             )
             .await
         }
         Err(err) => {
             tracing::warn!(error = %err, "remote execution failed; falling back to local rustc");
+            let reason_str = format!("direct_remote_error: {err}");
             if let Some(t) = trace.as_mut() {
-                t.set_fallback(format!("direct_remote_error: {err}"));
+                t.set_fallback(reason_str.clone());
             }
             run_shardable_or_local_fallback(
                 shardable_fallback,
@@ -2807,6 +3010,7 @@ async fn run_wrap_traced(
                 out_dir_env,
                 None,
                 crate_time_key.as_deref(),
+                Some(&reason_str),
                 trace.as_mut(),
             )
             .await
@@ -3844,6 +4048,8 @@ enum FinalizeRemoteOutcome {
     Fallback {
         missing_native_libs: Vec<String>,
         missing_env_keys: Vec<String>,
+        disable_shardable_fallback: bool,
+        reason: Option<String>,
     },
 }
 
@@ -3861,9 +4067,11 @@ fn try_finalize_remote(
     stream_stdio: bool,
     emit_stubs: bool,
     is_proc_macro_crate: bool,
+    reject_manifest_path_env_dep: bool,
     mut trace: Option<&mut TraceSession>,
 ) -> FinalizeRemoteOutcome {
     let mut fallback_missing_env_keys = Vec::new();
+    let fallback_reason: Option<String>;
     match remote_res {
         Ok(RemoteDaemonOutcome::Completed {
             result,
@@ -3892,6 +4100,7 @@ fn try_finalize_remote(
                     stream_stdio,
                     emit_stubs,
                     is_proc_macro_crate,
+                    reject_manifest_path_env_dep,
                     dag_native_libs,
                 );
                 drop(uds_claim_guard);
@@ -3919,27 +4128,49 @@ fn try_finalize_remote(
                         {
                             fallback_missing_env_keys = vec![mismatch.key.clone()];
                         }
+                        let reason = "materialize_env_dep_mismatch".to_string();
                         if let Some(t) = trace {
-                            t.set_fallback("materialize_env_dep_mismatch");
+                            t.set_fallback(reason.clone());
                         }
+                        fallback_reason = Some(reason);
+                    }
+                    Err(MaterializeError::TestManifestEnvDep(key)) => {
+                        let reason = format!("test_manifest_env_dep:{key}");
+                        tracing::warn!(
+                            key,
+                            "remote --test output depends on compile-time manifest path env var; falling back to unsharded local rustc"
+                        );
+                        if let Some(t) = trace {
+                            t.set_fallback(reason.clone());
+                        }
+                        return FinalizeRemoteOutcome::Fallback {
+                            missing_native_libs: Vec::new(),
+                            missing_env_keys: Vec::new(),
+                            disable_shardable_fallback: true,
+                            reason: Some(reason),
+                        };
                     }
                     Err(MaterializeError::NotFound(digest)) => {
                         tracing::warn!(
                             %digest,
                             "remote output missing from daemon payload; falling back locally"
                         );
+                        let reason = "materialize_blob_not_found".to_string();
                         if let Some(t) = trace {
-                            t.set_fallback("materialize_blob_not_found");
+                            t.set_fallback(reason.clone());
                         }
+                        fallback_reason = Some(reason);
                     }
                     Err(MaterializeError::Other(err)) => {
                         tracing::warn!(
                             error = %err,
                             "failed to materialize remote outputs; falling back locally"
                         );
+                        let reason = "materialize_failed".to_string();
                         if let Some(t) = trace {
-                            t.set_fallback("materialize_failed");
+                            t.set_fallback(reason.clone());
                         }
+                        fallback_reason = Some(reason);
                     }
                 }
             } else {
@@ -3952,9 +4183,11 @@ fn try_finalize_remote(
                     );
                     fallback_missing_env_keys =
                         extract_missing_compile_env_keys(&stderr, client_env);
+                    let reason = "compile_error_local_fallback".to_string();
                     if let Some(t) = trace {
-                        t.set_fallback("compile_error_local_fallback");
+                        t.set_fallback(reason.clone());
                     }
+                    fallback_reason = Some(reason);
                 } else {
                     if stream_stdio
                         && let Some(pm) = pipelined_emitted
@@ -3999,7 +4232,7 @@ fn try_finalize_remote(
             );
             if let Some(t) = trace {
                 t.merge_remote_stats(&stats);
-                t.set_fallback(reason);
+                t.set_fallback(reason.clone());
             }
             if retry_without_tree_bundles {
                 return FinalizeRemoteOutcome::RetryWithoutTreeBundles;
@@ -4007,6 +4240,8 @@ fn try_finalize_remote(
             return FinalizeRemoteOutcome::Fallback {
                 missing_native_libs,
                 missing_env_keys: Vec::new(),
+                disable_shardable_fallback: false,
+                reason: Some(reason),
             };
         }
         Ok(RemoteDaemonOutcome::MissingStubs {
@@ -4028,15 +4263,212 @@ fn try_finalize_remote(
                 error = %err,
                 "daemon ExecuteRemote failed; falling back to local rustc"
             );
+            let reason = format!("daemon_execute_remote_error: {err}");
             if let Some(t) = trace {
-                t.set_fallback(format!("daemon_execute_remote_error: {err}"));
+                t.set_fallback(reason.clone());
             }
+            fallback_reason = Some(reason);
         }
     }
     FinalizeRemoteOutcome::Fallback {
         missing_native_libs: Vec::new(),
         missing_env_keys: fallback_missing_env_keys,
+        disable_shardable_fallback: false,
+        reason: fallback_reason,
     }
+}
+
+fn infer_crate_name_and_kind(
+    kind: LocalInvocationKind,
+    args: &[String],
+    cwd: &Path,
+    dag_ctx: Option<&DagLocalContext>,
+) -> (String, String) {
+    let expanded = expand_response_files(args, cwd).unwrap_or_else(|_| args.to_vec());
+    let start_idx = if kind == LocalInvocationKind::ClippyDriver
+        && let Some(first) = expanded.first()
+        && !first.starts_with('-')
+        && !first.starts_with('@')
+        && !first.ends_with(".rs")
+    {
+        1
+    } else {
+        0
+    };
+
+    let mut crate_name: Option<String> = None;
+    let mut crate_types: Vec<String> = Vec::new();
+    let mut has_test_flag = false;
+
+    let mut i = start_idx;
+    while i < expanded.len() {
+        let arg = &expanded[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--crate-name" {
+            let Some(val) = expanded.get(i + 1) else {
+                break;
+            };
+            if !val.is_empty() {
+                crate_name = Some(val.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            if !val.is_empty() {
+                crate_name = Some(val.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            let Some(val) = expanded.get(i + 1) else {
+                break;
+            };
+            for ct in val.split(',').filter(|s| !s.is_empty()) {
+                crate_types.push(ct.to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            for ct in val.split(',').filter(|s| !s.is_empty()) {
+                crate_types.push(ct.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--test" {
+            has_test_flag = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-C" | "--codegen"
+                | "--cfg"
+                | "--check-cfg"
+                | "-L"
+                | "-l"
+                | "--extern"
+                | "--out-dir"
+                | "--emit"
+                | "--target"
+                | "--remap-path-prefix"
+                | "--remap-path-scope"
+                | "--cap-lints"
+                | "-W"
+                | "-A"
+                | "-D"
+                | "-F"
+                | "--allow"
+                | "--warn"
+                | "--deny"
+                | "--forbid"
+                | "--force-warn"
+                | "--sysroot"
+                | "--print"
+                | "--explain"
+                | "--edition"
+                | "--error-format"
+                | "--json"
+                | "--color"
+                | "--diagnostic-width"
+                | "-o"
+                | "-Z"
+        ) {
+            i += if i + 1 < expanded.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+
+    let name = crate_name.unwrap_or_else(|| "<unknown>".to_string());
+    let crate_kind = if name == "build_script_build" || name.starts_with("build_script_") {
+        "build.rs".to_string()
+    } else if has_test_flag {
+        "test".to_string()
+    } else if dag_ctx.is_some_and(|c| c.is_proc_macro_crate)
+        || crate_types.iter().any(|ct| ct == "proc-macro")
+    {
+        "proc-macro".to_string()
+    } else if let Some(first_ct) = crate_types.first() {
+        match first_ct.as_str() {
+            "lib" | "rlib" => "lib".to_string(),
+            other => other.to_string(),
+        }
+    } else if kind == LocalInvocationKind::ClippyDriver {
+        "clippy".to_string()
+    } else {
+        "bin".to_string()
+    };
+
+    (name, crate_kind)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_local_hydration_event(
+    kind: LocalInvocationKind,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    dag_ctx: Option<&DagLocalContext>,
+    hint_path: Option<&Path>,
+    local_reason: &str,
+    hydrated_count: usize,
+    hydrated_bytes: u64,
+) {
+    if hydrated_bytes == 0 {
+        return;
+    }
+    let cargo_target_dir = client_env
+        .get("CARGO_TARGET_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            inherit_os_env
+                .then(|| {
+                    std::env::var_os("CARGO_TARGET_DIR")
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .flatten()
+        })
+        .map(|p| lexical_normalize(&cwd.join(p)));
+    let run_id = client_env
+        .get(HYDRATION_RUN_ID_ENV)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| {
+            inherit_os_env
+                .then(|| {
+                    std::env::var(HYDRATION_RUN_ID_ENV)
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten()
+        });
+    let Some(target_root) =
+        resolve_hydration_log_target_root(cargo_target_dir.as_deref(), hint_path)
+    else {
+        return;
+    };
+    let (crate_name, crate_kind) = infer_crate_name_and_kind(kind, args, cwd, dag_ctx);
+    append_hydration_event(
+        &target_root,
+        &HydrationEventRecord {
+            ts_unix_ms: current_unix_ms(),
+            run_id,
+            crate_name,
+            crate_kind,
+            reason: format_hydration_reason(local_reason),
+            hydrated_count: hydrated_count as u64,
+            hydrated_bytes,
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4054,6 +4486,7 @@ async fn run_local_with_dag(
     suppress_emitted_metadata_path: Option<&str>,
     crate_time_key: Option<&str>,
     telemetry_stderr_out: Option<&mut Vec<u8>>,
+    local_reason: Option<&str>,
 ) -> anyhow::Result<WrapOutput> {
     const MAX_LOCAL_TELEMETRY_STDERR_BYTES: usize = 16 * 1024;
     if !config.client.disable && !is_fast_probe(args) {
@@ -4063,7 +4496,31 @@ async fn run_local_with_dag(
             LocalInvocationKind::Rustc
         };
         match hydrate_for_local_invocation(config, kind, args, cwd, dag_store, daemon).await {
-            Ok(LocalHydrationResult::Hydrated { .. }) => {}
+            Ok(LocalHydrationResult::Hydrated {
+                hydrated_count,
+                hydrated_bytes,
+            }) => {
+                if hydrated_bytes > 0 {
+                    let hint_path = dag_ctx.map(|c| c.out_dir.clone()).or_else(|| {
+                        parse_local_invocation_inputs(kind, args, cwd)
+                            .search_dirs
+                            .into_iter()
+                            .next()
+                    });
+                    record_local_hydration_event(
+                        kind,
+                        args,
+                        cwd,
+                        client_env,
+                        inherit_os_env,
+                        dag_ctx,
+                        hint_path.as_deref(),
+                        local_reason.unwrap_or(""),
+                        hydrated_count,
+                        hydrated_bytes,
+                    );
+                }
+            }
             Ok(LocalHydrationResult::MissingStubs { missing }) => {
                 return Ok(missing_stub_wrap_output(&missing, dag_store, stream_stdio));
             }
@@ -4475,14 +4932,16 @@ async fn abort_local_shard0(
 
 /// Computes a workspace-relative `--remap-path-prefix` pair for Cargo workspace crates
 /// (`["--remap-path-prefix", "/__shardc__/src=<rel>"]`) so `file!()`, `expect-test`,
-/// `insta`, and panic backtraces match local `cargo` while keeping cache keys portable
-/// across machines, worktrees, and CI.
+/// and panic backtraces match local `cargo` while keeping cache keys portable across
+/// machines, worktrees, and CI. (Note: `insta` relies on compile-time
+/// `env!("CARGO_MANIFEST_DIR")` rather than `file!()`.)
 ///
 /// Returns `None` when:
 /// - `manifest_dir` is `None` (raw non-Cargo `rustc` invocations),
 /// - `!input_rs_is_relative` (e.g. absolute crates.io registry paths),
 /// - `client_src_root` is outside `cwd`, or
-/// - the relative path contains non-UTF-8, `..`, or `=` (which collides with `rustc`'s `FROM=TO` split).
+/// - the relative path contains non-UTF-8, `..`, `=` (which collides with `rustc`'s
+///   `FROM=TO` split), control chars (`\0`, `\n`, `\r`), or a literal `__shardc__` segment.
 fn workspace_relative_src_remap_args(
     manifest_dir: Option<&Path>,
     input_rs_is_relative: bool,
@@ -4500,7 +4959,7 @@ fn workspace_relative_src_remap_args(
         match comp {
             std::path::Component::Normal(seg) => {
                 let s = seg.to_str()?;
-                if s.contains('=') {
+                if s.contains(['=', '\0', '\n', '\r']) || s.contains("__shardc__") {
                     return None;
                 }
                 components.push(s);
@@ -4574,6 +5033,7 @@ async fn try_client_assembler_sharding(
     out_dir_env_norm: Option<PathBuf>,
     crate_time_key: Option<&str>,
     local_link: ClassifiedLocalLink,
+    shard_fallback_reason: &mut Option<String>,
     mut trace: Option<&mut TraceSession>,
 ) -> anyhow::Result<Option<WrapOutput>> {
     // 1. Check split-debuginfo compatibility.
@@ -4600,7 +5060,25 @@ async fn try_client_assembler_sharding(
     )
     .await
     {
-        Ok(LocalHydrationResult::Hydrated { .. }) => {}
+        Ok(LocalHydrationResult::Hydrated {
+            hydrated_count,
+            hydrated_bytes,
+        }) => {
+            if hydrated_bytes > 0 {
+                record_local_hydration_event(
+                    LocalInvocationKind::Rustc,
+                    args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    Some(&local_link.dag_ctx),
+                    Some(local_link.dag_ctx.out_dir.as_path()),
+                    "local_link_cgu_sharded",
+                    hydrated_count,
+                    hydrated_bytes,
+                );
+            }
+        }
         Ok(LocalHydrationResult::MissingStubs { missing }) => {
             if let Some(t) = trace.as_deref_mut() {
                 t.set_outcome("error", Some("missing_stubs".to_string()));
@@ -4794,7 +5272,7 @@ async fn try_client_assembler_sharding(
 
         let mut normalized_args = base_normalized_args.clone();
         let mut remap_overrides = Vec::new();
-        if local_link.input_rs_is_relative {
+        if local_link.remote_shard.input_rs_is_relative {
             if collected.client_src_root == cwd_norm {
                 normalized_args[local_link.remote_shard.input_rs_arg_idx] =
                     resolve_same_cwd_input_rs_arg(
@@ -5168,6 +5646,33 @@ async fn try_client_assembler_sharding(
             }, if !stream_done => {
                 match ev {
                     Ok(ClientShardsEvent::ShardObjects { event, blobs }) => {
+                        if local_link.is_test_crate
+                            && let Some(key) =
+                                find_manifest_path_env_dep_in_lines(&event.env_dep_lines)
+                        {
+                            let reason = format!("test_manifest_env_dep:{key}");
+                            tracing::warn!(
+                                key,
+                                shard = event.shard_index,
+                                "remote shard for --test depends on compile-time manifest path env var; aborting Local Shard 0"
+                            );
+                            abort_local_shard0(
+                                &mut decision_tx,
+                                shards_stream.take(),
+                                &mut child,
+                                pid,
+                                &mut pg_guard,
+                                stdout_task,
+                                stderr_task,
+                                &mut barrier_guard,
+                                permit,
+                                shard_dir,
+                                reason.clone(),
+                            )
+                            .await;
+                            *shard_fallback_reason = Some(reason);
+                            return Ok(None);
+                        }
                         if let Err(mismatch) = verify_env_dep_lines(&event.env_dep_lines, &mapping, client_env) {
                             tracing::warn!(
                                 key = %mismatch.key,
@@ -5767,7 +6272,10 @@ async fn verify_driver_and_probe(
 enum RemoteExecuteOutcome {
     Completed(WrapOutput),
     MissingStubs(Vec<(String, PathBuf)>),
-    Fallback,
+    Fallback {
+        disable_shardable_fallback: bool,
+        reason: Option<String>,
+    },
 }
 
 fn find_missing_stubs_direct(
@@ -5837,6 +6345,7 @@ async fn try_remote_execute(
     emit_stubs: bool,
     is_remote_link: bool,
     is_proc_macro_crate: bool,
+    reject_manifest_path_env_dep: bool,
     external_search_dirs: &[PathBuf],
     in_target_native_dirs: &[SearchDir],
     proactive_libs: &[ExternalLibRequest],
@@ -5893,13 +6402,19 @@ async fn try_remote_execute(
                     error = %err,
                     "GetClusterStatus failed for remote-link capability check; falling back"
                 );
-                return Ok(RemoteExecuteOutcome::Fallback);
+                return Ok(RemoteExecuteOutcome::Fallback {
+                    disable_shardable_fallback: false,
+                    reason: Some("direct_cluster_status_failed".to_string()),
+                });
             }
             Err(_) => {
                 tracing::debug!(
                     "GetClusterStatus timed out for remote-link capability check; falling back"
                 );
-                return Ok(RemoteExecuteOutcome::Fallback);
+                return Ok(RemoteExecuteOutcome::Fallback {
+                    disable_shardable_fallback: false,
+                    reason: Some("direct_cluster_status_timeout".to_string()),
+                });
             }
         };
         let client_glibc = req
@@ -5969,7 +6484,10 @@ async fn try_remote_execute(
                 has_base_sysroot = initial_sysroot_bundle.is_some(),
                 "cluster has no compatible remote link worker for target; falling back"
             );
-            return Ok(RemoteExecuteOutcome::Fallback);
+            return Ok(RemoteExecuteOutcome::Fallback {
+                disable_shardable_fallback: false,
+                reason: Some("no_compatible_link_worker".to_string()),
+            });
         };
         selected_mode = Some(selected);
         req.link_mode = selected as i32;
@@ -6008,7 +6526,10 @@ async fn try_remote_execute(
                     error = %err,
                     "direct append_in_target_native_so_stubs_sync failed; falling back locally"
                 );
-                return Ok(RemoteExecuteOutcome::Fallback);
+                return Ok(RemoteExecuteOutcome::Fallback {
+                    disable_shardable_fallback: false,
+                    reason: Some("in_target_native_stubs_failed".to_string()),
+                });
             }
         }
     }
@@ -6050,6 +6571,7 @@ async fn try_remote_execute(
                     direct_dep_entries,
                     emit_stubs,
                     is_proc_macro_crate,
+                    reject_manifest_path_env_dep,
                     dag_native_libs,
                 )
                 .await
@@ -6066,7 +6588,20 @@ async fn try_remote_execute(
                             key = %mismatch.key,
                             "cached remote output failed # env-dep verification; falling back locally"
                         );
-                        return Ok(RemoteExecuteOutcome::Fallback);
+                        return Ok(RemoteExecuteOutcome::Fallback {
+                            disable_shardable_fallback: false,
+                            reason: Some("materialize_env_dep_mismatch".to_string()),
+                        });
+                    }
+                    Err(MaterializeError::TestManifestEnvDep(key)) => {
+                        tracing::warn!(
+                            key,
+                            "cached remote --test output depends on compile-time manifest path env var; falling back to unsharded local rustc"
+                        );
+                        return Ok(RemoteExecuteOutcome::Fallback {
+                            disable_shardable_fallback: true,
+                            reason: Some(format!("test_manifest_env_dep:{key}")),
+                        });
                     }
                     Err(MaterializeError::Other(err)) => return Err(err),
                 }
@@ -6128,7 +6663,10 @@ async fn try_remote_execute(
                                 tracing::warn!(
                                     "remote linked_glibc incompatible with client glibc; falling back locally"
                                 );
-                                return Ok(RemoteExecuteOutcome::Fallback);
+                                return Ok(RemoteExecuteOutcome::Fallback {
+                                    disable_shardable_fallback: false,
+                                    reason: Some("linked_glibc_incompatible".to_string()),
+                                });
                             }
                             match finalize_remote_success(
                                 &cas_client,
@@ -6140,6 +6678,7 @@ async fn try_remote_execute(
                                 direct_dep_entries,
                                 emit_stubs,
                                 is_proc_macro_crate,
+                                reject_manifest_path_env_dep,
                                 dag_native_libs,
                             )
                             .await
@@ -6150,14 +6689,30 @@ async fn try_remote_execute(
                                         %digest,
                                         "executed output missing from CAS; falling back locally"
                                     );
-                                    return Ok(RemoteExecuteOutcome::Fallback);
+                                    return Ok(RemoteExecuteOutcome::Fallback {
+                                        disable_shardable_fallback: false,
+                                        reason: Some("materialize_blob_not_found".to_string()),
+                                    });
                                 }
                                 Err(MaterializeError::EnvDepMismatch(mismatch)) => {
                                     tracing::warn!(
                                         key = %mismatch.key,
                                         "remote output failed # env-dep verification; falling back locally"
                                     );
-                                    return Ok(RemoteExecuteOutcome::Fallback);
+                                    return Ok(RemoteExecuteOutcome::Fallback {
+                                        disable_shardable_fallback: false,
+                                        reason: Some("materialize_env_dep_mismatch".to_string()),
+                                    });
+                                }
+                                Err(MaterializeError::TestManifestEnvDep(key)) => {
+                                    tracing::warn!(
+                                        key,
+                                        "remote --test output depends on compile-time manifest path env var; falling back to unsharded local rustc"
+                                    );
+                                    return Ok(RemoteExecuteOutcome::Fallback {
+                                        disable_shardable_fallback: true,
+                                        reason: Some(format!("test_manifest_env_dep:{key}")),
+                                    });
                                 }
                                 Err(MaterializeError::Other(err)) => return Err(err),
                             }
@@ -6173,7 +6728,10 @@ async fn try_remote_execute(
                                     exit_code = result.exit_code,
                                     "remote compile error matched local fallback heuristic; falling back"
                                 );
-                                return Ok(RemoteExecuteOutcome::Fallback);
+                                return Ok(RemoteExecuteOutcome::Fallback {
+                                    disable_shardable_fallback: false,
+                                    reason: Some("compile_error_local_fallback".to_string()),
+                                });
                             }
                             return Ok(RemoteExecuteOutcome::Completed(WrapOutput {
                                 exit_code: result.exit_code,
@@ -6184,11 +6742,17 @@ async fn try_remote_execute(
                     }
                     Some(execute_event::Event::TryLocalReason(reason)) => {
                         tracing::warn!(%reason, "coordinator advised TryLocal");
-                        return Ok(RemoteExecuteOutcome::Fallback);
+                        return Ok(RemoteExecuteOutcome::Fallback {
+                            disable_shardable_fallback: false,
+                            reason: Some(reason),
+                        });
                     }
                     Some(execute_event::Event::UnavailableReason(reason)) => {
                         tracing::warn!(%reason, "coordinator unavailable for job");
-                        return Ok(RemoteExecuteOutcome::Fallback);
+                        return Ok(RemoteExecuteOutcome::Fallback {
+                            disable_shardable_fallback: false,
+                            reason: Some(reason),
+                        });
                     }
                     Some(execute_event::Event::LinkFallback(fb)) => {
                         if selected_mode == Some(LinkMode::ClientVirtualSysroot)
@@ -6257,7 +6821,10 @@ async fn try_remote_execute(
                             missing_native_libs = ?fb.missing_native_libs,
                             "remote link fallback"
                         );
-                        return Ok(RemoteExecuteOutcome::Fallback);
+                        return Ok(RemoteExecuteOutcome::Fallback {
+                            disable_shardable_fallback: false,
+                            reason: Some(fb.reason),
+                        });
                     }
                     None => {}
                 }
@@ -6270,10 +6837,16 @@ async fn try_remote_execute(
                 continue;
             }
 
-            return Ok(RemoteExecuteOutcome::Fallback);
+            return Ok(RemoteExecuteOutcome::Fallback {
+                disable_shardable_fallback: false,
+                reason: Some("direct_remote_fallback".to_string()),
+            });
         }
 
-        return Ok(RemoteExecuteOutcome::Fallback);
+        return Ok(RemoteExecuteOutcome::Fallback {
+            disable_shardable_fallback: false,
+            reason: Some("direct_remote_fallback".to_string()),
+        });
     }
 }
 
@@ -6524,6 +7097,7 @@ fn materialize_remote_outputs(
     stream_stdio: bool,
     emit_stubs: bool,
     is_proc_macro_crate: bool,
+    reject_manifest_path_env_dep: bool,
     dag_native_libs: &[NativeLibSpec],
 ) -> Result<WrapOutput, MaterializeError> {
     enum StagedContent<'a> {
@@ -6579,6 +7153,11 @@ fn materialize_remote_outputs(
                 )));
             }
             let data = if output.rel_path.ends_with(".d") {
+                if reject_manifest_path_env_dep
+                    && let Some(key) = find_manifest_path_env_dep(raw)
+                {
+                    return Err(MaterializeError::TestManifestEnvDep(key));
+                }
                 std::borrow::Cow::Owned(
                     rewrite_dep_info_and_verify_env(raw, mapping, client_env)
                         .map_err(MaterializeError::EnvDepMismatch)?,
@@ -6609,6 +7188,11 @@ fn materialize_remote_outputs(
             }
             if output.rel_path.ends_with(".d") {
                 let raw = fs::read(staged_path).map_err(|e| MaterializeError::Other(e.into()))?;
+                if reject_manifest_path_env_dep
+                    && let Some(key) = find_manifest_path_env_dep(&raw)
+                {
+                    return Err(MaterializeError::TestManifestEnvDep(key));
+                }
                 let rewritten = rewrite_dep_info_and_verify_env(&raw, mapping, client_env)
                     .map_err(MaterializeError::EnvDepMismatch)?;
                 StagedContent::Real {
@@ -6793,6 +7377,7 @@ async fn finalize_remote_success(
     direct_dep_entries: &[DepEntry],
     omit_stub_eligible: bool,
     is_proc_macro_crate: bool,
+    reject_manifest_path_env_dep: bool,
     dag_native_libs: &[NativeLibSpec],
 ) -> Result<WrapOutput, MaterializeError> {
     let mut preloaded: HashMap<String, Vec<u8>> = HashMap::with_capacity(inline_blobs.len());
@@ -6847,6 +7432,7 @@ async fn finalize_remote_success(
         false,
         omit_stub_eligible,
         is_proc_macro_crate,
+        reject_manifest_path_env_dep,
         dag_native_libs,
     )
 }
@@ -7240,6 +7826,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("run_local_with_dag should succeed");
@@ -7501,6 +8088,7 @@ mod tests {
             &env,
             &dag_store,
             &[],
+            false,
             false,
             false,
             &[],
@@ -8859,6 +9447,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             &[],
         );
         assert!(matches!(err_res, Err(MaterializeError::EnvDepMismatch(_))));
@@ -8880,6 +9469,7 @@ mod tests {
             None,
             false,
             true,
+            false,
             false,
             &[],
         )
@@ -9174,6 +9764,7 @@ mod tests {
             false,
             true,
             true,
+            false,
             &[],
         )
         .unwrap_or_else(|_| panic!("stub proc-macro materialization should succeed"));
@@ -9214,6 +9805,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             &[],
         )
         .unwrap_or_else(|_| panic!("real proc-macro materialization should succeed"));
@@ -9284,6 +9876,7 @@ mod tests {
             &dag_store,
             &[],
             None,
+            false,
             false,
             false,
             false,
@@ -10024,6 +10617,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &[],
         )
         .unwrap_or_else(|_| panic!("staged materialization should succeed"));
@@ -10240,15 +10834,20 @@ mod tests {
             false,
             false,
             false,
+            false,
             None,
         );
         match env_mismatch_outcome {
             FinalizeRemoteOutcome::Fallback {
                 missing_native_libs,
                 missing_env_keys,
+                disable_shardable_fallback,
+                reason,
             } => {
                 assert!(missing_native_libs.is_empty());
                 assert_eq!(missing_env_keys, vec!["FOO".to_string()]);
+                assert!(!disable_shardable_fallback);
+                assert_eq!(reason.as_deref(), Some("materialize_env_dep_mismatch"));
             }
             _ => panic!("expected Fallback with missing_env_keys on EnvDepMismatch"),
         }
@@ -10284,17 +10883,127 @@ mod tests {
             false,
             false,
             false,
+            false,
             None,
         );
         match compile_err_outcome {
             FinalizeRemoteOutcome::Fallback {
                 missing_native_libs,
                 missing_env_keys,
+                disable_shardable_fallback,
+                reason,
             } => {
                 assert!(missing_native_libs.is_empty());
                 assert_eq!(missing_env_keys, vec!["MY_DYN_KEY".to_string()]);
+                assert!(!disable_shardable_fallback);
+                assert_eq!(reason.as_deref(), Some("compile_error_local_fallback"));
             }
             _ => panic!("expected Fallback with missing_env_keys on CompileError"),
+        }
+
+        // 3. TestManifestEnvDep path: when reject_manifest_path_env_dep = true,
+        //    `.d` referencing CARGO_MANIFEST_DIR triggers disable_shardable_fallback = true
+        //    with exact reason even when trace is None and without writing outputs.
+        let test_bin_bytes = b"\x7fELF-fake-test-bin".to_vec();
+        let test_bin_digest = blake3::hash(&test_bin_bytes).to_hex().to_string();
+        let test_dep_bytes = format!(
+            "{}/emit/my_test: {}/src/lib.rs\n# env-dep:CARGO_MANIFEST_DIR={}/src\n",
+            CANONICAL_PREFIX, CANONICAL_PREFIX, CANONICAL_PREFIX
+        )
+        .into_bytes();
+        let test_dep_digest = blake3::hash(&test_dep_bytes).to_hex().to_string();
+        let mut test_blobs = HashMap::new();
+        test_blobs.insert(test_bin_digest.clone(), test_bin_bytes.clone());
+        test_blobs.insert(test_dep_digest.clone(), test_dep_bytes.clone());
+        let mut test_client_env = HashMap::new();
+        test_client_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            src_root.to_string_lossy().into_owned(),
+        );
+        let test_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "my_test".to_string(),
+                    digest: test_bin_digest,
+                    size_bytes: test_bin_bytes.len() as u64,
+                    is_executable: true,
+                },
+                OutputFile {
+                    rel_path: "my_test.d".to_string(),
+                    digest: test_dep_digest,
+                    size_bytes: test_dep_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+        };
+        let mat_reject = materialize_remote_outputs(
+            &test_result,
+            &test_blobs,
+            &HashMap::new(),
+            &mapping,
+            &test_client_env,
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            true,
+            &[],
+        );
+        assert!(matches!(
+            mat_reject,
+            Err(MaterializeError::TestManifestEnvDep("CARGO_MANIFEST_DIR"))
+        ));
+        assert!(!emit_root.join("my_test").exists());
+        assert!(!emit_root.join("my_test.d").exists());
+
+        let test_finalize_outcome = try_finalize_remote(
+            Ok(RemoteDaemonOutcome::Completed {
+                result: test_result,
+                output_blobs: test_blobs,
+                staged_output_files: HashMap::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                stats: Default::default(),
+            }),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &test_client_env,
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            false,
+            true,
+            None,
+        );
+        match test_finalize_outcome {
+            FinalizeRemoteOutcome::Fallback {
+                missing_native_libs,
+                missing_env_keys,
+                disable_shardable_fallback,
+                reason,
+            } => {
+                assert!(missing_native_libs.is_empty());
+                assert!(missing_env_keys.is_empty());
+                assert!(disable_shardable_fallback);
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("test_manifest_env_dep:CARGO_MANIFEST_DIR")
+                );
+            }
+            _ => panic!("expected Fallback with disable_shardable_fallback = true"),
         }
     }
 
@@ -10361,6 +11070,7 @@ mod tests {
             None,
             None,
             Some(&mut captured_err),
+            None,
         )
         .await
         .unwrap();
@@ -10401,6 +11111,7 @@ mod tests {
             None,
             None,
             Some(&mut captured_ok),
+            None,
         )
         .await
         .unwrap();
@@ -10443,6 +11154,7 @@ mod tests {
             None,
             None,
             Some(&mut captured_json),
+            None,
         )
         .await
         .unwrap();
@@ -10475,6 +11187,7 @@ mod tests {
             None,
             None,
             Some(&mut captured_big),
+            None,
         )
         .await
         .unwrap();
@@ -10554,6 +11267,119 @@ mod tests {
             None
         );
 
+        // Control chars (\n, \r, \0) and literal __shardc__ segment -> None
+        for bad_seg in ["a\nb", "a\rb", "a\0b", "__shardc__", "sub/__shardc__foo"] {
+            let p = PathBuf::from(format!("/ws/{bad_seg}"));
+            assert_eq!(
+                workspace_relative_src_remap_args(Some(&p), true, &p, Path::new("/ws")),
+                None,
+                "expected None for bad segment {bad_seg:?}"
+            );
+        }
+
+        // Sibling-prefix non-match (/ws-other/foo vs /ws) -> None
+        assert_eq!(
+            workspace_relative_src_remap_args(
+                Some(Path::new("/ws-other/foo")),
+                true,
+                Path::new("/ws-other/foo"),
+                Path::new("/ws"),
+            ),
+            None
+        );
+
+        // Unnormalized paths (/ws/./a/../b vs /ws/) -> Some(["--remap-path-prefix", "/__shardc__/src=b"])
+        assert_eq!(
+            workspace_relative_src_remap_args(
+                Some(Path::new("/ws/./a/../b")),
+                true,
+                Path::new("/ws/./a/../b"),
+                Path::new("/ws/"),
+            ),
+            Some([
+                "--remap-path-prefix".to_string(),
+                "/__shardc__/src=b".to_string(),
+            ])
+        );
+
+        // Non-UTF-8 path segment on Unix -> None
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = Path::new("/ws").join(OsStr::from_bytes(b"bad_\xff_seg"));
+            assert_eq!(
+                workspace_relative_src_remap_args(
+                    Some(&non_utf8),
+                    true,
+                    &non_utf8,
+                    Path::new("/ws"),
+                ),
+                None
+            );
+        }
+
+        // finalize_remote_normalized_args with non-empty extra_dep_args, `--` separator,
+        // pre-existing user `--remap-path-prefix`, and remap_args = None / Some.
+        let extra = vec!["-L".to_string(), "dependency=/__shardc__/deps/0".to_string()];
+        let with_remap_and_dd = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "my_crate".to_string(),
+                "--remap-path-prefix".to_string(),
+                "/ws=/custom-ws".to_string(),
+                "--".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            5,
+            "src/lib.rs",
+            member_remap.clone(),
+            &extra,
+        );
+        assert_eq!(
+            with_remap_and_dd,
+            vec![
+                "--remap-path-prefix",
+                "/__shardc__/src=lib/expect-test",
+                "--crate-name",
+                "my_crate",
+                "--remap-path-prefix",
+                "/ws=/custom-ws",
+                "-L",
+                "dependency=/__shardc__/deps/0",
+                "--",
+                "/__shardc__/src/src/lib.rs",
+            ]
+        );
+
+        let without_remap_and_dd = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "my_crate".to_string(),
+                "--remap-path-prefix".to_string(),
+                "/ext=/custom-ext".to_string(),
+                "--".to_string(),
+                "/ext/src/lib.rs".to_string(),
+            ],
+            5,
+            "src/lib.rs",
+            None,
+            &extra,
+        );
+        assert_eq!(
+            without_remap_and_dd,
+            vec![
+                "--crate-name",
+                "my_crate",
+                "--remap-path-prefix",
+                "/ext=/custom-ext",
+                "-L",
+                "dependency=/__shardc__/deps/0",
+                "--",
+                "/__shardc__/src/src/lib.rs",
+            ]
+        );
+
         // Verify both "/__shardc__/src=lib/expect-test" and "/__shardc__/src=" pass coordinator validation
         // when paired with "/__shardc__/src/src/lib.rs".
         for remap in [member_remap.unwrap(), root_remap.unwrap()] {
@@ -10589,5 +11415,70 @@ mod tests {
             crate::coordinator::validate::validate_execute_request_args_and_env(&req)
                 .expect("workspace-relative remap should pass coordinator validation");
         }
+    }
+
+    #[test]
+    fn infer_crate_name_and_kind_handles_rsp_two_arg_flags_double_dash_and_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let rsp = dir.path().join("args.rsp");
+        fs::write(
+            &rsp,
+            "--crate-name=my_test\n--cfg\n--test\n--crate-type\nrlib,dylib\n",
+        )
+        .unwrap();
+        let rsp_arg = format!("@{}", rsp.display());
+        assert_eq!(
+            infer_crate_name_and_kind(
+                LocalInvocationKind::Rustc,
+                &[rsp_arg, "--".to_string(), "src/lib.rs".to_string()],
+                dir.path(),
+                None,
+            ),
+            ("my_test".to_string(), "lib".to_string())
+        );
+
+        assert_eq!(
+            infer_crate_name_and_kind(
+                LocalInvocationKind::Rustc,
+                &[
+                    "--crate-name".to_string(),
+                    "build_script_build".to_string(),
+                    "--test".to_string(),
+                ],
+                dir.path(),
+                None,
+            ),
+            ("build_script_build".to_string(), "build.rs".to_string())
+        );
+
+        assert_eq!(
+            infer_crate_name_and_kind(
+                LocalInvocationKind::Rustc,
+                &[
+                    "--crate-name".to_string(),
+                    "integration".to_string(),
+                    "--test".to_string(),
+                ],
+                dir.path(),
+                None,
+            ),
+            ("integration".to_string(), "test".to_string())
+        );
+
+        assert_eq!(
+            infer_crate_name_and_kind(
+                LocalInvocationKind::ClippyDriver,
+                &[
+                    "/usr/bin/rustc".to_string(),
+                    "--crate-name".to_string(),
+                    "foo".to_string(),
+                    "--".to_string(),
+                    "--test".to_string(),
+                ],
+                dir.path(),
+                None,
+            ),
+            ("foo".to_string(), "clippy".to_string())
+        );
     }
 }
