@@ -234,16 +234,48 @@ pub fn parse_effective_codegen_backend(args: &[String]) -> ParsedCodegenBackend 
         }
         let (z_val, step) = if arg == "-Z" {
             match args.get(i + 1) {
-                Some(next) if next != "--" => (next.as_str(), 2),
-                _ => {
-                    i += 1;
-                    continue;
-                }
+                Some(next) => (next.as_str(), 2),
+                None => break,
             }
         } else if let Some(rest) = arg.strip_prefix("-Z")
             && !rest.is_empty()
         {
             (rest, 1)
+        } else if matches!(
+            arg.as_str(),
+            "-C" | "--codegen"
+                | "-L"
+                | "-l"
+                | "-A"
+                | "--allow"
+                | "-W"
+                | "--warn"
+                | "-D"
+                | "--deny"
+                | "-F"
+                | "--forbid"
+                | "--force-warn"
+                | "--cfg"
+                | "--check-cfg"
+                | "--crate-name"
+                | "--crate-type"
+                | "--out-dir"
+                | "--emit"
+                | "--extern"
+                | "--remap-path-prefix"
+                | "--remap-path-scope"
+                | "--edition"
+                | "--error-format"
+                | "--json"
+                | "--color"
+                | "--diagnostic-width"
+                | "--cap-lints"
+                | "--target"
+                | "-o"
+                | "--sysroot"
+        ) {
+            i += 2;
+            continue;
         } else {
             i += 1;
             continue;
@@ -2039,6 +2071,76 @@ mod tests {
             parse_effective_codegen_backend(&s(&["-Z", "codegen-backend=CRANELIFT", "lib.rs"])),
             ParsedCodegenBackend {
                 effective: CodegenBackend::Default,
+                has_explicit_flag: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_effective_codegen_backend_skips_two_arg_flag_values() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // "--" as a two-arg flag value must not terminate scanning early.
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&[
+                "--crate-type",
+                "rlib",
+                "-A",
+                "--",
+                "-Z",
+                "codegen-backend=cranelift",
+                "lib.rs",
+            ])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Cranelift,
+                has_explicit_flag: true,
+            }
+        );
+
+        // "-Zcodegen-backend=..." as a two-arg flag value must be skipped.
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&[
+                "--crate-type",
+                "rlib",
+                "-Z",
+                "codegen-backend=cranelift",
+                "-A",
+                "-Zcodegen-backend=llvm",
+                "lib.rs",
+            ])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Cranelift,
+                has_explicit_flag: true,
+            }
+        );
+
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&[
+                "--crate-type",
+                "rlib",
+                "--cfg",
+                "-Zcodegen-backend=cranelift",
+                "lib.rs",
+            ])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Default,
+                has_explicit_flag: false,
+            }
+        );
+
+        // "-Z --" consumes "--" as -Z's value rather than stopping or falling through.
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&[
+                "--crate-type",
+                "rlib",
+                "-Z",
+                "--",
+                "-Z",
+                "codegen-backend=cranelift",
+                "lib.rs",
+            ])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Cranelift,
                 has_explicit_flag: true,
             }
         );

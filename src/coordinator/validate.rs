@@ -1104,6 +1104,11 @@ mod tests {
             &["--crate-type", "rlib", "-Z", "codegen-backend=CRANELIFT", "src/lib.rs"][..],
             &["--crate-type", "rlib", "-Z", "codegen-backend=", "src/lib.rs"][..],
             &["--crate-type", "rlib", "-Z", "codegen-backend", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Zcodegen-backend=/tmp/evil.so", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Zcodegen_backend=gcc", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Zcodegen-backend=CRANELIFT", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z=codegen-backend=cranelift", "src/lib.rs"][..],
+            &["--crate-type", "rlib", "-Z", "codegen-backend=cranelift=extra", "src/lib.rs"][..],
         ] {
             let req = req_with_args(bad_args, LinkMode::None);
             assert!(

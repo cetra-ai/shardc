@@ -516,12 +516,13 @@ async fn m12_cranelift_real_remote_compile_cache_hit_and_llvm_isolation() {
         .put_bytes(None, false, src, Duration::from_secs(60))
         .unwrap();
 
-    let clif_req = make_compile_request(
+    let mut clif_req = make_compile_request(
         &tc.info,
         src_digest.clone(),
         "m12_clif_demo",
-        &["-Z", "codegen-backend=cranelift"],
+        &["-O", "-Z", "codegen-backend=cranelift"],
     );
+    clif_req.allow_cgu_sharding = true;
 
     let mut exec = coord.exec_client.clone();
 
@@ -604,7 +605,7 @@ async fn m12_cranelift_real_remote_compile_cache_hit_and_llvm_isolation() {
     );
 
     // 3. Same crate without -Z codegen-backend=cranelift (default LLVM) -> cache miss (isolated).
-    let llvm_req = make_compile_request(&tc.info, src_digest, "m12_clif_demo", &[]);
+    let llvm_req = make_compile_request(&tc.info, src_digest, "m12_clif_demo", &["-O"]);
     let mut s3 = exec.execute(llvm_req).await.unwrap().into_inner();
     let sum3 = collect_execute_stream(&mut s3, Duration::from_secs(30)).await;
     assert!(
