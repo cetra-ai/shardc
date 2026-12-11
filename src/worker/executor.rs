@@ -177,6 +177,68 @@ pub struct ExecutionContext {
     pub bitcode_shard: Option<BitcodeShardExecutionConfig>,
     pub parallel_frontend_threads: u32,
     pub cpu_slots: u32,
+    pub slot_control_tx: Option<tokio::sync::mpsc::UnboundedSender<SlotControlMsg>>,
+}
+
+#[derive(Debug)]
+pub enum SlotControlMsg {
+    /// Permanently release `n` reclaimed CPU slots (drop worker permits + send `JobSlotsReleased`).
+    Release(u32),
+}
+
+pub(crate) struct SlotReclaimTracker {
+    armed: bool,
+    stable_ticks: u32,
+    stable_min_idle: u32,
+    required_stable_ticks: u32,
+}
+
+impl SlotReclaimTracker {
+    pub(crate) fn new(required_stable_ticks: u32) -> Self {
+        Self {
+            armed: false,
+            stable_ticks: 0,
+            stable_min_idle: 0,
+            required_stable_ticks: required_stable_ticks.max(1),
+        }
+    }
+
+    /// Uses `in_use = current_capacity.saturating_sub(idle_tokens)` (safe against adversarial
+    /// sandbox writes making `idle_tokens > current_capacity`).
+    /// Arms once `in_use >= 2`. Once armed, after `required_stable_ticks` consecutive ticks with
+    /// `idle_tokens > 0`, returns `stable_min_idle.min(current_capacity.saturating_sub(1))` and
+    /// resets the window.
+    pub(crate) fn observe(&mut self, current_capacity: u32, idle_tokens: u32) -> u32 {
+        let in_use = current_capacity.saturating_sub(idle_tokens);
+        if !self.armed {
+            if in_use >= 2 {
+                self.armed = true;
+            } else {
+                return 0;
+            }
+        }
+        if idle_tokens == 0 || current_capacity <= 1 {
+            self.stable_ticks = 0;
+            self.stable_min_idle = 0;
+            return 0;
+        }
+        if self.stable_ticks == 0 {
+            self.stable_min_idle = idle_tokens;
+        } else {
+            self.stable_min_idle = self.stable_min_idle.min(idle_tokens);
+        }
+        self.stable_ticks += 1;
+        if self.stable_ticks >= self.required_stable_ticks {
+            let reclaim = self
+                .stable_min_idle
+                .min(current_capacity.saturating_sub(1));
+            self.stable_ticks = 0;
+            self.stable_min_idle = 0;
+            reclaim
+        } else {
+            0
+        }
+    }
 }
 
 pub fn is_plugin_loader_error(stderr: &[u8]) -> bool {
@@ -1839,7 +1901,7 @@ impl Executor for LocalProcessExecutor {
             crate::action_key::requested_manifest_dir_mount_from_env(&ctx.normalized_env);
         let effective_cpu_slots = ctx.cpu_slots.max(1);
 
-        let (mut cmd, _private_fifo, _cgroup_guard) =
+        let (mut cmd, private_fifo, cgroup_guard) =
             if let Some((bwrap_bin, max_job_fsize_bytes, cgroup_cpu)) = bwrap_cfg {
             let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
                 ctx.sandbox.ctl_dir.join("jobserver.fifo"),
@@ -2224,12 +2286,6 @@ impl Executor for LocalProcessExecutor {
             stdout_task.abort_handle(),
             stderr_task.abort_handle(),
         );
-
-        enum WaitBranch {
-            Exited(std::io::Result<std::process::ExitStatus>),
-            TimedOut,
-            Cancelled,
-        }
 
         let sleep = tokio::time::sleep(ctx.timeout);
         tokio::pin!(sleep);
@@ -2644,45 +2700,96 @@ impl Executor for LocalProcessExecutor {
                 }
             }
         } else {
-            let wait_branch = tokio::select! {
-                biased;
-                _ = &mut cancel_fut => WaitBranch::Cancelled,
-                _ = &mut sleep => WaitBranch::TimedOut,
-                res = child.wait() => WaitBranch::Exited(res),
+            let reclaim_enabled = is_linux_ns
+                && effective_cpu_slots >= 2
+                && !is_bitcode_shard
+                && ctx.shard_execution.is_none()
+                && ctx.slot_control_tx.is_some()
+                && crate::coordinator::state::effective_codegen_slot_cap(&ctx.normalized_args) > 1;
+            let mut reclaim_interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_millis(250),
+                Duration::from_millis(250),
+            );
+            reclaim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let required_stable_ticks = if ctx.parallel_frontend_threads >= 2 {
+                8
+            } else {
+                3
             };
+            let mut reclaim_tracker = SlotReclaimTracker::new(required_stable_ticks);
 
-            match wait_branch {
-                WaitBranch::TimedOut => {
-                    if let Some(pid) = pid {
-                        unsafe {
-                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => {
+                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                        return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                    }
+                    _ = &mut sleep => {
+                        kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "job {} timed out after {:?}",
+                            ctx.job_id, ctx.timeout
+                        ));
+                    }
+                    res = child.wait() => {
+                        match res {
+                            Ok(status) => {
+                                pg_guard.disarm_process();
+                                break status;
+                            }
+                            Err(e) => {
+                                return ExecutionOutcome::ExecutionError(format!(
+                                    "failed waiting on child process: {e}"
+                                ));
+                            }
                         }
                     }
-                    let _ = child.wait().await;
-                    pg_guard.disarm_process();
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "job {} timed out after {:?}",
-                        ctx.job_id, ctx.timeout
-                    ));
-                }
-                WaitBranch::Cancelled => {
-                    if let Some(pid) = pid {
-                        unsafe {
-                            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                    _ = reclaim_interval.tick(), if reclaim_enabled => {
+                        if let Some(ref fifo) = private_fifo {
+                            let cap = fifo.current_capacity();
+                            if cap > 1
+                                && let Ok(idle) = fifo.idle_tokens()
+                            {
+                                let reclaim = reclaim_tracker.observe(cap, idle);
+                                if reclaim > 0 {
+                                    let drained = fifo.try_reclaim_tokens(reclaim, 1).unwrap_or(0);
+                                    if drained > 0 {
+                                        let new_slots = fifo.current_capacity();
+                                        let cgroup_ok = if let Some(ref cg) = cgroup_guard {
+                                            let update_res = tokio::select! {
+                                                biased;
+                                                _ = &mut cancel_fut => {
+                                                    let _ = fifo.restore_tokens(drained);
+                                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
+                                                }
+                                                _ = &mut sleep => {
+                                                    let _ = fifo.restore_tokens(drained);
+                                                    kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+                                                    return ExecutionOutcome::ExecutionError(format!(
+                                                        "job {} timed out after {:?}",
+                                                        ctx.job_id, ctx.timeout
+                                                    ));
+                                                }
+                                                res = cg.update_cpu_slots(new_slots) => res,
+                                            };
+                                            matches!(update_res, Ok(true))
+                                        } else {
+                                            true
+                                        };
+                                        if cgroup_ok {
+                                            if let Some(ref tx) = ctx.slot_control_tx {
+                                                let _ = tx.send(SlotControlMsg::Release(drained));
+                                            }
+                                        } else {
+                                            let _ = fifo.restore_tokens(drained);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    let _ = child.wait().await;
-                    pg_guard.disarm_process();
-                    return ExecutionOutcome::ExecutionError(format!("job {} cancelled", ctx.job_id));
-                }
-                WaitBranch::Exited(Err(e)) => {
-                    return ExecutionOutcome::ExecutionError(format!(
-                        "failed waiting on child process: {e}"
-                    ));
-                }
-                WaitBranch::Exited(Ok(status)) => {
-                    pg_guard.disarm_process();
-                    status
                 }
             }
         };
@@ -3598,6 +3705,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -3697,6 +3805,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx2,
                 err_uploader.clone(),
@@ -3768,6 +3877,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader,
@@ -3840,6 +3950,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader,
@@ -3989,6 +4100,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -4070,6 +4182,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx1,
                 uploader_small.clone(),
@@ -4130,6 +4243,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx2,
                 uploader_mixed.clone(),
@@ -4263,6 +4377,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader,
@@ -4372,6 +4487,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -4493,6 +4609,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx1,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4544,6 +4661,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4596,6 +4714,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -4658,6 +4777,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx4,
                 uploader_4.clone(),
@@ -4819,6 +4939,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx,
                 uploader,
@@ -4909,6 +5030,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5065,6 +5187,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx1,
                 real_uploader,
@@ -5137,6 +5260,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx2,
                 bad_uploader.clone(),
@@ -5184,6 +5308,7 @@ mod tests {
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx3,
                 no_glibc_uploader.clone(),
@@ -5359,6 +5484,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -5472,6 +5598,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx2,
                 fb_uploader.clone(),
@@ -5550,6 +5677,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx3,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5584,6 +5712,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx4,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5767,6 +5896,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx1,
                 uploader1.clone(),
@@ -5830,6 +5960,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx2,
                 Arc::new(BatchTrackingUploader::default()),
@@ -5944,6 +6075,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                             bitcode_shard: None,
                             parallel_frontend_threads: 0,
                             cpu_slots: 1,
+                            slot_control_tx: None,
                         },
                         rx,
                         uploader.clone(),
@@ -6106,6 +6238,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -6221,6 +6354,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx1,
                 uploader_vsys.clone(),
@@ -6285,6 +6419,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx2,
                 uploader_native.clone(),
@@ -6399,6 +6534,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx1,
                 up_live.clone(),
@@ -6451,6 +6587,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx2,
                 up_sync.clone(),
@@ -6683,6 +6820,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     }),
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader,
@@ -6860,6 +6998,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx1,
                 Arc::new(MockUploader::default()),
@@ -6919,6 +7058,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     }),
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx2,
                 Arc::new(MockUploader::default()),
@@ -6957,6 +7097,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx3,
                 Arc::new(MockUploader::default()),
@@ -7008,6 +7149,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 4,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 rx4,
                 Arc::new(MockUploader::default()),
@@ -7233,6 +7375,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
                     cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -7246,6 +7389,156 @@ rust-lld: error: unable to find library -l\"quoted\n\
                 );
             }
             other => panic!("expected ExecutionError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slot_reclaim_tracker_ignores_frontend_and_reclaims_after_taper() {
+        let mut zero_clamped = SlotReclaimTracker::new(0);
+        assert_eq!(zero_clamped.observe(4, 2), 2);
+
+        let mut tracker = SlotReclaimTracker::new(3);
+        // Frontend phase: only 1 implicit slot in use (3 idle out of 4) -> never arms.
+        for _ in 0..5 {
+            assert_eq!(tracker.observe(4, 3), 0);
+        }
+        // Adversarial FIFO write making idle_tokens > current_capacity must not panic or arm.
+        assert_eq!(tracker.observe(4, 10), 0);
+
+        // Codegen draws 2 tokens (in_use=2, idle=2) -> arms, tick 1.
+        assert_eq!(tracker.observe(4, 2), 0);
+        // All tokens briefly busy -> resets stable window.
+        assert_eq!(tracker.observe(4, 0), 0);
+
+        // Taper: 3 consecutive ticks with idle > 0 (2, 1, 2) -> returns min idle (1) and resets.
+        assert_eq!(tracker.observe(4, 2), 0);
+        assert_eq!(tracker.observe(4, 1), 0);
+        assert_eq!(tracker.observe(4, 2), 1);
+
+        // Next 3 consecutive ticks with idle=2 on capacity=3 -> reclaims 2, leaving 1.
+        assert_eq!(tracker.observe(3, 2), 0);
+        assert_eq!(tracker.observe(3, 2), 0);
+        assert_eq!(tracker.observe(3, 2), 2);
+
+        // At capacity=1, never reclaims further (even with adversarial idle > cap).
+        assert_eq!(tracker.observe(1, 1), 0);
+        assert_eq!(tracker.observe(1, 5), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_reclamation_releases_idle_slots_mid_job_in_bwrap() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bwrap_bin = crate::worker::bwrap::probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux");
+        let cgroup_cpu = crate::worker::cgroup::CgroupCpuController::probe("auto", None)
+            .expect("CgroupCpuController::probe(auto, None)");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, b"pub fn x() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "live_reclaim_bwrap",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let fake_rustc = dir.path().join("fake_rustc.sh");
+        std::fs::write(
+            &fake_rustc,
+            r#"#!/bin/sh
+set -eu
+FIFO=/__shardc__/ctl/jobserver.fifo
+dd if="$FIFO" bs=1 count=3 of=/dev/null 2>/dev/null
+sleep 0.4
+printf '++' > "$FIFO"
+sleep 1.5
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu,
+        });
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let uploader = Arc::new(MockUploader::default());
+        let exec_task = tokio::spawn(async move {
+            executor
+                .execute(
+                    ExecutionContext {
+                        job_id: "live_reclaim_bwrap".to_string(),
+                        rustc_bin: fake_rustc,
+                        sandbox: sb,
+                        normalized_args: vec![
+                            "--crate-name".to_string(),
+                            "demo".to_string(),
+                            "--crate-type".to_string(),
+                            "rlib".to_string(),
+                        ],
+                        normalized_env: Vec::new(),
+                        timeout: Duration::from_secs(15),
+                        jobserver_fifo: None,
+                        pipelined_tx: None,
+                        shard_execution: None,
+                        link_mode: LinkMode::None,
+                        worker_glibc: None,
+                        sysroot_lld: None,
+                        bitcode_shard: None,
+                        parallel_frontend_threads: 0,
+                        cpu_slots: 4,
+                        slot_control_tx: Some(slot_tx),
+                    },
+                    cancel_rx,
+                    uploader,
+                )
+                .await
+        });
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), slot_rx.recv())
+            .await
+            .expect("timed out waiting for mid-job SlotControlMsg::Release")
+            .expect("slot_control channel closed before releasing");
+        match msg {
+            SlotControlMsg::Release(n) => assert_eq!(n, 2),
+        }
+        assert!(
+            !exec_task.is_finished(),
+            "SlotControlMsg::Release(2) must arrive mid-job BEFORE rustc exits"
+        );
+
+        let outcome = exec_task.await.unwrap();
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.exit_code,
+                    0,
+                    "fake rustc failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
         }
     }
 }

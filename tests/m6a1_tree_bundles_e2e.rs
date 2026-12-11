@@ -608,6 +608,7 @@ impl LegacyWorkerHandle {
                                                     bitcode_shard: None,
                                                     parallel_frontend_threads: 0,
                                                     cpu_slots: 1,
+                                                    slot_control_tx: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,

@@ -18,27 +18,41 @@ pub enum CgroupCpuController {
     #[cfg(target_os = "linux")]
     SystemdUserScope {
         systemd_run_bin: PathBuf,
+        systemctl_bin: Option<PathBuf>,
     },
 }
 
-/// RAII guard for a `Direct` per-job cgroup v2 directory.
-/// On Linux (`#[cfg(target_os = "linux")]`), holds the directory path and `procs_fd`
-/// (`O_WRONLY | O_CLOEXEC`). Must outlive `Command::spawn()` so `pre_exec` can write `"0\n"`
-/// to `procs_fd`.
-/// `Drop` closes `procs_fd`, best-effort writes `1\n` to `cgroup.kill`, tries immediate `rmdir`,
-/// and on `EBUSY` offloads the `20 × 5ms` retry loop to
-/// `tokio::runtime::Handle::try_current().spawn_blocking(...)` (falling back to synchronous
-/// retry only outside a Tokio runtime).
+/// RAII guard for a per-job Linux cgroup v2 CPU quota (`Direct` cgroup dir or `SystemdScope`).
+/// On Linux (`#[cfg(target_os = "linux")]`):
+/// - `Direct`: holds the directory path and `procs_fd` (`O_WRONLY | O_CLOEXEC`). Must outlive
+///   `Command::spawn()` so `pre_exec` can write `"0\n"` to `procs_fd`. `Drop` closes `procs_fd`,
+///   best-effort writes `1\n` to `cgroup.kill`, tries immediate `rmdir`, and on `EBUSY` offloads the
+///   `20 × 5ms` retry loop to `tokio::runtime::Handle::try_current().spawn_blocking(...)`.
+/// - `SystemdScope`: holds the `--unit=<unit_name>` and optional `systemctl` binary path for live
+///   `systemctl --user --runtime set-property` updates (`--collect` handles unit teardown).
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
-pub struct JobCgroupGuard {
-    dir: PathBuf,
-    procs_fd: Option<std::os::fd::OwnedFd>,
+pub enum JobCgroupGuard {
+    Direct {
+        dir: PathBuf,
+        procs_fd: Option<std::os::fd::OwnedFd>,
+    },
+    SystemdScope {
+        unit_name: String,
+        systemctl_bin: Option<PathBuf>,
+    },
 }
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug)]
 pub struct JobCgroupGuard;
+
+#[cfg(not(target_os = "linux"))]
+impl JobCgroupGuard {
+    pub async fn update_cpu_slots(&self, _new_cpu_slots: u32) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
@@ -70,23 +84,91 @@ use std::path::PathBuf;
 
     impl Drop for JobCgroupGuard {
         fn drop(&mut self) {
-            drop(self.procs_fd.take());
-            if self.dir.as_os_str().is_empty() {
-                return;
-            }
-            let _ = std::fs::write(self.dir.join("cgroup.kill"), b"1\n");
-            match std::fs::remove_dir(&self.dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                    let dir = std::mem::take(&mut self.dir);
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn_blocking(move || cleanup_cgroup_dir_retry(&dir));
-                    } else {
-                        cleanup_cgroup_dir_retry(&dir);
+            match self {
+                Self::Direct { dir, procs_fd } => {
+                    drop(procs_fd.take());
+                    if dir.as_os_str().is_empty() {
+                        return;
+                    }
+                    let _ = std::fs::write(dir.join("cgroup.kill"), b"1\n");
+                    match std::fs::remove_dir(&*dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                            let dir = std::mem::take(dir);
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn_blocking(move || cleanup_cgroup_dir_retry(&dir));
+                            } else {
+                                cleanup_cgroup_dir_retry(&dir);
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
-                Err(_) => {}
+                Self::SystemdScope { .. } => {}
+            }
+        }
+    }
+
+    impl JobCgroupGuard {
+        /// Updates this running job's cgroup CPU ceiling to `new_cpu_slots` (`>= 1`).
+        /// - `Direct`: writes `CgroupCpuController::format_cpu_max(new_cpu_slots)` to `<dir>/cpu.max` -> `Ok(true)`.
+        /// - `SystemdScope`: runs `systemctl --user --runtime set-property <unit_name> CPUQuota=<k*100>%`
+        ///   with `.env_clear()` + minimal D-Bus host env vars, null stdio, `.kill_on_drop(true)`, and
+        ///   a 2s timeout -> `Ok(true)` on exit 0, `Ok(false)` if `systemctl_bin` is `None`, timed out,
+        ///   or unit exited.
+        pub async fn update_cpu_slots(&self, new_cpu_slots: u32) -> anyhow::Result<bool> {
+            match self {
+                Self::Direct { dir, .. } => {
+                    let cpu_max_path = dir.join("cpu.max");
+                    std::fs::write(
+                        &cpu_max_path,
+                        CgroupCpuController::format_cpu_max(new_cpu_slots),
+                    )
+                    .with_context(|| format!("failed writing {}", cpu_max_path.display()))?;
+                    Ok(true)
+                }
+                Self::SystemdScope {
+                    unit_name,
+                    systemctl_bin,
+                } => {
+                    let Some(systemctl_bin) = systemctl_bin else {
+                        return Ok(false);
+                    };
+                    let mut cmd = tokio::process::Command::new(systemctl_bin);
+                    cmd.arg("--user")
+                        .arg("--runtime")
+                        .arg("set-property")
+                        .arg(unit_name)
+                        .arg(CgroupCpuController::format_systemd_cpu_quota(new_cpu_slots))
+                        .env_clear()
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true);
+                    for key in SYSTEMD_PRESERVED_ENV_VARS {
+                        if let Some(val) = std::env::var_os(key) {
+                            cmd.env(key, val);
+                        }
+                    }
+                    let mut child = cmd.spawn().with_context(|| {
+                        format!(
+                            "failed spawning systemctl set-property for {unit_name} via {}",
+                            systemctl_bin.display()
+                        )
+                    })?;
+                    match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                        Ok(Ok(status)) => Ok(status.success()),
+                        Ok(Err(e)) => Err(e).with_context(|| {
+                            format!("failed waiting on systemctl set-property for {unit_name}")
+                        }),
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            Ok(false)
+                        }
+                    }
+                }
             }
         }
     }
@@ -286,7 +368,7 @@ use std::path::PathBuf;
         Ok(jobs_dir)
     }
 
-    pub(super) fn probe_systemd_user_scope() -> anyhow::Result<PathBuf> {
+    pub(super) fn probe_systemd_user_scope() -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
         let systemd_run_bin = find_executable_in_path(Path::new("systemd-run"))
             .ok_or_else(|| anyhow::anyhow!("failed to locate 'systemd-run' on PATH"))?;
         let true_bin = if Path::new("/usr/bin/true").exists() {
@@ -346,7 +428,44 @@ use std::path::PathBuf;
             status.success(),
             "systemd-run --user --scope probe failed ({status})"
         );
-        Ok(systemd_run_bin)
+
+        let systemctl_bin = find_executable_in_path(Path::new("systemctl")).filter(|bin| {
+            let mut sc = std::process::Command::new(bin);
+            sc.arg("--version")
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for key in SYSTEMD_PRESERVED_ENV_VARS {
+                if let Some(val) = std::env::var_os(key) {
+                    sc.env(key, val);
+                }
+            }
+            let Ok(mut child) = sc.spawn() else {
+                return false;
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => return st.success(),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return false;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                }
+            }
+        });
+
+        Ok((systemd_run_bin, systemctl_bin))
     }
 
     pub(super) fn wrap_direct(
@@ -410,7 +529,7 @@ use std::path::PathBuf;
             });
         }
 
-        let guard = JobCgroupGuard {
+        let guard = JobCgroupGuard::Direct {
             dir: job_dir,
             procs_fd: Some(procs_fd),
         };
@@ -419,15 +538,19 @@ use std::path::PathBuf;
 
     pub(super) fn wrap_systemd_user_scope(
         systemd_run_bin: &Path,
+        systemctl_bin: Option<&Path>,
         cpu_slots: u32,
         bwrap_bin: &Path,
         bwrap_args: &[std::ffi::OsString],
     ) -> (tokio::process::Command, Option<JobCgroupGuard>) {
+        let seq = NEXT_CGROUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unit_name = format!("shardc-job-{}-{seq}.scope", std::process::id());
         let mut cmd = tokio::process::Command::new(systemd_run_bin);
         cmd.arg("--user")
             .arg("--scope")
             .arg("--quiet")
             .arg("--collect")
+            .arg(format!("--unit={unit_name}"))
             .arg("-p")
             .arg(CgroupCpuController::format_systemd_cpu_quota(cpu_slots))
             .arg("--")
@@ -439,7 +562,13 @@ use std::path::PathBuf;
                 cmd.env(key, val);
             }
         }
-        (cmd, None)
+        (
+            cmd,
+            Some(JobCgroupGuard::SystemdScope {
+                unit_name,
+                systemctl_bin: systemctl_bin.map(Path::to_path_buf),
+            }),
+        )
     }
 }
 
@@ -466,7 +595,10 @@ impl CgroupCpuController {
             match linux_impl::probe_direct(None) {
                 Ok(jobs_dir) => Ok(Self::Direct { jobs_dir }),
                 Err(direct_err) => match linux_impl::probe_systemd_user_scope() {
-                    Ok(systemd_run_bin) => Ok(Self::SystemdUserScope { systemd_run_bin }),
+                    Ok((systemd_run_bin, systemctl_bin)) => Ok(Self::SystemdUserScope {
+                        systemd_run_bin,
+                        systemctl_bin,
+                    }),
                     Err(systemd_err) => {
                         if normalized == CGROUP_CPU_MODE_REQUIRED {
                             anyhow::bail!(
@@ -542,9 +674,16 @@ impl CgroupCpuController {
                 linux_impl::wrap_direct(jobs_dir, cpu_slots, bwrap_bin, bwrap_args)
             }
             #[cfg(target_os = "linux")]
-            Self::SystemdUserScope { systemd_run_bin } => Ok(
-                linux_impl::wrap_systemd_user_scope(systemd_run_bin, cpu_slots, bwrap_bin, bwrap_args),
-            ),
+            Self::SystemdUserScope {
+                systemd_run_bin,
+                systemctl_bin,
+            } => Ok(linux_impl::wrap_systemd_user_scope(
+                systemd_run_bin,
+                systemctl_bin.as_deref(),
+                cpu_slots,
+                bwrap_bin,
+                bwrap_args,
+            )),
         }
     }
 }
@@ -700,5 +839,142 @@ mod tests {
                 1.5 * cpu_1
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_update_cpu_slots_shrinks_running_cgroup() {
+        use std::collections::BTreeSet;
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let controller = CgroupCpuController::probe("required", None)
+            .expect("CgroupCpuController::probe(required, None) must succeed on Linux cgroup v2 host");
+        let bwrap_bin = crate::worker::bwrap::probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux");
+
+        let user_control_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join(".config/systemd/user.control"));
+        let snapshot_dir = |dir_opt: &Option<PathBuf>| -> BTreeSet<String> {
+            let Some(dir) = dir_opt.as_ref() else {
+                return BTreeSet::new();
+            };
+            std::fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        let before_control_entries = snapshot_dir(&user_control_dir);
+
+        let bwrap_args: Vec<std::ffi::OsString> = vec![
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep 5",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+
+        let (mut cmd, guard_opt) = controller
+            .wrap_bwrap_command(4, &bwrap_bin, &bwrap_args)
+            .expect("wrap_bwrap_command");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let guard = guard_opt.expect("expected JobCgroupGuard on Linux cgroup backend");
+        let mut child = cmd.spawn().expect("spawn bwrap child");
+
+        // Wait briefly for systemd scope registration if using SystemdUserScope.
+        let mut updated = false;
+        for _ in 0..20 {
+            match guard.update_cpu_slots(2).await {
+                Ok(true) => {
+                    updated = true;
+                    break;
+                }
+                Ok(false) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(e) => panic!("update_cpu_slots failed: {e:#}"),
+            }
+        }
+        assert!(updated, "update_cpu_slots(2) must succeed on running job");
+
+        match &guard {
+            JobCgroupGuard::Direct { dir, .. } => {
+                let cpu_max = std::fs::read_to_string(dir.join("cpu.max"))
+                    .expect("read cpu.max after live shrink");
+                assert!(
+                    cpu_max.trim_start().starts_with("200000 100000"),
+                    "expected cpu.max '200000 100000', got {:?}",
+                    cpu_max.trim()
+                );
+            }
+            JobCgroupGuard::SystemdScope {
+                unit_name,
+                systemctl_bin,
+            } => {
+                let systemctl = systemctl_bin
+                    .as_ref()
+                    .expect("systemctl_bin must be present for SystemdScope live shrink");
+                let mut show = tokio::process::Command::new(systemctl);
+                show.args([
+                    "--user",
+                    "show",
+                    unit_name,
+                    "-p",
+                    "CPUQuotaPerSecUSec",
+                    "--value",
+                ])
+                .env_clear();
+                for key in [
+                    "XDG_RUNTIME_DIR",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "HOME",
+                    "USER",
+                    "PATH",
+                ] {
+                    if let Some(val) = std::env::var_os(key) {
+                        show.env(key, val);
+                    }
+                }
+                let out = show.output().await.expect("systemctl show");
+                assert!(
+                    out.status.success(),
+                    "systemctl show failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                assert_eq!(val, "2s", "expected CPUQuotaPerSecUSec=2s for 200%, got {val:?}");
+            }
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        drop(guard);
+
+        let after_control_entries = snapshot_dir(&user_control_dir);
+        assert_eq!(
+            after_control_entries, before_control_entries,
+            "systemctl --runtime must not leak persistent files in ~/.config/systemd/user.control/"
+        );
     }
 }

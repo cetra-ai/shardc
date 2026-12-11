@@ -30,7 +30,7 @@ use crate::proto::{
     BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
     DeliverShardObjects, DownloadBlobRequest, ExecuteRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
     HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
-    JobLinkFallback, JobPipelinedMetadata, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
+    JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, LinkMode, MAX_CONCURRENT_CAS_TRANSFERS,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
     ShardCompileError, ShardCompleted, ShardRole, ShardSpec, ToolchainInfo, UpdateToolchains,
     UploadBlobLiveAck, UploadBlobLiveStage, WorkerHeartbeat, WorkerRegister, WorkerToCoordinator,
@@ -48,7 +48,7 @@ use crate::worker::codegen_plugin::{
 use crate::worker::executor::{
     BitcodeShardExecutionConfig, ExecutionContext, ExecutionOutcome, Executor,
     LocalProcessExecutor, OutputUploadEntry, OutputUploadPayload, OutputUploader,
-    PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole,
+    PipelinedMetadataEmit, ShardExecutionConfig, ShardExecutionRole, SlotControlMsg,
 };
 use crate::worker::sandbox::SandboxManager;
 use crate::worker::toolchain::{
@@ -4200,6 +4200,47 @@ async fn run_assigned_job(
         (None, None)
     };
 
+    let (slot_control_tx, slot_control_task) =
+        if is_linux_ns && effective_cpu_slots >= 2 && !is_sharded && codegen_slot_cap > 1 {
+            let mut extra_permits = permit.split((semaphore_permits - 1) as usize);
+            let (tx, mut rx) = mpsc::unbounded_channel::<SlotControlMsg>();
+            let out_tx_c = out_tx.clone();
+            let job_id_c = job_id.clone();
+            let handle = tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        SlotControlMsg::Release(n) => {
+                            let to_drop = extra_permits
+                                .as_ref()
+                                .map_or(0, |p| (n as usize).min(p.num_permits()));
+                            if to_drop > 0 {
+                                if let Some(ref mut p) = extra_permits {
+                                    drop(p.split(to_drop));
+                                }
+                                if out_tx_c
+                                    .send(WorkerToCoordinator {
+                                        msg: Some(worker_to_coordinator::Msg::JobSlotsReleased(
+                                            JobSlotsReleased {
+                                                job_id: job_id_c.clone(),
+                                                released_slots: to_drop as u32,
+                                            },
+                                        )),
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(tx), Some(handle))
+        } else {
+            (None, None)
+        };
+
     let _permit = permit;
     let normalized_args =
         ensure_worker_target_arg(req.normalized_args, &tc_host_triple, &req.target_triple);
@@ -4231,12 +4272,17 @@ async fn run_assigned_job(
                 bitcode_shard,
                 parallel_frontend_threads: effective_parallel_frontend_threads,
                 cpu_slots: effective_cpu_slots,
+                slot_control_tx,
             },
             exec_cancel_rx,
             uploader,
         )
         .await;
     let duration_ms = start.elapsed().as_millis() as u64;
+
+    if let Some(handle) = slot_control_task {
+        let _ = handle.await;
+    }
 
     if let Some(handle) = bc_emit_forwarder {
         handle.abort();
