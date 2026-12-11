@@ -44,6 +44,7 @@ pub enum RemoteLinkKind {
 pub struct ClassifiedRemote {
     pub input_rs_abs: PathBuf,
     pub input_rs_arg_idx: usize,
+    pub input_rs_is_relative: bool,
     pub client_out_dir: PathBuf,
     pub derived_target_root: Option<PathBuf>,
     pub cargo_target_dir: Option<PathBuf>,
@@ -1551,6 +1552,7 @@ pub fn classify_rustc_args(
     let Some(mut input_rs_arg_idx) = input_rs_arg_idx else {
         local_only!("missing .rs input index");
     };
+    let input_rs_is_relative = !Path::new(&input_rs_raw).is_absolute();
 
     if let Some(mdir) = manifest_dir_norm.as_deref()
         && !input_rs_abs.starts_with(mdir)
@@ -1593,6 +1595,7 @@ pub fn classify_rustc_args(
         return Classification::RemoteEligible(ClassifiedRemote {
             input_rs_abs,
             input_rs_arg_idx,
+            input_rs_is_relative,
             client_out_dir: dag_ctx.out_dir.clone(),
             derived_target_root,
             cargo_target_dir: cargo_target_dir_norm,
@@ -1646,6 +1649,7 @@ pub fn classify_rustc_args(
         return Classification::RemoteEligible(ClassifiedRemote {
             input_rs_abs,
             input_rs_arg_idx,
+            input_rs_is_relative,
             client_out_dir: dag_ctx.out_dir.clone(),
             derived_target_root,
             cargo_target_dir: cargo_target_dir_norm,
@@ -1794,6 +1798,7 @@ pub fn classify_rustc_args(
             remote_shard: ClassifiedRemote {
                 input_rs_abs: shard_input_abs,
                 input_rs_arg_idx: shard_input_idx,
+                input_rs_is_relative,
                 client_out_dir,
                 derived_target_root: shard_derived_root,
                 cargo_target_dir: shard_cargo_target,
@@ -1871,6 +1876,7 @@ pub fn classify_rustc_args(
         let remote = ClassifiedRemote {
             input_rs_abs,
             input_rs_arg_idx,
+            input_rs_is_relative,
             client_out_dir: dag_ctx.out_dir.clone(),
             derived_target_root,
             cargo_target_dir: cargo_target_dir_norm,
@@ -3755,6 +3761,115 @@ mod tests {
                     "expected LocalOnly for proc-macro with unsafe mixed link-args, got {res:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn classify_sets_input_rs_is_relative_for_remote_variants() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let member_dir = cwd.join("lib/expect-test");
+        let registry_dir = cwd.join(".cargo/registry/src/index/foo-0.1.0");
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::create_dir_all(member_dir.join("src")).unwrap();
+        fs::create_dir_all(registry_dir.join("src")).unwrap();
+        fs::write(cwd.join("src/lib.rs"), "").unwrap();
+        fs::write(cwd.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(member_dir.join("src/lib.rs"), "").unwrap();
+        fs::write(registry_dir.join("src/lib.rs"), "").unwrap();
+
+        // Relative lib input -> RemoteEligible with input_rs_is_relative == true.
+        match classify_rustc_args(
+            &s(&["--crate-name", "root", "--crate-type", "rlib", "src/lib.rs"]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteEligible(r) => assert!(r.input_rs_is_relative),
+            other => panic!("expected RemoteEligible, got {other:?}"),
+        }
+
+        // Workspace member relative input -> RemoteEligible with input_rs_is_relative == true.
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "expect_test",
+                "--crate-type",
+                "lib",
+                "lib/expect-test/src/lib.rs",
+            ]),
+            cwd,
+            Some(&member_dir),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteEligible(r) => assert!(r.input_rs_is_relative),
+            other => panic!("expected RemoteEligible, got {other:?}"),
+        }
+
+        // Relative bin input -> RemoteLinkable with input_rs_is_relative == true on both remote and fallback.
+        match classify_rustc_args(
+            &s(&["--crate-name", "app", "--crate-type", "bin", "src/main.rs"]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback,
+                ..
+            } => {
+                assert!(remote.input_rs_is_relative);
+                if let Some(fb) = shardable_fallback {
+                    assert!(fb.input_rs_is_relative);
+                    assert!(fb.remote_shard.input_rs_is_relative);
+                }
+            }
+            other => panic!("expected RemoteLinkable, got {other:?}"),
+        }
+
+        // Absolute input (e.g. crates.io registry path) -> input_rs_is_relative == false across RemoteEligible & RemoteLinkable.
+        let abs_lib = registry_dir.join("src/lib.rs");
+        let abs_lib_str = abs_lib.to_string_lossy().into_owned();
+        match classify_rustc_args(
+            &s(&["--crate-name", "foo", "--crate-type", "rlib", &abs_lib_str]),
+            cwd,
+            Some(&registry_dir),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteEligible(r) => assert!(!r.input_rs_is_relative),
+            other => panic!("expected RemoteEligible, got {other:?}"),
+        }
+
+        let abs_main = cwd.join("src/main.rs");
+        let abs_main_str = abs_main.to_string_lossy().into_owned();
+        match classify_rustc_args(
+            &s(&["--crate-name", "app", "--crate-type", "bin", &abs_main_str]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback,
+                ..
+            } => {
+                assert!(!remote.input_rs_is_relative);
+                if let Some(fb) = shardable_fallback {
+                    assert!(!fb.input_rs_is_relative);
+                    assert!(!fb.remote_shard.input_rs_is_relative);
+                }
+            }
+            other => panic!("expected RemoteLinkable, got {other:?}"),
         }
     }
 }

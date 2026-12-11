@@ -2018,17 +2018,18 @@ async fn run_wrap_traced(
                 use_bundles_this_attempt && caps.supports_crates_io_fetch,
             );
 
-            let mut normalized_args = base_normalized_args.clone();
-            // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
-            normalized_args[classified.input_rs_arg_idx] =
-                format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
-            if !extra_dep_args.is_empty() {
-                let insert_at = normalized_args
-                    .iter()
-                    .position(|a| a == "--")
-                    .unwrap_or(0);
-                normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
-            }
+            let normalized_args = finalize_remote_normalized_args(
+                base_normalized_args.clone(),
+                classified.input_rs_arg_idx,
+                &collected.rel_rs_canonical,
+                workspace_relative_src_remap_args(
+                    manifest_dir,
+                    classified.input_rs_is_relative,
+                    &collected.client_src_root,
+                    cwd,
+                ),
+                &extra_dep_args,
+            );
 
             let mut req = ExecuteRequest {
                 protocol_version: PROTOCOL_VERSION,
@@ -2675,17 +2676,18 @@ async fn run_wrap_traced(
         t.set_input_files(collected.input_manifest.len() as u32);
     }
 
-    let mut normalized_args = base_normalized_args;
-    // Rewrite index-based positions BEFORE splicing extra_dep_dirs!
-    normalized_args[classified.input_rs_arg_idx] =
-        format!("{CANONICAL_PREFIX}/src/{}", collected.rel_rs_canonical);
-    if !extra_dep_args.is_empty() {
-        let insert_at = normalized_args
-            .iter()
-            .position(|a| a == "--")
-            .unwrap_or(0);
-        normalized_args.splice(insert_at..insert_at, extra_dep_args);
-    }
+    let normalized_args = finalize_remote_normalized_args(
+        base_normalized_args,
+        classified.input_rs_arg_idx,
+        &collected.rel_rs_canonical,
+        workspace_relative_src_remap_args(
+            manifest_dir,
+            classified.input_rs_is_relative,
+            &collected.client_src_root,
+            cwd,
+        ),
+        &extra_dep_args,
+    );
 
     let req = ExecuteRequest {
         protocol_version: PROTOCOL_VERSION,
@@ -4469,6 +4471,75 @@ async fn abort_local_shard0(
     }
     permit.release(true).await;
     drop(shard_dir);
+}
+
+/// Computes a workspace-relative `--remap-path-prefix` pair for Cargo workspace crates
+/// (`["--remap-path-prefix", "/__shardc__/src=<rel>"]`) so `file!()`, `expect-test`,
+/// `insta`, and panic backtraces match local `cargo` while keeping cache keys portable
+/// across machines, worktrees, and CI.
+///
+/// Returns `None` when:
+/// - `manifest_dir` is `None` (raw non-Cargo `rustc` invocations),
+/// - `!input_rs_is_relative` (e.g. absolute crates.io registry paths),
+/// - `client_src_root` is outside `cwd`, or
+/// - the relative path contains non-UTF-8, `..`, or `=` (which collides with `rustc`'s `FROM=TO` split).
+fn workspace_relative_src_remap_args(
+    manifest_dir: Option<&Path>,
+    input_rs_is_relative: bool,
+    client_src_root: &Path,
+    cwd: &Path,
+) -> Option<[String; 2]> {
+    if manifest_dir.is_none() || !input_rs_is_relative {
+        return None;
+    }
+    let src_norm = lexical_normalize(client_src_root);
+    let cwd_norm = lexical_normalize(cwd);
+    let rel = src_norm.strip_prefix(&cwd_norm).ok()?;
+    let mut components = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.contains('=') {
+                    return None;
+                }
+                components.push(s);
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let to = components.join("/");
+    Some([
+        "--remap-path-prefix".to_string(),
+        format!("{CANONICAL_PREFIX}/src={to}"),
+    ])
+}
+
+/// Finalizes remote `normalized_args` in the required index order:
+/// 1. Rewrite `input_rs_arg_idx` before any splicing shifts indices.
+/// 2. Prepend optional workspace-relative `--remap-path-prefix` at index `0` so it
+///    sits after worker sandbox remaps and before user-supplied `--remap-path-prefix` flags.
+/// 3. Splice `extra_dep_args` before `--` (or at `0`).
+fn finalize_remote_normalized_args(
+    mut normalized_args: Vec<String>,
+    input_rs_arg_idx: usize,
+    rel_rs_canonical: &str,
+    remap_args: Option<[String; 2]>,
+    extra_dep_args: &[String],
+) -> Vec<String> {
+    normalized_args[input_rs_arg_idx] = format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}");
+    if let Some(remap) = remap_args {
+        normalized_args.splice(0..0, remap);
+    }
+    if !extra_dep_args.is_empty() {
+        let insert_at = normalized_args
+            .iter()
+            .position(|a| a == "--")
+            .unwrap_or(0);
+        normalized_args.splice(insert_at..insert_at, extra_dep_args.iter().cloned());
+    }
+    normalized_args
 }
 
 fn resolve_same_cwd_input_rs_arg(input_rs_raw: &str, rel_rs_canonical: &str) -> String {
@@ -9582,6 +9653,7 @@ mod tests {
         let base_classified = ClassifiedRemote {
             input_rs_abs: tmp.path().join("src/lib.rs"),
             input_rs_arg_idx: 0,
+            input_rs_is_relative: true,
             client_out_dir: tmp.path().join("target/debug"),
             derived_target_root: None,
             cargo_target_dir: None,
@@ -10409,5 +10481,113 @@ mod tests {
         assert_eq!(out_big.exit_code, 1);
         assert!(out_big.stderr.is_empty());
         assert_eq!(captured_big.len(), 16 * 1024);
+    }
+
+    #[test]
+    fn workspace_relative_src_remap_args_cases() {
+        // Workspace member -> Some(["--remap-path-prefix", "/__shardc__/src=lib/expect-test"])
+        let member_remap = workspace_relative_src_remap_args(
+            Some(Path::new("/ws/lib/expect-test")),
+            true,
+            Path::new("/ws/lib/expect-test"),
+            Path::new("/ws"),
+        );
+        assert_eq!(
+            member_remap,
+            Some([
+                "--remap-path-prefix".to_string(),
+                "/__shardc__/src=lib/expect-test".to_string(),
+            ])
+        );
+
+        // Root crate -> Some(["--remap-path-prefix", "/__shardc__/src="])
+        let root_remap = workspace_relative_src_remap_args(
+            Some(Path::new("/ws")),
+            true,
+            Path::new("/ws"),
+            Path::new("/ws"),
+        );
+        assert_eq!(
+            root_remap,
+            Some([
+                "--remap-path-prefix".to_string(),
+                "/__shardc__/src=".to_string(),
+            ])
+        );
+
+        // Raw rustc (manifest_dir = None) -> None
+        assert_eq!(
+            workspace_relative_src_remap_args(None, true, Path::new("/ws"), Path::new("/ws")),
+            None
+        );
+
+        // Crates.io dep (input_rs_is_relative = false) -> None
+        assert_eq!(
+            workspace_relative_src_remap_args(
+                Some(Path::new("/home/u/.cargo/registry/src/idx/foo-1.0.0")),
+                false,
+                Path::new("/home/u/.cargo/registry/src/idx/foo-1.0.0"),
+                Path::new("/ws"),
+            ),
+            None
+        );
+
+        // External path dep outside cwd -> None
+        assert_eq!(
+            workspace_relative_src_remap_args(
+                Some(Path::new("/other/dep")),
+                true,
+                Path::new("/other/dep"),
+                Path::new("/ws"),
+            ),
+            None
+        );
+
+        // Path containing '=' -> None
+        assert_eq!(
+            workspace_relative_src_remap_args(
+                Some(Path::new("/ws/a=b")),
+                true,
+                Path::new("/ws/a=b"),
+                Path::new("/ws"),
+            ),
+            None
+        );
+
+        // Verify both "/__shardc__/src=lib/expect-test" and "/__shardc__/src=" pass coordinator validation
+        // when paired with "/__shardc__/src/src/lib.rs".
+        for remap in [member_remap.unwrap(), root_remap.unwrap()] {
+            let final_args = finalize_remote_normalized_args(
+                vec![
+                    "--crate-name".to_string(),
+                    "my_crate".to_string(),
+                    "--crate-type".to_string(),
+                    "lib".to_string(),
+                    "--out-dir".to_string(),
+                    "/__shardc__/emit".to_string(),
+                    "src/lib.rs".to_string(),
+                ],
+                6,
+                "src/lib.rs",
+                Some(remap.clone()),
+                &[],
+            );
+            assert_eq!(&final_args[0..2], &remap);
+            assert_eq!(final_args.last().unwrap(), "/__shardc__/src/src/lib.rs");
+
+            let req = ExecuteRequest {
+                protocol_version: PROTOCOL_VERSION,
+                rustc_release: "1.88.0".to_string(),
+                rustc_commit_hash: "0123456789abcdef".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                llvm_version: "20.1.0".to_string(),
+                normalized_args: final_args,
+                link_mode: LinkMode::None as i32,
+                ..Default::default()
+            };
+            crate::coordinator::validate::validate_execute_request_args_and_env(&req)
+                .expect("workspace-relative remap should pass coordinator validation");
+        }
     }
 }
