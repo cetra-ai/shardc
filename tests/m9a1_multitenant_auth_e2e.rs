@@ -625,6 +625,7 @@ fn sample_toolchain() -> ToolchainInfo {
         bitcode_sharding_supported: false,
         llvm_targets: vec!["X86".to_string()],
         parallel_frontend_supported: false,
+        cranelift_supported: false,
     }
 }
 

@@ -5831,6 +5831,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let toolchains = vec![
             DiscoveredToolchain {
@@ -5933,6 +5934,7 @@ mod tests {
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
@@ -6222,6 +6224,7 @@ mod tests {
                     vec!["x86_64".to_string(), "x86_64".to_string()]
                 },
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: supported.then(|| PathBuf::from("/tmp/libshardc_codegen.so")),
@@ -6297,6 +6300,7 @@ mod tests {
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
@@ -6359,6 +6363,7 @@ mod tests {
                     bitcode_sharding_supported: false,
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
+                    cranelift_supported: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
                 cgu_plugin_path: None,
@@ -6379,6 +6384,7 @@ mod tests {
                     bitcode_sharding_supported: false,
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
+                    cranelift_supported: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
                 cgu_plugin_path: None,
@@ -6399,6 +6405,7 @@ mod tests {
                     bitcode_sharding_supported: false,
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
+                    cranelift_supported: false,
                 },
                 rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
                 cgu_plugin_path: None,
@@ -6440,6 +6447,7 @@ mod tests {
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: plugin,
@@ -7319,6 +7327,7 @@ mod tests {
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from(bin),
             cgu_plugin_path: None,
@@ -7483,6 +7492,7 @@ mod tests {
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             cgu_plugin_path: None,
@@ -7657,6 +7667,7 @@ mod tests {
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: true,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             cgu_plugin_path: None,
@@ -8577,6 +8588,7 @@ mod tests {
                 bitcode_sharding_supported: true,
                 llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
             cgu_plugin_path: None,
@@ -9340,6 +9352,7 @@ mod tests {
             supports_sysroot_lld_linking: false,
             bitcode_sharding_supported: false,
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
 
         let req = ExecuteRequest {

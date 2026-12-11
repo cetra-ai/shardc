@@ -749,6 +749,7 @@ fn nightly_toolchain_info() -> ToolchainInfo {
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
         parallel_frontend_supported: true,
+        cranelift_supported: false,
     }
 }
 

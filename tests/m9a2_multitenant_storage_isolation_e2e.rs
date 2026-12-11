@@ -436,6 +436,7 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
         parallel_frontend_supported: false,
+        cranelift_supported: false,
     }
 }
 

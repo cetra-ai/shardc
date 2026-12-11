@@ -2951,6 +2951,7 @@ impl CoordinatorState {
                     bitcode_sharding_supported: bool,
                     llvm_targets: Vec<String>,
                     parallel_frontend_supported: bool,
+                    cranelift_supported: bool,
                 }
 
                 impl CanonicalToolchainKey {
@@ -2971,6 +2972,7 @@ impl CoordinatorState {
                             bitcode_sharding_supported: tc.bitcode_sharding_supported,
                             llvm_targets,
                             parallel_frontend_supported: tc.parallel_frontend_supported,
+                            cranelift_supported: tc.cranelift_supported,
                         }
                     }
 
@@ -2987,6 +2989,7 @@ impl CoordinatorState {
                             bitcode_sharding_supported: self.bitcode_sharding_supported,
                             llvm_targets: self.llvm_targets.clone(),
                             parallel_frontend_supported: self.parallel_frontend_supported,
+                            cranelift_supported: self.cranelift_supported,
                         }
                     }
                 }
@@ -4585,6 +4588,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         }
     }
 
@@ -5619,6 +5623,7 @@ mod tests {
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -5632,6 +5637,7 @@ mod tests {
             bitcode_sharding_supported: true,
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
 
         let mut req = sharding_request();
@@ -6212,6 +6218,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: true,
+            cranelift_supported: false,
         };
         let exact_no_pf = ToolchainInfo {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -7072,6 +7079,7 @@ mod tests {
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
 
         let register = |principal: &AuthPrincipal,
@@ -7327,6 +7335,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
 
         let register = |id: &str, sandbox_mode: &str| {

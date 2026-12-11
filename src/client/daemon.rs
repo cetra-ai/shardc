@@ -11057,6 +11057,7 @@ esac
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -11339,6 +11340,7 @@ esac
                     bitcode_sharding_supported: false,
                     llvm_targets: Vec::new(),
                     parallel_frontend_supported: false,
+                    cranelift_supported: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -11425,6 +11427,7 @@ esac
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -11438,6 +11441,7 @@ esac
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
 
         let status = ClusterStatus {
@@ -16394,6 +16398,7 @@ esac
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             }
         }
 
@@ -18040,6 +18045,7 @@ esac
                             bitcode_sharding_supported: false,
                             llvm_targets: Vec::new(),
                             parallel_frontend_supported: false,
+                            cranelift_supported: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,

@@ -173,6 +173,7 @@ fn make_opposite_arch_bitcode_toolchain(
         bitcode_sharding_supported: true,
         llvm_targets,
         parallel_frontend_supported: false,
+        cranelift_supported: false,
     }
 }
 

@@ -20,6 +20,7 @@ message ToolchainInfo {
   bool bitcode_sharding_supported = 9;
   repeated string llvm_targets = 10;
   bool parallel_frontend_supported = 11;
+  bool cranelift_supported = 12;
 }
 
 enum InputKind {
@@ -443,6 +444,7 @@ message InstallToolchain {
   string target_triple = 5;
   optional string rustup_toolchain_hint = 6;
   bool requires_host_abi = 7;
+  bool require_cranelift = 8;
 }
 
 message JobPipelinedMetadata {

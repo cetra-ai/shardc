@@ -5495,6 +5495,7 @@ async fn run_execute_task(
                                     requires_host_abi: crate::action_key::request_requires_host_abi(
                                         &req,
                                     ) || req.link_mode == LinkMode::WorkerNativeLibc as i32,
+                                    require_cranelift: false,
                                 },
                             )),
                         };
@@ -7234,6 +7235,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         }
     }
 
@@ -9776,6 +9778,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -9855,6 +9858,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -9910,6 +9914,7 @@ mod tests {
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -13419,6 +13424,7 @@ mod tests {
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -13432,6 +13438,7 @@ mod tests {
             bitcode_sharding_supported: true,
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -14052,6 +14059,7 @@ mod tests {
             bitcode_sharding_supported: true,
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -14065,6 +14073,7 @@ mod tests {
             bitcode_sharding_supported: true,
             llvm_targets: vec!["aarch64".to_string(), "x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,

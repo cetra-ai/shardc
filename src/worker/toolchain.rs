@@ -208,6 +208,7 @@ pub fn probe_rustc_binary_in_dir(
             bitcode_sharding_supported,
             llvm_targets,
             parallel_frontend_supported,
+            cranelift_supported: false,
         },
         rustc_bin: direct_bin,
         cgu_plugin_path: None,
@@ -912,6 +913,7 @@ release: 1.88.0
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -964,6 +966,7 @@ release: 1.88.0
                 bitcode_sharding_supported: false,
                 llvm_targets: Vec::new(),
                 parallel_frontend_supported: false,
+                cranelift_supported: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             cgu_plugin_path: None,
@@ -1026,6 +1029,7 @@ release: 1.88.0
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
             rustup_toolchain_hint: None,
             requires_host_abi: false,
+            require_cranelift: false,
         };
         assert!(install_toolchain_blocking(&bad_commit).unwrap().is_none());
 
@@ -1037,6 +1041,7 @@ release: 1.88.0
             target_triple: "--bad-flag".to_string(),
             rustup_toolchain_hint: None,
             requires_host_abi: false,
+            require_cranelift: false,
         };
         assert!(install_toolchain_blocking(&bad_target).unwrap().is_none());
     }
@@ -1082,6 +1087,7 @@ release: 1.88.0
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1197,6 +1203,7 @@ release: 1.88.0
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1238,6 +1245,7 @@ release: 1.88.0
             bitcode_sharding_supported: false,
             llvm_targets: vec!["x86_64".to_string()],
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -1356,6 +1364,7 @@ Available unstable options:
             bitcode_sharding_supported: false,
             llvm_targets: Vec::new(),
             parallel_frontend_supported: false,
+            cranelift_supported: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),

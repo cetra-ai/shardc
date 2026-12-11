@@ -474,6 +474,7 @@ fn sample_toolchain() -> ToolchainInfo {
         bitcode_sharding_supported: false,
         llvm_targets: Vec::new(),
         parallel_frontend_supported: false,
+        cranelift_supported: false,
     }
 }
 

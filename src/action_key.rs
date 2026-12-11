@@ -204,6 +204,75 @@ pub fn compute_action_key(req: &ExecuteRequest) -> String {
     h.finalize().to_hex().to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodegenBackend {
+    Default,
+    Llvm,
+    Cranelift,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedCodegenBackend {
+    pub effective: CodegenBackend,
+    pub has_explicit_flag: bool,
+}
+
+/// Scans `args` up to `"--"` and extracts the effective `-Z codegen-backend=<val>`
+/// (accepting `-Z <val>`, `-Z<val>`, and underscore spelling `codegen_backend`)
+/// using `rustc`'s last-wins rule.
+///
+/// Only exact lowercase `"cranelift"` and `"llvm"` are recognized as valid backend
+/// values; any `-Z codegen-backend...` occurrence still sets `has_explicit_flag = true`.
+pub fn parse_effective_codegen_backend(args: &[String]) -> ParsedCodegenBackend {
+    let mut effective = CodegenBackend::Default;
+    let mut has_explicit_flag = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        let (z_val, step) = if arg == "-Z" {
+            match args.get(i + 1) {
+                Some(next) if next != "--" => (next.as_str(), 2),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if let Some(rest) = arg.strip_prefix("-Z")
+            && !rest.is_empty()
+        {
+            (rest, 1)
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let (raw_key, opt_val) = match z_val.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (z_val, None),
+        };
+        if raw_key.replace('_', "-") == "codegen-backend" {
+            has_explicit_flag = true;
+            match opt_val {
+                Some("cranelift") => effective = CodegenBackend::Cranelift,
+                Some("llvm") => effective = CodegenBackend::Llvm,
+                _ => {}
+            }
+        }
+        i += step;
+    }
+    ParsedCodegenBackend {
+        effective,
+        has_explicit_flag,
+    }
+}
+
+pub fn request_requires_cranelift(req: &ExecuteRequest) -> bool {
+    parse_effective_codegen_backend(&req.normalized_args).effective == CodegenBackend::Cranelift
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CguShardingAnalysis {
     pub eligible: bool,
@@ -228,6 +297,9 @@ pub fn analyze_cgu_sharding(req: &ExecuteRequest) -> CguShardingAnalysis {
         || !req.rustc_release.contains("-nightly")
         || req.link_mode != crate::proto::LinkMode::None as i32
     {
+        return ineligible();
+    }
+    if parse_effective_codegen_backend(&req.normalized_args).has_explicit_flag {
         return ineligible();
     }
 
@@ -425,6 +497,9 @@ pub fn analyze_bitcode_sharding(req: &ExecuteRequest) -> BitcodeShardingAnalysis
         || req.llvm_version.is_empty()
         || req.llvm_version == "unknown"
     {
+        return ineligible();
+    }
+    if request_requires_cranelift(req) {
         return ineligible();
     }
     let is_client_virtual_sysroot =
@@ -1862,5 +1937,180 @@ mod tests {
             assert_ne!(k235, knone);
             assert_ne!(k239, knone);
         }
+    }
+
+    #[test]
+    fn parse_effective_codegen_backend_handles_all_spellings_and_last_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&["--crate-type", "rlib", "lib.rs"])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Default,
+                has_explicit_flag: false,
+            }
+        );
+
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&["-Z", "codegen-backend=cranelift", "lib.rs"])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Cranelift,
+                has_explicit_flag: true,
+            }
+        );
+
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&["-Zcodegen-backend=cranelift", "lib.rs"])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Cranelift,
+                has_explicit_flag: true,
+            }
+        );
+
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&["-Z", "codegen_backend=cranelift", "lib.rs"])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Cranelift,
+                has_explicit_flag: true,
+            }
+        );
+
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&["-Z", "codegen-backend=llvm", "lib.rs"])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Llvm,
+                has_explicit_flag: true,
+            }
+        );
+
+        // Last-wins semantics.
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&[
+                "-Z",
+                "codegen-backend=cranelift",
+                "-Zcodegen-backend=llvm",
+                "lib.rs",
+            ])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Llvm,
+                has_explicit_flag: true,
+            }
+        );
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&[
+                "-Z",
+                "codegen-backend=llvm",
+                "-Z",
+                "codegen_backend=cranelift",
+                "lib.rs",
+            ])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Cranelift,
+                has_explicit_flag: true,
+            }
+        );
+
+        // Stops at "--".
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&[
+                "--crate-type",
+                "rlib",
+                "--",
+                "-Z",
+                "codegen-backend=cranelift",
+            ])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Default,
+                has_explicit_flag: false,
+            }
+        );
+
+        // Ignores unrelated -Z embed-metadata=no.
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&["-Z", "embed-metadata=no", "lib.rs"])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Default,
+                has_explicit_flag: false,
+            }
+        );
+
+        // Uppercase CRANELIFT is not classified as Cranelift, though has_explicit_flag is true.
+        assert_eq!(
+            parse_effective_codegen_backend(&s(&["-Z", "codegen-backend=CRANELIFT", "lib.rs"])),
+            ParsedCodegenBackend {
+                effective: CodegenBackend::Default,
+                has_explicit_flag: true,
+            }
+        );
+    }
+
+    #[test]
+    fn analyze_cgu_sharding_rejects_explicit_codegen_backend() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let make_nightly = |extra: &[&str]| {
+            let mut req = sample_request();
+            req.rustc_release = "1.101.0-nightly".to_string();
+            req.allow_cgu_sharding = true;
+            let mut args = s(&["--crate-type", "rlib", "-O", "/__shardc__/src/lib.rs"]);
+            args.extend(extra.iter().map(|x| (*x).to_string()));
+            req.normalized_args = args;
+            req
+        };
+
+        assert!(analyze_cgu_sharding(&make_nightly(&[])).eligible);
+        assert!(
+            !analyze_cgu_sharding(&make_nightly(&["-Z", "codegen-backend=cranelift"])).eligible
+        );
+        assert!(!analyze_cgu_sharding(&make_nightly(&["-Zcodegen-backend=llvm"])).eligible);
+    }
+
+    #[test]
+    fn analyze_bitcode_sharding_rejects_cranelift_and_allows_explicit_llvm() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let make_release = |extra: &[&str]| {
+            let mut req = sample_request();
+            req.allow_cgu_sharding = true;
+            let mut args = s(&["--crate-type", "rlib", "-O", "/__shardc__/src/lib.rs"]);
+            args.extend(extra.iter().map(|x| (*x).to_string()));
+            req.normalized_args = args;
+            req
+        };
+
+        assert!(analyze_bitcode_sharding(&make_release(&[])).eligible);
+        assert!(
+            !analyze_bitcode_sharding(&make_release(&["-Z", "codegen-backend=cranelift"])).eligible
+        );
+        assert!(
+            analyze_bitcode_sharding(&make_release(&["-Z", "codegen-backend=llvm"])).eligible
+        );
+        assert!(
+            analyze_bitcode_sharding(&make_release(&[
+                "-Z",
+                "codegen-backend=cranelift",
+                "-Zcodegen-backend=llvm",
+            ]))
+            .eligible
+        );
+    }
+
+    #[test]
+    fn compute_action_key_separates_cranelift_from_llvm() {
+        let mut req_llvm = sample_request();
+        req_llvm.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+
+        let mut req_clif = req_llvm.clone();
+        req_clif.normalized_args.push("-Z".to_string());
+        req_clif
+            .normalized_args
+            .push("codegen-backend=cranelift".to_string());
+
+        assert_ne!(
+            compute_action_key(&req_llvm),
+            compute_action_key(&req_clif)
+        );
     }
 }
