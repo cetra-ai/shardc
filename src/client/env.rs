@@ -23,6 +23,7 @@ pub fn is_hard_denied_env(key: &str) -> bool {
             | "LD_LIBRARY_PATH"
             | "SHARDC_AUTH_TOKEN"
             | "SHARDC_BUILD_ID"
+            | "SHARDC_HYDRATION_RUN_ID"
     )
 }
 
