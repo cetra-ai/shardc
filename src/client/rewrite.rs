@@ -516,21 +516,22 @@ fn is_source_snippet_or_span_line(trimmed_line: &str) -> bool {
 fn extract_missing_file_candidates(text: &str) -> Vec<String> {
     let mut candidates = Vec::new();
 
-    // 1. `couldn't read <path>`
-    let mut offset = 0;
-    let needle = "couldn't read ";
-    while let Some(pos) = text[offset..].find(needle) {
-        let start = offset + pos + needle.len();
-        if let Some((path, _)) = extract_one_path_token(&text[start..])
-            && !path.is_empty()
-        {
-            candidates.push(path.to_string());
+    // 1. `couldn't read <path>` and `couldn't find file <path>` (e.g. `#[path = "..."] mod ...;`)
+    for needle in ["couldn't read ", "couldn't find file "] {
+        let mut offset = 0;
+        while let Some(pos) = text[offset..].find(needle) {
+            let start = offset + pos + needle.len();
+            if let Some((path, _)) = extract_one_path_token(&text[start..])
+                && !path.is_empty()
+            {
+                candidates.push(path.to_string());
+            }
+            offset = start;
         }
-        offset = start;
     }
 
     // 2. `create file "<path>"` (optionally `or "<path2>"`)
-    offset = 0;
+    let mut offset = 0;
     let create_needle = "create file ";
     while let Some(pos) = text[offset..].find(create_needle) {
         let start = offset + pos + create_needle.len();
@@ -705,6 +706,7 @@ pub fn should_fallback_on_compile_error(
         }
 
         if text.contains("couldn't read ")
+            || text.contains("couldn't find file ")
             || text.contains("file not found for module")
             || text.contains("E0583")
             || text.contains("No such file or directory")
@@ -1336,5 +1338,42 @@ mod tests {
             ]),
             None
         );
+    }
+
+    #[test]
+    fn should_fallback_on_couldnt_find_file_path_attr_only_when_local_or_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path();
+        let crate_dir = ws_root.join("serde_derive_internals");
+        let sibling_dir = ws_root.join("serde_derive/src/internals");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::write(sibling_dir.join("mod.rs"), "// internals\n").unwrap();
+        std::os::unix::fs::symlink("../serde_derive/src/internals", crate_dir.join("src")).unwrap();
+
+        let existing_via_symlink = crate_dir.join("src/mod.rs");
+        let stderr_symlink = format!(
+            "error: couldn't find file `{}`\n  --> serde_derive_internals/lib.rs:52:1\n",
+            existing_via_symlink.display()
+        );
+        let env = HashMap::new();
+        assert!(should_fallback_on_compile_error(
+            stderr_symlink.as_bytes(),
+            Some(&crate_dir),
+            ws_root,
+            &env,
+        ));
+
+        let missing_typo = crate_dir.join("src_nonexistent/missing.rs");
+        let stderr_typo = format!(
+            "error: couldn't find file `{}`\n  --> serde_derive_internals/lib.rs:52:1\n",
+            missing_typo.display()
+        );
+        assert!(!should_fallback_on_compile_error(
+            stderr_typo.as_bytes(),
+            Some(&crate_dir),
+            ws_root,
+            &env,
+        ));
     }
 }
