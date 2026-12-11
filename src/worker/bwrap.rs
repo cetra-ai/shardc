@@ -485,7 +485,7 @@ mod imp {
             OsString::from(format!("{out_mount}/output.o")),
         ]);
 
-        let (mut cmd, _cg_guard) = cgroup_cpu.wrap_bwrap_command(1, bwrap_bin, &args)?;
+        let (mut cmd, cg_guard) = cgroup_cpu.wrap_bwrap_bitcode_command(bwrap_bin, &args)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -570,6 +570,20 @@ mod imp {
                 (None, Some(sig)) => format!("signal {sig}"),
                 _ => format!("status {status}"),
             };
+            if let Some(limit_bytes) = cg_guard.as_ref().and_then(|cg| cg.oom_kill_limit_bytes(status))
+            {
+                if limit_bytes > 0 {
+                    let limit_mib = limit_bytes.div_ceil(1024 * 1024);
+                    anyhow::bail!(
+                        "bwrap bitcode helper exceeded worker memory limit ({limit_mib} MiB) ({detail}): {}",
+                        String::from_utf8_lossy(&stderr_bytes).trim()
+                    );
+                }
+                anyhow::bail!(
+                    "bwrap bitcode helper exceeded worker memory limit ({detail}): {}",
+                    String::from_utf8_lossy(&stderr_bytes).trim()
+                );
+            }
             anyhow::bail!(
                 "bwrap bitcode helper failed ({detail}): {}",
                 String::from_utf8_lossy(&stderr_bytes).trim()
@@ -1876,6 +1890,56 @@ fn main() {
         assert!(
             !ctl_fifo_host.exists(),
             "private jobserver FIFO must be removed after execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn bwrap_bitcode_compile_reports_memory_limit_on_oom() {
+        const MIB: u64 = 1024 * 1024;
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+        let policy = crate::worker::cgroup::CgroupResourcePolicy {
+            max_job_memory_bytes: 512 * MIB,
+            bitcode_job_memory_bytes: 32 * MIB,
+            max_job_pids: 128,
+            bitcode_job_pids: 16,
+            ..crate::worker::cgroup::CgroupResourcePolicy::default()
+        };
+        let cgroup_cpu = CgroupCpuController::probe_with_policy("required", None, policy)
+            .expect("probe_with_policy(required) must succeed");
+
+        let dir = TempDir::new().unwrap();
+        let llvm_dir = dir.path().join("llvm");
+        std::fs::create_dir_all(&llvm_dir).unwrap();
+        let fake_llvm = llvm_dir.join("libLLVM.so.19");
+        std::fs::write(&fake_llvm, b"\x7fELF_fake_llvm").unwrap();
+
+        let oom_helper = dir.path().join("helper_oom.sh");
+        std::fs::write(
+            &oom_helper,
+            "#!/bin/sh\nexec /usr/bin/python3 -c 'b = bytearray(96 * 1024 * 1024); b[::4096] = b\"\\x01\" * (len(b) // 4096)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&oom_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = BitcodeCodeGenSpec::default();
+        let bc_bytes = b"BC\xc0\xde_test_payload";
+        let err = run_bwrap_bitcode_compile_with_cgroup(
+            &bwrap_bin,
+            &oom_helper,
+            &fake_llvm,
+            bc_bytes,
+            &spec,
+            crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            Duration::from_secs(30),
+            &cgroup_cpu,
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("bwrap bitcode helper exceeded worker memory limit (32 MiB)"),
+            "expected bitcode OOM diagnostic, got: {msg}"
         );
     }
 }
