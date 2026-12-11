@@ -583,7 +583,28 @@ message WorkerToCoordinator {
     JobLinkFallback job_link_fallback = 9;
     BitcodeCguEmit bitcode_cgu_emit = 10;
     BitcodeCguDone bitcode_cgu_done = 11;
+    JobSlotsReleased job_slots_released = 12;
+    JobSlotsRequest job_slots_request = 13;
   }
+}
+
+message JobSlotsReleased {
+  string job_id = 1;
+  // Number of CPU slots permanently reclaimed from this running job (>= 1).
+  uint32 released_slots = 2;
+}
+
+message JobSlotsRequest {
+  string job_id = 1;
+  // Desired additional CPU slots (e.g. for parallel rust-lld linking).
+  // Non-blocking: Coordinator grants 0..=desired_extra_slots immediately.
+  uint32 desired_extra_slots = 2;
+}
+
+message JobSlotsGrant {
+  string job_id = 1;
+  // Granted additional CPU slots (0 if worker/tenant is at cap or wait queue is non-empty).
+  uint32 granted_extra_slots = 2;
 }
 
 message WorkerRegistered {
@@ -601,6 +622,8 @@ message AssignJob {
   optional uint64 max_cached_binary_bytes = 6;
   // 0 = disabled; 2..=8 = inject `-Z threads=N` on nightly worker without mutating normalized_args.
   uint32 parallel_frontend_threads = 7;
+  // 0 = legacy default of 1 CPU slot.
+  uint32 cpu_slots = 8;
 }
 
 message CancelJob {
@@ -622,6 +645,7 @@ message CoordinatorToWorker {
     DeliverShardObjects deliver_shard_objects = 6;
     BitcodeCguTask bitcode_cgu_task = 7;
     BitcodeCguResult bitcode_cgu_result = 8;
+    JobSlotsGrant job_slots_grant = 9;
   }
 }
 

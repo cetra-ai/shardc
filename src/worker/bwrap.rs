@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::worker::bitcode::BitcodeCodeGenSpec;
+use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerSandboxMode {
@@ -10,6 +11,7 @@ pub enum WorkerSandboxMode {
         bwrap_bin: PathBuf,
         max_job_fsize_bytes: u64,
         helper_exe: Option<PathBuf>,
+        cgroup_cpu: CgroupCpuController,
     },
 }
 
@@ -23,11 +25,15 @@ pub struct BwrapMountSpec<'a> {
     pub lld_bin_host: Option<&'a Path>,
     pub bc_objs_host_dir: Option<&'a Path>,
     pub bc_lld_sock_host_path: Option<&'a Path>,
+    pub lld_boost_sock_host_path: Option<&'a Path>,
     pub env_vars: &'a [(String, String)],
+    pub jobserver_fifo_in_sandbox: Option<&'a str>,
     pub in_sandbox_cwd: &'a str,
     pub in_sandbox_args: &'a [String],
     pub max_job_fsize_bytes: u64,
     pub real_manifest_dir_mount: Option<&'a str>,
+    pub cpu_slots: u32,
+    pub cgroup_cpu: &'a CgroupCpuController,
 }
 
 #[cfg(target_os = "linux")]
@@ -46,6 +52,7 @@ mod imp {
         BitcodeCodeGenSpec, INTERNAL_BITCODE_COMPILE_SUBCOMMAND, MAX_BITCODE_INPUT_BYTES,
         MAX_BITCODE_OBJECT_BYTES,
     };
+    use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
     use crate::worker::safe_fs;
 
     use super::BwrapMountSpec;
@@ -328,7 +335,8 @@ mod imp {
         }
     }
 
-    pub async fn run_bwrap_bitcode_compile(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_bitcode_compile_with_cgroup(
         bwrap_bin: &Path,
         helper_exe: &Path,
         llvm_lib_path: &Path,
@@ -336,6 +344,7 @@ mod imp {
         spec: &BitcodeCodeGenSpec,
         max_job_fsize_bytes: u64,
         timeout: Duration,
+        cgroup_cpu: &CgroupCpuController,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::ensure!(!bc_bytes.is_empty(), "LLVM bitcode input is empty");
         anyhow::ensure!(
@@ -476,10 +485,8 @@ mod imp {
             OsString::from(format!("{out_mount}/output.o")),
         ]);
 
-        let mut cmd = tokio::process::Command::new(bwrap_bin);
-        cmd.args(&args)
-            .env_clear()
-            .stdin(Stdio::null())
+        let (mut cmd, _cg_guard) = cgroup_cpu.wrap_bwrap_command(1, bwrap_bin, &args)?;
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .process_group(0)
@@ -593,7 +600,7 @@ mod imp {
 
     pub fn build_bwrap_rustc_command(
         spec: &BwrapMountSpec<'_>,
-    ) -> anyhow::Result<tokio::process::Command> {
+    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
         let mut args = vec![
             OsString::from("--unshare-all"),
             OsString::from("--cap-drop"),
@@ -699,6 +706,11 @@ mod imp {
             args.push(sock.as_os_str().to_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/bc_lld.sock")));
         }
+        if let Some(sock) = spec.lld_boost_sock_host_path {
+            args.push(OsString::from("--bind"));
+            args.push(sock.as_os_str().to_os_string());
+            args.push(OsString::from(format!("{CANONICAL_PREFIX}/lld_boost.sock")));
+        }
 
         if let Some(mount_path_str) = spec.real_manifest_dir_mount {
             crate::coordinator::validate::validate_real_manifest_dir_mount_path(mount_path_str)
@@ -730,6 +742,11 @@ mod imp {
             args.push(OsString::from(key));
             args.push(OsString::from(value));
         }
+        if let Some(fifo) = spec.jobserver_fifo_in_sandbox {
+            args.push(OsString::from("--setenv"));
+            args.push(OsString::from("CARGO_MAKEFLAGS"));
+            args.push(OsString::from(format!("--jobserver-auth=fifo:{fifo}")));
+        }
         args.push(OsString::from("--setenv"));
         args.push(OsString::from("TMPDIR"));
         args.push(OsString::from(format!("{CANONICAL_PREFIX}/tmp")));
@@ -743,11 +760,12 @@ mod imp {
             args.push(OsString::from(arg));
         }
 
-        let mut cmd = tokio::process::Command::new(spec.bwrap_bin);
-        cmd.args(&args).env_clear();
+        let (mut cmd, cg_guard) = spec
+            .cgroup_cpu
+            .wrap_bwrap_command(spec.cpu_slots, spec.bwrap_bin, &args)?;
         apply_rlimit_fsize(&mut cmd, spec.max_job_fsize_bytes);
 
-        Ok(cmd)
+        Ok((cmd, cg_guard))
     }
 }
 
@@ -757,6 +775,7 @@ mod imp {
     use std::time::Duration;
 
     use crate::worker::bitcode::BitcodeCodeGenSpec;
+    use crate::worker::cgroup::{CgroupCpuController, JobCgroupGuard};
 
     use super::BwrapMountSpec;
 
@@ -766,11 +785,12 @@ mod imp {
 
     pub fn build_bwrap_rustc_command(
         _spec: &BwrapMountSpec<'_>,
-    ) -> anyhow::Result<tokio::process::Command> {
+    ) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
         anyhow::bail!("linux-ns bwrap worker sandbox is only supported on Linux")
     }
 
-    pub async fn run_bwrap_bitcode_compile(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_bwrap_bitcode_compile_with_cgroup(
         _bwrap_bin: &Path,
         _helper_exe: &Path,
         _llvm_lib_path: &Path,
@@ -778,6 +798,7 @@ mod imp {
         _spec: &BitcodeCodeGenSpec,
         _max_job_fsize_bytes: u64,
         _timeout: Duration,
+        _cgroup_cpu: &CgroupCpuController,
     ) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("linux-ns bwrap bitcode compile is only supported on Linux")
     }
@@ -793,8 +814,35 @@ pub fn probe_bwrap_sandbox(bwrap_path: Option<&Path>) -> anyhow::Result<PathBuf>
 /// Constructs a `tokio::process::Command` running `rustc` inside `bwrap` aligned to `/__shardc__`.
 pub fn build_bwrap_rustc_command(
     spec: &BwrapMountSpec<'_>,
-) -> anyhow::Result<tokio::process::Command> {
+) -> anyhow::Result<(tokio::process::Command, Option<JobCgroupGuard>)> {
     imp::build_bwrap_rustc_command(spec)
+}
+
+/// Runs `shardc __internal-bitcode-compile` inside a fresh `bwrap --unshare-all` sandbox
+/// with RO `libLLVM`/`input.bc`/`spec.json`, concurrent capped stderr draining, process-group
+/// timeout/drop cleanup, `safe_fs` read-back + ELF validation, and cgroup v2 CPU quota.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_bwrap_bitcode_compile_with_cgroup(
+    bwrap_bin: &Path,
+    helper_exe: &Path,
+    llvm_lib_path: &Path,
+    bc_bytes: &[u8],
+    spec: &BitcodeCodeGenSpec,
+    max_job_fsize_bytes: u64,
+    timeout: Duration,
+    cgroup_cpu: &CgroupCpuController,
+) -> anyhow::Result<Vec<u8>> {
+    imp::run_bwrap_bitcode_compile_with_cgroup(
+        bwrap_bin,
+        helper_exe,
+        llvm_lib_path,
+        bc_bytes,
+        spec,
+        max_job_fsize_bytes,
+        timeout,
+        cgroup_cpu,
+    )
+    .await
 }
 
 /// Runs `shardc __internal-bitcode-compile` inside a fresh `bwrap --unshare-all` sandbox
@@ -809,7 +857,7 @@ pub async fn run_bwrap_bitcode_compile(
     max_job_fsize_bytes: u64,
     timeout: Duration,
 ) -> anyhow::Result<Vec<u8>> {
-    imp::run_bwrap_bitcode_compile(
+    run_bwrap_bitcode_compile_with_cgroup(
         bwrap_bin,
         helper_exe,
         llvm_lib_path,
@@ -817,6 +865,7 @@ pub async fn run_bwrap_bitcode_compile(
         spec,
         max_job_fsize_bytes,
         timeout,
+        &CgroupCpuController::Disabled,
     )
     .await
 }
@@ -882,6 +931,7 @@ mod tests {
             bwrap_bin: bwrap_bin.clone(),
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
+            cgroup_cpu: CgroupCpuController::Disabled,
         });
 
         // (b) Real .rlib compilation inside bwrap
@@ -932,6 +982,8 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -1019,6 +1071,8 @@ mod tests {
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -1128,6 +1182,8 @@ exit 0
                     sysroot_lld: None,
                     bitcode_shard: None,
                     parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
                 },
                 cancel_rx,
                 Arc::new(MockUploader::default()),
@@ -1396,6 +1452,7 @@ exit 7
             bwrap_bin,
             max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
             helper_exe: None,
+            cgroup_cpu: CgroupCpuController::Disabled,
         });
 
         let lib_src = br#"pub const DIR: &str = env!("CARGO_MANIFEST_DIR");
@@ -1472,6 +1529,8 @@ pub const DATA: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.t
                         sysroot_lld: None,
                         bitcode_shard: None,
                         parallel_frontend_threads: 0,
+                        cpu_slots: 1,
+                        slot_control_tx: None,
                     },
                     cancel_rx,
                     uploader.clone(),
@@ -1579,6 +1638,8 @@ exit 0
                         sysroot_lld: None,
                         bitcode_shard: None,
                         parallel_frontend_threads: 0,
+                        cpu_slots: 1,
+                        slot_control_tx: None,
                     },
                     cancel_ro_rx,
                     Arc::new(MockUploader::default()),
@@ -1626,11 +1687,15 @@ exit 0
                 lld_bin_host: None,
                 bc_objs_host_dir: None,
                 bc_lld_sock_host_path: None,
+                lld_boost_sock_host_path: None,
                 env_vars: &env,
+                jobserver_fifo_in_sandbox: None,
                 in_sandbox_cwd: "/__shardc__/src",
                 in_sandbox_args: &args,
                 max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
                 real_manifest_dir_mount: mount,
+                cpu_slots: 1,
+                cgroup_cpu: &CgroupCpuController::Disabled,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -1661,5 +1726,156 @@ exit 0
 
         // Non-overlapping /tmp subpath is accepted.
         assert!(build_with_mount(Some("/tmp/non-overlapping-ws/crate")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn bwrap_private_jobserver_fifo_sets_cargo_makeflags_and_blocks_spoof() {
+        let bwrap_bin = probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux with bwrap installed");
+        let tc = discover_toolchains()
+            .into_iter()
+            .next()
+            .expect("at least one local rustc toolchain required");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: CgroupCpuController::Disabled,
+        });
+
+        let probe_rs = dir.path().join("fifo_probe.rs");
+        let probe_bin = dir.path().join("fifo_probe");
+        std::fs::write(
+            &probe_rs,
+            r#"use std::io::Read as _;
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn main() {
+    let makeflags = std::env::var("CARGO_MAKEFLAGS").expect("CARGO_MAKEFLAGS must be set");
+    assert_eq!(makeflags, "--jobserver-auth=fifo:/__shardc__/ctl/jobserver.fifo");
+    assert!(std::env::var_os("MAKEFLAGS").is_none(), "MAKEFLAGS must be stripped");
+    assert!(std::env::var_os("MFLAGS").is_none(), "MFLAGS must be stripped");
+    assert!(
+        std::env::var_os("SHARDC_LLD_THREADS").is_none(),
+        "untrusted SHARDC_LLD_THREADS must be stripped"
+    );
+
+    let mut f = std::fs::File::open("/__shardc__/ctl/jobserver.fifo")
+        .expect("open private jobserver FIFO inside sandbox");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1];
+        loop {
+            let n = f.read(&mut buf).expect("read FIFO");
+            assert_eq!(n, 1, "unexpected EOF on private jobserver FIFO");
+            if tx.send(buf[0]).is_err() {
+                break;
+            }
+        }
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), b'+');
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), b'+');
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "cpu_slots=3 must seed exactly 2 tokens"
+    );
+}
+"#,
+        )
+        .unwrap();
+        let compile_status = std::process::Command::new(&tc.rustc_bin)
+            .arg(&probe_rs)
+            .arg("-o")
+            .arg(&probe_bin)
+            .status()
+            .unwrap();
+        assert!(compile_status.success(), "host compile of fifo_probe failed");
+
+        let dummy_digest = mgr
+            .cas
+            .put_bytes(None, false, b"pub fn x() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "bwrap_fifo_probe",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: dummy_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+        let ctl_fifo_host = sb.ctl_dir.join("jobserver.fifo");
+
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "bwrap_fifo_probe".to_string(),
+                    rustc_bin: probe_bin,
+                    sandbox: sb,
+                    normalized_args: Vec::new(),
+                    normalized_env: vec![
+                        crate::proto::EnvVar {
+                            key: "CARGO_MAKEFLAGS".to_string(),
+                            value: "--jobserver-auth=fifo:/tmp/spoof".to_string(),
+                        },
+                        crate::proto::EnvVar {
+                            key: "MAKEFLAGS".to_string(),
+                            value: "spoof".to_string(),
+                        },
+                        crate::proto::EnvVar {
+                            key: "MFLAGS".to_string(),
+                            value: "spoof".to_string(),
+                        },
+                        crate::proto::EnvVar {
+                            key: crate::worker::lld_driver::ENV_LLD_THREADS.to_string(),
+                            value: "99".to_string(),
+                        },
+                    ],
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: Some(PathBuf::from("/tmp/should_be_ignored_in_linux_ns")),
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 3,
+                    slot_control_tx: None,
+                },
+                cancel_rx,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.exit_code,
+                    0,
+                    "fifo_probe failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            other => panic!("expected Completed for fifo_probe, got {other:?}"),
+        }
+        assert!(
+            !ctl_fifo_host.exists(),
+            "private jobserver FIFO must be removed after execution"
+        );
     }
 }

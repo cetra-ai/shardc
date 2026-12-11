@@ -3,6 +3,7 @@ use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -468,6 +469,176 @@ fn read_one_token_nonblocking(fd: RawFd) -> std::io::Result<()> {
     }
 }
 
+/// Ephemeral per-job GNU Make jobserver FIFO seeded with `cpu_slots - 1` tokens.
+/// Holding an `O_RDWR` descriptor open in the worker for the job lifetime prevents
+/// child `open(O_RDONLY)` / `open(O_WRONLY)` from blocking or hitting EOF/EPIPE.
+pub struct PrivateJobserverFifo {
+    path: PathBuf,
+    fd: Option<OwnedFd>,
+    capacity: AtomicU32,
+}
+
+impl PrivateJobserverFifo {
+    /// Creates a mode-0o600 FIFO at `path`, opens `O_RDWR | O_NONBLOCK | O_CLOEXEC`,
+    /// and writes `cpu_slots.max(1).saturating_sub(1).min(MAX_BUDGET as u32)` `'+'` bytes
+    /// (with `EINTR` retry).
+    pub fn create(path: PathBuf, cpu_slots: u32) -> anyhow::Result<Self> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .with_context(|| format!("invalid private jobserver FIFO path {}", path.display()))?;
+
+        let mkfifo_rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        if mkfifo_rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("mkfifo failed at {}", path.display()));
+        }
+
+        let raw = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&path);
+            return Err(err).with_context(|| {
+                format!(
+                    "open O_RDWR of private jobserver FIFO failed at {}",
+                    path.display()
+                )
+            });
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+        let tokens = cpu_slots.max(1).saturating_sub(1).min(MAX_BUDGET as u32) as usize;
+        if let Err(err) = write_tokens(fd.as_raw_fd(), tokens) {
+            drop(fd);
+            let _ = std::fs::remove_file(&path);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to seed {tokens} tokens into private jobserver FIFO {}",
+                    path.display()
+                )
+            });
+        }
+
+        Ok(Self {
+            path,
+            fd: Some(fd),
+            capacity: AtomicU32::new((tokens as u32) + 1),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Current total CPU-slot capacity (`1` implicit + tokens in circulation).
+    pub fn current_capacity(&self) -> u32 {
+        self.capacity.load(Ordering::Acquire)
+    }
+
+    /// Unread token bytes currently sitting idle in the kernel FIFO buffer via
+    /// `libc::ioctl(fd, libc::FIONREAD, &mut avail)` (`avail: libc::c_int`, clamping `< 0` to `0`).
+    pub fn idle_tokens(&self) -> std::io::Result<u32> {
+        let fd = self
+            .fd
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("private jobserver FIFO closed"))?
+            .as_raw_fd();
+        let mut avail: libc::c_int = 0;
+        let rc = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut avail) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(avail.max(0) as u32)
+    }
+
+    /// Atomically drains up to `count` unread tokens without dropping `capacity` below
+    /// `min_retained_slots.max(1)`.
+    pub fn try_reclaim_tokens(&self, count: u32, min_retained_slots: u32) -> std::io::Result<u32> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let fd = self
+            .fd
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("private jobserver FIFO closed"))?
+            .as_raw_fd();
+        let floor = min_retained_slots.max(1);
+        let reserved = match self.capacity.try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+            let take = count.min(prev.saturating_sub(floor));
+            if take == 0 {
+                None
+            } else {
+                Some(prev - take)
+            }
+        }) {
+            Ok(prev) => {
+                let target = prev - count.min(prev.saturating_sub(floor));
+                prev - target
+            }
+            Err(_) => return Ok(0),
+        };
+
+        let mut buf = [0u8; 256];
+        let mut drained = 0u32;
+        while drained < reserved {
+            let want = ((reserved - drained) as usize).min(buf.len());
+            let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), want) };
+            if rc > 0 {
+                drained += rc as u32;
+                continue;
+            }
+            if rc == 0 {
+                self.capacity
+                    .fetch_add(reserved - drained, Ordering::AcqRel);
+                if drained > 0 {
+                    return Ok(drained);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF draining private jobserver FIFO",
+                ));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            self.capacity
+                .fetch_add(reserved - drained, Ordering::AcqRel);
+            if err.kind() == std::io::ErrorKind::WouldBlock || drained > 0 {
+                return Ok(drained);
+            }
+            return Err(err);
+        }
+        Ok(drained)
+    }
+
+    /// Rollback helper: writes `count` `'+'` bytes back (with `EINTR` retry) and adds `count`
+    /// back to `capacity` if a subsequent cgroup shrink fails.
+    pub fn restore_tokens(&self, count: u32) -> std::io::Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let fd = self
+            .fd
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("private jobserver FIFO closed"))?
+            .as_raw_fd();
+        write_tokens(fd, count as usize)?;
+        self.capacity.fetch_add(count, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+impl Drop for PrivateJobserverFifo {
+    fn drop(&mut self) {
+        drop(self.fd.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,5 +940,132 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert!(remaining.is_empty());
+    }
+
+    #[test]
+    fn private_jobserver_fifo_seeds_exact_tokens_and_cleans_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // (a) cpu_slots = 4 seeds exactly 3 '+' tokens with mode 0o600 and holds O_RDWR open
+        // so non-blocking child readers see WouldBlock (not EOF) once drained.
+        let p4 = dir.path().join("job4.fifo");
+        let fifo4 = PrivateJobserverFifo::create(p4.clone(), 4).unwrap();
+        assert_eq!(fifo4.path(), p4.as_path());
+        let mode = std::fs::metadata(&p4).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let c_p4 = CString::new(p4.as_os_str().as_bytes()).unwrap();
+        let child_rd = unsafe {
+            libc::open(
+                c_p4.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(child_rd >= 0);
+        let child_rd = unsafe { OwnedFd::from_raw_fd(child_rd) };
+        for _ in 0..3 {
+            read_one_token_nonblocking(child_rd.as_raw_fd()).unwrap();
+        }
+        let err = read_one_token_nonblocking(child_rd.as_raw_fd()).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock,
+            "expected WouldBlock (not EOF) when tokens exhausted, got {err:?}"
+        );
+        drop(child_rd);
+        drop(fifo4);
+        assert!(!p4.exists(), "FIFO must be removed on Drop");
+
+        // (b) cpu_slots = 1 (and 0) seeds 0 tokens and still holds O_RDWR open.
+        for slots in [0, 1] {
+            let p1 = dir.path().join(format!("job{slots}.fifo"));
+            let fifo1 = PrivateJobserverFifo::create(p1.clone(), slots).unwrap();
+            let c_p1 = CString::new(p1.as_os_str().as_bytes()).unwrap();
+            let rd = unsafe {
+                libc::open(
+                    c_p1.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            assert!(rd >= 0);
+            let rd = unsafe { OwnedFd::from_raw_fd(rd) };
+            let err = read_one_token_nonblocking(rd.as_raw_fd()).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            drop(rd);
+            drop(fifo1);
+            assert!(!p1.exists());
+        }
+    }
+
+    #[test]
+    fn private_jobserver_fifo_fionread_reclaim_and_restore() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reclaim.fifo");
+        let fifo = PrivateJobserverFifo::create(path.clone(), 4).unwrap();
+        assert_eq!(fifo.current_capacity(), 4);
+        assert_eq!(fifo.idle_tokens().unwrap(), 3);
+
+        // Simulate child reading 1 token.
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let child_rd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(child_rd >= 0);
+        let child_rd = unsafe { OwnedFd::from_raw_fd(child_rd) };
+        read_one_token_nonblocking(child_rd.as_raw_fd()).unwrap();
+        assert_eq!(fifo.idle_tokens().unwrap(), 2);
+        assert_eq!(fifo.current_capacity(), 4);
+
+        // Reclaim 1 token cleanly.
+        assert_eq!(fifo.try_reclaim_tokens(1, 1).unwrap(), 1);
+        assert_eq!(fifo.current_capacity(), 3);
+        assert_eq!(fifo.idle_tokens().unwrap(), 1);
+
+        // Request 5 when only 1 unread token remains (floor=1 reserves 2, hits WouldBlock after 1,
+        // and restores reserved - drained = 1 back to capacity).
+        assert_eq!(fifo.try_reclaim_tokens(5, 1).unwrap(), 1);
+        assert_eq!(fifo.current_capacity(), 2);
+        assert_eq!(fifo.idle_tokens().unwrap(), 0);
+
+        // Empty FIFO hits WouldBlock and restores reserved back to capacity.
+        assert_eq!(fifo.try_reclaim_tokens(2, 1).unwrap(), 0);
+        assert_eq!(fifo.current_capacity(), 2);
+
+        // Child returns 1 token; min_retained_slots=2 prevents reclaiming below 2.
+        {
+            let mut wr = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            wr.write_all(b"+").unwrap();
+        }
+        assert_eq!(fifo.idle_tokens().unwrap(), 1);
+        assert_eq!(fifo.try_reclaim_tokens(1, 2).unwrap(), 0);
+        assert_eq!(fifo.current_capacity(), 2);
+        assert_eq!(fifo.idle_tokens().unwrap(), 1);
+
+        // With floor=1, drains final token down to capacity=1.
+        assert_eq!(fifo.try_reclaim_tokens(1, 1).unwrap(), 1);
+        assert_eq!(fifo.current_capacity(), 1);
+        assert_eq!(fifo.idle_tokens().unwrap(), 0);
+
+        // Restore 2 tokens (simulating cgroup shrink rollback).
+        fifo.restore_tokens(2).unwrap();
+        assert_eq!(fifo.current_capacity(), 3);
+        assert_eq!(fifo.idle_tokens().unwrap(), 2);
+
+        // Child can read both restored tokens, then hits WouldBlock.
+        read_one_token_nonblocking(child_rd.as_raw_fd()).unwrap();
+        read_one_token_nonblocking(child_rd.as_raw_fd()).unwrap();
+        assert_eq!(
+            read_one_token_nonblocking(child_rd.as_raw_fd())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

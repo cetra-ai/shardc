@@ -1,5 +1,6 @@
 pub mod bitcode;
 pub mod bwrap;
+pub mod cgroup;
 pub mod codegen_plugin;
 pub mod executor;
 pub mod lld_driver;

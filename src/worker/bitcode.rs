@@ -1436,11 +1436,12 @@ pub async fn compile_bc_to_obj_in_sandbox(
             bwrap_bin,
             max_job_fsize_bytes,
             helper_exe,
+            cgroup_cpu,
         } => {
             let helper = helper_exe.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("linux-ns bitcode compile requires helper_exe (fail-closed)")
             })?;
-            crate::worker::bwrap::run_bwrap_bitcode_compile(
+            crate::worker::bwrap::run_bwrap_bitcode_compile_with_cgroup(
                 bwrap_bin,
                 helper,
                 &llvm_lib_path,
@@ -1448,6 +1449,7 @@ pub async fn compile_bc_to_obj_in_sandbox(
                 &spec,
                 *max_job_fsize_bytes,
                 timeout,
+                cgroup_cpu,
             )
             .await
         }

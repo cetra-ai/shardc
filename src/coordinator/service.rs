@@ -60,7 +60,8 @@ use crate::proto::{
     GetCObjectResultResponse, GetClusterStatusRequest, GetPrewarmStatsRequest,
     GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse, GlibcVersion,
     HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
-    InputKind, InstallToolchain, LeasePrewarmSpecsRequest, LeasePrewarmSpecsResponse,
+    InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
+    LeasePrewarmSpecsResponse,
     LinkFallbackEvent, LinkMode, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
     ListTokensResponse, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MissingBlobsEvent, OutputFile, PROTOCOL_VERSION,
@@ -3189,6 +3190,7 @@ async fn run_execute_shards_task(
                 bitcode_shard_spec: None,
                 max_cached_binary_bytes: None,
                 parallel_frontend_threads: 0,
+                cpu_slots: 1,
             })),
         };
         let send_res = tokio::select! {
@@ -3967,6 +3969,7 @@ async fn run_bitcode_sharded_attempt(
         worker_tx: shard0_tx,
         event_rx: mut shard0_event_rx,
         parallel_frontend_threads: shard0_parallel_frontend_threads,
+        cpu_slots: shard0_cpu_slots,
     } = shard0;
 
     if !send_accepted_event(tx, parent_job_id.clone(), false, true).await {
@@ -4006,6 +4009,7 @@ async fn run_bitcode_sharded_attempt(
                 state.config.max_cached_binary_bytes,
             ),
             parallel_frontend_threads: shard0_parallel_frontend_threads,
+            cpu_slots: shard0_cpu_slots,
         })),
     };
     let send_res = tokio::select! {
@@ -4329,7 +4333,7 @@ async fn run_bitcode_sharded_attempt(
                         if result.exit_code != 0 {
                             let peer_ms = peer_cpu_ms.load(Ordering::Relaxed);
                             let shard0_cpu_ms = duration_ms.saturating_mul(u64::from(
-                                shard0_parallel_frontend_threads.max(1),
+                                shard0_cpu_slots.max(1),
                             ));
                             state.usage.record_job(
                                 caller_namespace,
@@ -4466,7 +4470,7 @@ async fn run_bitcode_sharded_attempt(
 
                         let peer_ms = peer_cpu_ms.load(Ordering::Relaxed);
                         let shard0_cpu_ms = duration_ms.saturating_mul(u64::from(
-                            shard0_parallel_frontend_threads.max(1),
+                            shard0_cpu_slots.max(1),
                         ));
                         let total_cpu_ms = peer_ms.saturating_add(shard0_cpu_ms);
                         let exec_speed = state
@@ -4663,6 +4667,7 @@ async fn run_sharded_attempt(
                 bitcode_shard_spec: None,
                 max_cached_binary_bytes: None,
                 parallel_frontend_threads: 0,
+                cpu_slots: 1,
             })),
         };
         let send_res = tokio::select! {
@@ -5548,6 +5553,7 @@ async fn run_execute_task(
             worker_tx,
             mut event_rx,
             parallel_frontend_threads: assigned_parallel_frontend_threads,
+            cpu_slots: assigned_cpu_slots,
         } = assigned;
 
         let _worker_input_lease = state.authorize_worker_digests(
@@ -5568,6 +5574,7 @@ async fn run_execute_task(
                     state.config.max_cached_binary_bytes,
                 ),
                 parallel_frontend_threads: assigned_parallel_frontend_threads,
+                cpu_slots: assigned_cpu_slots,
             })),
         };
         let send_res = worker_tx.try_send(Ok(assign_msg));
@@ -5935,7 +5942,7 @@ async fn run_execute_task(
                                     .worker_speed_score(&worker_id)
                                     .unwrap_or(assigned_speed_score);
                                 let cpu_ms = duration_ms.saturating_mul(u64::from(
-                                    assigned_parallel_frontend_threads.max(1),
+                                    assigned_cpu_slots.max(1),
                                 ));
                                 result.orig_compile_ms = cpu_ms;
                                 result.orig_worker_speed_score = exec_speed;
@@ -6062,7 +6069,7 @@ async fn run_execute_task(
                             continue 'attempt;
                         }
                         let cpu_ms = duration_ms.saturating_mul(u64::from(
-                            assigned_parallel_frontend_threads.max(1),
+                            assigned_cpu_slots.max(1),
                         ));
                         state.usage.record_job(
                             &caller_namespace,
@@ -6320,6 +6327,47 @@ impl WorkerService for WorkerServiceImpl {
                                 Some(worker_to_coordinator::Msg::BitcodeCguDone(done)) => {
                                     state.touch_worker_liveness(&worker_id, session_id);
                                     state.finish_bitcode_cgu_task(session_id, done);
+                                }
+                                Some(worker_to_coordinator::Msg::JobSlotsReleased(rel)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    state.release_job_slots(
+                                        session_id,
+                                        &rel.job_id,
+                                        rel.released_slots,
+                                    );
+                                }
+                                Some(worker_to_coordinator::Msg::JobSlotsRequest(req)) => {
+                                    state.touch_worker_liveness(&worker_id, session_id);
+                                    let (granted, worker_tx) = state.grant_extra_job_slots(
+                                        session_id,
+                                        &req.job_id,
+                                        req.desired_extra_slots,
+                                    );
+                                    if let Some(tx) = worker_tx {
+                                        let msg = CoordinatorToWorker {
+                                            msg: Some(coordinator_to_worker::Msg::JobSlotsGrant(
+                                                JobSlotsGrant {
+                                                    job_id: req.job_id.clone(),
+                                                    granted_extra_slots: granted,
+                                                },
+                                            )),
+                                        };
+                                        if let Err(err) = tx.try_send(Ok(msg)) {
+                                            tracing::warn!(
+                                                %worker_id,
+                                                job_id = %req.job_id,
+                                                error = %err,
+                                                "failed to enqueue JobSlotsGrant on worker channel"
+                                            );
+                                            if granted > 0 {
+                                                state.release_job_slots(
+                                                    session_id,
+                                                    &req.job_id,
+                                                    granted,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 None => {}
                             },
@@ -17718,7 +17766,6 @@ mod tests {
         let coord = spawn_test_coordinator_with_config(|cfg| {
             cfg.coordinator.multi_tenant = true;
             cfg.coordinator.queue_wait_ms = 50;
-            cfg.coordinator.cgu_shard_min_duration_ms = 0;
         })
         .await;
         let store = coord.state.auth_store.as_ref().unwrap();
@@ -17955,7 +18002,6 @@ mod tests {
         let coord = spawn_test_coordinator_with_config(|cfg| {
             cfg.coordinator.multi_tenant = true;
             cfg.coordinator.queue_wait_ms = 50;
-            cfg.coordinator.cgu_shard_min_duration_ms = 0;
         })
         .await;
         let store = coord.state.auth_store.as_ref().unwrap();

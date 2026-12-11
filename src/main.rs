@@ -294,6 +294,8 @@ fn run() -> anyhow::Result<i32> {
                     tenant_pool,
                     sandbox_mode,
                     bwrap_path,
+                    cgroup_cpu_mode,
+                    cgroup_root,
                 } => {
                     if let Some(c) = coordinator {
                         config.worker.coordinator_url = c;
@@ -345,6 +347,17 @@ fn run() -> anyhow::Result<i32> {
                             None
                         } else {
                             Some(path)
+                        };
+                    }
+                    if let Some(mode) = cgroup_cpu_mode {
+                        config.worker.cgroup_cpu_mode =
+                            shardc::config::normalize_and_validate_cgroup_cpu_mode(&mode)?;
+                    }
+                    if let Some(root) = cgroup_root {
+                        config.worker.cgroup_root = if root.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(root)
                         };
                     }
                     shardc::direct_fetch::validate_worker_direct_cas_config(

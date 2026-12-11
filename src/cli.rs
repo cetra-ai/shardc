@@ -99,6 +99,10 @@ pub enum Command {
         sandbox_mode: Option<String>,
         #[arg(long)]
         bwrap_path: Option<PathBuf>,
+        #[arg(long)]
+        cgroup_cpu_mode: Option<String>,
+        #[arg(long)]
+        cgroup_root: Option<PathBuf>,
     },
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Wrap {
@@ -778,6 +782,8 @@ mod tests {
                     tenant_pool,
                     sandbox_mode,
                     bwrap_path,
+                    cgroup_cpu_mode,
+                    cgroup_root,
                 } => {
                     assert_eq!(coordinator.as_deref(), Some("http://10.0.0.1:9876"));
                     assert!(data_dir.is_none());
@@ -793,6 +799,8 @@ mod tests {
                     assert!(tenant_pool.is_none());
                     assert!(sandbox_mode.is_none());
                     assert!(bwrap_path.is_none());
+                    assert!(cgroup_cpu_mode.is_none());
+                    assert!(cgroup_root.is_none());
                 }
                 other => panic!("expected Worker, got {other:?}"),
             },

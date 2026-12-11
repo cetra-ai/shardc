@@ -607,6 +607,8 @@ impl LegacyWorkerHandle {
                                                     sysroot_lld: None,
                                                     bitcode_shard: None,
                                                     parallel_frontend_threads: 0,
+                                                    cpu_slots: 1,
+                                                    slot_control_tx: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,
@@ -671,6 +673,7 @@ impl LegacyWorkerHandle {
                                 | Some(coordinator_to_worker::Msg::DeliverShardObjects(_))
                                 | Some(coordinator_to_worker::Msg::BitcodeCguTask(_))
                                 | Some(coordinator_to_worker::Msg::BitcodeCguResult(_))
+                                | Some(coordinator_to_worker::Msg::JobSlotsGrant(_))
                                 | None => {}
                             },
                             Ok(None) | Err(_) => break,
