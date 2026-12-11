@@ -649,6 +649,8 @@ pub enum DaemonResponse {
         has_sysroot_lld_worker: bool,
         #[serde(default)]
         min_native_linking_glibc: Option<(u32, u32)>,
+        #[serde(default)]
+        has_manifest_dir_mount_worker: bool,
     },
     ClusterStatusInvalidated,
     PackedTreeBundle { result: Option<PackedTreeMeta> },
@@ -963,6 +965,7 @@ pub struct ClusterCapabilities {
     pub has_native_linking_worker: bool,
     pub has_sysroot_lld_worker: bool,
     pub min_native_linking_glibc: Option<(u32, u32)>,
+    pub has_manifest_dir_mount_worker: bool,
 }
 
 impl ClusterCapabilities {
@@ -981,12 +984,17 @@ impl ClusterCapabilities {
             .filter(|w| w.supports_native_linking)
             .filter_map(|w| w.glibc_version.map(|g| (g.major, g.minor)))
             .min();
+        let has_manifest_dir_mount_worker = status
+            .workers
+            .iter()
+            .any(|w| w.supports_manifest_dir_mount);
         Self {
             has_tree_bundle_worker,
             supports_crates_io_fetch: status.supports_crates_io_fetch,
             has_native_linking_worker,
             has_sysroot_lld_worker,
             min_native_linking_glibc,
+            has_manifest_dir_mount_worker,
         }
     }
 }
@@ -1073,6 +1081,8 @@ impl ClusterHostSnapshot {
         let needs_glibc = crate::action_key::request_needs_glibc(req);
         let requires_host_abi = crate::action_key::request_requires_host_abi(req);
         let requires_tree_bundles = crate::action_key::request_has_tree_bundles(req);
+        let requires_manifest_dir_mount =
+            crate::action_key::requested_manifest_dir_mount(req).is_some();
         let require_cranelift = crate::action_key::request_requires_cranelift(req);
         let effective_min_glibc = req.min_worker_glibc.as_ref().or(req.client_glibc.as_ref());
 
@@ -1089,6 +1099,9 @@ impl ClusterHostSnapshot {
                     return false;
                 }
                 if requires_tree_bundles && !w.supports_tree_bundles {
+                    return false;
+                }
+                if requires_manifest_dir_mount && !w.supports_manifest_dir_mount {
                     return false;
                 }
                 if needs_glibc && !glibc_at_least(w.glibc_version.as_ref(), effective_min_glibc) {
@@ -4440,6 +4453,7 @@ async fn handle_connection(state: Arc<DaemonState>, stream: UnixStream) -> anyho
                     has_native_linking_worker: caps.has_native_linking_worker,
                     has_sysroot_lld_worker: caps.has_sysroot_lld_worker,
                     min_native_linking_glibc: caps.min_native_linking_glibc,
+                    has_manifest_dir_mount_worker: caps.has_manifest_dir_mount_worker,
                 },
             )
             .await?;
@@ -6451,6 +6465,7 @@ async fn execute_remote_pipeline(
                 Some(execute_event::Event::UnavailableReason(reason)) => {
                     let retry_without_tree_bundles = has_tree_bundles
                         && req.link_mode == crate::proto::LinkMode::None as i32
+                        && crate::action_key::requested_manifest_dir_mount(&req).is_none()
                         && reason.to_ascii_lowercase().contains("no eligible");
                     return RemotePipelineOutcome::Fallback {
                         reason: format!("coordinator unavailable: {reason}"),
@@ -9632,12 +9647,14 @@ impl DaemonClient {
                 has_native_linking_worker,
                 has_sysroot_lld_worker,
                 min_native_linking_glibc,
+                has_manifest_dir_mount_worker,
             } => Ok(ClusterCapabilities {
                 has_tree_bundle_worker: supported,
                 supports_crates_io_fetch,
                 has_native_linking_worker,
                 has_sysroot_lld_worker,
                 min_native_linking_glibc,
+                has_manifest_dir_mount_worker,
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -11351,6 +11368,7 @@ esac
                 rtt_ms: 1.0,
                 supports_tree_bundles: false,
                 supports_native_linking: false,
+                supports_manifest_dir_mount: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -11382,6 +11400,7 @@ esac
             rtt_ms: 1.0,
             supports_tree_bundles: false,
             supports_native_linking: false,
+            supports_manifest_dir_mount: false,
         });
         let snap2 = ClusterHostSnapshot::from_status(&with_unprobed);
         assert!(snap2.matches("aarch64-apple-darwin"));
@@ -11464,6 +11483,7 @@ esac
                     rtt_ms: 1.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "x86".to_string(),
@@ -11481,6 +11501,7 @@ esac
                     rtt_ms: 1.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
             ],
             cluster_cores: 16,
@@ -11591,6 +11612,7 @@ esac
             rtt_ms: 1.0,
             supports_tree_bundles: false,
             supports_native_linking: false,
+            supports_manifest_dir_mount: false,
         };
 
         let status_both = ClusterStatus {
@@ -13744,6 +13766,7 @@ esac
                         rtt_ms: 1.0,
                         supports_tree_bundles: self.supports_tree_bundles.load(Ordering::Acquire),
                         supports_native_linking: false,
+                        supports_manifest_dir_mount: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -13854,6 +13877,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
+                has_manifest_dir_mount_worker: false,
             }
         );
         assert!(client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -13871,6 +13895,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
+                has_manifest_dir_mount_worker: false,
             }
         );
         assert!(!client.has_tree_bundle_worker(&coord_url).await.unwrap());
@@ -16081,6 +16106,7 @@ esac
                         supports_native_linking: self
                             .supports_native_linking
                             .load(Ordering::Acquire),
+                        supports_manifest_dir_mount: false,
                     }],
                     cluster_cores: 8,
                     total_active_jobs: 0,
@@ -16531,6 +16557,7 @@ esac
                 rtt_ms: 1.0,
                 supports_tree_bundles: false,
                 supports_native_linking: false,
+                supports_manifest_dir_mount: false,
             }],
             cluster_cores: 8,
             total_active_jobs: 0,
@@ -16549,6 +16576,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
+                has_manifest_dir_mount_worker: false,
             }
         );
 
@@ -16570,6 +16598,7 @@ esac
                     rtt_ms: 1.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-new".to_string(),
@@ -16587,6 +16616,7 @@ esac
                     rtt_ms: 1.0,
                     supports_tree_bundles: true,
                     supports_native_linking: true,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-native-mid-lld".to_string(),
@@ -16604,6 +16634,7 @@ esac
                     rtt_ms: 1.0,
                     supports_tree_bundles: true,
                     supports_native_linking: true,
+                    supports_manifest_dir_mount: false,
                 },
             ],
             cluster_cores: 20,
@@ -16623,6 +16654,7 @@ esac
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
                 min_native_linking_glibc: Some((2, 35)),
+                has_manifest_dir_mount_worker: false,
             }
         );
 
@@ -16736,6 +16768,7 @@ esac
                 has_native_linking_worker: true,
                 has_sysroot_lld_worker: true,
                 min_native_linking_glibc: Some((2, 35)),
+                has_manifest_dir_mount_worker: false,
             }
         );
 
@@ -16750,6 +16783,7 @@ esac
                 has_native_linking_worker: false,
                 has_sysroot_lld_worker: false,
                 min_native_linking_glibc: None,
+                has_manifest_dir_mount_worker: false,
             }
         );
 
@@ -18149,6 +18183,7 @@ esac
                         rtt_ms: 1.0,
                         supports_tree_bundles: true,
                         supports_native_linking: true,
+                        supports_manifest_dir_mount: false,
                     }],
                     cluster_cores: 16,
                     total_active_jobs: 0,
@@ -22981,5 +23016,83 @@ esac
         );
         agg.reap_stale_explicit_builds(Duration::ZERO);
         assert!(!agg.explicit_builds.contains_key("bld-abandoned"));
+    }
+
+    #[test]
+    fn cluster_capabilities_and_best_speed_respect_supports_manifest_dir_mount() {
+        use crate::proto::{EnvVar, ToolchainInfo, WorkerSummary};
+
+        let base_req = make_client_test_request("1.101.0-nightly", false);
+        let tc = ToolchainInfo {
+            rustc_release: base_req.rustc_release.clone(),
+            commit_hash: base_req.rustc_commit_hash.clone(),
+            commit_date: base_req.rustc_commit_date.clone(),
+            host_triple: base_req.host_triple.clone(),
+            llvm_version: base_req.llvm_version.clone(),
+            target_triples: vec![base_req.target_triple.clone()],
+            cgu_sharding_supported: false,
+            supports_sysroot_lld_linking: false,
+            bitcode_sharding_supported: false,
+            llvm_targets: Vec::new(),
+            parallel_frontend_supported: false,
+            cranelift_supported: false,
+        };
+        let make_worker = |id: &str, speed: f64, supports_manifest_dir_mount: bool| WorkerSummary {
+            worker_id: id.to_string(),
+            cpu_cores: 8,
+            max_concurrent_jobs: 8,
+            active_jobs: 0,
+            toolchains: vec![tc.clone()],
+            glibc_version: None,
+            speed_score: speed,
+            auto_install_toolchains: false,
+            last_heartbeat_ms_ago: 0,
+            rtt_ms: 1.0,
+            supports_tree_bundles: true,
+            supports_native_linking: false,
+            supports_manifest_dir_mount,
+        };
+
+        let no_mount_status = ClusterStatus {
+            workers: vec![make_worker("w-fast-no-mount", 12.0, false)],
+            ..Default::default()
+        };
+        assert!(!ClusterCapabilities::from_status(&no_mount_status).has_manifest_dir_mount_worker);
+
+        let mixed_status = ClusterStatus {
+            workers: vec![
+                make_worker("w-fast-no-mount", 12.0, false),
+                make_worker("w-slow-mount", 2.5, true),
+            ],
+            ..Default::default()
+        };
+        assert!(ClusterCapabilities::from_status(&mixed_status).has_manifest_dir_mount_worker);
+
+        let snap_no_mount = ClusterHostSnapshot::from_status(&no_mount_status);
+        let snap_mixed = ClusterHostSnapshot::from_status(&mixed_status);
+
+        let mut canonical_req = base_req.clone();
+        canonical_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/__shardc__/src".to_string(),
+        }];
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&canonical_req, None, false),
+            Some(12.0)
+        );
+
+        let mut real_req = base_req;
+        real_req.normalized_env = vec![EnvVar {
+            key: "CARGO_MANIFEST_DIR".to_string(),
+            value: "/home/alice/repo/crates/demo".to_string(),
+        }];
+        assert_eq!(
+            snap_no_mount.best_eligible_worker_speed(&real_req, None, false),
+            None
+        );
+        assert_eq!(
+            snap_mixed.best_eligible_worker_speed(&real_req, None, false),
+            Some(2.5)
+        );
     }
 }

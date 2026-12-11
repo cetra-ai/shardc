@@ -8202,6 +8202,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-slow".to_string(),
@@ -8216,6 +8217,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
             ],
             cluster_cores: 12,
@@ -8253,6 +8255,7 @@ mod tests {
                 rtt_ms: 191.0,
                 supports_tree_bundles: false,
                 supports_native_linking: false,
+                supports_manifest_dir_mount: false,
             }],
             cluster_cores: 16,
             total_active_jobs: 0,
@@ -8586,6 +8589,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-host-only".to_string(),
@@ -8613,6 +8617,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
             ],
             cluster_cores: 24,
@@ -8662,6 +8667,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-nightly-cross".to_string(),
@@ -8692,6 +8698,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable".to_string(),
@@ -8719,6 +8726,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-stable-bc".to_string(),
@@ -8746,6 +8754,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
             ],
             cluster_cores: 32,
@@ -8801,6 +8810,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
                 WorkerSummary {
                     worker_id: "w-clif".to_string(),
@@ -8831,6 +8841,7 @@ mod tests {
                     rtt_ms: 0.0,
                     supports_tree_bundles: false,
                     supports_native_linking: false,
+                    supports_manifest_dir_mount: false,
                 },
             ],
             ..Default::default()
@@ -8995,6 +9006,7 @@ mod tests {
                         rtt_ms: 0.0,
                         supports_tree_bundles: idx == 0,
                         supports_native_linking: false,
+                        supports_manifest_dir_mount: false,
                     }],
                     cluster_cores: 4,
                     total_active_jobs: 0,
@@ -9906,6 +9918,7 @@ mod tests {
             has_native_linking_worker: true,
             has_sysroot_lld_worker: true,
             min_native_linking_glibc: Some((2, 35)),
+            has_manifest_dir_mount_worker: false,
         };
         let newer_worker_caps = ClusterCapabilities {
             min_native_linking_glibc: Some((2, 39)),

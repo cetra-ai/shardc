@@ -2078,6 +2078,7 @@ pub async fn run_worker_with_shutdown_with_driver_exe(
                 supports_conditional_overlapped_upload: true,
                 tenant_pool: config.worker.tenant_pool.clone(),
                 sandbox_mode: sandbox_mode.clone(),
+                supports_manifest_dir_mount: false,
             })),
         };
         if out_tx.send(reg_msg).await.is_err() {

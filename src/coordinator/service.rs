@@ -16493,6 +16493,7 @@ mod tests {
                 supports_conditional_overlapped_upload: false,
                 tenant_pool: "default".to_string(),
                 sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                supports_manifest_dir_mount: false,
             })),
         })
         .await
@@ -17226,6 +17227,7 @@ mod tests {
                     supports_conditional_overlapped_upload: false,
                     tenant_pool: "default".to_string(),
                     sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
                 })),
             })
             .await
@@ -17497,6 +17499,7 @@ mod tests {
                     supports_conditional_overlapped_upload: false,
                     tenant_pool: "default".to_string(),
                     sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
                 })),
             })
             .await
@@ -19323,6 +19326,7 @@ mod tests {
                     supports_conditional_overlapped_upload: false,
                     tenant_pool: "default".to_string(),
                     sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
                 })),
             })
             .await

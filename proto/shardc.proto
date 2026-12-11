@@ -188,6 +188,7 @@ message WorkerSummary {
   double rtt_ms = 10;
   bool supports_tree_bundles = 11;
   bool supports_native_linking = 12;
+  bool supports_manifest_dir_mount = 13;
 }
 
 message ClusterStatus {
@@ -411,6 +412,7 @@ message WorkerRegister {
   string tenant_pool = 13;
   // Worker execution sandbox mode: "" / "none" or "linux-ns".
   string sandbox_mode = 14;
+  bool supports_manifest_dir_mount = 15;
 }
 
 message WorkerHeartbeat {
