@@ -6,7 +6,8 @@ use shardc::client::cargo_cmd::run_cargo;
 use shardc::client::daemon::run_daemon;
 use shardc::client::hydrate::{run_hydrate, run_rustdoc_wrapper};
 use shardc::client::onboard::{
-    DoctorOptions, InitOptions, LoginOptions, run_doctor, run_init, run_login,
+    DoctorOptions, EnableOptions, InitOptions, LoginOptions, run_disable, run_doctor, run_enable,
+    run_init, run_login,
 };
 use shardc::client::wrap::{run_status, run_wrap};
 use shardc::config::Config;
@@ -47,11 +48,23 @@ fn run() -> anyhow::Result<i32> {
         };
     }
 
+    if let Invocation::CargoShim { ref args } = invocation {
+        let decision = shardc::client::cargo_cmd::decide_cargo_shim_with_env(
+            args,
+            &|k| std::env::var(k).ok(),
+        );
+        if decision == shardc::client::cargo_cmd::CargoShimDecision::Passthrough {
+            let cwd = std::env::current_dir()?;
+            return shardc::client::cargo_cmd::exec_real_cargo_passthrough(args, &cwd);
+        }
+    }
+
     let is_wrapper = matches!(
         invocation,
         Invocation::Wrapper { .. }
             | Invocation::Rustdoc { .. }
             | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. }
             | Invocation::Command(Cli {
                 command:
                     Command::Wrap { .. }
@@ -59,6 +72,8 @@ fn run() -> anyhow::Result<i32> {
                     | Command::Login { .. }
                     | Command::Init { .. }
                     | Command::Doctor { .. }
+                    | Command::Enable { .. }
+                    | Command::Disable { .. }
                     | Command::Usage { .. }
                     | Command::Whoami { .. }
                     | Command::Token { .. }
@@ -95,10 +110,18 @@ fn run() -> anyhow::Result<i32> {
         Invocation::InternalBitcodeCompile { .. } => {
             unreachable!("handled synchronously before Tokio runtime")
         }
+        Invocation::CargoShim { args } => {
+            let config = Config::load(None)?;
+            rt.block_on(run_cargo(&config, None, false, &args, &cwd))
+        }
         Invocation::Command(cli) => {
             if matches!(
                 cli.command,
-                Command::Login { .. } | Command::Init { .. } | Command::Doctor { .. }
+                Command::Login { .. }
+                    | Command::Init { .. }
+                    | Command::Doctor { .. }
+                    | Command::Enable { .. }
+                    | Command::Disable { .. }
             ) {
                 return match cli.command {
                     Command::Login {
@@ -155,6 +178,25 @@ fn run() -> anyhow::Result<i32> {
                             json,
                         },
                     )),
+                    Command::Enable {
+                        shim_dir,
+                        no_symlink,
+                        json,
+                    } => {
+                        run_enable(
+                            cli.config.as_deref(),
+                            EnableOptions {
+                                shim_dir,
+                                no_symlink,
+                                json,
+                            },
+                        )?;
+                        Ok(0)
+                    }
+                    Command::Disable { json } => {
+                        run_disable(cli.config.as_deref(), json)?;
+                        Ok(0)
+                    }
                     _ => unreachable!(),
                 };
             }
@@ -503,7 +545,11 @@ fn run() -> anyhow::Result<i32> {
                         Ok(0)
                     }
                 },
-                Command::Login { .. } | Command::Init { .. } | Command::Doctor { .. } => {
+                Command::Login { .. }
+                | Command::Init { .. }
+                | Command::Doctor { .. }
+                | Command::Enable { .. }
+                | Command::Disable { .. } => {
                     unreachable!("handled before Config::load")
                 }
             }

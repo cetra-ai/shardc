@@ -623,6 +623,176 @@ fn read_token_from_tty() -> anyhow::Result<String> {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnableOptions {
+    pub shim_dir: Option<PathBuf>,
+    pub no_symlink: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ShimToggleResultJson {
+    pub enabled: bool,
+    pub config_path: PathBuf,
+    pub shim_path: Option<PathBuf>,
+    pub shim_on_path: Option<bool>,
+}
+
+fn resolve_onboard_config_path(cli_config_path: Option<&Path>) -> anyhow::Result<PathBuf> {
+    cli_config_path
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("SHARDC_CONFIG")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(Config::default_config_path)
+        .context("could not determine default config path")
+}
+
+fn patch_cargo_shim_config(
+    cli_config_path: Option<&Path>,
+    enabled: bool,
+) -> anyhow::Result<PathBuf> {
+    let config_path = resolve_onboard_config_path(cli_config_path)?;
+    let existing_raw = match std::fs::read_to_string(&config_path) {
+        Ok(contents) => {
+            let _: Config = toml::from_str(&contents).with_context(|| {
+                format!(
+                    "failed to parse existing config file {}",
+                    config_path.display()
+                )
+            })?;
+            contents
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to read existing config file {}",
+                    config_path.display()
+                )
+            });
+        }
+    };
+    let patched = patch_toml_section_keys(
+        &existing_raw,
+        "client",
+        &[("cargo_shim", TomlPatchValue::Bool(enabled))],
+    )?;
+    let _: Config = toml::from_str(&patched).context("patched config failed validation")?;
+    atomic_write_file(&config_path, patched.as_bytes(), None)?;
+    Ok(config_path)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+    }
+}
+
+fn first_executable_cargo_on_path(
+    cwd: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let pv = path_env.filter(|s| !s.is_empty())?;
+    for dir in std::env::split_paths(pv) {
+        let base = if dir.as_os_str().is_empty() {
+            cwd.to_path_buf()
+        } else if dir.is_relative() {
+            cwd.join(&dir)
+        } else {
+            dir
+        };
+        let cand = crate::client::classify::lexical_normalize(&base.join("cargo"));
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn run_enable(cli_config_path: Option<&Path>, opts: EnableOptions) -> anyhow::Result<()> {
+    let config_path = patch_cargo_shim_config(cli_config_path, true)?;
+    let (shim_path, shim_on_path) = if opts.no_symlink {
+        (None, None)
+    } else {
+        let cwd = std::env::current_dir()?;
+        let raw_shim_dir = opts
+            .shim_dir
+            .or_else(Config::default_shim_dir)
+            .context("could not determine default cargo shim directory")?;
+        let shim_dir = if raw_shim_dir.is_relative() {
+            crate::client::classify::lexical_normalize(&cwd.join(&raw_shim_dir))
+        } else {
+            crate::client::classify::lexical_normalize(&raw_shim_dir)
+        };
+        let current_exe =
+            std::env::current_exe().context("failed to locate current executable")?;
+        let link_path =
+            crate::client::cargo_cmd::ensure_cargo_shim_symlink(&shim_dir, &current_exe)?;
+        let path_env = std::env::var_os("PATH");
+        let first_cargo = first_executable_cargo_on_path(&cwd, path_env.as_deref());
+        let is_on_path = first_cargo
+            .and_then(|p| std::fs::canonicalize(&p).ok())
+            .zip(std::fs::canonicalize(&current_exe).ok())
+            .is_some_and(|(a, b)| a == b);
+        (Some(link_path), Some(is_on_path))
+    };
+
+    if opts.json {
+        let out = ShimToggleResultJson {
+            enabled: true,
+            config_path,
+            shim_path,
+            shim_on_path,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("Cargo shim enabled (config: {})", config_path.display());
+        if let Some(ref sp) = shim_path {
+            println!("Shim symlink: {}", sp.display());
+            if shim_on_path == Some(false)
+                && let Some(dir) = sp.parent()
+            {
+                println!(
+                    "Note: {} is not first on PATH; prepend `export PATH=\"{}:$PATH\"` to your shell profile.",
+                    dir.display(),
+                    dir.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run_disable(cli_config_path: Option<&Path>, json: bool) -> anyhow::Result<()> {
+    let config_path = patch_cargo_shim_config(cli_config_path, false)?;
+    if json {
+        let out = ShimToggleResultJson {
+            enabled: false,
+            config_path,
+            shim_path: None,
+            shim_on_path: None,
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "Cargo shim disabled (config: {}; explicit `shardc cargo` still works)",
+            config_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
 pub struct LoginOptions {
     pub coordinator_url: Option<String>,
     pub tls_ca_cert: Option<PathBuf>,
@@ -927,6 +1097,15 @@ pub async fn run_login(
         if daemons_stopped > 0 {
             println!("Stopped stale local daemon(s): {daemons_stopped}");
         }
+        if Config::default_shim_dir()
+            .map(|d| d.join("cargo"))
+            .is_some_and(|p| p.exists())
+            && new_cfg.client.cargo_shim != Some(false)
+        {
+            println!(
+                "Cargo shim active: plain 'cargo build' will use shardc (disable with 'shardc disable' or SHARDC_DISABLE=1)"
+            );
+        }
     }
 
     Ok(())
@@ -960,10 +1139,13 @@ pub async fn run_init(
         None => std::env::current_dir()?,
     };
 
-    let meta_out = tokio::process::Command::new("cargo")
+    let cargo_bin = crate::client::cargo_cmd::resolve_real_cargo(&dir)
+        .unwrap_or_else(|_| PathBuf::from("cargo"));
+    let meta_out = tokio::process::Command::new(&cargo_bin)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(&dir)
         .stdin(Stdio::null())
+        .env(crate::client::cargo_cmd::CARGO_SHIM_ACTIVE_ENV, "1")
         .env("RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env_remove("SHARDC_AUTH_TOKEN")
@@ -2086,5 +2268,58 @@ k = 1";
             let bare_mode = std::fs::metadata(&bare_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(bare_mode, 0o600);
         }
+    }
+
+    #[test]
+    fn enable_and_disable_patch_config_and_manage_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let token_path = tmp.path().join("token");
+        let token_str = token_path.to_string_lossy().to_string();
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[client]\ncoordinator_url = \"https://coord.example:9443\"\nauth_token_file = \"{token_str}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let nested_shim_dir = tmp.path().join("nested").join("shims");
+        assert!(!nested_shim_dir.exists());
+
+        run_enable(
+            Some(&cfg_path),
+            EnableOptions {
+                shim_dir: Some(nested_shim_dir.clone()),
+                no_symlink: false,
+                json: false,
+            },
+        )
+        .unwrap();
+
+        let shim_link = nested_shim_dir.join("cargo");
+        assert!(shim_link.symlink_metadata().unwrap().file_type().is_symlink());
+        let expected_target = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(std::fs::read_link(&shim_link).unwrap(), expected_target);
+
+        let enabled_cfg: Config =
+            toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(enabled_cfg.client.cargo_shim, Some(true));
+        assert_eq!(
+            enabled_cfg.client.coordinator_url,
+            "https://coord.example:9443"
+        );
+        assert_eq!(enabled_cfg.client.auth_token_file, Some(token_path.clone()));
+
+        run_disable(Some(&cfg_path), false).unwrap();
+
+        let disabled_cfg: Config =
+            toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disabled_cfg.client.cargo_shim, Some(false));
+        assert_eq!(
+            disabled_cfg.client.coordinator_url,
+            "https://coord.example:9443"
+        );
+        assert_eq!(disabled_cfg.client.auth_token_file, Some(token_path));
     }
 }

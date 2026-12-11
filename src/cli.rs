@@ -24,6 +24,9 @@ pub enum Invocation {
         is_cxx: bool,
         args: Vec<String>,
     },
+    CargoShim {
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, clap::Parser)]
@@ -196,6 +199,20 @@ pub enum Command {
     Prewarm {
         #[command(subcommand)]
         action: PrewarmCommand,
+    },
+    /// Enable the passive `cargo` PATH shim (`~/.shardc/shims/cargo`).
+    Enable {
+        #[arg(long)]
+        shim_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_symlink: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable the passive `cargo` PATH shim (explicit `shardc cargo` still works).
+    Disable {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -421,6 +438,8 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "prewarm",
     "whoami",
     "usage",
+    "enable",
+    "disable",
     "help",
 ];
 
@@ -457,6 +476,11 @@ pub fn parse_invocation(
     if argv0_name == Some("shardc-cxx") {
         return Ok(Invocation::CcWrapper {
             is_cxx: true,
+            args: raw_args[1..].to_vec(),
+        });
+    }
+    if argv0_name == Some("cargo") {
+        return Ok(Invocation::CargoShim {
             args: raw_args[1..].to_vec(),
         });
     }
@@ -522,7 +546,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => {
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -541,7 +566,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => {
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -572,7 +598,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => {
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -614,7 +641,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => {
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => {
                 panic!("expected Command invocation")
             }
         }
@@ -633,7 +661,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => panic!("expected Command"),
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
 
         let inv_wrap =
@@ -647,7 +676,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => panic!("expected Command"),
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
     }
 
@@ -663,7 +693,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => {
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => {
                 panic!("expected wrapper invocation")
             }
         }
@@ -698,7 +729,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => panic!("expected Command"),
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
     }
 
@@ -762,7 +794,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => panic!("expected Command"),
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
 
         let inv_default =
@@ -787,7 +820,8 @@ mod tests {
             | Invocation::Rustdoc { .. }
             | Invocation::LldDriver { .. }
             | Invocation::InternalBitcodeCompile { .. }
-            | Invocation::CcWrapper { .. } => panic!("expected Command"),
+            | Invocation::CcWrapper { .. }
+            | Invocation::CargoShim { .. } => panic!("expected Command"),
         }
     }
 
@@ -1970,6 +2004,91 @@ mod tests {
                 other => panic!("expected Prewarm Daemon, got {other:?}"),
             },
             other => panic!("expected Command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn argv0_cargo_dispatches_to_cargo_shim() {
+        for argv0 in ["cargo", "/home/u/.shardc/shims/cargo"] {
+            for wrapper_mode in [false, true] {
+                let inv =
+                    parse_invocation(&args(&[argv0, "build", "--release"]), wrapper_mode).unwrap();
+                match inv {
+                    Invocation::CargoShim { args } => {
+                        assert_eq!(args, vec!["build", "--release"]);
+                    }
+                    other => panic!(
+                        "expected Invocation::CargoShim for {argv0} (wrapper_mode={wrapper_mode}), got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enable_and_disable_subcommands_parse() {
+        let inv_enable_default = parse_invocation(&args(&["shardc", "enable"]), false).unwrap();
+        match inv_enable_default {
+            Invocation::Command(cli) => match cli.command {
+                Command::Enable {
+                    shim_dir,
+                    no_symlink,
+                    json,
+                } => {
+                    assert!(shim_dir.is_none());
+                    assert!(!no_symlink);
+                    assert!(!json);
+                }
+                other => panic!("expected Command::Enable, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_enable_flags = parse_invocation(
+            &args(&[
+                "shardc",
+                "enable",
+                "--shim-dir",
+                "/tmp/s",
+                "--no-symlink",
+                "--json",
+            ]),
+            false,
+        )
+        .unwrap();
+        match inv_enable_flags {
+            Invocation::Command(cli) => match cli.command {
+                Command::Enable {
+                    shim_dir,
+                    no_symlink,
+                    json,
+                } => {
+                    assert_eq!(shim_dir, Some(PathBuf::from("/tmp/s")));
+                    assert!(no_symlink);
+                    assert!(json);
+                }
+                other => panic!("expected Command::Enable, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_disable_default = parse_invocation(&args(&["shardc", "disable"]), false).unwrap();
+        match inv_disable_default {
+            Invocation::Command(cli) => match cli.command {
+                Command::Disable { json } => assert!(!json),
+                other => panic!("expected Command::Disable, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_disable_json =
+            parse_invocation(&args(&["shardc", "disable", "--json"]), false).unwrap();
+        match inv_disable_json {
+            Invocation::Command(cli) => match cli.command {
+                Command::Disable { json } => assert!(json),
+                other => panic!("expected Command::Disable, got {other:?}"),
+            },
+            other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }
 }
