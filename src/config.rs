@@ -24,6 +24,19 @@ pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const SANDBOX_MODE_NONE: &str = "none";
 pub const SANDBOX_MODE_LINUX_NS: &str = "linux-ns";
 pub const DEFAULT_MAX_JOB_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DEFAULT_JOB_MEMORY_BASE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const DEFAULT_JOB_MEMORY_PER_SLOT_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB
+pub const DEFAULT_MAX_JOB_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+pub const DEFAULT_BITCODE_JOB_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
+pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
+pub const MIN_JOBS_MEMORY_MAX_FRACTION: f64 = 0.10;
+pub const MAX_JOBS_MEMORY_MAX_FRACTION: f64 = 0.95;
+pub const DEFAULT_JOB_PIDS_BASE: u32 = 64;
+pub const DEFAULT_JOB_PIDS_PER_SLOT: u32 = 16;
+pub const DEFAULT_MAX_JOB_PIDS: u32 = 512;
+pub const DEFAULT_BITCODE_JOB_PIDS: u32 = 64;
+pub const MIN_JOB_PIDS: u32 = 8;
 pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 16;
 pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
 pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
@@ -261,6 +274,15 @@ pub struct WorkerConfig {
     pub sandbox_mode: String,
     pub bwrap_path: Option<PathBuf>,
     pub max_job_fsize_bytes: u64,
+    pub job_memory_base_bytes: u64,
+    pub job_memory_per_slot_bytes: u64,
+    pub max_job_memory_bytes: u64,
+    pub bitcode_job_memory_bytes: u64,
+    pub jobs_memory_max_fraction: f64,
+    pub job_pids_base: u32,
+    pub job_pids_per_slot: u32,
+    pub max_job_pids: u32,
+    pub bitcode_job_pids: u32,
     pub cgroup_cpu_mode: String,
     pub cgroup_root: Option<PathBuf>,
 }
@@ -287,6 +309,15 @@ impl Default for WorkerConfig {
             sandbox_mode: SANDBOX_MODE_NONE.to_string(),
             bwrap_path: None,
             max_job_fsize_bytes: DEFAULT_MAX_JOB_FSIZE_BYTES,
+            job_memory_base_bytes: DEFAULT_JOB_MEMORY_BASE_BYTES,
+            job_memory_per_slot_bytes: DEFAULT_JOB_MEMORY_PER_SLOT_BYTES,
+            max_job_memory_bytes: DEFAULT_MAX_JOB_MEMORY_BYTES,
+            bitcode_job_memory_bytes: DEFAULT_BITCODE_JOB_MEMORY_BYTES,
+            jobs_memory_max_fraction: DEFAULT_JOBS_MEMORY_MAX_FRACTION,
+            job_pids_base: DEFAULT_JOB_PIDS_BASE,
+            job_pids_per_slot: DEFAULT_JOB_PIDS_PER_SLOT,
+            max_job_pids: DEFAULT_MAX_JOB_PIDS,
+            bitcode_job_pids: DEFAULT_BITCODE_JOB_PIDS,
             cgroup_cpu_mode: CGROUP_CPU_MODE_AUTO.to_string(),
             cgroup_root: None,
         }
@@ -668,6 +699,42 @@ impl Config {
             config.worker.max_job_fsize_bytes =
                 parse_env_int("SHARDC_WORKER_MAX_JOB_FSIZE_BYTES", &val)?;
         }
+        if let Some(val) = env("SHARDC_WORKER_JOB_MEMORY_BASE_BYTES") {
+            config.worker.job_memory_base_bytes =
+                parse_env_int("SHARDC_WORKER_JOB_MEMORY_BASE_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_JOB_MEMORY_PER_SLOT_BYTES") {
+            config.worker.job_memory_per_slot_bytes =
+                parse_env_int("SHARDC_WORKER_JOB_MEMORY_PER_SLOT_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_MAX_JOB_MEMORY_BYTES") {
+            config.worker.max_job_memory_bytes =
+                parse_env_int("SHARDC_WORKER_MAX_JOB_MEMORY_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_BITCODE_JOB_MEMORY_BYTES") {
+            config.worker.bitcode_job_memory_bytes =
+                parse_env_int("SHARDC_WORKER_BITCODE_JOB_MEMORY_BYTES", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION") {
+            config.worker.jobs_memory_max_fraction =
+                parse_env_f64("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_JOB_PIDS_BASE") {
+            config.worker.job_pids_base =
+                parse_env_int("SHARDC_WORKER_JOB_PIDS_BASE", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_JOB_PIDS_PER_SLOT") {
+            config.worker.job_pids_per_slot =
+                parse_env_int("SHARDC_WORKER_JOB_PIDS_PER_SLOT", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_MAX_JOB_PIDS") {
+            config.worker.max_job_pids =
+                parse_env_int("SHARDC_WORKER_MAX_JOB_PIDS", &val)?;
+        }
+        if let Some(val) = env("SHARDC_WORKER_BITCODE_JOB_PIDS") {
+            config.worker.bitcode_job_pids =
+                parse_env_int("SHARDC_WORKER_BITCODE_JOB_PIDS", &val)?;
+        }
         if let Some(val) = env("SHARDC_COORDINATOR_MAX_CPU_SLOTS_PER_JOB") {
             config.coordinator.max_cpu_slots_per_job =
                 parse_env_int("SHARDC_COORDINATOR_MAX_CPU_SLOTS_PER_JOB", &val)?;
@@ -855,6 +922,60 @@ impl Config {
             "coordinator.max_cpu_slots_per_job must be in 1..={MAX_ALLOWED_CPU_SLOTS_PER_JOB}, got {}",
             config.coordinator.max_cpu_slots_per_job
         );
+        if config.worker.max_job_memory_bytes > 0 {
+            anyhow::ensure!(
+                config.worker.max_job_memory_bytes >= MIN_JOB_MEMORY_BYTES,
+                "worker.max_job_memory_bytes ({}) must be 0 (disabled) or >= {MIN_JOB_MEMORY_BYTES} bytes",
+                config.worker.max_job_memory_bytes
+            );
+            let one_slot_mem = config
+                .worker
+                .job_memory_base_bytes
+                .saturating_add(config.worker.job_memory_per_slot_bytes)
+                .min(config.worker.max_job_memory_bytes);
+            anyhow::ensure!(
+                one_slot_mem >= MIN_JOB_MEMORY_BYTES,
+                "effective 1-slot worker job memory limit ({one_slot_mem} bytes) must be >= {MIN_JOB_MEMORY_BYTES} bytes when worker.max_job_memory_bytes > 0"
+            );
+        }
+        if config.worker.bitcode_job_memory_bytes > 0 {
+            anyhow::ensure!(
+                config.worker.bitcode_job_memory_bytes >= MIN_JOB_MEMORY_BYTES,
+                "worker.bitcode_job_memory_bytes ({}) must be 0 (disabled) or >= {MIN_JOB_MEMORY_BYTES} bytes",
+                config.worker.bitcode_job_memory_bytes
+            );
+        }
+        let jobs_mem_frac = config.worker.jobs_memory_max_fraction;
+        anyhow::ensure!(
+            jobs_mem_frac.is_finite()
+                && (jobs_mem_frac == 0.0
+                    || (MIN_JOBS_MEMORY_MAX_FRACTION..=MAX_JOBS_MEMORY_MAX_FRACTION)
+                        .contains(&jobs_mem_frac)),
+            "invalid worker.jobs_memory_max_fraction ({jobs_mem_frac}): expected 0.0 (disabled) or {MIN_JOBS_MEMORY_MAX_FRACTION}..={MAX_JOBS_MEMORY_MAX_FRACTION}"
+        );
+        if config.worker.max_job_pids > 0 {
+            anyhow::ensure!(
+                config.worker.max_job_pids >= MIN_JOB_PIDS,
+                "worker.max_job_pids ({}) must be 0 (disabled) or >= {MIN_JOB_PIDS}",
+                config.worker.max_job_pids
+            );
+            let one_slot_pids = config
+                .worker
+                .job_pids_base
+                .saturating_add(config.worker.job_pids_per_slot)
+                .min(config.worker.max_job_pids);
+            anyhow::ensure!(
+                one_slot_pids >= MIN_JOB_PIDS,
+                "effective 1-slot worker job pids limit ({one_slot_pids}) must be >= {MIN_JOB_PIDS} when worker.max_job_pids > 0"
+            );
+        }
+        if config.worker.bitcode_job_pids > 0 {
+            anyhow::ensure!(
+                config.worker.bitcode_job_pids >= MIN_JOB_PIDS,
+                "worker.bitcode_job_pids ({}) must be 0 (disabled) or >= {MIN_JOB_PIDS}",
+                config.worker.bitcode_job_pids
+            );
+        }
         if let Some(advertise) = &config.worker.cas_advertise {
             crate::direct_fetch::validate_direct_cas_url(advertise)?;
         }
@@ -3469,6 +3590,158 @@ async_c_cache_puts = false
         assert!(
             Config::load_with_env(None, &|k| {
                 (k == "SHARDC_WORKER_CGROUP_CPU_MODE").then(|| "bogus".to_string())
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_cgroup_memory_and_pids_config_defaults_toml_env_and_validation() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.worker.job_memory_base_bytes,
+            DEFAULT_JOB_MEMORY_BASE_BYTES
+        );
+        assert_eq!(
+            default_cfg.worker.job_memory_per_slot_bytes,
+            DEFAULT_JOB_MEMORY_PER_SLOT_BYTES
+        );
+        assert_eq!(
+            default_cfg.worker.max_job_memory_bytes,
+            DEFAULT_MAX_JOB_MEMORY_BYTES
+        );
+        assert_eq!(
+            default_cfg.worker.bitcode_job_memory_bytes,
+            DEFAULT_BITCODE_JOB_MEMORY_BYTES
+        );
+        assert_eq!(
+            default_cfg.worker.jobs_memory_max_fraction,
+            DEFAULT_JOBS_MEMORY_MAX_FRACTION
+        );
+        assert_eq!(default_cfg.worker.job_pids_base, DEFAULT_JOB_PIDS_BASE);
+        assert_eq!(
+            default_cfg.worker.job_pids_per_slot,
+            DEFAULT_JOB_PIDS_PER_SLOT
+        );
+        assert_eq!(default_cfg.worker.max_job_pids, DEFAULT_MAX_JOB_PIDS);
+        assert_eq!(default_cfg.worker.bitcode_job_pids, DEFAULT_BITCODE_JOB_PIDS);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("cgroup_mem_pids.toml");
+        std::fs::write(
+            &cfg_path,
+            "[worker]\n\
+             job_memory_base_bytes = 1073741824\n\
+             job_memory_per_slot_bytes = 536870912\n\
+             max_job_memory_bytes = 8589934592\n\
+             bitcode_job_memory_bytes = 1073741824\n\
+             jobs_memory_max_fraction = 0.75\n\
+             job_pids_base = 32\n\
+             job_pids_per_slot = 8\n\
+             max_job_pids = 256\n\
+             bitcode_job_pids = 48\n",
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.worker.job_memory_base_bytes, 1_073_741_824);
+        assert_eq!(toml_cfg.worker.job_memory_per_slot_bytes, 536_870_912);
+        assert_eq!(toml_cfg.worker.max_job_memory_bytes, 8_589_934_592);
+        assert_eq!(toml_cfg.worker.bitcode_job_memory_bytes, 1_073_741_824);
+        assert_eq!(toml_cfg.worker.jobs_memory_max_fraction, 0.75);
+        assert_eq!(toml_cfg.worker.job_pids_base, 32);
+        assert_eq!(toml_cfg.worker.job_pids_per_slot, 8);
+        assert_eq!(toml_cfg.worker.max_job_pids, 256);
+        assert_eq!(toml_cfg.worker.bitcode_job_pids, 48);
+
+        let mut vars = HashMap::new();
+        vars.insert("SHARDC_WORKER_JOB_MEMORY_BASE_BYTES", "536870912");
+        vars.insert("SHARDC_WORKER_JOB_MEMORY_PER_SLOT_BYTES", "268435456");
+        vars.insert("SHARDC_WORKER_MAX_JOB_MEMORY_BYTES", "4294967296");
+        vars.insert("SHARDC_WORKER_BITCODE_JOB_MEMORY_BYTES", "536870912");
+        vars.insert("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION", "0.60");
+        vars.insert("SHARDC_WORKER_JOB_PIDS_BASE", "40");
+        vars.insert("SHARDC_WORKER_JOB_PIDS_PER_SLOT", "12");
+        vars.insert("SHARDC_WORKER_MAX_JOB_PIDS", "192");
+        vars.insert("SHARDC_WORKER_BITCODE_JOB_PIDS", "32");
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.worker.job_memory_base_bytes, 536_870_912);
+        assert_eq!(env_cfg.worker.job_memory_per_slot_bytes, 268_435_456);
+        assert_eq!(env_cfg.worker.max_job_memory_bytes, 4_294_967_296);
+        assert_eq!(env_cfg.worker.bitcode_job_memory_bytes, 536_870_912);
+        assert_eq!(env_cfg.worker.jobs_memory_max_fraction, 0.60);
+        assert_eq!(env_cfg.worker.job_pids_base, 40);
+        assert_eq!(env_cfg.worker.job_pids_per_slot, 12);
+        assert_eq!(env_cfg.worker.max_job_pids, 192);
+        assert_eq!(env_cfg.worker.bitcode_job_pids, 32);
+
+        // 0 / 0.0 explicitly disables each limit.
+        let mut disable_vars = HashMap::new();
+        disable_vars.insert("SHARDC_WORKER_MAX_JOB_MEMORY_BYTES", "0");
+        disable_vars.insert("SHARDC_WORKER_BITCODE_JOB_MEMORY_BYTES", "0");
+        disable_vars.insert("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION", "0.0");
+        disable_vars.insert("SHARDC_WORKER_MAX_JOB_PIDS", "0");
+        disable_vars.insert("SHARDC_WORKER_BITCODE_JOB_PIDS", "0");
+        let disabled_cfg = Config::load_with_env(None, &|k| {
+            disable_vars.get(k).map(|v| (*v).to_string())
+        })
+        .unwrap();
+        assert_eq!(disabled_cfg.worker.max_job_memory_bytes, 0);
+        assert_eq!(disabled_cfg.worker.bitcode_job_memory_bytes, 0);
+        assert_eq!(disabled_cfg.worker.jobs_memory_max_fraction, 0.0);
+        assert_eq!(disabled_cfg.worker.max_job_pids, 0);
+        assert_eq!(disabled_cfg.worker.bitcode_job_pids, 0);
+
+        // Invalid bounds must be rejected.
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_MAX_JOB_MEMORY_BYTES").then(|| "1024".to_string())
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_WORKER_JOB_MEMORY_BASE_BYTES" => Some("1024".to_string()),
+                "SHARDC_WORKER_JOB_MEMORY_PER_SLOT_BYTES" => Some("0".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_BITCODE_JOB_MEMORY_BYTES").then(|| "1024".to_string())
+            })
+            .is_err()
+        );
+        for bad_frac in ["-0.1", "0.05", "0.99", "NaN"] {
+            assert!(
+                Config::load_with_env(None, &|k| {
+                    (k == "SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION")
+                        .then(|| bad_frac.to_string())
+                })
+                .is_err(),
+                "expected error for jobs_memory_max_fraction={bad_frac}"
+            );
+        }
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_MAX_JOB_PIDS").then(|| "4".to_string())
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| match k {
+                "SHARDC_WORKER_JOB_PIDS_BASE" => Some("1".to_string()),
+                "SHARDC_WORKER_JOB_PIDS_PER_SLOT" => Some("0".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(
+            Config::load_with_env(None, &|k| {
+                (k == "SHARDC_WORKER_BITCODE_JOB_PIDS").then(|| "3".to_string())
             })
             .is_err()
         );

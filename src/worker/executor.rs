@@ -1056,6 +1056,15 @@ pub(crate) fn rewrite_args_for_bitcode_shard0(
     (prefix, original_requested_llvm_bc)
 }
 
+fn format_oom_diagnostic_line(limit_bytes: u64) -> String {
+    if limit_bytes > 0 {
+        let limit_mib = limit_bytes.div_ceil(1024 * 1024);
+        format!("shardc: compilation exceeded worker memory limit ({limit_mib} MiB)\n")
+    } else {
+        "shardc: compilation exceeded worker memory limit\n".to_string()
+    }
+}
+
 fn filter_synthetic_llvm_bc_stderr(stderr: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(stderr.len());
     for line in stderr.split_inclusive(|&b| b == b'\n') {
@@ -3099,6 +3108,38 @@ impl Executor for LocalProcessExecutor {
                 return ExecutionOutcome::ExecutionError(format!("stderr reader failed: {e}"));
             }
         };
+
+        if !status.success()
+            && let Some(limit_bytes) = cgroup_guard
+                .as_ref()
+                .and_then(|cg| cg.oom_kill_limit_bytes(status))
+        {
+            if let Some(mut drv) = bc_driver.take() {
+                drv.watcher_stop.store(true, Ordering::Release);
+                drv.bg_tasks.abort_all();
+                while drv.bg_tasks.join_next().await.is_some() {}
+            }
+            let mut stderr = normalize_worker_stderr(&stderr_raw, sandbox_root_str);
+            if is_bitcode_shard && !original_requested_llvm_bc {
+                stderr = filter_synthetic_llvm_bc_stderr(&stderr);
+            }
+            if !stderr.is_empty() && !stderr.ends_with(b"\n") {
+                stderr.push(b'\n');
+            }
+            stderr.extend_from_slice(format_oom_diagnostic_line(limit_bytes).as_bytes());
+            return ExecutionOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 137,
+                    stdout,
+                    stderr,
+                    outputs: Vec::new(),
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                },
+                inline_outputs: Vec::new(),
+            };
+        }
 
         let Some(exit_code) = status.code() else {
             return ExecutionOutcome::ExecutionError(
@@ -7814,9 +7855,17 @@ sleep 1.5
             let dir = TempDir::new().unwrap();
             let cg_dir = dir.path().join("cg_ok");
             std::fs::create_dir_all(&cg_dir).unwrap();
+            let policy = crate::worker::cgroup::CgroupResourcePolicy::default();
+            let init_limits = policy.compute_rustc_limits(2, None);
             let cg_ok = crate::worker::cgroup::JobCgroupGuard::Direct {
                 dir: cg_dir.clone(),
                 procs_fd: None,
+                policy,
+                jobs_memory_max_bytes: None,
+                applied_memory_max_bytes: std::sync::atomic::AtomicU64::new(
+                    init_limits.memory_max_bytes,
+                ),
+                applied_pids_max: std::sync::atomic::AtomicU32::new(init_limits.pids_max),
             };
             let sock_ok = dir.path().join("boost_ok.sock");
             let listener_ok = tokio::net::UnixListener::bind(&sock_ok).unwrap();
@@ -7868,11 +7917,28 @@ sleep 1.5
                 std::fs::read_to_string(cg_dir.join("cpu.max")).unwrap(),
                 "600000 100000\n"
             );
+            let boosted_limits = policy.compute_rustc_limits(6, None);
+            assert!(boosted_limits.memory_max_bytes > init_limits.memory_max_bytes);
+            assert!(boosted_limits.pids_max > init_limits.pids_max);
+            assert_eq!(
+                std::fs::read_to_string(cg_dir.join("memory.max")).unwrap(),
+                format!("{}\n", boosted_limits.memory_max_bytes)
+            );
+            assert_eq!(
+                std::fs::read_to_string(cg_dir.join("pids.max")).unwrap(),
+                format!("{}\n", boosted_limits.pids_max)
+            );
 
             // Cgroup error rolls back via SlotControlMsg::Release(granted).
             let cg_missing = crate::worker::cgroup::JobCgroupGuard::Direct {
                 dir: dir.path().join("does_not_exist"),
                 procs_fd: None,
+                policy,
+                jobs_memory_max_bytes: None,
+                applied_memory_max_bytes: std::sync::atomic::AtomicU64::new(
+                    init_limits.memory_max_bytes,
+                ),
+                applied_pids_max: std::sync::atomic::AtomicU32::new(init_limits.pids_max),
             };
             let sock_err = dir.path().join("boost_err.sock");
             let listener_err = tokio::net::UnixListener::bind(&sock_err).unwrap();
@@ -8153,6 +8219,243 @@ fn main() {
                 );
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_ns_executor_oom_kill_returns_completed_137_with_clean_diagnostic() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const MIB: u64 = 1024 * 1024;
+        let bwrap_bin = crate::worker::bwrap::probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux");
+        let policy = crate::worker::cgroup::CgroupResourcePolicy {
+            max_job_memory_bytes: 32 * MIB,
+            job_memory_base_bytes: 32 * MIB,
+            job_memory_per_slot_bytes: 0,
+            ..crate::worker::cgroup::CgroupResourcePolicy::default()
+        };
+        let cgroup_cpu =
+            crate::worker::cgroup::CgroupCpuController::probe_with_policy("required", None, policy)
+                .expect("probe_with_policy(required) must succeed");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, b"pub fn x() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "executor_oom_kill",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let fake_rustc = dir.path().join("fake_rustc_oom.sh");
+        std::fs::write(
+            &fake_rustc,
+            "#!/bin/sh\nexec /usr/bin/python3 -c 'import sys; sys.stderr.write(\"compiling huge_crate...\\n\"); sys.stderr.flush(); b = bytearray(96 * 1024 * 1024); b[::4096] = b\"\\x01\" * (len(b) // 4096)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu,
+        });
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "executor_oom_kill".to_string(),
+                    rustc_bin: fake_rustc,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "huge_crate".to_string(),
+                        "--crate-type".to_string(),
+                        "rlib".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                },
+                cancel_rx,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(result.exit_code, 137);
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    stderr.contains("compiling huge_crate..."),
+                    "expected preserved pre-OOM stderr, got: {stderr:?}"
+                );
+                assert!(
+                    stderr.contains("shardc: compilation exceeded worker memory limit (32 MiB)"),
+                    "expected clean OOM diagnostic line, got: {stderr:?}"
+                );
+            }
+            other => panic!("expected Completed(137), got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_ns_executor_pids_max_contains_fork_bomb_without_crashing_executor() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bwrap_bin = crate::worker::bwrap::probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux");
+        let policy = crate::worker::cgroup::CgroupResourcePolicy {
+            max_job_pids: 16,
+            ..crate::worker::cgroup::CgroupResourcePolicy::default()
+        };
+        let cgroup_cpu =
+            crate::worker::cgroup::CgroupCpuController::probe_with_policy("required", None, policy)
+                .expect("probe_with_policy(required) must succeed");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, b"pub fn x() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "executor_pids_max",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let fake_rustc = dir.path().join("fake_rustc_fork.sh");
+        std::fs::write(
+            &fake_rustc,
+            r#"#!/bin/sh
+exec /usr/bin/python3 -c '
+import os
+r, w = os.pipe()
+pids = []
+hit_eagain = False
+for _ in range(40):
+    try:
+        pid = os.fork()
+        if pid == 0:
+            os.close(w)
+            os.read(r, 1)
+            os._exit(0)
+        pids.append(pid)
+    except BlockingIOError:
+        hit_eagain = True
+        break
+    except OSError as e:
+        if e.errno in (11, 12):
+            hit_eagain = True
+            break
+        raise
+os.close(w)
+os.close(r)
+for p in pids:
+    os.waitpid(p, 0)
+assert hit_eagain and len(pids) < 40, f"hit_eagain={hit_eagain} count={len(pids)}"
+print("FORK_CONTAINED")
+'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu,
+        });
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "executor_pids_max".to_string(),
+                    rustc_bin: fake_rustc,
+                    sandbox: sb,
+                    normalized_args: vec![
+                        "--crate-name".to_string(),
+                        "fork_crate".to_string(),
+                        "--crate-type".to_string(),
+                        "rlib".to_string(),
+                    ],
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: None,
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    slot_control_tx: None,
+                },
+                cancel_rx,
+                Arc::new(MockUploader::default()),
+            )
+            .await;
+
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.exit_code,
+                    0,
+                    "fork containment failed: stderr={}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    stdout.contains("FORK_CONTAINED"),
+                    "expected FORK_CONTAINED in stdout, got: {stdout:?}"
+                );
+            }
+            other => panic!("expected Completed(0), got {other:?}"),
         }
     }
 }
