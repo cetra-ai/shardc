@@ -73,7 +73,6 @@ pub struct ClassifiedLocalLink {
     pub dag_ctx: DagLocalContext,
     pub crate_time_kind: CrateTimeKind,
     pub is_test_crate: bool,
-    pub input_rs_is_relative: bool,
     pub input_rs_raw: String,
     pub inject_lto_off: bool,
     pub explicit_codegen_units: Option<u32>,
@@ -1789,7 +1788,6 @@ pub fn classify_rustc_args(
         } else {
             CrateTimeKind::Bin
         };
-        let input_rs_is_relative = !Path::new(&shard_input_raw).is_absolute();
         let client_out_dir = shard_dag_ctx.out_dir.clone();
         let is_proc_macro_crate = shard_dag_ctx.is_proc_macro_crate;
         let json_artifacts_requested = shard_dag_ctx.json_artifacts_requested;
@@ -1823,7 +1821,6 @@ pub fn classify_rustc_args(
             dag_ctx: shard_dag_ctx,
             crate_time_kind,
             is_test_crate,
-            input_rs_is_relative,
             input_rs_raw: shard_input_raw,
             inject_lto_off,
             explicit_codegen_units,
@@ -2820,7 +2817,7 @@ mod tests {
                     assert_eq!(remote.normalized_args[remote.input_rs_arg_idx], ll.input_rs_raw);
                     assert_eq!(ll.crate_time_kind, expected_kind);
                     assert_eq!(ll.is_test_crate, expected_test);
-                    assert!(ll.input_rs_is_relative);
+                    assert!(ll.remote_shard.input_rs_is_relative);
                     assert!(!ll.inject_lto_off);
                     assert!(ll.remote_shard.normalized_args.contains(&"--emit=dep-info,link".to_string()));
                     assert_eq!(
@@ -2831,7 +2828,7 @@ mod tests {
                 (None, Classification::ShardableLocalLink(ll)) => {
                     assert_eq!(ll.crate_time_kind, expected_kind);
                     assert_eq!(ll.is_test_crate, expected_test);
-                    assert!(ll.input_rs_is_relative);
+                    assert!(ll.remote_shard.input_rs_is_relative);
                     assert!(!ll.inject_lto_off);
                     assert!(ll.remote_shard.normalized_args.contains(&"--emit=dep-info,link".to_string()));
                     assert_eq!(
@@ -3826,14 +3823,78 @@ mod tests {
             } => {
                 assert!(remote.input_rs_is_relative);
                 if let Some(fb) = shardable_fallback {
-                    assert!(fb.input_rs_is_relative);
                     assert!(fb.remote_shard.input_rs_is_relative);
                 }
             }
             other => panic!("expected RemoteLinkable, got {other:?}"),
         }
 
-        // Absolute input (e.g. crates.io registry path) -> input_rs_is_relative == false across RemoteEligible & RemoteLinkable.
+        // Metadata-only RemoteEligible (--emit=dep-info,metadata): relative -> true.
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "root",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "src/lib.rs",
+            ]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteEligible(r) => {
+                assert!(r.is_metadata_only);
+                assert!(r.input_rs_is_relative);
+            }
+            other => panic!("expected metadata-only RemoteEligible, got {other:?}"),
+        }
+
+        // ShardableLocalLink (--crate-type cdylib): relative -> true.
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "cdy",
+                "--crate-type",
+                "cdylib",
+                "src/lib.rs",
+            ]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::ShardableLocalLink(ll) => {
+                assert!(ll.remote_shard.input_rs_is_relative);
+            }
+            other => panic!("expected ShardableLocalLink, got {other:?}"),
+        }
+
+        // .rs input passed after `--`: relative -> true.
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "root",
+                "--crate-type",
+                "rlib",
+                "--",
+                "src/lib.rs",
+            ]),
+            cwd,
+            Some(cwd),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteEligible(r) => assert!(r.input_rs_is_relative),
+            other => panic!("expected RemoteEligible after `--`, got {other:?}"),
+        }
+
+        // Absolute input (e.g. crates.io registry path) -> input_rs_is_relative == false across
+        // RemoteEligible (compiled & metadata-only), RemoteLinkable, ShardableLocalLink, and `--`.
         let abs_lib = registry_dir.join("src/lib.rs");
         let abs_lib_str = abs_lib.to_string_lossy().into_owned();
         match classify_rustc_args(
@@ -3846,6 +3907,67 @@ mod tests {
         ) {
             Classification::RemoteEligible(r) => assert!(!r.input_rs_is_relative),
             other => panic!("expected RemoteEligible, got {other:?}"),
+        }
+
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                &abs_lib_str,
+            ]),
+            cwd,
+            Some(&registry_dir),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteEligible(r) => {
+                assert!(r.is_metadata_only);
+                assert!(!r.input_rs_is_relative);
+            }
+            other => panic!("expected metadata-only RemoteEligible, got {other:?}"),
+        }
+
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "cdy_abs",
+                "--crate-type",
+                "cdylib",
+                &abs_lib_str,
+            ]),
+            cwd,
+            Some(&registry_dir),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::ShardableLocalLink(ll) => {
+                assert!(!ll.remote_shard.input_rs_is_relative);
+            }
+            other => panic!("expected ShardableLocalLink, got {other:?}"),
+        }
+
+        match classify_rustc_args(
+            &s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "--",
+                &abs_lib_str,
+            ]),
+            cwd,
+            Some(&registry_dir),
+            None,
+            None,
+            &[],
+        ) {
+            Classification::RemoteEligible(r) => assert!(!r.input_rs_is_relative),
+            other => panic!("expected RemoteEligible after `--`, got {other:?}"),
         }
 
         let abs_main = cwd.join("src/main.rs");
@@ -3865,7 +3987,6 @@ mod tests {
             } => {
                 assert!(!remote.input_rs_is_relative);
                 if let Some(fb) = shardable_fallback {
-                    assert!(!fb.input_rs_is_relative);
                     assert!(!fb.remote_shard.input_rs_is_relative);
                 }
             }

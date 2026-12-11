@@ -4475,14 +4475,16 @@ async fn abort_local_shard0(
 
 /// Computes a workspace-relative `--remap-path-prefix` pair for Cargo workspace crates
 /// (`["--remap-path-prefix", "/__shardc__/src=<rel>"]`) so `file!()`, `expect-test`,
-/// `insta`, and panic backtraces match local `cargo` while keeping cache keys portable
-/// across machines, worktrees, and CI.
+/// and panic backtraces match local `cargo` while keeping cache keys portable across
+/// machines, worktrees, and CI. (Note: `insta` relies on compile-time
+/// `env!("CARGO_MANIFEST_DIR")` rather than `file!()`.)
 ///
 /// Returns `None` when:
 /// - `manifest_dir` is `None` (raw non-Cargo `rustc` invocations),
 /// - `!input_rs_is_relative` (e.g. absolute crates.io registry paths),
 /// - `client_src_root` is outside `cwd`, or
-/// - the relative path contains non-UTF-8, `..`, or `=` (which collides with `rustc`'s `FROM=TO` split).
+/// - the relative path contains non-UTF-8, `..`, `=` (which collides with `rustc`'s
+///   `FROM=TO` split), control chars (`\0`, `\n`, `\r`), or a literal `__shardc__` segment.
 fn workspace_relative_src_remap_args(
     manifest_dir: Option<&Path>,
     input_rs_is_relative: bool,
@@ -4500,7 +4502,7 @@ fn workspace_relative_src_remap_args(
         match comp {
             std::path::Component::Normal(seg) => {
                 let s = seg.to_str()?;
-                if s.contains('=') {
+                if s.contains(['=', '\0', '\n', '\r']) || s.contains("__shardc__") {
                     return None;
                 }
                 components.push(s);
@@ -4794,7 +4796,7 @@ async fn try_client_assembler_sharding(
 
         let mut normalized_args = base_normalized_args.clone();
         let mut remap_overrides = Vec::new();
-        if local_link.input_rs_is_relative {
+        if local_link.remote_shard.input_rs_is_relative {
             if collected.client_src_root == cwd_norm {
                 normalized_args[local_link.remote_shard.input_rs_arg_idx] =
                     resolve_same_cwd_input_rs_arg(
@@ -10552,6 +10554,119 @@ mod tests {
                 Path::new("/ws"),
             ),
             None
+        );
+
+        // Control chars (\n, \r, \0) and literal __shardc__ segment -> None
+        for bad_seg in ["a\nb", "a\rb", "a\0b", "__shardc__", "sub/__shardc__foo"] {
+            let p = PathBuf::from(format!("/ws/{bad_seg}"));
+            assert_eq!(
+                workspace_relative_src_remap_args(Some(&p), true, &p, Path::new("/ws")),
+                None,
+                "expected None for bad segment {bad_seg:?}"
+            );
+        }
+
+        // Sibling-prefix non-match (/ws-other/foo vs /ws) -> None
+        assert_eq!(
+            workspace_relative_src_remap_args(
+                Some(Path::new("/ws-other/foo")),
+                true,
+                Path::new("/ws-other/foo"),
+                Path::new("/ws"),
+            ),
+            None
+        );
+
+        // Unnormalized paths (/ws/./a/../b vs /ws/) -> Some(["--remap-path-prefix", "/__shardc__/src=b"])
+        assert_eq!(
+            workspace_relative_src_remap_args(
+                Some(Path::new("/ws/./a/../b")),
+                true,
+                Path::new("/ws/./a/../b"),
+                Path::new("/ws/"),
+            ),
+            Some([
+                "--remap-path-prefix".to_string(),
+                "/__shardc__/src=b".to_string(),
+            ])
+        );
+
+        // Non-UTF-8 path segment on Unix -> None
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = Path::new("/ws").join(OsStr::from_bytes(b"bad_\xff_seg"));
+            assert_eq!(
+                workspace_relative_src_remap_args(
+                    Some(&non_utf8),
+                    true,
+                    &non_utf8,
+                    Path::new("/ws"),
+                ),
+                None
+            );
+        }
+
+        // finalize_remote_normalized_args with non-empty extra_dep_args, `--` separator,
+        // pre-existing user `--remap-path-prefix`, and remap_args = None / Some.
+        let extra = vec!["-L".to_string(), "dependency=/__shardc__/deps/0".to_string()];
+        let with_remap_and_dd = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "my_crate".to_string(),
+                "--remap-path-prefix".to_string(),
+                "/ws=/custom-ws".to_string(),
+                "--".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            5,
+            "src/lib.rs",
+            member_remap.clone(),
+            &extra,
+        );
+        assert_eq!(
+            with_remap_and_dd,
+            vec![
+                "--remap-path-prefix",
+                "/__shardc__/src=lib/expect-test",
+                "--crate-name",
+                "my_crate",
+                "--remap-path-prefix",
+                "/ws=/custom-ws",
+                "-L",
+                "dependency=/__shardc__/deps/0",
+                "--",
+                "/__shardc__/src/src/lib.rs",
+            ]
+        );
+
+        let without_remap_and_dd = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "my_crate".to_string(),
+                "--remap-path-prefix".to_string(),
+                "/ext=/custom-ext".to_string(),
+                "--".to_string(),
+                "/ext/src/lib.rs".to_string(),
+            ],
+            5,
+            "src/lib.rs",
+            None,
+            &extra,
+        );
+        assert_eq!(
+            without_remap_and_dd,
+            vec![
+                "--crate-name",
+                "my_crate",
+                "--remap-path-prefix",
+                "/ext=/custom-ext",
+                "-L",
+                "dependency=/__shardc__/deps/0",
+                "--",
+                "/__shardc__/src/src/lib.rs",
+            ]
         );
 
         // Verify both "/__shardc__/src=lib/expect-test" and "/__shardc__/src=" pass coordinator validation
