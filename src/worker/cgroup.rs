@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 use crate::config::{
     CGROUP_CPU_MODE_OFF, CGROUP_CPU_MODE_REQUIRED, normalize_and_validate_cgroup_cpu_mode,
@@ -44,7 +46,9 @@ mod linux_impl {
     use std::io::ErrorKind;
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
@@ -54,6 +58,7 @@ mod linux_impl {
     use super::{CgroupCpuController, JobCgroupGuard};
 
     static NEXT_CGROUP_SEQ: AtomicU64 = AtomicU64::new(1);
+    static PROBE_DIRECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const SYSTEMD_PRESERVED_ENV_VARS: &[&str] = &[
         "XDG_RUNTIME_DIR",
@@ -135,6 +140,9 @@ mod linux_impl {
     }
 
     pub(super) fn probe_direct(explicit_root: Option<&Path>) -> anyhow::Result<PathBuf> {
+        let _probe_guard = PROBE_DIRECT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(
             Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
             "cgroup v2 unified hierarchy not found at /sys/fs/cgroup/cgroup.controllers"
@@ -181,9 +189,15 @@ mod linux_impl {
                     .collect();
 
                 if !pids.is_empty() {
+                    if explicit_root.is_some() {
+                        anyhow::bail!(
+                            "cannot enable +cpu on {} because {} is non-empty (refusing to relocate processes out of explicit --cgroup-root)",
+                            root.display(),
+                            procs_path.display()
+                        );
+                    }
                     let self_pid = std::process::id();
-                    let all_self = explicit_root.is_none()
-                        && pids.iter().all(|p| p.parse::<u32>() == Ok(self_pid));
+                    let all_self = pids.iter().all(|p| p.parse::<u32>() == Ok(self_pid));
                     anyhow::ensure!(
                         all_self,
                         "cannot enable +cpu on {} because {} contains non-self PID(s)",
@@ -281,27 +295,32 @@ mod linux_impl {
             "/bin/true"
         };
 
-        let mut child = std::process::Command::new(&systemd_run_bin)
-            .args([
-                "--user",
-                "--scope",
-                "--quiet",
-                "--collect",
-                "-p",
-                "CPUQuota=100%",
-                "--",
-                true_bin,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "failed spawning systemd-run probe via {}",
-                    systemd_run_bin.display()
-                )
-            })?;
+        let mut cmd = std::process::Command::new(&systemd_run_bin);
+        cmd.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "-p",
+            "CPUQuota=100%",
+            "--",
+            true_bin,
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        for key in SYSTEMD_PRESERVED_ENV_VARS {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed spawning systemd-run probe via {}",
+                systemd_run_bin.display()
+            )
+        })?;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
